@@ -1485,10 +1485,20 @@ class JobControlOperations:
         )
 
     async def cancel(
-        self, job_id: str, *, job: dict[str, Any], expected_execution_deadline=None
+        self,
+        job_id: str,
+        *,
+        job: dict[str, Any],
+        expected_execution_deadline=None,
+        cancelled_by: Mapping[str, Any] | None = None,
     ) -> JobCancelResponse:
-        """Cancel already-authorized work through runtime and cleanup fences."""
+        """Cancel already-authorized work through runtime and cleanup fences.
+
+        ``cancelled_by`` is who asked for it (``services.job_canceller``); left
+        out, the platform cancels the job itself.
+        """
         d = self.dependencies
+        by = {"cancelled_by": cancelled_by} if cancelled_by else {}
         deadline_guard = (
             {"expected_execution_deadline": expected_execution_deadline}
             if expected_execution_deadline is not None
@@ -1497,7 +1507,7 @@ class JobControlOperations:
         if deadline_guard and job.get("execution_lane") not in {"pinned", "stateless"}:
             return {"status": "unchanged"}
         if not deadline_guard and getattr(d.store, "manifests_ready", False) is True:
-            if await d.manifest_cancel(job_id):
+            if await d.manifest_cancel(job_id, **by):
                 return {"status": "cancelled"}
         pinned_cancel_committed = False
         try:
@@ -1506,6 +1516,7 @@ class JobControlOperations:
                     job_id,
                     **d.completion_control.dispatch_guard_kwargs(),
                     **deadline_guard,
+                    **by,
                 )
                 if not success:
                     if deadline_guard:
@@ -1571,6 +1582,7 @@ class JobControlOperations:
                     expected_status=str(job.get("status") or ""),
                     completion_commands_enabled=self.commands_enabled,
                     **deadline_guard,
+                    **by,
                 )
                 if not pinned_cancel_committed:
                     if deadline_guard:
@@ -1654,7 +1666,7 @@ class JobControlOperations:
                     detail="Workspace authority retirement is incomplete",
                 ) from exc
 
-            success = await d.store.cancel_job(job_id)
+            success = await d.store.cancel_job(job_id, **by)
             if not success:
                 refreshed = await d.store.get_job(job_id)
                 if not refreshed or refreshed.get("status") != "cancelled":

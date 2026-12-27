@@ -29,7 +29,7 @@ import {
   waitingReason,
   workspaceBackendLabel,
 } from './job-detail-panel.component';
-import type {Job, JobProgress, JobSubagent, JobSubjob, JobTask, JobUsage, WorkspaceLifecycleView} from '../../core/models/api.model';
+import type {Job, JobCanceller, JobProgress, JobSubagent, JobSubjob, JobTask, JobUsage, WorkspaceLifecycleView} from '../../core/models/api.model';
 import type {JobSummary} from '../../core/models/audit.model';
 import en from '../../../assets/i18n/en.json';
 import de from '../../../assets/i18n/de-DE.json';
@@ -1304,6 +1304,39 @@ describe('the REVIEW fact', () => {
   it('is absent for a reviewed job, an older server and while details load', () => {
     for (const detail of [{review_skipped: false}, {}, null]) {
       expect(reviewFact(detail)).toBeNull();
+      TestBed.resetTestingModule();
+    }
+  });
+});
+
+describe('who cancelled a job', () => {
+  beforeAll(async () => {
+    await ɵresolveComponentResources(() => Promise.resolve(''));
+  });
+  afterEach(() => TestBed.resetTestingModule());
+
+  const by = (value: Partial<JobCanceller>) => ({cancelled_by: value as JobCanceller});
+  const fact = (status: string, detail: Partial<Job> | null) =>
+    factText(mountPanel({status}, {detail: detail as Job | null}), 'job-cancelled-by-fact');
+
+  it('names the person, or says what it was', () => {
+    const cases: Array<[Partial<JobCanceller>, string]> = [
+      [{kind: 'person', name: 'Anna Muster'}, 'Anna Muster'],
+      [{kind: 'person', name: null}, 'A person'],
+      [{kind: 'agent', name: null}, 'An agent'],
+    ];
+    for (const [value, text] of cases) {
+      expect(fact('cancelled', by(value))).toBe(text);
+      TestBed.resetTestingModule();
+    }
+  });
+
+  it('has no row when nobody is known, before the detail loads, and for a job that runs again', () => {
+    for (const [status, detail] of [
+      ['cancelled', {cancelled_by: null}], ['cancelled', {}], ['cancelled', null],
+      ['processing', by({kind: 'person', name: 'Anna Muster'})],
+    ] as Array<[string, Partial<Job> | null]>) {
+      expect(fact(status, detail)).toBeUndefined();
       TestBed.resetTestingModule();
     }
   });

@@ -37,12 +37,26 @@ def session_runtime_post(
     actor = getattr(context, "runtime_actor", None)
     if not isinstance(actor, RuntimeActorContext) or not actor.access_credential:
         return None
+    return runtime_actor_post(actor, path, body, timeout=timeout)
+
+
+def runtime_actor_post(
+    actor: RuntimeActorContext,
+    path: str,
+    body: dict[str, Any],
+    *,
+    timeout: float,
+    trust_env: bool = True,
+) -> Optional[httpx.Response]:
+    """POST ``body`` to ``path`` as ``actor``, a job's or a session's, renewing
+    its access credential first when that is about to expire. None when the
+    renewal was refused. A transport failure raises."""
     base = orchestrator_url()
     headers: dict[str, str] = {}
     internal_key = os.getenv("MCP_INTERNAL_KEY", "")
     if internal_key:
         headers["X-Internal-Key"] = internal_key
-    with httpx.Client(timeout=timeout, headers=headers) as client:
+    with httpx.Client(timeout=timeout, headers=headers, trust_env=trust_env) as client:
         if actor.access_needs_refresh() and actor.refresh_credential:
             refreshed = client.post(
                 f"{base}/api/runtime-actors/refresh",

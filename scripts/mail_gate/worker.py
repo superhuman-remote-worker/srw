@@ -1,23 +1,24 @@
 """Execute the shipped tool in a disposable pod of the deployed agent image."""
 
 import json
+import os
 import sys
 import time
 from pathlib import Path
-from types import SimpleNamespace
 
 from agent.tools.context import ToolContext
 from agent.tools.email.connection import EmailConnection
 from agent.tools.email.tools import create_email_tools
+from shared.runtime_actor import RuntimeActorContext
 
 args = json.load(sys.stdin)
 conn = EmailConnection(args["credentials"], args["config"])
-client = SimpleNamespace(
-    orchestrator_url="http://srw-orchestrator.srw.svc.cluster.local:8085",
-    runtime_actor=SimpleNamespace(access_credential=args["token"]),
-)
+os.environ["ORCHESTRATOR_URL"] = "http://srw-orchestrator.srw.svc.cluster.local:8085"
+# Where a job has its credential: on the context, not on the client.
 ctx = ToolContext(
-    datasources={"email": conn}, workspace_manager=None, orchestrator_client=client
+    datasources={"email": conn},
+    workspace_manager=None,
+    runtime_actor=RuntimeActorContext.from_payload(args["actor"]),
 )
 if args["pause"]:
     # Hold the driver exactly between the real SMTP 250 and local state update.

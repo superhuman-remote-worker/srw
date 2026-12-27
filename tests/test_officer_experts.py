@@ -48,6 +48,9 @@ def test_universal_centurion_keeps_project_tools_without_legacy_routing(role):
     )
     assert caller_default_names("job", "job_control") <= tools
     assert caller_default_names("job", "job_inspection") <= tools
+    # Mail attachments and long mails are files: it reads them, no more.
+    assert leaf["tools"]["workspace"] == ["read_file"]
+    assert "read_file" in tools
     if role == "worker":
         assert {"job_complete", "send_message"} <= tools
     text = (HERE / "persona.txt").read_text()
@@ -75,6 +78,33 @@ def test_centurion_is_the_default_for_new_officers():
     assert DEFAULT_WORKER_EXPERT == "centurion"
 
 
+def test_the_two_default_prompts_agree_about_the_officers_jobs():
+    """The worker ends its run after starting a job because the check wakes
+    it. One without the other loses results: measured on 27 December 2026,
+    without the check's line one of five ended jobs was noticed, without the
+    worker's a run polled its job for 23 million tokens."""
+    from orchestrator.services.officer_setup import (
+        DEFAULT_WAKE_PROMPT,
+        DEFAULT_WORKER_PROMPT,
+    )
+
+    assert "not yet reviewed has ended" in DEFAULT_WAKE_PROMPT
+    # Before the rule that a known item is no reason to wake.
+    assert DEFAULT_WAKE_PROMPT.index("has ended") < DEFAULT_WAKE_PROMPT.index(
+        "Any other item"
+    )
+    assert "the wake check starts you when it has ended" in DEFAULT_WORKER_PROMPT
+    assert "whole result as a project note" in DEFAULT_WORKER_PROMPT
+    assert "Do not choose a model for a job" in DEFAULT_WORKER_PROMPT
+    # What a person stopped does not come back by itself.
+    assert "do not start it again" in DEFAULT_WORKER_PROMPT
+    assert "ask whether they still want the result" in DEFAULT_WORKER_PROMPT
+    wake = srw_config_fragment(
+        yaml.safe_load(Path("config/experts/centurion-wake/config.yaml").read_text())
+    )
+    assert "list_project_jobs" in wake["tools"]["orchestrator"]
+
+
 @pytest.mark.parametrize("role", ["worker", "session"])
 def test_stored_centurion_resolves_on_both_roles_with_its_current_assets(role):
     from orchestrator.services.config_resolver import resolve_config
@@ -96,9 +126,8 @@ def test_stored_centurion_resolves_on_both_roles_with_its_current_assets(role):
     )
     config = load_config_from_resolved(blob)
     tools = set(get_all_tool_names(config))
-    assert "create_job" in tools
+    assert {"create_job", "read_file"} <= tools
     assert not tools & {
-        "read_file",
         "write_file",
         "edit_file",
         "cite_web",
@@ -138,6 +167,7 @@ def test_centurion_registry_binds_completion_messaging_jobs_and_officer_memory()
         "job_complete",
         "send_message",
         "create_job",
+        "read_file",
         *PERSONAL_MEMORY_TOOL_NAMES,
     } <= {tool.name for tool in tools}
     for tool in tools:

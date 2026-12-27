@@ -4,15 +4,15 @@ from contextvars import ContextVar
 from contextlib import suppress
 import hashlib
 import json
-import os
 
 import httpx
 from imap_tools.query import A, H
 
 from agent.tools.email.attachments import enforce_size
 from agent.tools.email.connection import EmailToolError
+from agent.tools.session_runtime_client import runtime_actor_post
 from shared.mail_addresses import address
-from shared.runtime_actor import RUNTIME_ACTOR_HEADER
+from shared.runtime_actor import RuntimeActorContext
 
 reviewed_call: ContextVar[str | None] = ContextVar("reviewed_mail", default=None)
 
@@ -47,23 +47,33 @@ def preview(conn, msg, files):
     return {**visible, "digest": digest(visible)}
 
 
+def _runtime_actor(context):
+    """The credential of the run that sends mail: a job's and a session's are
+    on the context, where every other tool reads them. A session's client
+    holds it too; a job never takes one from there."""
+    held = [getattr(context, "runtime_actor", None)]
+    if getattr(context, "_thread_id", None):
+        client = getattr(context, "orchestrator_client", None)
+        held.append(getattr(client, "runtime_actor", None))
+    for actor in held:
+        if isinstance(actor, RuntimeActorContext) and actor.access_credential:
+            return actor
+    return None
+
+
 def runtime_request(context, path, body):
-    client = context.orchestrator_client
-    token = getattr(getattr(client, "runtime_actor", None), "access_credential", None)
-    if not client or not token:
+    actor = _runtime_actor(context)
+    if actor is None:
         raise EmailToolError("No current mail authorization. Use email_draft instead.")
-    headers = {
-        RUNTIME_ACTOR_HEADER: token,
-        "X-Internal-Key": os.getenv("MCP_INTERNAL_KEY", ""),
-    }
     try:
-        response = httpx.post(
-            f"{client.orchestrator_url}/api/mail-runtime/{path}",
-            json=body,
-            headers=headers,
-            timeout=20,
-            trust_env=False,
+        # Renews the credential first: it lasts minutes, a job lasts longer.
+        response = runtime_actor_post(
+            actor, f"/api/mail-runtime/{path}", body, timeout=20, trust_env=False
         )
+        if response is None:
+            raise EmailToolError(
+                "No current mail authorization. Use email_draft instead."
+            )
         if response.status_code in {403, 409}:
             raise EmailToolError(
                 response.json().get("detail", "Mail operation refused")

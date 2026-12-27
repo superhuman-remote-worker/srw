@@ -2939,6 +2939,21 @@ export interface Job {
   network_tier?: NetworkTier | null;
   /** Where `network_tier` came from; null when unknown. */
   network_tier_source?: NetworkTierSource | null;
+  /** Who cancelled the job; null when it is not cancelled, when the platform
+   *  did it, and for a job from before this was kept. Absent from older
+   *  responses and from the list read. */
+  cancelled_by?: JobCanceller | null;
+}
+
+/** A person, or an officer or another job (`agent`) that acted by itself. */
+export interface JobCanceller {
+  kind: 'person' | 'agent';
+  /** The person's name; null when the account is gone. */
+  name: string | null;
+  user_id: string | null;
+  job_id: string | null;
+  thread_id: string | null;
+  at: string | null;
 }
 
 /**

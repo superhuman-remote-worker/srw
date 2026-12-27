@@ -1348,6 +1348,9 @@
       "costUnknown": "Verbrauch konnte nicht geladen werden.",
       "costUnpriced": "Erfasst, aber für diese Modelle gibt es keine Preisliste — Tokens sind exakt, die Kosten unbekannt.",
       "filesKeptUntil": "Dateien aufbewahrt bis",
+      "cancelledBy": "Abgebrochen von",
+      "cancelledByAgent": "Einem Agenten",
+      "cancelledByPerson": "Einer Person",
       "duration": "Dauer",
       "expert": "Experte",
       "phases": "Plant in Phasen",
@@ -2511,7 +2514,8 @@
     "never": "Noch keine Läufe",
     "missing": "Automation fehlt",
     "failed": "Die Aktion ist fehlgeschlagen. Versuchen Sie es erneut.",
-    "loadFailed": "Die Offiziere konnten nicht geladen werden."
+    "loadFailed": "Die Offiziere konnten nicht geladen werden.",
+    "noKnowledge": "Dieser Offizier kann weder die Notizen noch die Charta des Projekts lesen: Bei den Konnektoren des Workers fehlt „{{connector}}“. Bearbeiten Sie den Worker, um ihn hinzuzufügen."
   },
   "projectDetail": {
     "loading": "Projekt wird geladen...",

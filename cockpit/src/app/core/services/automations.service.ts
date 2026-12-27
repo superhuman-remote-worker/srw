@@ -183,6 +183,15 @@ export interface ProjectOfficer {
   waiting_run: boolean;
   wake: OfficerHalf | null;
   worker: OfficerHalf | null;
+  /** What the owner should know about the officer's settings. */
+  warnings?: OfficerWarning[];
+}
+
+export interface OfficerWarning {
+  code: 'project_knowledge_not_selected' | (string & {});
+  /** English, for a code this client has no words for. */
+  message: string;
+  connector_name?: string;
 }
 
 @Injectable({providedIn: 'root'})

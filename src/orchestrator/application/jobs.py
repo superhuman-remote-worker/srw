@@ -50,6 +50,7 @@ from orchestrator.services import (
     grant_enforcement,
     job_admission,
     job_artifacts as job_artifacts_operations,
+    job_canceller,
     job_create_ingress,
     job_datasource_selection,
     job_dispatcher,
@@ -887,7 +888,9 @@ async def cancel_bench_job(
     if not await access.user_can_access_job(caller, resources.postgres_db, job_id):
         raise HTTPException(status_code=403, detail="Not authorized to access this job")
     return await controls_composition.job_mutation_operations(resources).cancel(
-        job_id, job=job
+        job_id,
+        job=job,
+        cancelled_by={"kind": job_canceller.PERSON, "user_id": str(caller["id"])},
     )
 
 

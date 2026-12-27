@@ -300,6 +300,18 @@ asks you otherwise. The dates count in UTC, and a check wakes the officer on the
 first run of that day, so give the wake check hours in which a message is
 welcome, for example `*/15 7-21 * * *` in your time zone.
 
+The officer hands larger work to jobs of its own. It starts a job, notes it
+and ends its run. The next check sees that the job has ended, also when it
+failed or was cancelled, and wakes the officer to look at the result. A job that
+somebody cancelled stays cancelled: the officer asks you whether you still want
+the result, and starts it again only when you say so. It cannot
+open another job's files, so it asks each job for its result as a project note.
+It leaves the choice of model to the installation unless the project's
+instructions name one. It reads mail attachments and the rest of a long mail.
+
+An officer you set up earlier keeps the prompts it has. To take the current
+ones, send its settings again without `prompt`.
+
 Reply to an officer's message in the inbox or by email. If its job has
 ended, the answer waits for a new worker job. Several answers can share a
 job; extra answers wait for the next one. The new job keeps the officer's
@@ -331,6 +343,10 @@ three scheduled checks that cannot start a job. Busy skips do not count.
 Open the notice to review the wake automation's jobs and settings. A good
 check clears both streaks; a later streak can notify again. Held officers
 produce neither alert. These alerts use the owner's configured channels.
+
+The connectors you choose for a worker are the exact list. If the project's
+own knowledge is not on it, the officer cannot read the project's notes or its
+charter. The **Officers** tab says so.
 
 An expert with knowledge access can consult the project's active charter.
 The [charter template](../config/experts/centurion/charter_template.md)

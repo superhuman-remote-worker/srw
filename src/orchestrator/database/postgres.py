@@ -6779,6 +6779,7 @@ class PostgresDB:
         prune_checkpoints: bool = True,
         for_delete: bool = False,
         as_it_was: Any = None,
+        cancelled_by: Mapping[str, Any] | None = None,
     ) -> bool:
         """Cancel a job by setting its status to 'cancelled'.
 
@@ -6792,6 +6793,7 @@ class PostgresDB:
                 (``job_delete_check``)
             as_it_was: That Delete refuses when the Job was resumed since
                 (``job_vm_without_charge.AsItWas``)
+            cancelled_by: Who asked for it (``services.job_canceller``)
 
         Returns:
             True if cancelled, False if not found or already completed/cancelled
@@ -6805,7 +6807,7 @@ class PostgresDB:
             if as_it_was is not None:
                 await as_it_was.check(conn)
             cancelled = await self.cancel_job_on_conn(
-                conn, uuid_val, while_it_waits=for_delete
+                conn, uuid_val, while_it_waits=for_delete, cancelled_by=cancelled_by
             )
             if for_delete:
                 refused = await self._refusal_of_a_delete_on_conn(conn, job_id)
@@ -6820,7 +6822,12 @@ class PostgresDB:
         return cancelled
 
     async def cancel_job_on_conn(
-        self, conn, job_uuid: UUID, *, while_it_waits: bool = False
+        self,
+        conn,
+        job_uuid: UUID,
+        *,
+        while_it_waits: bool = False,
+        cancelled_by: Mapping[str, Any] | None = None,
     ) -> bool:
         """The write of :meth:`cancel_job`, in the transaction of the caller.
 
@@ -6860,7 +6867,9 @@ class PostgresDB:
         from orchestrator.services.connector_credential_leases import (
             revoke_execution_leases,
         )
+        from orchestrator.services.job_canceller import record_canceller_on_conn
 
+        await record_canceller_on_conn(conn, job_uuid, cancelled_by)
         await revoke_execution_leases(conn, job_id=job_uuid, reason="job_cancelled")
         await self._end_the_sleep_on_conn(conn, job_uuid)
         return True
@@ -6872,6 +6881,7 @@ class PostgresDB:
         expected_status: str,
         completion_commands_enabled: bool = False,
         expected_execution_deadline: Any = None,
+        cancelled_by: Mapping[str, Any] | None = None,
     ) -> bool:
         """Publish pinned cancellation before external quiescence/cleanup.
 
@@ -7068,7 +7078,11 @@ class PostgresDB:
                     from orchestrator.services.connector_credential_leases import (
                         revoke_execution_leases,
                     )
+                    from orchestrator.services.job_canceller import (
+                        record_canceller_on_conn,
+                    )
 
+                    await record_canceller_on_conn(conn, uuid_val, cancelled_by)
                     if works_in_the_vm is not None:
                         # It works on the Job until it says that it does not
                         # (``CANCELLED_AGENT_WORKS_SQL``). One that has just taken
@@ -7196,6 +7210,7 @@ class PostgresDB:
         *,
         completion_commands_enabled: bool = False,
         expected_execution_deadline: Any = None,
+        cancelled_by: Mapping[str, Any] | None = None,
     ) -> tuple[bool, bool]:
         """Cancel a stateless job with queue-first serialization.
 
@@ -7236,13 +7251,12 @@ class PostgresDB:
                     # a new statement after the owner lock so an admission
                     # which committed while we waited cannot be missed by an
                     # UPDATE snapshot; abort before closing the queue.
-                    if (
-                        await conn.fetchrow(
-                            "SELECT id FROM jobs WHERE id=$1 FOR UPDATE",
-                            job_uuid,
-                        )
-                        is None
-                    ):
+                    before = await conn.fetchrow(
+                        "SELECT status::text AS status FROM jobs "
+                        "WHERE id=$1 FOR UPDATE",
+                        job_uuid,
+                    )
+                    if before is None:
                         raise _CancelCASLostError
                     if not await self._access_goes_with_the_job_on_conn(
                         conn, job_uuid, by_person=expected_execution_deadline is None
@@ -7302,7 +7316,13 @@ class PostgresDB:
                     from orchestrator.services.connector_credential_leases import (
                         revoke_execution_leases,
                     )
+                    from orchestrator.services.job_canceller import (
+                        record_canceller_on_conn,
+                    )
 
+                    if before["status"] != "cancelled":
+                        # A second Cancel only cleans up again.
+                        await record_canceller_on_conn(conn, job_uuid, cancelled_by)
                     await revoke_execution_leases(
                         conn, job_id=job_uuid, reason="job_cancelled"
                     )

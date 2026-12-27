@@ -257,6 +257,7 @@ async def test_named_officer_tools_show_both_automations_and_never_target_the_ol
         },
         "worker": {"automation_id": "worker-1", "enabled": False},
         "waiting_run": True,
+        "warnings": [{"code": "x", "message": "It cannot read its charter."}],
     }
     client = AsyncMock()
     client.list_project_officers.return_value = [officer]
@@ -270,7 +271,14 @@ async def test_named_officer_tools_show_both_automations_and_never_target_the_ol
         ):
             assert all(
                 value in result
-                for value in ("assistant", "Held", "wake-1", "worker-1", "queued")
+                for value in (
+                    "assistant",
+                    "Held",
+                    "wake-1",
+                    "worker-1",
+                    "queued",
+                    "Warning: It cannot read its charter.",
+                )
             )
     client.hold_officer.assert_not_awaited()
     client.release_officer.assert_not_awaited()

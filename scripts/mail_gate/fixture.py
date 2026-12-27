@@ -68,7 +68,7 @@ async def run():
             if op == "drop":
                 return "empty"
             raise ValueError("missing fixture")
-        if op == "token":
+        if op == "actor":
             if not await db.fetchval(
                 "select 1 from jobs where id=$1 and user_id=$2 and description=$3 and status='processing'",
                 job,
@@ -86,7 +86,7 @@ async def run():
             actor = await mint_worker_runtime_actor(
                 db, project_id=None, user_id=user, job_id=job, job_lease_token=lease
             )
-            return actor.access_credential
+            return actor.to_payload()
         if op == "rows":
             return [
                 dict(row)

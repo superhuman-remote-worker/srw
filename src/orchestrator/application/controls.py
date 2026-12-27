@@ -486,9 +486,11 @@ def job_mutation_operations(
             logger=logger,
             completion_commands_enabled=lambda: resources.settings.completion_commands_enabled,
             completion_control=resources.completion_control_boundary,
-            manifest_cancel=lambda job_id: catalogue_composition.manifest_execution_service(
-                resources
-            ).cancel(job_id),
+            manifest_cancel=lambda job_id, **by: (
+                catalogue_composition.manifest_execution_service(resources).cancel(
+                    job_id, **by
+                )
+            ),
             prepare_pinned_mutation_target=functools.partial(
                 prepare_pinned_job_mutation_target, resources
             ),

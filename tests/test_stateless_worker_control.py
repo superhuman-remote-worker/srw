@@ -43,6 +43,10 @@ import httpx
 
 
 JOB_ID = "11111111-1111-1111-1111-111111111111"
+
+#: The agent runtime asks for a cancel, and the job keeps that it did.
+AGENT_REQUEST = SimpleNamespace(headers={})
+AN_AGENT = {"kind": "agent"}
 PARENT_ID = "22222222-2222-2222-2222-222222222222"
 
 
@@ -479,8 +483,8 @@ async def test_leased_cancel_publishes_status_without_pruning_checkpoint():
         normalized = " ".join(sql.split())
         if normalized.startswith("SELECT state FROM run_queue"):
             return {"state": "leased"}
-        if normalized.startswith("SELECT id FROM jobs"):
-            return {"id": UUID(JOB_ID)}
+        if normalized.startswith("SELECT status::text AS status FROM jobs"):
+            return {"status": "processing"}
         if normalized.startswith("UPDATE run_queue"):
             return None
         if normalized.startswith("SELECT recovery_id FROM vm_workspace_recovery_jobs"):
@@ -520,10 +524,12 @@ async def test_leased_cancel_publishes_status_without_pruning_checkpoint():
     # A response-lost retry after cleanup cleared the marker must be able to
     # re-arm idempotent cleanup instead of waiting the full settle timeout.
     assert "status::text <> 'cancelled' OR NOT" in cancel_sql
-    conn.execute.assert_awaited_once()
-    marker_sql, marker_job_id = conn.execute.await_args.args
+    marker, canceller = conn.execute.await_args_list
+    marker_sql, marker_job_id = marker.args
     assert "_stateless_cancel_cleanup_pending" in marker_sql
     assert marker_job_id == UUID(JOB_ID)
+    # Nobody asked for it, so nobody is kept.
+    assert canceller.args[1:] == (UUID(JOB_ID), "_cancelled_by", None)
 
 
 @pytest.mark.asyncio
@@ -1907,15 +1913,16 @@ async def test_cancel_retries_pinned_verb_after_vm_lane_repair(monkeypatch):
     monkeypatch.setattr(session_wake_module, "kick_drain", MagicMock())
     monkeypatch.setattr(job_dispatcher_module, "trigger_dispatch", MagicMock())
 
-    assert await control_seams.cancel_job(MagicMock(), JOB_ID) == {
+    assert await control_seams.cancel_job(AGENT_REQUEST, JOB_ID) == {
         "status": "cancelled"
     }
 
-    pinned_cancel.assert_awaited_once_with(JOB_ID)
+    pinned_cancel.assert_awaited_once_with(JOB_ID, cancelled_by=AN_AGENT)
     linearize.assert_awaited_once_with(
         JOB_ID,
         expected_status="created",
         completion_commands_enabled=main.app.state.resources.settings.completion_commands_enabled,
+        cancelled_by=AN_AGENT,
     )
 
 
@@ -2014,7 +2021,7 @@ async def test_pinned_cancel_linearizes_before_agent_post_and_prunes_after(
     monkeypatch.setattr(session_wake_module, "kick_drain", MagicMock())
     monkeypatch.setattr(job_dispatcher_module, "trigger_dispatch", MagicMock())
 
-    assert await control_seams.cancel_job(MagicMock(), JOB_ID) == {
+    assert await control_seams.cancel_job(AGENT_REQUEST, JOB_ID) == {
         "status": "cancelled"
     }
 
@@ -2069,13 +2076,14 @@ async def test_flag_on_completed_pinned_cancel_stays_completed_without_cleanup(
     )
 
     with pytest.raises(HTTPException) as exc:
-        await control_seams.cancel_job(MagicMock(), JOB_ID)
+        await control_seams.cancel_job(AGENT_REQUEST, JOB_ID)
 
     assert exc.value.status_code == 400
     linearize.assert_awaited_once_with(
         JOB_ID,
         expected_status="completed",
         completion_commands_enabled=True,
+        cancelled_by=AN_AGENT,
     )
     cleanup.assert_not_awaited()
     main.app.state.resources.postgres_db.cancel_job.assert_not_awaited()
@@ -2133,8 +2141,8 @@ async def test_cancel_sql_names_control_marker_only_when_completion_flag_on():
             return {"context": {}}
         if normalized.startswith("SELECT * FROM vm_creation_retries"):
             return None
-        if normalized.startswith("SELECT id FROM jobs"):
-            return {"id": UUID(JOB_ID)}
+        if normalized.startswith("SELECT status::text AS status FROM jobs"):
+            return {"status": "processing"}
         if normalized.startswith("UPDATE run_queue"):
             return {"state": "done"}
         if normalized.startswith("UPDATE jobs"):
@@ -2221,7 +2229,7 @@ async def test_flag_on_cancel_returns_exact_409_for_active_control_claim(
     )
 
     with pytest.raises(HTTPException) as exc:
-        await control_seams.cancel_job(MagicMock(), JOB_ID)
+        await control_seams.cancel_job(AGENT_REQUEST, JOB_ID)
 
     assert exc.value.status_code == 409
     assert exc.value.detail.startswith("job control is in progress")
@@ -2233,11 +2241,12 @@ async def test_flag_on_cancel_returns_exact_409_for_active_control_claim(
             JOB_ID,
             expected_status="processing",
             completion_commands_enabled=True,
+            cancelled_by=AN_AGENT,
         )
         stateless_cancel.assert_not_awaited()
     else:
         stateless_cancel.assert_awaited_once_with(
-            JOB_ID, completion_commands_enabled=True
+            JOB_ID, completion_commands_enabled=True, cancelled_by=AN_AGENT
         )
         pinned_cancel.assert_not_awaited()
 
@@ -2289,11 +2298,11 @@ async def test_cancel_endpoint_closes_queued_stateless_unit_without_agent_post(
     monkeypatch.setattr(session_wake_module, "kick_drain", MagicMock())
     monkeypatch.setattr(job_dispatcher_module, "trigger_dispatch", MagicMock())
 
-    assert await control_seams.cancel_job(MagicMock(), JOB_ID) == {
+    assert await control_seams.cancel_job(AGENT_REQUEST, JOB_ID) == {
         "status": "cancelled"
     }
 
-    cancel.assert_awaited_once_with(JOB_ID)
+    cancel.assert_awaited_once_with(JOB_ID, cancelled_by=AN_AGENT)
     settle.assert_awaited_once_with(JOB_ID)
     cleanup.assert_not_awaited()
     main.app.state.resources.postgres_db.get_agent.assert_not_awaited()
@@ -2490,7 +2499,7 @@ async def test_cancel_endpoint_waits_for_leased_owner_before_workspace_cleanup(
     monkeypatch.setattr(session_wake_module, "kick_drain", MagicMock())
     monkeypatch.setattr(job_dispatcher_module, "trigger_dispatch", MagicMock())
 
-    assert await control_seams.cancel_job(MagicMock(), JOB_ID) == {
+    assert await control_seams.cancel_job(AGENT_REQUEST, JOB_ID) == {
         "status": "cancelled"
     }
 
@@ -2541,7 +2550,7 @@ async def test_cancel_keeps_root_workspace_when_stateless_child_did_not_settle(
     monkeypatch.setattr(job_dispatcher_module, "trigger_dispatch", MagicMock())
 
     with pytest.raises(HTTPException) as error:
-        await control_seams.cancel_job(MagicMock(), JOB_ID)
+        await control_seams.cancel_job(AGENT_REQUEST, JOB_ID)
 
     assert error.value.status_code == 503
     assert (

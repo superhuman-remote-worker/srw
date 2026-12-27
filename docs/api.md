@@ -243,7 +243,7 @@ For work that repeats, use an [automation](#automations).
 | Request | Does |
 |---|---|
 | `GET /api/jobs` | Lists the jobs you can see. Filter with `status`, `origin` or `project_id` (each can repeat); `search` matches the task text, the name and the start of the ID. Each job has `held_by` and `held_by_job_id`, as in its progress below, and `freeze_type`, the kind of stop it is at (for example `project_archived`) or `null`. |
-| `GET /api/jobs/{id}` | Returns one job, including its `status`, its network (`network_tier`) and where that came from (`network_tier_source`, see [Network](#network)). `model` and `model_source` name the model it runs on, `expert_display_name` its expert, and `admission_model_notices` the default models its creation skipped. `review_skipped` is `true` for a completed job that was set to be reviewed by a critic and never was, for example because it was approved by hand before a critic started. `pending_approval_request_id` is the open request for a root command or a VM that the job waits for, or `null`. The complete configuration the job was admitted with, `resolved_config`, can be several hundred kilobytes and is left out; add `?include=resolved_config` to get it (without credentials). |
+| `GET /api/jobs/{id}` | Returns one job, including its `status`, its network (`network_tier`) and where that came from (`network_tier_source`, see [Network](#network)). `model` and `model_source` name the model it runs on, `expert_display_name` its expert, and `admission_model_notices` the default models its creation skipped. `review_skipped` is `true` for a completed job that was set to be reviewed by a critic and never was, for example because it was approved by hand before a critic started. `pending_approval_request_id` is the open request for a root command or a VM that the job waits for, or `null`. `cancelled_by` says who cancelled a `cancelled` job: `kind` is `person` (with `user_id` and `name`) or `agent` (an officer or another job that acted by itself, with its `job_id` or `thread_id`), and `at` is when. It is `null` for a job that is not cancelled, for one the platform cancelled, for example at its time limit, and for one cancelled before this was kept. The complete configuration the job was admitted with, `resolved_config`, can be several hundred kilobytes and is left out; add `?include=resolved_config` to get it (without credentials). |
 | `GET /api/jobs/{id}/run-record` | Downloads the job's run record: its configuration, each start's software and connectors, and what the model received, as one JSON document with a digest. See [Reproducing a job](reproducing-a-job.md). |
 | `GET /api/jobs/{id}/progress` | Returns the job's progress and `status`. `held_by` says what holds a `paused` job, and is `null` for any other. `completion_report_parked`: the server could not process the job's last report, and a resume is refused until an administrator releases it. `worker_execution_outcome_unknown`: a command was interrupted and nobody knows whether it finished, so a resume is refused. Any other value, such as `public_pause`, waits for a resume. `held_by_job_id` is the parent job (or one further up) that is paused, failed or cancelled; this job goes on when that one does. It is only given for a `created` or `paused` job, and only when `held_by` is `null`. A `paused` job with neither is picked up again by itself, unless it is frozen (`freeze_data` in `GET /api/jobs/{id}`, `freeze_type` in the list): then it can wait for a resume or a decision. `tasks` is the list of steps the agent keeps for itself (`id`, `description`, `status`, `priority`, `notes`, `created_at`, `completed_at`), current while the job runs and empty for a job that keeps none. |
 | `GET /api/jobs/{id}/result` | Returns what the job handed in and what the server found (see [Read the result](#read-the-result)). `404` until the agent has reported a result. |
@@ -1096,6 +1096,26 @@ A busy worker accepts one waiting run with `202`. A second returns `409`.
 The default catch-up window for a check is one interval, capped at seven days.
 The worker's daily limit disables the worker and leaves the wake check
 enabled. Holding the officer blocks manual runs on both halves.
+
+A half's `connectors` is the exact list. An officer's answer has `warnings`,
+a list that is empty when there is nothing to say. The code
+`project_knowledge_not_selected` means that the worker's list leaves out the
+project's knowledge connector, so the officer cannot read the project's notes
+or its charter. The entry has `connector_id`, `connector_name` and a `message`.
+The list is saved as you sent it. Leave `connectors` out to use the defaults,
+which hold the project's own connectors.
+
+A job writes mail as a draft unless its settings say otherwise. To let the
+worker send, set `mailboxes` in its `config`:
+
+```json
+{"worker": {"config": {"mailboxes": {"CONNECTOR_ID": {"mode": "autonomy"}}}}}
+```
+
+The connector must also allow sending and unattended sending, its owner needs
+the grant for that, and every recipient must be on the connector's list.
+`{"access": "read"}` in the same place gives a half the mailbox for reading
+only, which suits the wake check.
 
 Editors can supply a one-off prompt to the worker. A worker can record
 what it handled. The wake check can only read that record. During Talk,

@@ -143,6 +143,8 @@ PUBLIC_JOB_CONTEXT_RESERVED_KEYS = {
     "automation_fired_by",
     "automation_prompt_source",
     "officer_wake_job_id",
+    # Who cancelled the job (services.job_canceller).
+    "_cancelled_by",
     "cloud_baseline",
     # Admission's main-cloud decision and the completion copy's record
     # (services.job_cloud_checkout).

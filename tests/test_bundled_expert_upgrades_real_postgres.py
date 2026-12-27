@@ -24,10 +24,11 @@ database = full_schema.database
 CONFIG = Path(__file__).resolve().parents[1] / "config"
 SCOPE = {"kind": "Catalog", "name": "shared"}
 MARKER = "experts.centurion.seed.1"
+SECOND_MARKER = "experts.centurion.seed.2"
 
 
-async def _old(db, *, edited=False, backfilled=False, linked_id=None):
-    document = next(shipped_predecessors(CONFIG, "centurion", 1))
+async def _old(db, *, edited=False, backfilled=False, linked_id=None, version=1):
+    document = next(shipped_predecessors(CONFIG, "centurion", version))
     private = document["spec"]["runtime"]["config"]
     if edited:
         private["prompts"] = {"persona": "The operator's own officer."}
@@ -80,6 +81,27 @@ async def test_two_starts_upgrade_exactly_once_and_keep_history(database):
 
 
 @pytest.mark.asyncio
+async def test_an_installation_with_the_first_update_gets_the_second_once(database):
+    db = database
+    old = await _old(db, version=2)
+    await db.execute(
+        "INSERT INTO system_settings (key, value, updated_at, updated_by) "
+        "VALUES ($1, '{\"updated\": true}'::jsonb, now(), 'test')",
+        MARKER,
+    )
+    await asyncio.gather(*(seed_bundled_expert_manifests(db, CONFIG) for _ in range(2)))
+    new = await ManifestStore(db).by_id(old["id"])
+    assert new["resource_version"] == old["resource_version"] + 1
+    tools = new["document"]["spec"]["runtime"]["config"]["config"]["tools"]
+    assert tools["workspace"] == ["read_file"]
+    marker = await db.fetchval(
+        "SELECT value FROM system_settings WHERE key=$1", SECOND_MARKER
+    )
+    marker = json.loads(marker) if isinstance(marker, str) else marker
+    assert marker == {"updated": True}
+
+
+@pytest.mark.asyncio
 async def test_operator_persona_stays_and_the_marker_prevents_a_later_repair(database):
     db = database
     old = await _old(db, edited=True)
@@ -87,7 +109,8 @@ async def test_operator_persona_stays_and_the_marker_prevents_a_later_repair(dat
     new = await ManifestStore(db).by_id(old["id"])
     assert new["document"] == old["document"]
     assert new["resource_version"] == old["resource_version"]
-    assert await db.fetchval("SELECT 1 FROM system_settings WHERE key=$1", MARKER)
+    for marker in (MARKER, SECOND_MARKER):
+        assert await db.fetchval("SELECT 1 FROM system_settings WHERE key=$1", marker)
 
 
 @pytest.mark.asyncio
