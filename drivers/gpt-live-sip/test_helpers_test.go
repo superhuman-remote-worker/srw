@@ -558,14 +558,15 @@ func advanceFrom(t *testing.T, c *fakeClock, d time.Duration, owner string) {
 }
 func waitTimer(t *testing.T, c *fakeClock, d time.Duration, owner string) {
 	t.Helper()
-	eventually(t, func() bool {
-		c.mu.Lock()
-		defer c.mu.Unlock()
-		for _, w := range c.timers {
-			if w.at.Equal(c.now.Add(d)) && strings.Contains(w.owner, "."+owner) {
-				return true
-			}
+	eventually(t, func() bool { return c.waits(d, owner) })
+}
+func (c *fakeClock) waits(d time.Duration, owner string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, w := range c.timers {
+		if w.at.Equal(c.now.Add(d)) && strings.Contains(w.owner, "."+owner) {
+			return true
 		}
-		return false
-	})
+	}
+	return false
 }

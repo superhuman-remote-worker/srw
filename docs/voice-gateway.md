@@ -304,9 +304,10 @@ call) to Asterisk, so Asterisk needs an address on your LAN:
   the driver pod's egress is pinned to the gateway's pods. The gateway admits
   only those pods and the orchestrator; its audio port admits only Asterisk.
 
-In the phone-line connector, set the **greeting delay** (`greeting_delay_ms`) to
-0: the gateway speaks the greeting as soon as it gets it, while GPT-Live needs
-the default wait.
+The phone-line connector needs no **greeting delay** (`greeting_delay_ms`). Without
+one, the gateway and `gpt-live-1.2` get the greeting as soon as the call runs, and
+`gpt-live-1`, which needs a wait, after 1.5 seconds. If you set one, it counts for
+every voice on the line.
 
 A line can hang up by itself when nobody speaks any more: set `idle_hangup_s` in
 the phone-line connector (1 to 600 seconds; 0, the default, never). It never

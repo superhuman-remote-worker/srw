@@ -1557,13 +1557,13 @@ GPT_LIVE_SIP_SPEC = DriverSpec(
             },
             # When the pod sends the exact greeting after accept, and when it
             # re-sends it once if the engine has not spoken by then (0: never).
-            # GPT-Live needs the wait; an engine that speaks an exact greeting
-            # at once (SRW's voice gateway) can take 0 for both.
+            # Without a delay the pod takes the model's: 1500 for gpt-live-1, 0
+            # for the later ones, which begin by themselves, and for a voice of
+            # SRW's gateway. That one can take 0 for the retry too.
             "greeting_delay_ms": {
                 "type": "integer",
                 "minimum": 0,
                 "maximum": 10000,
-                "default": 1500,
             },
             "greeting_retry_ms": {
                 "type": "integer",
