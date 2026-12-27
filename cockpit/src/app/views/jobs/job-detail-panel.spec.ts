@@ -34,6 +34,7 @@ import type {JobSummary} from '../../core/models/audit.model';
 import en from '../../../assets/i18n/en.json';
 import de from '../../../assets/i18n/de-DE.json';
 import {JobLiveSessionPanelComponent} from './job-live-session-panel.component';
+import {MemoryNameComponent} from '../memories/memory-name.component';
 import {LiveSession} from '../../core/models/live-session.model';
 import {liveSessionFixture} from '../../core/models/fixtures/live-session.fixture';
 
@@ -116,6 +117,46 @@ describe('sessions above the subagent roster', () => {
     const roster = root.querySelector('.detail-subagents');
     expect(panel).not.toBeNull();
     expect(panel?.nextElementSibling).toBe(roster);
+  });
+});
+
+describe('whose memory the job has', () => {
+  beforeAll(async () => {
+    await ɵresolveComponentResources(() => Promise.resolve(''));
+  });
+  afterEach(() => TestBed.resetTestingModule());
+
+  function fact(detail: Partial<Job> | null) {
+    TestBed.configureTestingModule({
+      imports: [JobDetailPanelComponent, TranslocoTestingModule.forRoot({
+        langs: {en}, translocoConfig: {availableLangs: ['en'], defaultLang: 'en'}, preloadLangs: true,
+      })], providers: [provideRouter([])],
+    });
+    // The name and its link are memory-name.component.spec.ts's.
+    TestBed.overrideComponent(JobDetailPanelComponent, {
+      remove: {imports: [MemoryNameComponent]}, add: {schemas: [CUSTOM_ELEMENTS_SCHEMA]},
+    });
+    const fixture = TestBed.createComponent(JobDetailPanelComponent);
+    Object.defineProperty(fixture.componentInstance, 'job', {value: signal({
+      id: 'job-1', status: 'processing', created_at: '2026-10-12T08:00:00Z',
+    } as JobSummary)});
+    Object.defineProperty(fixture.componentInstance, 'data', {value: signal({
+      loading: false, error: false, detail, usage: null, progress: null, usageSubtree: null, loadingSubtree: false,
+      subtreeAttempted: false, subjobs: [], sessions: null, subagents: [],
+    } as unknown as JobDetailState)});
+    fixture.detectChanges();
+    return (fixture.nativeElement as HTMLElement).querySelector('[data-testid="job-memory-fact"]');
+  }
+
+  it('is a fact beside the expert, linked into the project of the job', () => {
+    const memory = {id: 'a', name: 'Anna', deleted: false};
+    const shown = fact({memory, project_id: 'p1'} as Partial<Job>);
+    expect(shown?.textContent).toContain('Memory');
+    expect(shown?.querySelector('app-memory-name')).toMatchObject({memory, projectId: 'p1'});
+  });
+
+  it.each([null, {memory: null}, {}])('is not mentioned for nobody in particular', (detail) => {
+    expect(fact(detail as Partial<Job> | null)).toBeNull();
   });
 });
 

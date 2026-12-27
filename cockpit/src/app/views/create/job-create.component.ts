@@ -63,9 +63,9 @@ import {ViewportService} from '../../core/services/viewport.service';
 
       <div class="form-container">
         <!-- Error Message -->
-        @if (errorMessage() || settingsStillLoading()) {
+        @if (errorMessage() || settingsStillLoading() || memoryUnfinished()) {
           <div class="error-message">
-            <span>{{ errorMessage() ?? ('jobs.create.settingsStillLoading' | transloco) }}</span>
+            <span>{{ errorMessage() ?? ((memoryUnfinished() ? 'memoryPick.unfinished' : 'jobs.create.settingsStillLoading') | transloco) }}</span>
             <app-button variant="ghost" size="sm" (clicked)="clearError()">
               {{ 'jobs.create.dismiss' | transloco }}
             </app-button>
@@ -104,6 +104,7 @@ import {ViewportService} from '../../core/services/viewport.service';
             [expertName]="selectedExpert()?.display_name ?? ''"
             [expertSource]="selectedExpertSource()"
             (settingsChange)="onSettingsChange()"
+            (memoryChange)="memoryUnfinished.set(false); refreshManifest()"
             (retryDatasources)="loadDatasources()"
             (instructionsChange)="onInstructionsChange($event)"
           >
@@ -1275,6 +1276,8 @@ export class JobCreateComponent implements OnInit, AfterViewInit {
   readonly errorMessage = signal<string | null>(null);
   /** Create gave up waiting for the settings check (see onSubmit). */
   readonly settingsStillLoading = signal(false);
+  /** Create was asked for while a new memory was named and not made. */
+  readonly memoryUnfinished = signal(false);
   readonly filePreviews = signal<FilePreview[]>([]);
 
   readonly experts = signal<Expert[]>([]);
@@ -1876,6 +1879,10 @@ export class JobCreateComponent implements OnInit, AfterViewInit {
         if (outcome === 'timeout') this.settingsStillLoading.set(true);
         if (outcome !== 'settled' || this.datasourceLoadError() || !this.vmSizingValid()) return;
       }
+      if (this.agentSettings?.memoryUnfinished?.()) {
+        this.memoryUnfinished.set(true);
+        return;
+      }
 
       const files = this.filePreviews();
       if (files.length > 0 && !this.uploadId) {
@@ -1980,6 +1987,8 @@ export class JobCreateComponent implements OnInit, AfterViewInit {
 
     // Empty is an explicit opt-out; omission means "apply server defaults".
     request.datasource_ids = settings?.getSelectedDatasourceIds() ?? [];
+    const memory = settings?.getMemory?.();
+    if (memory) request.memory = memory.id;
     const mailboxes = settings?.getMailboxes?.() ?? {};
     if (Object.keys(mailboxes).length) request.config_override = {...request.config_override, mailboxes};
 
@@ -2021,6 +2030,7 @@ export class JobCreateComponent implements OnInit, AfterViewInit {
       workspace: request.workspace,
       network: request.network_tier,
       connectors: this.availableDatasources().filter((d) => selected.has(d.id)).map((d) => ({id: d.id, name: d.name})),
+      memory: request.memory ? this.agentSettings?.getMemory()?.name : undefined,
       settings,
     });
     this.manifestText.set(toYaml(doc));
@@ -2081,7 +2091,11 @@ export class JobCreateComponent implements OnInit, AfterViewInit {
     this.artifacts.reset();
   }
 
-  clearError(): void { this.errorMessage.set(null); this.settingsStillLoading.set(false); }
+  clearError(): void {
+    this.errorMessage.set(null);
+    this.settingsStillLoading.set(false);
+    this.memoryUnfinished.set(false);
+  }
 
   /** Leave the create form and return to the job list. */
   cancel(): void {

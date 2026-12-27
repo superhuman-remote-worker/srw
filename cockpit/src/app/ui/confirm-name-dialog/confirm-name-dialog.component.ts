@@ -58,6 +58,8 @@ import {AppInputComponent} from '../input';
     .confirm-message {
       margin: 0 0 0.75rem;
       line-height: 1.5;
+      /* A name in the question can be one long word. */
+      overflow-wrap: anywhere;
     }
     .confirm-name-prompt {
       margin: 0 0 0.5rem;

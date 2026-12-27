@@ -290,6 +290,8 @@
                 [showHeader]="false" [searchable]="true"
                 [loading]="connectorsLoading()" [error]="connectorsError()"
                 [disabled]="ed.readOnly || (ed.triggerType !== 'live' && ed.useDefaultConnectors)"
+                [memoryMode]="ed.original?.officer ? 'officer' : 'choose'" [memory]="ed.original?.memory ?? null"
+                [memoryDisabled]="ed.readOnly"
                 (settingsChange)="onConnectorChange()" (retry)="retryConnectors()" />
               <app-workspace-picker role="job" [projectId]="ed.projectId" [disabled]="ed.readOnly"
                 [preview]="workspacePreview()" [recommendation]="workspaceRecommendation()" [recommendedBy]="recommendedBy()"
@@ -436,6 +438,9 @@
                     <span class="meta-item">{{ row.timezone }}</span>
                   }
                   <span class="meta-item">{{ 'automations.list.expert' | transloco }}: {{ expertLabel(row) }}</span>
+                  @if (row.memory; as memory) {
+                    <span class="meta-item meta-item--name">{{ (memory.deleted ? 'memoryPick.summaryDeleted' : 'memoryPick.summary') | transloco: {name: memory.name} }}</span>
+                  }
                   @if (row.next_run_at) {
                     <span class="meta-item">
                       {{ 'automations.list.nextRun' | transloco }}: {{ row.next_run_at | date: 'short' }}

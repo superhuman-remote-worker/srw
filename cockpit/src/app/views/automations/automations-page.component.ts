@@ -805,6 +805,10 @@ export class AutomationsPageComponent implements OnInit {
       this.errorMessage.set(this.transloco.translate('automations.editor.liveConnectorRequired'));
       return;
     }
+    if (this.additionalPicker()?.memoryUnfinished?.()) {
+      this.errorMessage.set(this.transloco.translate('memoryPick.unfinished'));
+      return;
+    }
     // A PATCH replaces the entire shape and override. Copy untouched fields,
     // including explicit empty selections and API-authored connector aliases.
     const original = e.original;
@@ -859,6 +863,10 @@ export class AutomationsPageComponent implements OnInit {
       body.config_override = config;
     }
     if (e.networkTier !== e.storedNetworkTier) body.network_tier = e.networkTier;
+    // An officer has one memory for both halves, set on the officer: a PATCH
+    // of one of them refuses the field.
+    const memory = original?.officer ? undefined : this.additionalPicker()?.getMemory?.();
+    if (memory !== undefined && (memory?.id ?? null) !== (original?.memory?.id ?? null)) body.memory = memory?.id ?? null;
     if (e.triggerType === 'cron') {
       if (cron.split(/\s+/).length !== 5) {
         this.errorMessage.set(this.transloco.translate('automations.preview.invalid'));

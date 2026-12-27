@@ -1874,8 +1874,8 @@ describe('DatasourceListComponent platform-owned connectors', () => {
     expect(component.canEditRow(ds)).toBe(true);
     expect(component.canDeleteRow(ds)).toBe(true);
     expect(component.managedLabelKey(ds)).toBeNull();
-    // The cloud types have type labels in both catalogues.
-    for (const type of ['cloud_folder', 'cloud_folder_checkout', 'cloud_outbox'] as const) {
+    // The types only SRW makes have type labels in both catalogues.
+    for (const type of ['cloud_folder', 'cloud_folder_checkout', 'cloud_outbox', 'project_memory'] as const) {
       expect(en.datasources.filter[type]).toBeTruthy();
       expect(de.datasources.filter[type]).toBeTruthy();
       expect(component.getTypeIcon(type)).not.toBe('storage');

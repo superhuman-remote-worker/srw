@@ -441,6 +441,79 @@ describe('SessionCreateComponent submit flow', () => {
     await pending;
   });
 
+  describe('the memory', () => {
+    /** The settings with a pick, as the list of connectors answers it. */
+    function settings(memory: {id: string; name: string} | null, unfinished = false) {
+      return {
+        vmSizingValid: () => true,
+        delegationCapValid: () => true,
+        getOverrides: () => ({}),
+        getTaskOverrides: () => ({}),
+        getSelectedDatasourceIds: () => ['kb-1'],
+        getSelectedDatasourceAccess: () => ({}),
+        getMemory: () => memory,
+        memoryUnfinished: () => unfinished,
+      } as unknown as SessionCreateComponent['agentSettings'];
+    }
+
+    it('is sent by its ID, and shown by its name in the manifest', async () => {
+      const {fixture, http} = setup();
+      const component = fixture.componentInstance;
+      component.agentSettings = settings({id: 'a', name: 'Anna'});
+      component.toggleManifest();
+      expect(component.manifestText()).toContain('memory: Anna');
+      const pending = component.createSession();
+      const request = http.expectOne((r) => r.url.endsWith('/persistent/threads') && r.method === 'POST');
+      expect(request.request.body.memory).toBe('a');
+      expect(request.request.body.datasource_ids).toEqual(['kb-1']);
+      request.flush({thread_id: 'thread-xyz'});
+      await pending;
+    });
+
+    it('is not sent for nobody in particular', async () => {
+      const {fixture, http} = setup();
+      fixture.componentInstance.agentSettings = settings(null);
+      const pending = fixture.componentInstance.createSession();
+      const request = http.expectOne((r) => r.url.endsWith('/persistent/threads') && r.method === 'POST');
+      expect(request.request.body).not.toHaveProperty('memory');
+      request.flush({thread_id: 'thread-xyz'});
+      await pending;
+    });
+
+    it('starts nothing while a new one is named and not made', async () => {
+      const {fixture, http} = setup();
+      const component = fixture.componentInstance;
+      component.agentSettings = settings(null, true);
+      await component.createSession();
+      http.expectNone((r) => r.url.endsWith('/persistent/threads') && r.method === 'POST');
+      expect(component.memoryUnfinished()).toBe(true);
+      expect(component.creating()).toBe(false);
+    });
+
+    it("leaves the user's own notes out only when they are switched off", async () => {
+      const {fixture, http} = setup();
+      const component = fixture.componentInstance;
+      component.agentSettings = settings(null);
+      const send = async () => {
+        const pending = component.createSession();
+        const request = http.expectOne((r) => r.url.endsWith('/persistent/threads') && r.method === 'POST');
+        request.flush({detail: 'refused'}, {status: 400, statusText: 'Bad Request'});
+        await pending;
+        return request.request.body;
+      };
+      expect(await send()).not.toHaveProperty('personal_memory');
+      component.notesAlong.set(false);
+      expect(await send()).toHaveProperty('personal_memory', false);
+      component.toggleManifest();
+      expect(component.manifestText()).toContain('personal_memory: false');
+    });
+
+    it('is not carried over from the session a new one starts from', () => {
+      expect(mapThreadToPrefill({project_ids: ['p1'], memory: {id: 'a', name: 'Anna', deleted: false}, metadata: {}}))
+        .not.toHaveProperty('memory');
+    });
+  });
+
   it('omits workspace for the default choice', async () => {
     const {fixture, http} = setup();
     const pending = fixture.componentInstance.createSession();

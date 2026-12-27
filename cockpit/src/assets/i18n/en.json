@@ -2479,18 +2479,98 @@
       "timeHoursAgo": "{{n}}h ago"
     }
   },
+  "memoryPick": {
+    "ownNotes": "Your notes go along",
+    "ownNotesOn": "This session knows your own notes (Settings → Memory) and can look into your earlier sessions.",
+    "ownNotesOff": "This session knows neither your own notes nor your earlier sessions.",
+    "ownNotesMaybe": "Your own notes go along if memory is on for you.",
+    "title": "Memory",
+    "hint": "Who the agent is: it knows what this memory holds and adds to it.",
+    "nobody": "Nobody in particular",
+    "named": "{{name}}",
+    "deleted": "{{name}} (deleted)",
+    "new": "New…",
+    "shared": "Everyone in this project can read what {{name}} remembers.",
+    "readOnly": "You can only read the memories of this project, so nothing new is saved there.",
+    "noneYet": "This project has no memories, and you cannot make one here.",
+    "failed": "The memories of this project could not be loaded.",
+    "unfinished": "Create the new memory first, or choose who the agent is.",
+    "summary": "Memory: {{name}}",
+    "summaryDeleted": "Memory: {{name}} (deleted)",
+    "wasDeleted": "This memory was deleted.",
+    "sessionFixed": "Stays the same for this session.",
+    "sessionDeleted": "This memory was deleted. The session goes on without one.",
+    "officer": "An officer has one memory for both of its automations. It is set on the officer.",
+    "toOfficers": "Open the officers"
+  },
+  "projectMemories": {
+    "title": "Memories",
+    "intro": "A memory is who an agent is. A session, a job, an automation or an officer that is started with one knows what is written there and adds to it.",
+    "whoReads": "Everyone in this project can read its memories.",
+    "onlyYou": "No other user can read the memories of your personal project.",
+    "loading": "Loading the memories…",
+    "loadingOne": "Loading this memory…",
+    "loadFailed": "The memories of this project could not be loaded.",
+    "changeFailed": "The memory could not be changed. Try again.",
+    "empty": "This project has no memories yet.",
+    "emptyOne": "Nothing is remembered here yet.",
+    "all": "All memories",
+    "lines": "Lines: {{n}}",
+    "changed": "Changed: {{date}}",
+    "officers": "Officers: {{names}}.",
+    "automations": "Automations: {{names}}.",
+    "inUse": "It can be deleted once nobody has it any more.",
+    "openRepository": "Open the repository",
+    "noteTitle": "What {{name}} remembers",
+    "writeBack": "Write the saved copy back to the repository",
+    "writeBackConfirm": "Write the copy SRW keeps back into the project's repository?",
+    "conflict": "This memory changed while you were editing. The current version is shown now; your text is kept below, so you can save it again.",
+    "saved": "Saved. This memory has {{used}} of {{max}} lines.",
+    "addPlaceholder": "Something to remember",
+    "restoreConfirm": "Make this version the current one? The present version stays in the history.",
+    "job": "Job",
+    "copy": "Copy",
+    "writer": {
+      "agent": "An agent",
+      "user": "A person"
+    },
+    "reasons": {
+      "no_vault": "the project's knowledge repository is still being created",
+      "legacy_vault": "the project's notes are in a legacy repository",
+      "foreign_vault": "the project's knowledge repository is on another Git server",
+      "file_missing": "its file is missing from the project's repository",
+      "file_unreadable": "its file in the project's repository cannot be read",
+      "deleted": "it was deleted",
+      "other": "the server gave no reason this page knows"
+    },
+    "new": {
+      "open": "New memory",
+      "name": "Name of the new memory",
+      "placeholder": "Name, for example Anna",
+      "create": "Create",
+      "copy": "Create copy",
+      "taken": "This project has a memory named “{{name}}” already.",
+      "useTaken": "Use that one",
+      "openTaken": "Open that one",
+      "failed": "The memory could not be created. Try again."
+    },
+    "delete": {
+      "title": "Delete this memory?",
+      "message": "What “{{name}}” remembers is removed at once. Sessions and jobs that were started with it go on without it. Earlier versions stay in the history of the project's repository."
+    }
+  },
   "projectOfficers": {
-    "memory": "Officer memory",
-    "shared": "Project members can read this file. Keep credentials and private details out of it.",
-    "unavailable": "Officer memory is unavailable. Check the project’s knowledge repository.",
-    "noNotes": "No saved lines yet.",
-    "words": "Words from an existing line (optional)",
-    "newLine": "New text",
-    "replace": "Replace line",
-    "add": "Add line",
-    "remove": "Remove matching line",
-    "stale": "Someone changed the file. Refresh it and review your edit.",
-    "saveFailed": "Could not save. Check that the words match one line and try again.",
+    "memory": "Memory:",
+    "noMemory": "No memory: every run starts from nothing.",
+    "removeOfficer": "Remove",
+    "removeTitle": "Remove this officer?",
+    "removeText": "Both automations of “{{name}}” are deleted. The jobs it ran stay.",
+    "keepMemory": "Keep its memory",
+    "keepMemoryHint": "Another officer or a session can go on with it.",
+    "deleteMemory": "Delete it",
+    "deleteMemoryHint": "What it remembers is removed, unless another automation has the same memory.",
+    "keptMemory": "The project already has a memory named “{{name}}”. The new officer can go on with it, or choose another name for the officer.",
+    "takeOver": "Go on with it",
     "talk": "Talk",
     "loading": "Loading officers…",
     "retry": "Retry",
@@ -4843,7 +4923,8 @@
       "cloud_folder": "Cloud folder",
       "cloud_folder_checkout": "Folder checkout",
       "cloud_outbox": "Outbox",
-      "gpt_live_sip": "Voice line"
+      "gpt_live_sip": "Voice line",
+      "project_memory": "Memory"
     },
     "platform": {
       "kind": {
@@ -4851,7 +4932,8 @@
         "projectCloud": "Project folder",
         "projectCloudCheckout": "Project folder copy (jobs)",
         "userCloudRoot": "My cloud",
-        "cloudOutbox": "Session outbox"
+        "cloudOutbox": "Session outbox",
+        "projectMemory": "Memories"
       },
       "managedByProject": "Kept by SRW for this project",
       "managedForYou": "Kept by SRW for you",
@@ -5643,6 +5725,7 @@
       "finished": "Handed in {{date}}",
       "created": "Started {{date}}",
       "expert": "by {{name}}",
+      "memory": "with the memory",
       "project": "in {{name}}"
     },
     "verdict": {
@@ -6662,6 +6745,10 @@
       "5xx": "The server encountered an error. Please try again."
     },
     "code": {
+      "memory_name_taken": "This project has a memory with that name already. Choose another name.",
+      "memory_name_invalid": "A memory's name is one line of 1 to 100 characters without a slash.",
+      "memory_in_use": "An officer or an automation still has this memory. Remove it there first.",
+      "memory_not_found": "That memory is not there any more. Choose another one.",
       "job.not_found": "That job no longer exists.",
       "agent.unavailable": "No agents are available right now.",
       "agent.offline": "The assigned agent is offline.",

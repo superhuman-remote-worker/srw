@@ -1,9 +1,8 @@
-import type {MemoryOperation, PersonalMemoryNote} from './personal-memory.service';
 import {Injectable, inject, signal} from '@angular/core';
 import {HttpClient, HttpParams} from '@angular/common/http';
 import {Observable, catchError, of, tap} from 'rxjs';
 import {WorkspaceBinding} from '../models/workspace-template.model';
-import {NetworkTier} from '../models/api.model';
+import {NetworkTier, WorkMemory} from '../models/api.model';
 import {environment} from '../environment';
 import type {LiveTalkTransport} from '../audio/live-talk-client';
 
@@ -59,6 +58,10 @@ export interface Automation {
    *  half this row is. Absent or null for an ordinary automation. */
   officer?: string | null;
   officer_role?: 'wake' | 'worker' | null;
+
+  /** Whose memory its jobs have; null = nobody in particular. The two halves
+   *  of an officer have the officer's. */
+  memory?: WorkMemory | null;
 
   /** Whether a page can call this automation, computed by the server for a
    *  live one. Absent (an older server) = it cannot. */
@@ -134,6 +137,10 @@ export interface CreateAutomationRequest {
    *  null) = the project's default at each fire. Checked when saved and again
    *  at each fire; a network the caller may not choose is a 422. */
   network_tier?: NetworkTier | null;
+  /** The memory its jobs have: one of the project's, by ID. Omitted = nobody
+   *  in particular; on a PATCH null takes it away and omitted keeps it. An
+   *  officer's two automations refuse it. */
+  memory?: string | null;
 }
 
 /** Patchable subset for `PATCH /api/automations/{id}`. Server recomputes
@@ -170,8 +177,6 @@ export interface OfficerHalf {
   last_outcome?: string | null;
 }
 
-export type OfficerNote = Pick<PersonalMemoryNote, 'content' | 'blob' | 'available' | 'limits'> & {source: string};
-
 export interface ProjectOfficers {
   officers: ProjectOfficer[];
   permissions: {create: boolean; manage: boolean; run: boolean; talk: boolean};
@@ -181,6 +186,9 @@ export interface ProjectOfficer {
   name: string;
   state: 'Held' | 'Active';
   waiting_run: boolean;
+  /** The name of the memory both halves have, and its ID; null = none. */
+  memory?: string | null;
+  memory_id?: string | null;
   wake: OfficerHalf | null;
   worker: OfficerHalf | null;
   /** What the owner should know about the officer's settings. */
@@ -262,23 +270,23 @@ export class AutomationsService {
     });
   }
 
-  setupOfficer(projectId: string, name: string): Observable<ProjectOfficer> {
+  /** A new officer. It gets a memory of its own, named like it; with `memory`
+   *  (a name or an ID) it goes on with one the project has. */
+  setupOfficer(projectId: string, name: string, memory?: string): Observable<ProjectOfficer> {
     return this.http.put<ProjectOfficer>(`${this.baseUrl}/projects/${projectId}/officers/${encodeURIComponent(name)}`,
-      {}, {headers: {'If-None-Match': '*'}});
+      memory ? {memory} : {}, {headers: {'If-None-Match': '*'}});
+  }
+
+  /** Remove both halves. The memory stays for somebody else to go on with,
+   *  unless `memory` says to delete it too. */
+  removeOfficer(projectId: string, name: string, memory: 'keep' | 'delete'): Observable<void> {
+    return this.http.delete<void>(
+      `${this.baseUrl}/projects/${projectId}/officers/${encodeURIComponent(name)}`, {params: {memory}});
   }
 
   setOfficerHold(projectId: string, name: string, held: boolean): Observable<ProjectOfficer> {
     const path = `${this.baseUrl}/projects/${projectId}/officers/${encodeURIComponent(name)}`;
     return this.http.post<ProjectOfficer>(`${path}/${held ? 'hold' : 'release'}`, {});
-  }
-
-  readOfficerMemory(project: string, name: string): Observable<OfficerNote> {
-    return this.http.get<OfficerNote>(`${this.baseUrl}/projects/${project}/officers/${encodeURIComponent(name)}/memory`);
-  }
-
-  editOfficerMemory(project: string, name: string, op: MemoryOperation, blob: string | null): Observable<OfficerNote> {
-    const path = `${this.baseUrl}/projects/${project}/officers/${encodeURIComponent(name)}/memory/edits`;
-    return this.http.post<OfficerNote>(path, {operations: [op], base_blob: blob});
   }
 
   talkToOfficer(projectId: string, name: string): Observable<{thread_id: string}> {

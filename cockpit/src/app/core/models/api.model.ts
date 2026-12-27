@@ -346,7 +346,17 @@ export type DatasourceType =
   | 'cloud_folder'
   | 'cloud_folder_checkout'
   | 'cloud_outbox'
+  // Platform-owned: a project's memories, one of which work is started with.
+  | 'project_memory'
   | 'gpt_live_sip';
+
+/** The memory a session, job or automation was started with: who the agent
+ *  is there. `deleted` keeps the name of one that is gone. */
+export interface WorkMemory {
+  id: string;
+  name: string;
+  deleted: boolean;
+}
 
 /**
  * Access tier for an ``email`` datasource (see knowledge-base/knowledge/features/email_datasource.md).
@@ -2955,6 +2965,9 @@ export interface Job {
   network_tier?: NetworkTier | null;
   /** Where `network_tier` came from; null when unknown. */
   network_tier_source?: NetworkTierSource | null;
+  /** Whose memory the job has, fixed when it was created; null = nobody in
+   *  particular. Only when one job is read, not in a list. */
+  memory?: WorkMemory | null;
   /** Who cancelled the job; null when it is not cancelled, when the platform
    *  did it, and for a job from before this was kept. Absent from older
    *  responses and from the list read. */
@@ -3056,6 +3069,9 @@ export interface JobCreateRequest {
   phases?: boolean;
   /** The job's network; omitted means the project's default, then the installation's. */
   network_tier?: NetworkTier;
+  /** A memory of the job's project, by ID; omitted = nobody in particular. The
+   *  server attaches the project's memory connector itself. */
+  memory?: string;
   /** Repeating the request with the same key gets the same job. API callers
    *  only: the Cockpit's form never sends it. */
   idempotency_key?: string;

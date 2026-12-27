@@ -2479,18 +2479,98 @@
       "timeHoursAgo": "vor {{n}} Std."
     }
   },
+  "memoryPick": {
+    "ownNotes": "Ihre Notizen kommen mit",
+    "ownNotesOn": "Diese Sitzung kennt Ihre eigenen Notizen (Einstellungen → Gedächtnis) und kann in Ihren früheren Sitzungen nachsehen.",
+    "ownNotesOff": "Diese Sitzung kennt weder Ihre eigenen Notizen noch Ihre früheren Sitzungen.",
+    "ownNotesMaybe": "Ihre eigenen Notizen kommen mit, wenn das Gedächtnis für Sie eingeschaltet ist.",
+    "title": "Gedächtnis",
+    "hint": "Wer der Agent ist: Er weiß, was in diesem Gedächtnis steht, und ergänzt es.",
+    "nobody": "Niemand Bestimmtes",
+    "named": "{{name}}",
+    "deleted": "{{name}} (gelöscht)",
+    "new": "Neu…",
+    "shared": "Alle in diesem Projekt können lesen, was {{name}} sich merkt.",
+    "readOnly": "Sie können die Gedächtnisse dieses Projekts nur lesen, deshalb wird dort nichts Neues gespeichert.",
+    "noneYet": "Dieses Projekt hat keine Gedächtnisse, und Sie können hier keines anlegen.",
+    "failed": "Die Gedächtnisse dieses Projekts konnten nicht geladen werden.",
+    "unfinished": "Legen Sie zuerst das neue Gedächtnis an, oder wählen Sie, wer der Agent ist.",
+    "summary": "Gedächtnis: {{name}}",
+    "summaryDeleted": "Gedächtnis: {{name}} (gelöscht)",
+    "wasDeleted": "Dieses Gedächtnis wurde gelöscht.",
+    "sessionFixed": "Bleibt für diese Sitzung gleich.",
+    "sessionDeleted": "Dieses Gedächtnis wurde gelöscht. Die Sitzung läuft ohne eines weiter.",
+    "officer": "Ein Offizier hat ein Gedächtnis für seine beiden Automationen. Es wird beim Offizier festgelegt.",
+    "toOfficers": "Offiziere öffnen"
+  },
+  "projectMemories": {
+    "title": "Gedächtnisse",
+    "intro": "Ein Gedächtnis sagt, wer ein Agent ist. Eine Sitzung, ein Job, eine Automation oder ein Offizier mit einem Gedächtnis weiß, was darin steht, und ergänzt es.",
+    "whoReads": "Alle in diesem Projekt können seine Gedächtnisse lesen.",
+    "onlyYou": "Kein anderer Benutzer kann die Gedächtnisse Ihres persönlichen Projekts lesen.",
+    "loading": "Die Gedächtnisse werden geladen…",
+    "loadingOne": "Das Gedächtnis wird geladen…",
+    "loadFailed": "Die Gedächtnisse dieses Projekts konnten nicht geladen werden.",
+    "changeFailed": "Das Gedächtnis konnte nicht geändert werden. Versuchen Sie es noch einmal.",
+    "empty": "Dieses Projekt hat noch keine Gedächtnisse.",
+    "emptyOne": "Hier ist noch nichts gemerkt.",
+    "all": "Alle Gedächtnisse",
+    "lines": "Zeilen: {{n}}",
+    "changed": "Geändert: {{date}}",
+    "officers": "Offiziere: {{names}}.",
+    "automations": "Automationen: {{names}}.",
+    "inUse": "Es kann gelöscht werden, sobald niemand es mehr hat.",
+    "openRepository": "Repository öffnen",
+    "noteTitle": "Was {{name}} sich merkt",
+    "writeBack": "Gespeicherte Kopie in das Repository zurückschreiben",
+    "writeBackConfirm": "Die Kopie, die SRW aufbewahrt, in das Repository des Projekts zurückschreiben?",
+    "conflict": "Dieses Gedächtnis hat sich geändert, während Sie es bearbeitet haben. Jetzt steht hier die aktuelle Fassung; Ihr Text bleibt unten stehen, damit Sie ihn noch einmal speichern können.",
+    "saved": "Gespeichert. Dieses Gedächtnis hat {{used}} von {{max}} Zeilen.",
+    "addPlaceholder": "Etwas, das gemerkt werden soll",
+    "restoreConfirm": "Diese Fassung zur aktuellen machen? Die jetzige Fassung bleibt im Verlauf.",
+    "job": "Job",
+    "copy": "Kopieren",
+    "writer": {
+      "agent": "Ein Agent",
+      "user": "Eine Person"
+    },
+    "reasons": {
+      "no_vault": "das Wissens-Repository des Projekts wird noch angelegt",
+      "legacy_vault": "die Notizen des Projekts liegen in einem älteren Repository",
+      "foreign_vault": "das Wissens-Repository des Projekts liegt auf einem anderen Git-Server",
+      "file_missing": "seine Datei fehlt im Repository des Projekts",
+      "file_unreadable": "seine Datei im Repository des Projekts ist nicht lesbar",
+      "deleted": "es wurde gelöscht",
+      "other": "der Server nennt keinen Grund, den diese Seite kennt"
+    },
+    "new": {
+      "open": "Neues Gedächtnis",
+      "name": "Name des neuen Gedächtnisses",
+      "placeholder": "Name, zum Beispiel Anna",
+      "create": "Anlegen",
+      "copy": "Kopie anlegen",
+      "taken": "Dieses Projekt hat schon ein Gedächtnis namens „{{name}}“.",
+      "useTaken": "Dieses verwenden",
+      "openTaken": "Dieses öffnen",
+      "failed": "Das Gedächtnis konnte nicht angelegt werden. Versuchen Sie es noch einmal."
+    },
+    "delete": {
+      "title": "Dieses Gedächtnis löschen?",
+      "message": "Was „{{name}}“ sich gemerkt hat, wird sofort entfernt. Sitzungen und Jobs, die damit gestartet wurden, laufen ohne es weiter. Frühere Fassungen bleiben im Verlauf des Projekt-Repositorys."
+    }
+  },
   "projectOfficers": {
-    "memory": "Gedächtnis des Offiziers",
-    "shared": "Projektmitglieder können diese Datei lesen. Keine Zugangsdaten oder privaten Angaben eintragen.",
-    "unavailable": "Das Gedächtnis ist nicht verfügbar. Prüfen Sie das Wissens-Repository des Projekts.",
-    "noNotes": "Noch keine Einträge.",
-    "words": "Wörter einer vorhandenen Zeile (optional)",
-    "newLine": "Neuer Text",
-    "replace": "Zeile ersetzen",
-    "add": "Zeile hinzufügen",
-    "remove": "Passende Zeile entfernen",
-    "stale": "Die Datei wurde geändert. Laden Sie sie neu und prüfen Sie Ihre Änderung.",
-    "saveFailed": "Speichern fehlgeschlagen. Prüfen Sie, ob die Wörter genau eine Zeile treffen, und versuchen Sie es erneut.",
+    "memory": "Gedächtnis:",
+    "noMemory": "Kein Gedächtnis: Jeder Lauf beginnt bei null.",
+    "removeOfficer": "Entfernen",
+    "removeTitle": "Diesen Offizier entfernen?",
+    "removeText": "Beide Automationen von „{{name}}“ werden gelöscht. Seine bisherigen Aufträge bleiben.",
+    "keepMemory": "Gedächtnis behalten",
+    "keepMemoryHint": "Ein anderer Offizier oder eine Sitzung kann damit weitermachen.",
+    "deleteMemory": "Gedächtnis löschen",
+    "deleteMemoryHint": "Was er sich gemerkt hat, wird entfernt, außer eine andere Automation hat dasselbe Gedächtnis.",
+    "keptMemory": "Das Projekt hat schon ein Gedächtnis namens „{{name}}“. Der neue Offizier kann damit weitermachen, oder Sie wählen einen anderen Namen für ihn.",
+    "takeOver": "Damit weitermachen",
     "talk": "Gespräch starten",
     "loading": "Offiziere werden geladen…",
     "retry": "Erneut versuchen",
@@ -4843,7 +4923,8 @@
       "cloud_folder": "Cloud-Ordner",
       "cloud_folder_checkout": "Ordner-Checkout",
       "cloud_outbox": "Outbox",
-      "gpt_live_sip": "Sprachleitung"
+      "gpt_live_sip": "Sprachleitung",
+      "project_memory": "Gedächtnis"
     },
     "platform": {
       "kind": {
@@ -4851,7 +4932,8 @@
         "projectCloud": "Projektordner",
         "projectCloudCheckout": "Kopie des Projektordners (Jobs)",
         "userCloudRoot": "Meine Cloud",
-        "cloudOutbox": "Session-Outbox"
+        "cloudOutbox": "Session-Outbox",
+        "projectMemory": "Gedächtnisse"
       },
       "managedByProject": "Von SRW für dieses Projekt verwaltet",
       "managedForYou": "Von SRW für Sie verwaltet",
@@ -5643,6 +5725,7 @@
       "finished": "Abgegeben am {{date}}",
       "created": "Gestartet am {{date}}",
       "expert": "von {{name}}",
+      "memory": "mit dem Gedächtnis",
       "project": "in {{name}}"
     },
     "verdict": {
@@ -6662,6 +6745,10 @@
       "5xx": "Der Server hatte einen Fehler. Bitte erneut versuchen."
     },
     "code": {
+      "memory_name_taken": "Dieses Projekt hat schon ein Gedächtnis mit diesem Namen. Wählen Sie einen anderen Namen.",
+      "memory_name_invalid": "Der Name eines Gedächtnisses ist eine Zeile mit 1 bis 100 Zeichen ohne Schrägstrich.",
+      "memory_in_use": "Ein Offizier oder eine Automation hat dieses Gedächtnis noch. Entfernen Sie es dort zuerst.",
+      "memory_not_found": "Dieses Gedächtnis ist nicht mehr da. Wählen Sie ein anderes.",
       "job.not_found": "Dieser Job existiert nicht mehr.",
       "agent.unavailable": "Derzeit sind keine Agenten verfügbar.",
       "agent.offline": "Der zugewiesene Agent ist offline.",

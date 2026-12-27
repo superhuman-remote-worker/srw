@@ -10,7 +10,7 @@ import {AutomationsService} from '../../core/services/automations.service';
 import {ProjectOfficersComponent} from './project-officers.component';
 
 const officer = {
-  name: 'night-shift', state: 'Active', waiting_run: true,
+  name: 'night-shift', state: 'Active', waiting_run: true, memory: 'night-shift' as string | null, memory_id: 'm1' as string | null,
   wake: {automation_id: 'check', enabled: true, schedule: {cron: '7-59/15 * * * *', timezone: 'UTC'},
          last_job_id: 'job-1', last_job_status: 'completed', last_outcome: 'no_wake'},
   worker: {automation_id: 'work', enabled: true, last_job_id: 'job-2', last_job_status: 'processing'},
@@ -22,6 +22,7 @@ function mount(manage = true, rows = [officer]) {
       officers: rows, permissions: {manage, run: manage, create: manage, talk: true},
     })),
     setupOfficer: vi.fn().mockReturnValue(of(officer)),
+    removeOfficer: vi.fn().mockReturnValue(of(undefined)),
     setOfficerHold: vi.fn().mockReturnValue(of(officer)),
     talkToOfficer: vi.fn().mockReturnValue(of({thread_id: 'session-id'})),
     runNow: vi.fn().mockReturnValue(of({queued: true})),
@@ -85,7 +86,68 @@ describe('project officers', () => {
     expect(service.setupOfficer).not.toHaveBeenCalled();
     component.name.set('assistant');
     component.setup();
-    expect(service.setupOfficer).toHaveBeenCalledWith('project-1', 'assistant');
+    expect(service.setupOfficer).toHaveBeenCalledWith('project-1', 'assistant', undefined);
+  });
+
+  it('offers to go on with a memory that has the new name, or to take another name', () => {
+    const {component, service, host, fixture} = mount();
+    service.setupOfficer.mockReturnValueOnce(throwError(() => ({
+      status: 409,
+      error: {detail: {code: 'memory_name_taken', message: 'from the server', memory: {id: 'm9', name: 'assistant'}}},
+    })));
+    component.name.set('assistant');
+    component.setup();
+    fixture.detectChanges();
+    const offer = host.querySelector('[data-testid="officer-kept-memory"]')!;
+    expect(offer.textContent).toContain('“assistant”');
+    expect(host.textContent).not.toContain('from the server');
+    offer.querySelector('[data-action="take-over"]')!.dispatchEvent(new Event('clicked'));
+    expect(service.setupOfficer).toHaveBeenLastCalledWith('project-1', 'assistant', 'assistant');
+    fixture.detectChanges();
+    expect(host.querySelector('[data-testid="officer-kept-memory"]')).toBeNull();
+    expect(component.name()).toBe('');
+  });
+
+  it("shows whose memory an officer has, and edits it nowhere here", () => {
+    const {host, fixture, component} = mount(true, [officer, {...officer, name: 'nobody', memory: null, memory_id: null}]);
+    const lines = [...host.querySelectorAll('[data-testid="officer-memory"]')];
+    expect(lines).toHaveLength(2);
+    expect(lines[0].querySelector('app-memory-name')).toBeTruthy();
+    expect(component.memoryOf(officer as never)).toEqual({id: 'm1', name: 'night-shift', deleted: false});
+    expect(lines[1].textContent).toContain(en.projectOfficers.noMemory);
+    fixture.detectChanges();
+    expect(host.querySelector('app-officer-memory, [data-action="memory"]')).toBeNull();
+  });
+
+  it('keeps the memory of a removed officer unless told to delete it', () => {
+    const {host, component, service, fixture} = mount();
+    const click = (action: string) => {
+      host.querySelector(`[data-action="${action}"]`)!.dispatchEvent(new Event('clicked'));
+      fixture.detectChanges();
+    };
+    click('remove');
+    expect(service.removeOfficer).not.toHaveBeenCalled();
+    expect(host.textContent).toContain(en.projectOfficers.keepMemory);
+    expect(component.memoryFate()).toBe('keep');
+    click('confirm-remove');
+    expect(service.removeOfficer).toHaveBeenLastCalledWith('project-1', 'night-shift', 'keep');
+    click('remove');
+    component.memoryFate.set('delete');
+    click('confirm-remove');
+    expect(service.removeOfficer).toHaveBeenLastCalledWith('project-1', 'night-shift', 'delete');
+    // The next one is asked afresh.
+    click('remove');
+    expect(component.memoryFate()).toBe('keep');
+    expect(service.listOfficers).toHaveBeenCalledTimes(3);
+  });
+
+  it('asks nothing about a memory where the officer has none, and offers no removal to a member', () => {
+    const {host, component, fixture} = mount(true, [{...officer, memory: null, memory_id: null}]);
+    component.askRemoval(component.officers()![0]);
+    fixture.detectChanges();
+    expect(host.querySelector('app-radio')).toBeNull();
+    TestBed.resetTestingModule();
+    expect(mount(false).host.querySelector('[data-action="remove"]')).toBeNull();
   });
 
   it('shows a refusal and never starts a held worker', () => {

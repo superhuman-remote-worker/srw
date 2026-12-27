@@ -56,6 +56,7 @@ import {
   PROJECT_CLOUD,
   PROJECT_CLOUD_CHECKOUT,
   PROJECT_KB,
+  PROJECT_MEMORY,
   platformConnectorOwner,
   platformConnectorOwnerId,
   platformKindLabelKey,
@@ -100,6 +101,7 @@ const KEPT_KIND_ORDER: readonly string[] = [
   PROJECT_CLOUD,
   PROJECT_CLOUD_CHECKOUT,
   PROJECT_KB,
+  PROJECT_MEMORY,
   USER_CLOUD_ROOT,
   CLOUD_OUTBOX,
 ];
@@ -129,6 +131,7 @@ const TYPE_ORDER: readonly string[] = [
   'cloud_folder',
   'cloud_folder_checkout',
   'cloud_outbox',
+  'project_memory',
 ];
 
 function addCounts(target: Record<string, number>, counts: Record<string, number>): void {

@@ -47,6 +47,11 @@ describe('platform-owned connectors', () => {
     expect(
       platformConnectorOwner(row('cloud_folder_checkout', {managed_key: `project-cloud-checkout:${P}`})),
     ).toBe('project');
+    const memories = row('project_memory', {managed_key: `project-memory:${P}`});
+    expect(platformConnectorOwner(memories)).toBe('project');
+    expect(platformConnectorOwnerId(memories)).toBe(P);
+    // Not the main cloud's, and not agents' own text beside a connector.
+    expect(isCloudConnectorType('project_memory')).toBe(false);
   });
 
   it("falls back to the older marker, on a knowledge base only, as the server does", () => {
@@ -83,6 +88,7 @@ describe('platform-owned connectors', () => {
       [`project-kb:${P}`]: 'Knowledge base',
       [`project-cloud:${P}`]: 'Project folder',
       [`project-cloud-checkout:${P}`]: 'Project folder copy (jobs)',
+      [`project-memory:${P}`]: 'Memories',
       [`user-cloud-root:${U}`]: 'My cloud',
       [`cloud-outbox:${U}`]: 'Session outbox',
     };

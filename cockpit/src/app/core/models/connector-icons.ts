@@ -20,6 +20,7 @@ const TYPE_ICONS: Readonly<Record<string, string>> = {
   cloud_folder: 'folder',
   cloud_folder_checkout: 'folder_copy',
   cloud_outbox: 'outbox',
+  project_memory: 'psychology',
   gpt_live_sip: 'phone',
 };
 
