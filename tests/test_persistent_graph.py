@@ -3567,6 +3567,48 @@ class TestToolExecutionLoop:
         assert told is (mode is None)
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("answers", [True, False])
+    async def test_a_save_is_not_told_as_removed_in_the_same_turn(
+        self, monkeypatch, answers
+    ):
+        """The turn goes on after a save: the note it started with is old by
+        then. When it cannot be read again, nothing is said about it."""
+        note = "## About the user\n- Name: Alex (2026-11-01)\n"
+        saved = "- Wants metric units (2026-12-28)"
+        read = AsyncMock(side_effect=[note, f"{note}{saved}\n" if answers else None])
+        monkeypatch.setattr("agent.tools.personal_memory.read_personal_memory", read)
+        requests = []
+
+        async def stream(messages, **kwargs):
+            requests.append(list(messages))
+            if len(requests) == 1:
+                yield AIMessage(
+                    content="",
+                    tool_calls=[dict(name="memory_add", args={"text": "x"}, id="s")],
+                )
+            else:
+                yield AIMessage(content="Done.")
+
+        ctx = MagicMock(officer_memory=None, personal_memory_in_talk=False)
+        ctx.consume_freeze_request.return_value = None
+        receipt = f"Saved. Your notes have 2 of 200 lines.\nAdded:\n{saved}"
+        await _execute_turn(
+            llm_with_tools=MagicMock(reasoning=None, astream=stream),
+            tool_map={"memory_add": _make_tool("memory_add", receipt)},
+            context_manager=MagicMock(
+                ensure_within_limits=AsyncMock(side_effect=lambda m, *a, **kw: m)
+            ),
+            messages=[SystemMessage(content="sys"), HumanMessage(content="Metric.")],
+            callbacks=_make_callbacks(),
+            llm_timeout=30,
+            auxiliary_llm=None,
+            config=_make_config(),
+            tool_context=ctx,
+        )
+        assert read.await_count == 2 and len(requests) == 2
+        assert requests[1][-1].content == receipt
+
+    @pytest.mark.asyncio
     async def test_successful_tool_execution(self):
         """Tool is invoked, result appended as ToolMessage."""
         response_with_tool = AIMessage(

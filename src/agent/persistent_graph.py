@@ -62,6 +62,7 @@ from agent.core.memory_summary import (
     conversation_memory_summary,
     memory_summary_enabled,
 )
+from shared.tool_catalog.definitions import PERSONAL_MEMORY_TOOL_NAMES
 from shared.runtime.core.context_entries import (
     entry_kind,
     fold_context_entries,
@@ -114,6 +115,8 @@ if TYPE_CHECKING:
     from agent.api.session_steering import SessionSteering
 
 logger = logging.getLogger(__name__)
+
+_MEMORY_TOOL_NAMES = frozenset(PERSONAL_MEMORY_TOOL_NAMES)
 
 
 def _holds_system_prompt(message: BaseMessage) -> bool:
@@ -2989,6 +2992,8 @@ async def _execute_turn(
     # bound. None (not granted now, a switch off, the read failed) adds
     # nothing to the context this turn.
     personal_memory_note = None
+    note_is_stale = False
+    from agent.tools.personal_memory import read_personal_memory
     from agent.tools.officer_memory import (
         MODES as OFFICER_MEMORY_MODES,
         officer_memory_exchange,
@@ -3001,8 +3006,6 @@ async def _execute_turn(
     ) is True:
         if _provider_admission_closed():
             return _closed_result()
-        from agent.tools.personal_memory import read_personal_memory
-
         personal_memory_note = await read_personal_memory(
             tool_context, timeout=_RETRIEVAL_TIMEOUT
         )
@@ -3256,6 +3259,16 @@ async def _execute_turn(
             )
             if not turn_retrieval_started:
                 turn_retrieval_started = memory_service.start_retrieval(turn_retrieval)
+        if note_is_stale and context_sources.personal_memory is not None:
+            # The model just changed its notes: compared with the ones read
+            # before, its own new line would look removed.
+            note_is_stale = False
+            context_sources = replace(
+                context_sources,
+                personal_memory=await read_personal_memory(
+                    tool_context, timeout=_RETRIEVAL_TIMEOUT
+                ),
+            )
         planned = plan_context_entries(
             prepared,
             replace(
@@ -4273,6 +4286,7 @@ async def _execute_turn(
         _batch_tool_names = [
             str(tool_call.get("name") or "unknown") for tool_call in response.tool_calls
         ]
+        note_is_stale = not _MEMORY_TOOL_NAMES.isdisjoint(_batch_tool_names)
         _has_delegate_agent = "delegate_agent" in _batch_tool_names
         _delegation_only_batch = _has_delegate_agent and all(
             name == "delegate_agent" for name in _batch_tool_names
