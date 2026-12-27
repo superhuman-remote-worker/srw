@@ -185,7 +185,9 @@ def _pulled_memory_result(msg: BaseMessage, search_call_ids: Collection[str]) ->
     return str(getattr(msg, "tool_call_id", "") or "") in search_call_ids
 
 
-def scan_presence(messages: Iterable[BaseMessage]) -> Presence:
+def scan_presence(
+    messages: Iterable[BaseMessage], *, memory_tools_write_note: bool = True
+) -> Presence:
     """Read the presence of every entry in ``messages`` (D3).
 
     One pass over typed entries and ``memory_search`` results (D25): a
@@ -194,6 +196,10 @@ def scan_presence(messages: Iterable[BaseMessage]) -> Presence:
     result overrides an earlier one for the same item or section, so a
     changed item counts with its newest hash. Compaction removes both kinds
     from the history, which makes their memories eligible again (D4).
+
+    A result of a memory tool is a change of the user's note the model has
+    seen, unless ``memory_tools_write_note`` says that this conversation's
+    memory tools write another file (``ContextSources``).
     """
     presence = Presence()
     search_call_ids: set[str] = set()
@@ -210,8 +216,11 @@ def scan_presence(messages: Iterable[BaseMessage]) -> Presence:
             getattr(msg, "name", None) in PERSONAL_MEMORY_TOOL_NAMES
             or str(getattr(msg, "tool_call_id", "") or "") in personal_call_ids
         ):
-            content = msg.content if isinstance(msg.content, str) else str(msg.content)
-            presence.apply_personal_memory_changes(content)
+            if memory_tools_write_note:
+                content = (
+                    msg.content if isinstance(msg.content, str) else str(msg.content)
+                )
+                presence.apply_personal_memory_changes(content)
             continue
         if _pulled_memory_result(msg, search_call_ids):
             for handle, item_hash in memory_list_items(msg.content):
@@ -315,6 +324,9 @@ class ContextSources:
     - ``personal_memory``: the session's notes about its user as stored, read
       at turn start; None when the session may not see them now (no grant,
       a switch off, the read failed), which adds nothing.
+      ``memory_tools_write_note`` is False in a talk with an officer: there
+      the memory tools write the officer's file, and what they saved is no
+      change of these notes.
     - ``knowledge_index``: one line per note of the attached knowledge bases as
       they are now (``agent.core.knowledge_index``), read at turn start; None
       when the session has no such list or the read failed, which adds nothing.
@@ -341,6 +353,7 @@ class ContextSources:
 
     charter: str = ""
     personal_memory: Optional[str] = None
+    memory_tools_write_note: bool = True
     knowledge_index: Optional[knowledge_index.KnowledgeIndex] = None
     memory_summary: str = ""
     memory_records: Sequence[Any] = ()
@@ -792,7 +805,9 @@ def plan_context_entries(
             "without results, and entries after it would never be sent"
         )
         return Planned()
-    presence = scan_presence(messages)
+    presence = scan_presence(
+        messages, memory_tools_write_note=sources.memory_tools_write_note
+    )
     planned = Planned()
     planners: Dict[str, Callable[[], Optional[HumanMessage]]] = {
         "charter": lambda: _plan_charter(sources, presence),

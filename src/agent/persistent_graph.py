@@ -2989,7 +2989,11 @@ async def _execute_turn(
     # bound. None (not granted now, a switch off, the read failed) adds
     # nothing to the context this turn.
     personal_memory_note = None
-    from agent.tools.officer_memory import officer_memory_exchange, with_officer_memory
+    from agent.tools.officer_memory import (
+        MODES as OFFICER_MEMORY_MODES,
+        officer_memory_exchange,
+        with_officer_memory,
+    )
 
     officer_notes = await officer_memory_exchange(tool_context)
     if (not officer_notes and "memory_add" in tool_map) or getattr(
@@ -3011,6 +3015,8 @@ async def _execute_turn(
     context_sources = ContextSources(
         charter=charter_block,
         personal_memory=personal_memory_note,
+        memory_tools_write_note=getattr(tool_context, "officer_memory", None)
+        not in OFFICER_MEMORY_MODES,
         knowledge_index=knowledge_index,
         memory_summary=memory_summary,
         memory_records=memory_records,

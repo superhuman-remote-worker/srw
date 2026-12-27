@@ -36,16 +36,19 @@ NOTE = (
 )
 
 
-def plan(messages: List[Any], note: str | None):
+def plan(messages: List[Any], note: str | None, note_tools: bool = True):
     planned = plan_context_entries(
-        messages, ContextSources(personal_memory=note), model="gpt-4o", max_memories=5
+        messages,
+        ContextSources(personal_memory=note, memory_tools_write_note=note_tools),
+        model="gpt-4o",
+        max_memories=5,
     )
     return [e for e in planned.entries if entry_kind(e) == PERSONAL_MEMORY_KIND]
 
 
-def run(history: List[Any], note: str | None) -> List[Any]:
+def run(history: List[Any], note: str | None, note_tools: bool = True) -> List[Any]:
     """One request build: plan, then append what was planned."""
-    entries = plan(history, note)
+    entries = plan(history, note, note_tools)
     history.extend(entries)
     return entries
 
@@ -115,6 +118,32 @@ class TestTheRules:
             user(),
         ]
         assert run(history, saved) == []
+
+    def test_an_officers_save_is_no_change_of_the_users_note(self):
+        """In a talk the memory tools write the officer's file. The next turn
+        must not tell the model that a line left its notes about the user."""
+        history = [user()]
+        run(history, NOTE)
+        history += [
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {"id": "c1", "name": "memory_add", "args": {"text": "Inbox done"}}
+                ],
+            ),
+            ToolMessage(
+                content="Saved. Your notes have 3 of 200 lines.\nAdded:\n- Inbox done (2026-12-27)",
+                tool_call_id="c1",
+            ),
+            user(),
+        ]
+        assert run(history, NOTE, note_tools=False) == []
+        # The user's own page can still change the note during the talk.
+        changed = NOTE + "- Prefers tabs (2026-12-27)\n"
+        (diff,) = run(history, changed, note_tools=False)
+        assert entry_body(diff) == (
+            "Your notes about this user changed:\nAdded:\n- Prefers tabs (2026-12-27)"
+        )
 
     def test_a_save_by_another_session_is_restated(self):
         history = [user()]

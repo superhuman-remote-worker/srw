@@ -3508,6 +3508,65 @@ class TestToolExecutionLoop:
         assert source not in str(history)
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("mode", ["write", None])
+    async def test_an_officers_save_is_not_told_as_a_change_of_the_users_note(
+        self, monkeypatch, mode
+    ):
+        """The turn after a save in a talk: the user's own note is unchanged.
+        In the user's own session the same result is a save to that note, and
+        the note without the line means that somebody removed it."""
+        note = "## About the user\n- Name: Alex (2026-11-01)\n"
+        monkeypatch.setattr(
+            "agent.tools.officer_memory.read_memory_body",
+            AsyncMock(return_value=dict(granted=True, source="s", content="Inbox")),
+        )
+        monkeypatch.setattr(
+            "agent.tools.personal_memory.read_personal_memory",
+            AsyncMock(return_value=note),
+        )
+        requests = []
+
+        async def stream(messages, **kwargs):
+            requests.append(list(messages))
+            yield AIMessage(content="Done.")
+
+        ctx = MagicMock(officer_memory=mode, personal_memory_in_talk=mode is not None)
+        ctx.consume_freeze_request.return_value = None
+        history = [SystemMessage(content="sys"), HumanMessage(content="Hello.")]
+
+        async def turn():
+            await _execute_turn(
+                llm_with_tools=MagicMock(reasoning=None, astream=stream),
+                tool_map={"memory_add": _make_tool("memory_add", "Saved.")},
+                context_manager=MagicMock(
+                    ensure_within_limits=AsyncMock(side_effect=lambda m, *a, **kw: m)
+                ),
+                messages=history,
+                callbacks=_make_callbacks(),
+                llm_timeout=30,
+                auxiliary_llm=None,
+                config=_make_config(),
+                tool_context=ctx,
+            )
+
+        await turn()
+        assert "Name: Alex" in str(requests[0])
+        history += [
+            AIMessage(
+                content="",
+                tool_calls=[dict(name="memory_add", args={"text": "x"}, id="save")],
+            ),
+            ToolMessage(
+                content="Saved. Your notes have 2 of 200 lines.\nAdded:\n- Inbox done (2026-12-27)",
+                tool_call_id="save",
+            ),
+            HumanMessage(content="And now?"),
+        ]
+        await turn()
+        told = "Your notes about this user changed" in str(requests[-1])
+        assert told is (mode is None)
+
+    @pytest.mark.asyncio
     async def test_successful_tool_execution(self):
         """Tool is invoked, result appended as ToolMessage."""
         response_with_tool = AIMessage(

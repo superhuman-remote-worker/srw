@@ -14,6 +14,9 @@ READ_PATH = "/api/session-runtime/officer-memory"
 SNAPSHOT = "officer_memory_snapshot"
 
 
+MODES = ("write", "read", "unavailable")
+
+
 def talk_mode(grant):
     if not isinstance(grant, dict) or grant.get("officer_talk") is not True:
         return None
@@ -29,7 +32,7 @@ async def officer_memory_exchange(context):
     can select an officer. A read failure is distinct from a new, empty file.
     """
     mode = getattr(context, "officer_memory", None)
-    if mode not in ("write", "read", "unavailable"):
+    if mode not in MODES:
         return []
     body = (
         await read_memory_body(context, READ_PATH, timeout=8.0)
