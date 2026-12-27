@@ -127,6 +127,8 @@ async def test_detail_reads_exact_authorized_row_and_preserves_optional_audit(
         # Nor a network (a job from before jobs had their own).
         "network_tier": None,
         "network_tier_source": None,
+        # Nobody cancelled it.
+        "cancelled_by": None,
     }
     # Existing access-row mutation remains observable to in-process callers.
     assert row["audit_count"] == count

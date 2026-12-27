@@ -30,6 +30,9 @@ db = fixtures.db
 pg_dsn = fixtures.pg_dsn
 _schema_applied = fixtures._schema_applied
 
+#: The agent runtime asks for the cancel.
+REQUEST = SimpleNamespace(headers={})
+
 
 async def _pre_ready_exit17(db, monkeypatch, *, active_claim: bool):
     async def new_stateless_job(store):
@@ -200,7 +203,7 @@ async def test_stateless_cancel_active_claim_returns_409_for_pre_ready_exit17(
     case = await _pre_ready_exit17(db, monkeypatch, active_claim=True)
     job, pod_uid, receipt = case.job, case.pod_uid, case.receipt
     with pytest.raises(HTTPException) as failure:
-        await cancel_job(None, str(job), dependencies=case.route)
+        await cancel_job(REQUEST, str(job), dependencies=case.route)
     assert (
         await db.fetchval(
             "SELECT count(*) FROM run_queue WHERE unit_kind='worker_batch' "
@@ -233,7 +236,7 @@ async def test_stateless_cancel_without_claim_hands_off_exact_pre_ready_exit17(
 ):
     case = await _pre_ready_exit17(db, monkeypatch, active_claim=False)
     job, pod_uid, receipt = case.job, case.pod_uid, case.receipt
-    assert await cancel_job(None, str(job), dependencies=case.route) == {
+    assert await cancel_job(REQUEST, str(job), dependencies=case.route) == {
         "status": "cancelled"
     }
     assert (await db.get_job(str(job)))["status"] == "cancelled"

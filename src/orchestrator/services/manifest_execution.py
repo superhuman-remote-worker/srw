@@ -21,6 +21,7 @@ from orchestrator.services.generic_harness_runtime import (
     build_generic_launch,
     pinned_image,
 )
+from orchestrator.services.job_canceller import record_canceller_on_conn
 from orchestrator.services.manifest_approved_images import (
     ApprovedImagesConfigurationError,
     approved_image_entry,
@@ -1042,7 +1043,7 @@ class ManifestExecutionService:
             )
         return {"accepted": True, "attempt": attempt, "outcome": outcome}
 
-    async def cancel(self, work_id):
+    async def cancel(self, work_id, *, cancelled_by=None):
         snapshot = await self.store.execution("Job", work_id)
         if not snapshot or snapshot["harness_adapter"] != "generic":
             return False
@@ -1051,5 +1052,7 @@ class ManifestExecutionService:
             await self.db.update_job_status(
                 work_id, status="cancelled", expected_status=job["status"]
             )
+            async with self.db.acquire() as conn:
+                await record_canceller_on_conn(conn, UUID(work_id), cancelled_by)
         await self.reconcile_one(str(snapshot["id"]))
         return True

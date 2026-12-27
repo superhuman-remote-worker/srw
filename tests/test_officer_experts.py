@@ -96,6 +96,9 @@ def test_the_two_default_prompts_agree_about_the_officers_jobs():
     assert "the wake check starts you when it has ended" in DEFAULT_WORKER_PROMPT
     assert "whole result as a project note" in DEFAULT_WORKER_PROMPT
     assert "Do not choose a model for a job" in DEFAULT_WORKER_PROMPT
+    # What a person stopped does not come back by itself.
+    assert "do not start it again" in DEFAULT_WORKER_PROMPT
+    assert "ask whether they still want the result" in DEFAULT_WORKER_PROMPT
     wake = srw_config_fragment(
         yaml.safe_load(Path("config/experts/centurion-wake/config.yaml").read_text())
     )

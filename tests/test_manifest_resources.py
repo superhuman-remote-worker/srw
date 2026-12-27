@@ -129,7 +129,8 @@ async def database(pg_url, monkeypatch):
         CREATE TABLE project_members(project_id uuid, user_id uuid, role text);
         CREATE TABLE experts(id uuid PRIMARY KEY);
         CREATE TABLE jobs(id uuid PRIMARY KEY, status text DEFAULT 'created', error_message text,
-            assigned_agent_id uuid, lease_expires_at timestamptz, execution_lane text DEFAULT 'pinned');
+            assigned_agent_id uuid, lease_expires_at timestamptz, execution_lane text DEFAULT 'pinned',
+            context jsonb);
         CREATE TABLE threads(id uuid PRIMARY KEY, status text DEFAULT 'created');
         CREATE TABLE datasources(id uuid PRIMARY KEY, type text,
             config jsonb DEFAULT '{}', managed_key text, policy_revision integer DEFAULT 1);
@@ -950,7 +951,9 @@ async def test_cancel_prevents_retry_and_waits_for_process_fence(database, actor
         database, actor, max_attempts=3
     )
     await execution.reconcile_one(execution_id)
-    assert await execution.cancel(work_id) is True
+    assert await execution.cancel(work_id, cancelled_by={"kind": "person"}) is True
+    context = json.loads((await database.get_job(work_id))["context"])
+    assert context["_cancelled_by"]["kind"] == "person"
     assert process.cancelled and not process.cleaned
     await execution.reconcile_one(execution_id)
     assert process.cleaned and len(process.launches) == 1

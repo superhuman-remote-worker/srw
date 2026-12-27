@@ -547,6 +547,14 @@ export function failureReason(
             </span>
           </div>
         }
+        @if (canceller(); as by) {
+          <div class="fact" data-testid="job-cancelled-by-fact">
+            <span class="fact-label">{{ 'jobs.detail.cancelledBy' | transloco }}</span>
+            <span class="fact-value">
+              {{ by.name || ((by.kind === 'agent' ? 'jobs.detail.cancelledByAgent' : 'jobs.detail.cancelledByPerson') | transloco) }}
+            </span>
+          </div>
+        }
         @if (job().snapshot_kept_until; as until) {
           <div class="fact" data-testid="job-files-kept-fact">
             <span class="fact-label">{{ 'jobs.detail.filesKeptUntil' | transloco }}</span>
@@ -1506,6 +1514,11 @@ export class JobDetailPanelComponent {
   /** The job finished without the critic review it was set to get. */
   readonly reviewSkipped = computed(() => this.data()?.detail?.review_skipped === true);
   readonly networkKeys = computed(() => jobNetworkFactKeys(this.data()?.detail ?? null));
+
+  /** From the lazy load. A job that was resumed since is not cancelled any more. */
+  readonly canceller = computed(() =>
+    this.job().status === 'cancelled' ? (this.data()?.detail?.cancelled_by ?? null) : null,
+  );
 
   readonly durationLabel = computed(() =>
     formatDurationSeconds(this.data()?.progress?.elapsed_seconds),

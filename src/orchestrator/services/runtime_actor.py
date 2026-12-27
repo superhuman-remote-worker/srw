@@ -957,6 +957,19 @@ async def authorize_runtime_actor_request(
         raise _http_denial(error, action=action) from error
 
 
+async def identify_runtime_actor(db: Any, request: Any) -> RuntimeActorContext | None:
+    """Whose credential a call carries, for a record. It authorizes nothing.
+
+    An expired or revoked credential still names its holder. ``None`` for a call
+    without one, and for one nobody was given.
+    """
+    try:
+        token = _required_request_token(request, RUNTIME_ACTOR_HEADER, "sra")
+        return await _actor_for_access(db, token)
+    except RuntimeActorCredentialError as error:
+        return error.actor
+
+
 async def job_creator_grant(db: Any, request: Any) -> str:
     """Authenticate an independent job request. The INSERT rechecks delivery."""
     try:

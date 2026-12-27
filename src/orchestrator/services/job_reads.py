@@ -18,6 +18,7 @@ from uuid import UUID
 from fastapi import HTTPException
 
 from orchestrator.services.completion import job_outcome
+from orchestrator.services.job_canceller import cancelled_by
 from orchestrator.services.job_projection import (
     admission_model_notices,
     effective_phases,
@@ -40,6 +41,8 @@ class JobReadStore(Protocol):
     def acquire(self) -> AbstractAsyncContextManager[JobReadConnection]: ...
 
     async def get_project(self, project_id: str) -> dict[str, Any] | None: ...
+
+    async def get_user(self, user_id: str) -> dict[str, Any] | None: ...
 
 
 class JobReadAuditReader(Protocol):
@@ -149,6 +152,7 @@ async def read_job(
         # server-owned workspace_sources record). Both are null for a job
         # admitted before jobs had a network of their own.
         network_tier_source = network_source(job.get("context"))
+        canceller = await cancelled_by(dependencies.store, job)
         result = dependencies.with_cloud_review_mode(dependencies.redact_job(job))
         if not include_resolved_config:
             # Only now, so the projection always works on the complete row.
@@ -165,6 +169,7 @@ async def read_job(
         result["admission_model_notices"] = model_notices
         result["network_tier"] = job.get("network_tier")
         result["network_tier_source"] = network_tier_source
+        result["cancelled_by"] = canceller
         return result
     except HTTPException:
         raise

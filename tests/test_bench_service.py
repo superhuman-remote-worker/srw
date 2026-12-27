@@ -591,7 +591,10 @@ async def test_application_cancel_adapter_revalidates_member_without_request(
     ) == {"status": "cancelled"}
 
     authorize.assert_awaited_once_with(caller, database, "job-1")
-    cancel.assert_awaited_once_with("job-1", job=job)
+    # The person who stops the run is the one who cancelled its jobs.
+    cancel.assert_awaited_once_with(
+        "job-1", job=job, cancelled_by={"kind": "person", "user_id": USER_ID}
+    )
 
 
 def _bound_to_application(operation, function, resources) -> bool:

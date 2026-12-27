@@ -18,6 +18,7 @@ from orchestrator.services.config_overrides import (
 )
 from orchestrator.services.job_admission import JobAdmissionActor, JobAdmissionOrigin
 from shared.runtime_actor import RUNTIME_ACTOR_HEADER
+from orchestrator.services.job_canceller import canceller_of_request
 from orchestrator.services.job_mutation_controls import (
     JobCancelResponse,
     JobControlOperations,
@@ -258,12 +259,17 @@ async def cancel_job(
     agent with valid ``X-Internal-Key`` (agent's `cancel_job` tool path).
 
     If the job is assigned to an agent, this will also send a cancel request
-    to the agent pod.
+    to the agent pod. The job keeps who cancelled it (``cancelled_by`` in
+    ``GET /api/jobs/{id}``).
     """
-    _, job = await dependencies.require_internal_or_job_control(
+    user, job = await dependencies.require_internal_or_job_control(
         request, dependencies.store, job_id
     )
-    return await dependencies.operations.cancel(job_id, job=job)
+    return await dependencies.operations.cancel(
+        job_id,
+        job=job,
+        cancelled_by=await canceller_of_request(dependencies.store, request, user),
+    )
 
 
 @router.put("/api/jobs/{job_id}/pause")

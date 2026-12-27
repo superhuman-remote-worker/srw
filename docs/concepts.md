@@ -302,7 +302,9 @@ welcome, for example `*/15 7-21 * * *` in your time zone.
 
 The officer hands larger work to jobs of its own. It starts a job, notes it
 and ends its run. The next check sees that the job has ended, also when it
-failed or was cancelled, and wakes the officer to look at the result. It cannot
+failed or was cancelled, and wakes the officer to look at the result. A job that
+somebody cancelled stays cancelled: the officer asks you whether you still want
+the result, and starts it again only when you say so. It cannot
 open another job's files, so it asks each job for its result as a project note.
 It leaves the choice of model to the installation unless the project's
 instructions name one. It reads mail attachments and the rest of a long mail.

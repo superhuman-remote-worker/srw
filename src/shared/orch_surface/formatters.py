@@ -290,6 +290,24 @@ def network_line(tier: Any, source: Any) -> str | None:
     return f"Network: {label} ({where})" if where else f"Network: {label}"
 
 
+def cancelled_by_line(job: dict[str, Any]) -> str | None:
+    """``Cancelled by: a person, Anna (2026-12-27T09:21:33+00:00)``, or ``None``
+    when the server names nobody: the platform cancelled the job, or it is from
+    before this was kept."""
+    by = job.get("cancelled_by")
+    if not isinstance(by, dict):
+        return None
+    if by.get("kind") == "person":
+        who = f"a person, {by['name']}" if by.get("name") else "a person"
+    elif by.get("job_id"):
+        who = f"an agent, in job {by['job_id']}"
+    elif by.get("thread_id"):
+        who = f"an agent, in session {by['thread_id']}"
+    else:
+        who = "an agent"
+    return f"Cancelled by: {who}" + (f" ({by['at']})" if by.get("at") else "")
+
+
 def format_job_detail(job: dict[str, Any]) -> str:
     """Format single job details.
 
@@ -306,6 +324,9 @@ def format_job_detail(job: dict[str, Any]) -> str:
         f"Short ID: {_short_id(job_id)}",
         f"Status: {effective_job_status(job)}",
     ]
+    canceller = cancelled_by_line(job)
+    if canceller:
+        lines.append(canceller)
     if job.get("description"):
         lines.append(f"Description: {truncate_text(job.get('description'), limit=500)}")
     if job.get("config_name") or job.get("config"):
@@ -331,7 +352,12 @@ def format_job_detail(job: dict[str, Any]) -> str:
             f"effective={workspace.get('effective_backend') or 'unavailable'}, "
             f"state={workspace.get('state') or 'unknown'}"
         )
-        if workspace.get("failure"):
+        # A cancelled job waits for no workspace: that it has none is not why
+        # it ended.
+        waits = workspace.get("state") == "waiting"
+        if workspace.get("failure") and not (
+            waits and job.get("status") == "cancelled"
+        ):
             lines.append(f"Workspace mismatch/failure: {workspace['failure']}")
         if workspace.get("stale_backend"):
             lines.append(
@@ -780,6 +806,9 @@ def format_job_summary(job_id: str, envelope: dict[str, Any]) -> str:
             "blocked_undelivered": "🚫",
         }.get(display_status, "❓")
         lines.append(f"  {status_icon} Status: {display_status}")
+        canceller = cancelled_by_line(job)
+        if canceller:
+            lines.append(f"  {canceller}")
         lines.append(
             f"  Config: {job.get('config_name') or job.get('config') or 'N/A'}"
         )

@@ -27,6 +27,7 @@ from orchestrator.database.workspace_start_retry import WORKSPACE_START_RETRY_KE
 from orchestrator.services.container_lifecycle_view import (
     container_job_lifecycle_view,
 )
+from orchestrator.services.job_canceller import CANCELLER_CONTEXT_KEY
 from orchestrator.services.job_final_save import CONTAINER_SNAPSHOT_KEY, FINAL_SAVE_KEY
 from orchestrator.services.job_workspace_restore_record import (
     IDE_RESTORE_KEY,
@@ -401,6 +402,8 @@ def redact_job_config_override(
             # internal identities.
             WORKSPACE_START_RETRY_KEY,
             UNSAVED_WORKSPACE_KEY,
+            # Shown as cancelled_by (services.job_reads).
+            CANCELLER_CONTEXT_KEY,
         ):
             public_context.pop(key, None)
         if "snapshot" in public_context:
