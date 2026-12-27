@@ -192,7 +192,10 @@ async def get_project_memory(
     """The text, after the mirror was compared with the repository, and the
     officers and automations that have it."""
     caller = await _caller(request, project_id, dependencies)
-    access = await _access(project_id, memory, dependencies, writable=caller.writes)
+    writes = caller.writes and await run_memories.project_is_active(
+        dependencies.store, project_id
+    )
+    access = await _access(project_id, memory, dependencies, writable=writes)
     note = await memories.open_page(access, dependencies.memory)
     users = await dependencies.store.memory_users(access.memory.id)  # type: ignore[union-attr]
     return {**project_memories.memory_view(access, note), **users}

@@ -1042,16 +1042,39 @@ class NamedMemoryGate(base.SessionGate):
 
     def clean_up(self) -> None:
         if not self.args.keep:
-            for who, thread in self.threads:
-                self.api(
-                    who,
-                    "DELETE",
-                    f"/api/persistent/threads/{thread}",
-                    params={"force": "true", "permanent": "true"},
-                )
-            for job in self.started:
-                self.api("owner", "PUT", f"/api/jobs/{job}/cancel", {})
-                self.api("owner", "DELETE", f"/api/jobs/{job}")
+            ask = {"to": "api", "params": {"force": "true", "permanent": "true"}}
+            for step in (
+                [
+                    {
+                        **ask,
+                        "as": who,
+                        "method": "DELETE",
+                        "path": f"/api/persistent/threads/{t}",
+                    }
+                    for who, t in self.threads
+                ],
+                [
+                    {
+                        "to": "api",
+                        "as": "owner",
+                        "method": "PUT",
+                        "path": f"/api/jobs/{j}/cancel",
+                        "json": {},
+                    }
+                    for j in self.started
+                ],
+                [
+                    {
+                        "to": "api",
+                        "as": "owner",
+                        "method": "DELETE",
+                        "path": f"/api/jobs/{j}",
+                    }
+                    for j in self.started
+                ],
+            ):
+                if step:
+                    self.calls({"parallel": step})
             for project in self.projects.values():
                 for officer in ("north", "south"):
                     self.api(

@@ -318,7 +318,10 @@ def _client(world, who, **extra):
         role = await store.get_user_role_in_project(project_id, caller["id"])
         if role is None and not caller["is_admin"]:
             raise routes.HTTPException(403, "not a member")
-        return caller, await store.get_project(project_id)
+        project = await store.get_project(project_id)
+        if not allow_archived and project["status"] == "archived":
+            raise routes.HTTPException(409, "archived")
+        return caller, project
 
     app = FastAPI()
     app.include_router(routes.router)
@@ -416,6 +419,19 @@ class TestTheRoutes:
                     "write": may_write,
                     "manage": may_manage,
                 }, who
+
+    @pytest.mark.asyncio
+    async def test_an_archived_project_is_read_and_not_written(self, world):
+        await _call(world, "owner", "POST", "", json={"name": "Anna"})
+        await world.db.execute(
+            "UPDATE projects SET status='archived' WHERE id=$1", UUID(world.project)
+        )
+        told = (await _call(world, "owner", "GET", "")).json()["permissions"]
+        assert told == {"create": False, "write": False, "manage": False}
+        page = await _call(world, "owner", "GET", "/Anna")
+        assert page.status_code == 200 and page.json()["writable"] is False
+        edit = await _call(world, "owner", "POST", "/Anna/edits", json=ADD)
+        assert edit.status_code == 409
 
     @pytest.mark.asyncio
     async def test_a_personal_project_opens_to_its_owner_alone(self, world):
