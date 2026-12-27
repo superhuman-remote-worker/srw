@@ -2511,7 +2511,8 @@
     "never": "No runs yet",
     "missing": "Automation missing",
     "failed": "The officer action failed. Try again.",
-    "loadFailed": "Could not load officers."
+    "loadFailed": "Could not load officers.",
+    "noKnowledge": "This officer cannot read the project’s notes or its charter: the worker’s connectors leave out “{{connector}}”. Edit the worker to add it."
   },
   "projectDetail": {
     "loading": "Loading project...",

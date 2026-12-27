@@ -691,7 +691,10 @@ async def seed_bundled_expert_manifests(
     """
     added = 0
     preserved = 0
-    from orchestrator.services.bundled_expert_upgrades import upgrade_bundled_expert
+    from orchestrator.services.bundled_expert_upgrades import (
+        CENTURION_UPGRADES,
+        upgrade_bundled_expert,
+    )
 
     async with db.transaction_scope():
         store = ManifestStore(db)
@@ -704,7 +707,10 @@ async def seed_bundled_expert_manifests(
                     document["spec"]["runtime"]["image"] = image
                 await store.lock_identity(document)
                 metadata = document["metadata"]
-                await upgrade_bundled_expert(db, store, config_dir, document)
+                for version in CENTURION_UPGRADES:
+                    await upgrade_bundled_expert(
+                        db, store, config_dir, document, version=version
+                    )
                 if await store.by_name("Expert", metadata["scope"], metadata["name"]):
                     preserved += 1
                     continue

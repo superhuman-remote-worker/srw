@@ -32,6 +32,7 @@ from orchestrator.services import (
     cron_dispatcher,
     officer_loop,
     officer_setup,
+    officer_storage,
 )
 from orchestrator.services.officer_setup import (
     OfficerHalf,
@@ -41,6 +42,7 @@ from orchestrator.services.officer_setup import (
     OfficerWake,
     apply_officer,
 )
+from orchestrator.services.project_provisioning import create_knowledge_connector
 
 ROOT = Path(__file__).resolve().parents[1]
 MIGRATIONS = ROOT / "src/orchestrator/database/migrations/app"
@@ -364,6 +366,107 @@ class TestChangingAnOfficer:
         worker = (await _rows(db, home))["worker"]
         assert worker["job_shape"] == {}
         assert worker["config_override"] == {"workspace": {"backend": "sandbox"}}
+
+
+class TestAWorkerWithoutTheProjectsKnowledge:
+    """A list of connectors is the exact list. Without the project's own
+    knowledge the officer never sees its charter; the answer says so."""
+
+    @pytest_asyncio.fixture
+    async def knowledge(self, db, home):
+        project = await db.get_project(home.project)
+        await create_knowledge_connector(db, project, str(home.owner["id"]))
+        return await db.get_datasource_by_managed_key(f"project-kb:{home.project}")
+
+    @pytest_asyncio.fixture
+    async def board(self, db, home):
+        return await db.create_datasource(
+            name=f"Family board {uuid4().hex[:6]}",
+            ds_type="mcp",
+            connection_url="https://board.example.test/mcp",
+            created_by=str(home.owner["id"]),
+            scope_mode="projects",
+            project_ids=[home.project],
+        )
+
+    @staticmethod
+    def _spec(*rows, **wake) -> OfficerSpec:
+        refs = {f"c{n}": {"ref": {"uid": str(r["id"])}} for n, r in enumerate(rows)}
+        return OfficerSpec(worker=OfficerHalf(connectors=refs), **wake)
+
+    @pytest.mark.asyncio
+    async def test_a_list_without_it_is_saved_and_named(
+        self, db, home, knowledge, board
+    ):
+        spec = self._spec(board)
+        view = await _apply(db, home, spec)
+
+        (warning,) = view["warnings"]
+        assert warning["code"] == officer_setup.KNOWLEDGE_NOT_SELECTED
+        assert warning["connector_id"] == str(knowledge["id"])
+        assert warning["connector_name"] == knowledge["name"]
+        assert knowledge["name"] in warning["message"]
+        # The owner's list is what is stored: nothing is added behind it.
+        assert view["worker"]["connectors"] == spec.worker.connectors
+        # Every later answer about this officer says it too.
+        for later in (
+            await officer_setup.get_officer(db, home.project, "assistant"),
+            (await officer_setup.list_officers(db, home.project))[0],
+            await officer_setup.hold_officer(db, home.project, "assistant", held=True),
+        ):
+            assert later["warnings"] == view["warnings"]
+
+    @pytest.mark.asyncio
+    async def test_an_empty_list_is_a_list(self, db, home, knowledge):
+        view = await _apply(db, home, self._spec())
+        assert [w["connector_id"] for w in view["warnings"]] == [str(knowledge["id"])]
+
+    @pytest.mark.asyncio
+    async def test_nothing_is_said_when_the_worker_has_it(
+        self, db, home, knowledge, board
+    ):
+        # The defaults hold the project's own connectors.
+        assert (await _apply(db, home))["warnings"] == []
+        # The wake check needs no charter: only the worker's list counts.
+        view = await _apply(
+            db,
+            home,
+            self._spec(board, knowledge, wake=OfficerWake(connectors={})),
+        )
+        assert view["warnings"] == []
+
+    @pytest.mark.asyncio
+    async def test_a_deleted_connector_does_not_hide_the_officer(
+        self, db, home, knowledge, board
+    ):
+        await _apply(db, home, self._spec(board))
+        async with db.acquire() as conn:
+            await conn.execute("DELETE FROM datasources WHERE id = $1", board["id"])
+        (view,) = await officer_setup.list_officers(db, home.project)
+        assert len(view["warnings"]) == 1
+
+    @pytest.mark.asyncio
+    async def test_a_new_project_is_told_in_the_first_answer(
+        self, db, home, board, monkeypatch
+    ):
+        """The set-up itself creates the knowledge connector."""
+
+        async def prepare(provisioning, project_id):
+            await create_knowledge_connector(
+                db, await db.get_project(project_id), str(home.owner["id"])
+            )
+
+        monkeypatch.setattr(officer_storage, "prepare", prepare)
+        monkeypatch.setattr(officer_storage, "drain", AsyncMock())
+        view = await apply_officer(
+            db,
+            project_id=home.project,
+            name="assistant",
+            spec=self._spec(board),
+            caller=home.owner,
+            provisioning=object(),
+        )
+        assert len(view["warnings"]) == 1
 
 
 class TestWhatASetUpRefuses:

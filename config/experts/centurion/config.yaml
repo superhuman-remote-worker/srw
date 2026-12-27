@@ -91,7 +91,8 @@ spec:
             - list_todo_archives
             - read_job_evidence
             - search_audit
-          workspace: []
+          # Mail attachments and the rest of a long mail are saved as files.
+          workspace: [read_file]
           skills: []
           shell: []
           research: []

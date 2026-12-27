@@ -22,8 +22,8 @@ def shipped():
     return parse_documents((CONFIG / "experts/centurion/config.yaml").read_text())[0]
 
 
-def old_row():
-    document = next(shipped_predecessors(CONFIG, "centurion", 1))
+def old_row(version=1):
+    document = next(shipped_predecessors(CONFIG, "centurion", version))
     return {
         "id": uuid4(),
         "linked_id": uuid4(),
@@ -48,7 +48,7 @@ def mocks(row):
 async def test_exact_old_content_is_saved_as_one_new_revision_with_the_same_identity():
     row = old_row()
     db, store = mocks(row)
-    assert await upgrade_bundled_expert(db, store, CONFIG, shipped())
+    assert await upgrade_bundled_expert(db, store, CONFIG, shipped(), version=1)
     assert "FOR UPDATE" in db.fetchrow.call_args.args[0]
     args, kwargs = store.save.call_args
     assert args[0] == shipped()
@@ -95,7 +95,7 @@ async def test_any_operator_edit_stays(edit):
     row["resolved"] = deepcopy(document)
     row["revision"] = content_revision(document["spec"])
     db, store = mocks(row)
-    assert not await upgrade_bundled_expert(db, store, CONFIG, shipped())
+    assert not await upgrade_bundled_expert(db, store, CONFIG, shipped(), version=1)
     store.save.assert_not_called()
     db.fetch.assert_not_called()
     assert db.execute.call_args.args[1] == "experts.centurion.seed.1"
@@ -105,7 +105,7 @@ async def test_any_operator_edit_stays(edit):
 async def test_a_second_start_does_not_read_or_repair_the_row():
     db, store = mocks(old_row())
     db.fetchval.return_value = 1
-    assert not await upgrade_bundled_expert(db, store, CONFIG, shipped())
+    assert not await upgrade_bundled_expert(db, store, CONFIG, shipped(), version=1)
     db.fetchrow.assert_not_called()
     store.save.assert_not_called()
     db.execute.assert_not_called()
@@ -116,7 +116,7 @@ async def test_a_failed_save_is_not_marked_done():
     db, store = mocks(old_row())
     store.save.side_effect = RuntimeError("write failed")
     with pytest.raises(RuntimeError, match="write failed"):
-        await upgrade_bundled_expert(db, store, CONFIG, shipped())
+        await upgrade_bundled_expert(db, store, CONFIG, shipped(), version=1)
     db.execute.assert_not_called()
 
 
@@ -132,7 +132,7 @@ async def test_inconsistent_or_managed_content_is_left_alone(bad):
     else:
         row["managed_by"] = uuid4()
     db, store = mocks(row)
-    assert not await upgrade_bundled_expert(db, store, CONFIG, shipped())
+    assert not await upgrade_bundled_expert(db, store, CONFIG, shipped(), version=1)
     store.save.assert_not_called()
 
 
@@ -150,7 +150,7 @@ async def test_standing_sessions_keep_prior_tools_and_their_own_overrides():
     db.fetch.return_value = [
         {"id": session_id, "metadata": {"config_override": override}}
     ]
-    assert await upgrade_bundled_expert(db, store, CONFIG, shipped())
+    assert await upgrade_bundled_expert(db, store, CONFIG, shipped(), version=1)
     assert "FOR UPDATE" in db.fetch.call_args.args[0]
     saved = json.loads(db.execute.call_args_list[0].args[2])
     assert saved["officer"]["enabled"] is True
@@ -197,7 +197,7 @@ async def test_preservation_leaves_project_paths_at_their_original_priority(enco
         project_overrides=project_override,
         request_override=own,
     )
-    await upgrade_bundled_expert(db, store, CONFIG, shipped())
+    await upgrade_bundled_expert(db, store, CONFIG, shipped(), version=1)
     saved = json.loads(db.execute.call_args_list[0].args[2])
     assert "job_control" not in saved["tools"]
     assert "max_actions_per_wake" not in saved["officer"]
@@ -279,7 +279,7 @@ async def test_preserved_standing_session_keeps_its_legacy_persona_and_routed_to
     db.fetch.return_value = [
         {"id": uuid4(), "metadata": {"config_override": {"officer": {"enabled": True}}}}
     ]
-    await upgrade_bundled_expert(db, store, CONFIG, shipped())
+    await upgrade_bundled_expert(db, store, CONFIG, shipped(), version=1)
     override = json.loads(db.execute.call_args_list[0].args[2])
     current = project_expert_resource({}, {**row, "document": shipped()})
     blob = resolve_config(
@@ -354,7 +354,7 @@ async def test_imported_unedited_persona_and_automatic_phases_are_repaired():
     # The backfill commits the row, then its marker.
     row["updated_at"] = datetime.now(timezone.utc)
     db.fetchval.side_effect = [None, row["updated_at"] + timedelta(milliseconds=150)]
-    assert await upgrade_bundled_expert(db, store, CONFIG, shipped())
+    assert await upgrade_bundled_expert(db, store, CONFIG, shipped(), version=1)
     assert "phases" not in srw_private_config(store.save.call_args.args[0])["config"]
 
 
@@ -369,7 +369,7 @@ async def test_phases_an_operator_turned_on_are_an_edit(backfill):
     marked_at = None if backfill == "never ran" else row["updated_at"] - timedelta(1)
     db, store = mocks(row)
     db.fetchval.side_effect = [None, marked_at]
-    assert not await upgrade_bundled_expert(db, store, CONFIG, shipped())
+    assert not await upgrade_bundled_expert(db, store, CONFIG, shipped(), version=1)
     store.save.assert_not_awaited()
 
 
@@ -383,5 +383,40 @@ async def test_an_operator_can_replace_centurion_with_a_generic_harness():
     row["resolved"] = deepcopy(row["document"])
     row["revision"] = content_revision(row["resolved"]["spec"])
     db, store = mocks(row)
-    assert not await upgrade_bundled_expert(db, store, CONFIG, shipped())
+    assert not await upgrade_bundled_expert(db, store, CONFIG, shipped(), version=1)
     store.save.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_the_second_update_gives_the_updated_centurion_read_file():
+    row = old_row(2)
+    tools = srw_private_config(row["document"])["config"]["tools"]
+    assert tools["workspace"] == []
+    db, store = mocks(row)
+    # The first update does not know this content and leaves it alone.
+    assert not await upgrade_bundled_expert(db, store, CONFIG, shipped(), version=1)
+    assert await upgrade_bundled_expert(db, store, CONFIG, shipped(), version=2)
+    saved = srw_private_config(store.save.call_args.args[0])["config"]["tools"]
+    assert saved == {**tools, "workspace": ["read_file"]}
+    assert db.execute.call_args.args[1] == "experts.centurion.seed.2"
+
+
+@pytest.mark.asyncio
+async def test_the_second_update_leaves_an_edited_and_a_current_centurion_alone():
+    edited = old_row(2)
+    for view in ("document", "resolved"):
+        edited[view]["spec"]["runtime"]["config"]["config"]["tools"]["workspace"] = [
+            "write_file"
+        ]
+    edited["revision"] = content_revision(edited["resolved"]["spec"])
+    current = old_row(2)
+    current["document"] = shipped()
+    current["resolved"] = shipped()
+    current["revision"] = content_revision(shipped()["spec"])
+    for row in (edited, current):
+        db, store = mocks(row)
+        assert not await upgrade_bundled_expert(db, store, CONFIG, shipped(), version=2)
+        store.save.assert_not_called()
+        # No standing session is touched either.
+        db.fetch.assert_not_called()
+        assert db.execute.call_args.args[1] == "experts.centurion.seed.2"

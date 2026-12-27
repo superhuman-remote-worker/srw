@@ -53,7 +53,10 @@ from orchestrator.services.manifest_phase_prompt_retirement import (
     _retire_project,
 )
 from orchestrator.services.manifest_store import ManifestStore
-from orchestrator.services.bundled_expert_upgrades import is_shipped_centurion
+from orchestrator.services.bundled_expert_upgrades import (
+    CENTURION_UPGRADES,
+    is_shipped_centurion,
+)
 from shared.job_phases import PHASES_KEY, is_phases_value
 from shared.runtime.core.loader import resolve_bundled_config_path
 from shared.runtime.core.srw_manifest_config import SRW_HARNESS_ADAPTER
@@ -170,7 +173,12 @@ async def backfill_existing_phases(db: Any) -> dict[str, int] | None:
                             and row["name"] == "centurion"
                         ):
                             path, _ = resolve_bundled_config_path("centurion")
-                            if is_shipped_centurion(row, Path(path).parents[2]):
+                            if any(
+                                is_shipped_centurion(
+                                    row, Path(path).parents[2], version=version
+                                )
+                                for version in CENTURION_UPGRADES
+                            ):
                                 continue
                     if await rewrite(db, store, record["id"], transform):
                         counts["projects" if kind == "Project" else "experts"] += 1

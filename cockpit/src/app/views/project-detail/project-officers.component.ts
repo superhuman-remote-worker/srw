@@ -68,6 +68,14 @@ import {AppIconComponent} from '../../ui/icon';
               }
             </div>
           </header>
+          @for (warning of officer.warnings; track warning.code) {
+            <p class="warning" role="note">
+              <app-icon size="inherit">warning</app-icon>
+              <span>{{ warning.code === 'project_knowledge_not_selected'
+                ? ('projectOfficers.noKnowledge' | transloco: {connector: warning.connector_name})
+                : warning.message }}</span>
+            </p>
+          }
           @for (role of roles; track role) {
             @let half = officer[role];
             <div class="half">
@@ -134,6 +142,9 @@ import {AppIconComponent} from '../../ui/icon';
     a { color: var(--accent-color); text-underline-offset: .2em; }
     code { margin-inline: .5rem; font-family: var(--font-mono); }
     .muted { color: var(--text-secondary); font-size: .875rem; line-height: 1.6; }
+    .warning { display: flex; align-items: baseline; gap: .5rem; margin: 0 0 .75rem; padding: .5rem .75rem;
+      border-radius: var(--radius-control); background: var(--warning-tint); font-size: .875rem; line-height: 1.6; }
+    .warning span { min-width: 0; }
     [role=alert] { color: var(--error-color); }
     @media (max-width: 760px) {
       .half { grid-template-columns: 1fr auto; gap: .6rem; }

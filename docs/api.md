@@ -1097,6 +1097,26 @@ The default catch-up window for a check is one interval, capped at seven days.
 The worker's daily limit disables the worker and leaves the wake check
 enabled. Holding the officer blocks manual runs on both halves.
 
+A half's `connectors` is the exact list. An officer's answer has `warnings`,
+a list that is empty when there is nothing to say. The code
+`project_knowledge_not_selected` means that the worker's list leaves out the
+project's knowledge connector, so the officer cannot read the project's notes
+or its charter. The entry has `connector_id`, `connector_name` and a `message`.
+The list is saved as you sent it. Leave `connectors` out to use the defaults,
+which hold the project's own connectors.
+
+A job writes mail as a draft unless its settings say otherwise. To let the
+worker send, set `mailboxes` in its `config`:
+
+```json
+{"worker": {"config": {"mailboxes": {"CONNECTOR_ID": {"mode": "autonomy"}}}}}
+```
+
+The connector must also allow sending and unattended sending, its owner needs
+the grant for that, and every recipient must be on the connector's list.
+`{"access": "read"}` in the same place gives a half the mailbox for reading
+only, which suits the wake check.
+
 Editors can supply a one-off prompt to the worker. A worker can record
 what it handled. The wake check can only read that record. During Talk,
 members can read the shared note and owners can change it. The model

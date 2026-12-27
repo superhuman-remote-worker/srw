@@ -165,6 +165,7 @@
     "list_project_jobs",
     "list_todo_archives",
     "pause_job",
+    "read_file",
     "read_job_evidence",
     "reject_job_diff",
     "resume_job_with_feedback",

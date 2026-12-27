@@ -12,6 +12,14 @@ from shared.runtime.core.loader import deep_merge, load_role_base
 from shared.runtime.core.srw_manifest_config import srw_private_config
 from shared.runtime.core.workspace_selection import migrate_expert_workspace_preference
 
+#: The once-only updates of the shipped Centurion, in order. Each has a file
+#: ``config/experts/centurion/upgrades/<version>.json`` with the shipped content
+#: it replaces, and a marker of its own.
+#:
+#: 1. The standing officer becomes the worker of an officer pair.
+#: 2. It can read the files a mail tool saves (``read_file``).
+CENTURION_UPGRADES = (1, 2)
+
 
 def _comparison(document, persona_digests=()):
     """Normalize only the known write-through and startup transformations."""
@@ -114,7 +122,7 @@ def _without_overrides(config, override):
     return result
 
 
-def is_shipped_centurion(row, config_dir, *, version=1, phases_marked_at=None):
+def is_shipped_centurion(row, config_dir, *, version, phases_marked_at=None):
     """Both stored views must match recognised, unedited shipped content.
 
     It never shipped with ``phases: true``. The one-time backfill wrote that at
@@ -188,8 +196,9 @@ async def _preserve_standing_sessions(db, row, replacement):
         )
 
 
-async def upgrade_bundled_expert(db, store, config_dir, document, *, version=1):
-    """Repair the unedited Centurion once. Caller holds the catalog lock.
+async def upgrade_bundled_expert(db, store, config_dir, document, *, version):
+    """Give the unedited Centurion one update, once. Caller holds the catalog
+    lock and goes through ``CENTURION_UPGRADES`` in order.
 
     Compare both stored views after taking the row lock. Save through the normal
     revision store, retaining the identity and immutable execution history. An
@@ -211,8 +220,14 @@ async def upgrade_bundled_expert(db, store, config_dir, document, *, version=1):
         marked_at = await db.fetchval(
             "SELECT updated_at FROM system_settings WHERE key='jobs.phases_backfill'"
         )
-        if not row.get("managed_by") and is_shipped_centurion(
-            row, config_dir, version=version, phases_marked_at=marked_at
+        # An earlier update in this same start already wrote today's content.
+        current = row["document"] == document
+        if (
+            not current
+            and not row.get("managed_by")
+            and is_shipped_centurion(
+                row, config_dir, version=version, phases_marked_at=marked_at
+            )
         ):
             await _preserve_standing_sessions(db, row, document)
             resolved = preview_documents([document])["resolved"][0]

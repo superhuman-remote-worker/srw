@@ -54,6 +54,7 @@ describe('project officers', () => {
     expect(host.textContent).toContain(en.projectOfficers.noWake);
     expect(host.textContent).toContain(en.projectOfficers.queued);
     expect(host.querySelector('a[href="/jobs/job-2"]')).toBeTruthy();
+    expect(host.querySelector('[role=note]')).toBeNull();
     expect(host.querySelector('app-input, [data-action="hold"], [data-action="run"]')).toBeNull();
   });
 
@@ -94,5 +95,17 @@ describe('project officers', () => {
     host.querySelector('[data-action="hold"]')!.dispatchEvent(new Event('clicked'));
     fixture.detectChanges();
     expect(host.textContent).toContain('Restore the project first.');
+  });
+
+  it('says when the worker leaves the project knowledge out, in its own words', () => {
+    const {host} = mount(false, [{...officer, warnings: [
+      {code: 'project_knowledge_not_selected', message: 'from the server', connector_name: 'Home notes'},
+      {code: 'something_newer', message: 'Said by a newer server.'},
+    ]} as typeof officer]);
+    const notes = [...host.querySelectorAll('[role=note]')].map(note => note.textContent);
+    expect(notes).toHaveLength(2);
+    expect(notes[0]).toContain('“Home notes”');
+    expect(notes[0]).not.toContain('from the server');
+    expect(notes[1]).toContain('Said by a newer server.');
   });
 });

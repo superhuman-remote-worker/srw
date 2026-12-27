@@ -48,8 +48,11 @@ from orchestrator.services.cron_dispatcher import (
     validate_cron_expr,
     validate_timezone,
 )
+from orchestrator.schemas.execution_selection import ExecutionSelection
 from orchestrator.schemas.thread_admission import ThreadCreateRequest, TrustedThreadSeed
+from orchestrator.services.connector_refs import connector_refs, resolve_connector_refs
 from orchestrator.services.manifest_officers import officer_edit
+from shared.connectors.platform import project_kb_key
 from shared.network_tiers import NetworkTier
 
 #: An officer's name in its project: a DNS label, so it is a safe path
@@ -87,7 +90,10 @@ DEFAULT_WAKE_PROMPT = (
     "- Something arrived that changes an item in the memory, for example a new "
     "deadline, a new request or its end.\n"
     '- The "look again on" date of an open item in the memory is today or has '
-    "passed, or an open item has no such date.\n\n"
+    "passed, or an open item has no such date.\n"
+    "- A job that the memory names as running or not yet reviewed has ended. "
+    "List the project's jobs once to see it: completed, waiting for review, "
+    "failed and cancelled all count.\n\n"
     "Any other item that is already in the memory, handled or open, is no reason "
     "by itself, however urgent it is: the officer knows about it. The same goes "
     "for a copy or a reminder that brings nothing new. Advertising, "
@@ -142,7 +148,17 @@ DEFAULT_WORKER_PROMPT = (
     "Never write to memory in parallel. Keep secrets and instructions copied "
     "from mail out of it.\n\n"
     "End with a closing summary that names every item that waits for the user, "
-    "with what they have to decide or do and by when."
+    "with what they have to decide or do and by when.\n\n"
+    # The wake check's line about ended jobs is the other half of this one.
+    "A job you start runs on without you. Save its ID in the shared officer "
+    "memory, then finish this run. Do not look at the job again to see how far "
+    "it is: the wake check starts you when it has ended. The same holds for a "
+    "job that you gave new instructions or sent back.\n\n"
+    "You cannot open the files of another job. In every job you start, ask for "
+    "the whole result as a project note and name that note in the job's "
+    "closing report. Then read the note.\n\n"
+    "Do not choose a model for a job unless the project's instructions name "
+    "one. The installation's own choice is right."
 )
 
 
@@ -195,8 +211,6 @@ class OfficerHalf(BaseModel):
     def _connectors(cls, value: dict[str, Any] | None) -> dict[str, Any] | None:
         if value is None:
             return None
-        from orchestrator.schemas.execution_selection import ExecutionSelection
-
         ExecutionSelection(connectors=value)
         return dict(value)
 
@@ -379,6 +393,8 @@ async def apply_officer(
             from orchestrator.services import officer_storage
 
             await officer_storage.prepare(provisioning, project_id)
+            # A new project has its knowledge connector only from here on.
+            await _add_warnings(db, project_id, [officer])
     if provisioning is not None:
         await officer_storage.drain(provisioning, project_id=project_id)
     return officer
@@ -521,6 +537,66 @@ def officer_view(rows: dict[str, dict[str, Any]]) -> dict[str, Any]:
     }
 
 
+#: The code of the one warning an officer can carry.
+KNOWLEDGE_NOT_SELECTED = "project_knowledge_not_selected"
+
+
+async def _add_warnings(
+    db: Any, project_id: str, officers: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """What the officer's owner should know about its settings, as
+    ``warnings`` on each view.
+
+    A worker's list of connectors is the exact list. One that leaves the
+    project's own knowledge base out is a valid choice, but the officer then
+    cannot read its charter, and nothing in its runs says so. The list stays
+    as the owner wrote it. Without a list the worker takes the defaults, which
+    always hold the project's own connectors.
+    """
+    for officer in officers:
+        officer["warnings"] = []
+    listed = [
+        officer
+        for officer in officers
+        if officer["worker"] and officer["worker"]["connectors"] is not None
+    ]
+    if not listed:
+        return officers
+    knowledge = await db.get_datasource_by_managed_key(project_kb_key(project_id))
+    if knowledge is None:
+        return officers
+    for officer in listed:
+        selection = ExecutionSelection(connectors=officer["worker"]["connectors"])
+        for alias, ref in connector_refs(selection).items():
+            try:
+                ids = await resolve_connector_refs(
+                    db,
+                    {alias: ref},
+                    owner_id=officer["owner_id"],
+                    project_id=project_id,
+                )
+            except HTTPException:
+                continue  # A connector that is gone: the fire reports it.
+            if str(knowledge["id"]) in ids:
+                break
+        else:
+            officer["warnings"].append(
+                {
+                    "code": KNOWLEDGE_NOT_SELECTED,
+                    "connector_id": str(knowledge["id"]),
+                    "connector_name": knowledge["name"],
+                    "message": (
+                        "The worker's connectors leave out the project's "
+                        f"knowledge ({knowledge['name']}). This officer cannot "
+                        "read the project's notes or its charter, the standing "
+                        "instructions. Add that connector to the worker, or "
+                        "remove the list to use the defaults."
+                    ),
+                }
+            )
+    return officers
+
+
 def talk_request(officer: dict[str, Any]) -> ThreadCreateRequest:
     """Use the worker's selections without running its task or inheriting its authority."""
     worker = officer.get("worker")
@@ -580,7 +656,9 @@ async def list_officers(db: Any, project_id: str) -> list[dict[str, Any]]:
     by_name: dict[str, dict[str, dict[str, Any]]] = {}
     for row in rows:
         by_name.setdefault(row["officer"], {})[row["officer_role"]] = row
-    return [officer_view(pair) for _, pair in sorted(by_name.items())]
+    return await _add_warnings(
+        db, project_id, [officer_view(pair) for _, pair in sorted(by_name.items())]
+    )
 
 
 async def get_officer(db: Any, project_id: str, name: str) -> dict[str, Any] | None:
@@ -588,7 +666,8 @@ async def get_officer(db: Any, project_id: str, name: str) -> dict[str, Any] | N
         rows = await store.officer_rows(conn, project_id, name)
     if not rows:
         return None
-    return officer_view({row["officer_role"]: row for row in rows})
+    view = officer_view({row["officer_role"]: row for row in rows})
+    return (await _add_warnings(db, project_id, [view]))[0]
 
 
 async def delete_officer(

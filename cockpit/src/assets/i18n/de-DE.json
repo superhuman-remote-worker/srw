@@ -2511,7 +2511,8 @@
     "never": "Noch keine Läufe",
     "missing": "Automation fehlt",
     "failed": "Die Aktion ist fehlgeschlagen. Versuchen Sie es erneut.",
-    "loadFailed": "Die Offiziere konnten nicht geladen werden."
+    "loadFailed": "Die Offiziere konnten nicht geladen werden.",
+    "noKnowledge": "Dieser Offizier kann weder die Notizen noch die Charta des Projekts lesen: Bei den Konnektoren des Workers fehlt „{{connector}}“. Bearbeiten Sie den Worker, um ihn hinzuzufügen."
   },
   "projectDetail": {
     "loading": "Projekt wird geladen...",

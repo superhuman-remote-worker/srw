@@ -3828,6 +3828,8 @@ def format_named_officer(officer: dict[str, Any]) -> str:
                 lines.append(f"  {title}  {value}")
     if officer.get("waiting_run"):
         lines.append("One worker run is queued.")
+    for warning in officer.get("warnings") or []:
+        lines.append(f"Warning: {warning['message']}")
     return "\n".join(lines)
 
 
