@@ -1893,7 +1893,7 @@ class RetireGate(SessionGate):
         lit = sql_literal
         left = self.psql(
             f"SELECT (SELECT count(*) FROM users WHERE id = {lit(person['user_id'])}) || '/' || "
-            f"(SELECT count(*) FROM user_memories WHERE user_id = {lit(person['user_id'])}) || '/' || "
+            f"(SELECT count(*) FROM agent_memories WHERE user_id = {lit(person['user_id'])}) || '/' || "
             f"(SELECT count(*) FROM threads WHERE id = {lit(thread)}) || '/' || "
             f"(SELECT count(*) FROM projects WHERE id = {lit(person['project_id'])}) || '/' || "
             f"(SELECT step FROM user_retirements WHERE user_id = {lit(person['user_id'])});"

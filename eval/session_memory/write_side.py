@@ -85,7 +85,7 @@ class SrwPerson:
         )
         own = psql(
             "SELECT json_build_object('name', 'personal memory', 'text', content) "
-            f"FROM user_memories WHERE user_id = '{self.srw.user}';"
+            f"FROM agent_memories WHERE user_id = '{self.srw.user}';"
             if os.environ.get("SESSION_MEMORY_EVAL_OWN_PERSON")
             else "SELECT 1 WHERE false;"
         )

@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Sequence
 
 from eval.personal_memory import cases as save_suite
+from eval.personal_memory import identity
 from eval.personal_memory import relationship
 
 RUNS = Path(__file__).with_name("runs")
@@ -28,7 +29,9 @@ RUNS = Path(__file__).with_name("runs")
 
 def parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    p.add_argument("--suite", choices=("save", "relationship", "all"), default="all")
+    p.add_argument(
+        "--suite", choices=("save", "identity", "relationship", "all"), default="all"
+    )
     p.add_argument("--validate-only", action="store_true")
     p.add_argument("--runs", type=int, default=3)
     p.add_argument("--out", default="")
@@ -40,11 +43,15 @@ def _rate(row: dict, key: str = "mean") -> str:
     return "–" if value is None else f"{value:.2f}"
 
 
-def render(model: str, runs: int, save: dict | None, rel: dict | None) -> str:
+def render(
+    model: str, runs: int, save: dict | None, rel: dict | None, two: dict | None = None
+) -> str:
     out = [f"# Personal memory evals: {model}, {runs} run(s) per arm", ""]
-    if save is not None:
+    for title, save in (("Save rules and probes", save), ("Two memories", two)):
+        if save is None:
+            continue
         out += [
-            "## Save rules and probes",
+            f"## {title}",
             "",
             "| Category / arm | Per run | Mean | Spread |",
             "|---|---|---|---|",
@@ -89,13 +96,18 @@ async def _live(args: argparse.Namespace) -> int:
     )
     out.mkdir(parents=True, exist_ok=True)
     results: dict = {"model": route.model, "runs": args.runs}
-    save_table = rel_table = None
+    save_table = rel_table = two_table = None
     if args.suite in ("save", "all"):
         cases = save_suite.load_cases()
         results["save"] = await save_suite.run_suite(
             client, route.model, cases, runs=args.runs
         )
         save_table = save_suite.summary(results["save"], runs=args.runs)
+    if args.suite in ("identity", "all"):
+        results["identity"] = await identity.run_suite(
+            client, route.model, identity.load_cases(), runs=args.runs
+        )
+        two_table = save_suite.summary(results["identity"], runs=args.runs)
     if args.suite in ("relationship", "all"):
         fixture = relationship.load_fixture()
         results["relationship"] = await relationship.run_suite(
@@ -105,7 +117,7 @@ async def _live(args: argparse.Namespace) -> int:
     (out / "results.json").write_text(
         json.dumps(results, indent=2, ensure_ascii=False, default=str), encoding="utf-8"
     )
-    text = render(route.model, args.runs, save_table, rel_table)
+    text = render(route.model, args.runs, save_table, rel_table, two_table)
     (out / "summary.md").write_text(text + "\n", encoding="utf-8")
     print(text)
     print(f"written to {out}")
@@ -118,6 +130,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.suite in ("save", "all"):
             cases = save_suite.load_cases()
             print(f"save suite: {len(cases)} cases valid")
+        if args.suite in ("identity", "all"):
+            print(f"identity suite: {len(identity.load_cases())} cases valid")
         if args.suite in ("relationship", "all"):
             fixture = relationship.load_fixture()
             print(

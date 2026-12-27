@@ -201,6 +201,7 @@ class Scripted(gate.Gate):
                 "state": body["state"],
                 "wake": {"automation_id": "wake-1"},
                 "worker": {"automation_id": "worker-1"},
+                "memory_id": "memory-1",
             }
         if (method, path) == ("GET", officers):
             return 200, [{"name": gate.OFFICER}]
@@ -502,7 +503,7 @@ def test_memory_row_checks_an_independent_answer_and_cleans_up(tmp_path, local, 
                 return 200, {
                     "available": True,
                     "content": self.marker or "",
-                    "source": "memory/officers/worker-1/MEMORY.md",
+                    "source": "memory/memory-1/MEMORY.md",
                 }
             if path.endswith("/run-now"):
                 if "worker-1" in path:

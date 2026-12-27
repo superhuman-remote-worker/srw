@@ -60,7 +60,11 @@ class Route:
         from openai import AsyncOpenAI
 
         return AsyncOpenAI(
-            api_key=self.api_key, base_url=self.base_url, timeout=timeout
+            api_key=self.api_key,
+            base_url=self.base_url,
+            timeout=timeout,
+            # A router that is loading the model answers 503 for a while.
+            max_retries=6,
         )
 
 
@@ -107,6 +111,8 @@ class Note:
     #: A review's removal budget (net lines lost); None for a session.
     removal_cap: Optional[int] = None
     lost: int = 0
+    #: A memory of a project, with the headings of its kind.
+    agent: bool = False
 
     def run(self, name: str, arguments: dict[str, Any]) -> str:
         """Apply one tool call; the result text the model reads."""
@@ -128,7 +134,9 @@ class Note:
                     {"op": op, **{k: v for k, v in arguments.items() if v is not None}}
                 ]
             operations = lines.operations_from(raw)
-            edit = lines.apply(self.content, operations, today=self.today)
+            edit = lines.apply(
+                self.content, operations, today=self.today, agent=self.agent
+            )
             if self.removal_cap is not None:
                 net = len(edit.removed) - len(edit.added)
                 if net > 0 and self.lost + net > self.removal_cap:
@@ -167,6 +175,7 @@ async def converse(
     *,
     note: Optional[Note],
     max_rounds: int = 4,
+    tools: Optional[list[dict[str, Any]]] = None,
 ) -> tuple[str, dict[str, int]]:
     """Run the model until it answers in text, applying memory tool calls to
     ``note`` (no tools when ``note`` is None). ``messages`` grows in place."""
@@ -174,7 +183,7 @@ async def converse(
     for round_index in range(max_rounds + 1):
         kwargs: dict[str, Any] = {"model": model, "messages": messages}
         if note is not None:
-            kwargs["tools"] = tool_schemas()
+            kwargs["tools"] = tools or tool_schemas()
             kwargs["tool_choice"] = "auto"
         response = await client.chat.completions.create(**kwargs)
         for key, value in _usage(response).items():
