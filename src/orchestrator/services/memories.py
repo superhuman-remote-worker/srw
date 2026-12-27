@@ -15,7 +15,8 @@ any other; what differs is who may use them, which :class:`Access` says and
   the change applied to what is there; a lost answer is decided by reading the
   file; a collision with another commit to the repository (the forge answers
   500, and the file is unchanged) is retried after a short random pause. Four
-  attempts or 20 seconds, then "not saved". Nothing is queued.
+  attempts or 20 seconds, then "not saved". Of several saves to one memory
+  each waits for its turn before it reads.
 * **Every mirror write is conditional on the blob id it replaces.** A write
   that finds another one does nothing: the newer writer, or the next repair,
   has it right.
@@ -43,6 +44,7 @@ from typing import Any
 from uuid import UUID, uuid4
 
 import shared.personal_memory as lines
+from shared.commit_turns import CommitTurns
 
 logger = logging.getLogger(__name__)
 
@@ -193,6 +195,8 @@ class MemoryDependencies:
     jitter: Callable[[], float] = random.random
     monotonic: Callable[[], float] = time.monotonic
     log: logging.Logger = logger
+    #: The application's waiting lines; saves to one memory wait in one.
+    turns: CommitTurns = field(default_factory=CommitTurns)
 
 
 # -- where a memory lies --------------------------------------------------------
@@ -545,10 +549,44 @@ async def _write(
     """
     _may_write(access)
     assert access.memory is not None and access.vault is not None
-    vault, path = access.vault, access.memory.path
     if not await _ensure_forge(deps):
         raise NotSaved()
     deadline = deps.monotonic() + SAVE_BUDGET
+    # In line before the text is read: a save that read first and waited then
+    # would start from what the one before it has just replaced.
+    line = f"memory:{access.memory.id}"
+    async with deps.turns.take(line, patience=SAVE_BUDGET) as mine:
+        if not mine:
+            raise NotSaved()
+        return await _write_in_turn(
+            access,
+            target,
+            deadline,
+            writer=writer,
+            action=action,
+            deps=deps,
+            session_id=session_id,
+            seq=seq,
+            base_blob=base_blob,
+            check_base=check_base,
+        )
+
+
+async def _write_in_turn(
+    access: Access,
+    target: Callable[[str], tuple[str | None, Any]],
+    deadline: float,
+    *,
+    writer: str,
+    action: str | Callable[[Any], str],
+    deps: MemoryDependencies,
+    session_id: str | None,
+    seq: int | None,
+    base_blob: str | None,
+    check_base: bool,
+) -> tuple[Note, Any, bool]:
+    assert access.memory is not None and access.vault is not None
+    vault, path = access.vault, access.memory.path
     current = await _current(access, deps)
     if check_base and (base_blob or None) != (current.mirror_blob or None):
         raise StaleBase(_note(await _row(deps, access), vault=vault))

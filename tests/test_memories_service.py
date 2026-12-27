@@ -7,6 +7,7 @@ memory it is, and what differs for work without a person.
 
 from __future__ import annotations
 
+import asyncio
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -160,6 +161,25 @@ async def test_a_save_waits_for_its_turn_as_long_as_its_budget(world, monkeypatc
     monkeypatch.setattr(world.forge, "commit_text_file", watch)
     await save(world, add("Uses pnpm"))
     assert seen == [memories.SAVE_BUDGET]
+
+
+async def test_many_saves_at_once_into_one_memory_all_land(world, monkeypatch):
+    """Each reads after the one before it was written. Before, all of them read
+    the same text, and only as many landed as one had attempts."""
+    commit = world.forge.commit_text_file
+    calls = 0
+
+    async def slow(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        await asyncio.sleep(0.002)
+        return await commit(*args, **kwargs)
+
+    monkeypatch.setattr(world.forge, "commit_text_file", slow)
+    await asyncio.gather(*(save(world, add(f"Item {n:02}")) for n in range(30)))
+    text = world.forge.text(VAULT, world.path)
+    assert [n for n in range(30) if f"Item {n:02}" not in text] == []
+    assert calls == 30, "and none of them twice"
 
 
 async def test_a_deleted_memory_leaves_no_text_and_keeps_its_name(world):
