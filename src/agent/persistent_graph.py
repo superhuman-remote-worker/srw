@@ -2488,9 +2488,22 @@ async def _execute_turn(
     # the loop picks the binding up once per input (``get_current_tools``),
     # so it can differ from turn to turn (a connector attached, a workspace
     # upgrade, a subagent's tool-less synthesis turn), and every call below
-    # goes through it, so a rebind during the turn shows from the next turn
-    # on, as it reaches the provider. The list is the one the binding sends,
-    # never copied or edited.
+    # goes through it. Live MCP permissions are refreshed again before
+    # each provider attempt, including the fields saved for that attempt.
+    from agent.tools.mcp.binding import LiveBinding
+
+    # A child's forced synthesis uses the raw model with an empty map.
+    live = getattr(tool_context, "mcp_binding", None)
+    if isinstance(live, LiveBinding) and (
+        tool_map or live.current[0] is llm_with_tools
+    ):
+        llm_with_tools, bound_tools = await live.refresh(context_manager)
+        tool_map = {t.name: t for t in bound_tools}
+    else:
+        from shared.mcp_selection import provider_selection_guard
+
+        provider_selection_guard.set(None)
+        live = None
     binding_archive_fields = bound_request_fields(llm_with_tools)
     # Append-only context injection (WP2 spec §F.5): charter, memory,
     # knowledge, citation feedback, the subagent status and the App Guide
@@ -2529,6 +2542,11 @@ async def _execute_turn(
 
     async def _admit_provider_execution() -> bool:
         """Prove current authority at the last await before provider I/O."""
+        nonlocal llm_with_tools, tool_map, binding_archive_fields
+        if live is not None:
+            llm_with_tools, bound_tools = await live.refresh(context_manager)
+            tool_map = {t.name: t for t in bound_tools}
+            binding_archive_fields = bound_request_fields(llm_with_tools)
 
         if _provider_admission_closed():
             return False

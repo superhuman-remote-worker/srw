@@ -46,6 +46,7 @@ from uuid import UUID
 
 from fastapi import HTTPException
 from shared.session_attach_cleanup_identity import PreSetupWorkspaceIdentity
+from orchestrator.services import mcp_policy
 from orchestrator.services.model_availability import WHERE_SESSION, ModelUnavailable
 from orchestrator.services.person_timezone import (
     delivered_timezone,
@@ -667,6 +668,7 @@ async def agent_get_thread_workspace_locked(
     presented_runtime_generation: str | None = None,
     presented_attach_token: str | None = None,
     presented_cloud_mount_delivery: str | None = None,
+    selection_capable: bool = False,
     dependencies: ThreadWorkspaceDeliveryDependencies,
 ) -> dict[str, Any]:
     """Build a cold-session payload from state fetched under the DS lock.
@@ -1759,6 +1761,17 @@ async def agent_get_thread_workspace_locked(
         raise HTTPException(
             status_code=409,
             detail={"code": "pinned_runtime_generation_unavailable"},
+        )
+    if mcp_policy.needs_selection(datasources_payload):
+        if not selection_capable:
+            raise HTTPException(409, "Agent requires MCP tool selection support")
+        mcp_policy.bind_selection(
+            datasources_payload,
+            kind="thread",
+            execution=thread_id,
+            agent=presented_agent_id,
+            generation=presented_runtime_generation,
+            attach=presented_attach_token,
         )
     # Credential leases (connector drivers C2), after the last authority
     # check and still under the datasource lock: the thread's lease token

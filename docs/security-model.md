@@ -657,6 +657,29 @@ reference describes every key, and the chart guide covers
   orchestrator labels a workspace from its project, and an older agent does
   not refuse its web tools.
 
+## MCP tool permissions
+
+An editor can [choose MCP tools](concepts.md#choosing-mcp-tools) for a whole
+connector. SRW matches the server's original, case-sensitive tool names
+before assigning agent names. It filters the definitions it sends to the
+model and checks again when the agent calls a tool. The managed server's
+front also checks the selection and the access level on each lease.
+Selecting a write tool cannot override a managed read-only restriction.
+
+Remote servers supply their own descriptions and hints about side effects.
+Check the server and limit its credential to the access you intend. If one
+tool accepts both `action=draft` and `action=send`, selecting its name
+allows either action subject to the existing permission checks. The selection
+leaves resource helpers, server questions and upstream credentials unchanged.
+
+A saved change invalidates pending approvals for that connector, even if a
+tool is subsequently restored. SRW applies a removal as soon as it learns of
+it. Even if a notification is lost, the previous selection expires within
+30 seconds. When SRW cannot confirm a current selection, it withholds that
+connector's server tools until it can, including in **All available tools**
+mode. Earlier messages may still mention a removed tool, and a call already
+sent may finish.
+
 ## Defense in depth
 
 The separation above is the primary architectural boundary. Other controls

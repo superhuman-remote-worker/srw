@@ -471,6 +471,34 @@ It needs NetworkPolicy enforced on the k3d node; its preflight checks that.
 Public reach is probed by address. When the cluster resolver cannot reach its
 upstream, the rows about public names come out inconclusive and say so.
 
+For [MCP tool selection](concepts.md#choosing-mcp-tools), the Cockpit
+Playwright tests use a fixture API. They cover the remote and managed forms
+in English and German at desktop and phone widths.
+
+```bash
+cd cockpit
+npm run build
+npx playwright test -c e2e/mcp-tools/playwright.config.ts
+cd ..
+```
+
+Run the managed HTTP and stdio gates **one at a time** on a disposable
+local k3d installation. Wait for worker rollouts to finish and leave room
+for three service pods. Run each script without arguments to see its plan.
+
+```bash
+python scripts/k3d-managed-mcp-gate.py --run --confirm LOCAL-K3D-DISPOSABLE
+python scripts/k3d-managed-mcp-stdio-gate.py --run --confirm LOCAL-K3D-DISPOSABLE
+```
+
+The gates check draft discovery, changes on active leases, direct calls
+and cleanup. For a live browser check, sign in to Cockpit on k3d, save a
+subset and reopen it. Clear the selection, confirm zero, then restore All.
+Check the definitions in a running session's next model request and the
+calls received by the test server after each change. Repeat with a job and
+after reconnecting. The [upgrade guide](../helm/README.md#mcp-tool-selection)
+covers work that predates the upgrade.
+
 Lookups in a live job (a phone or browser conversation whose job asks an MCP
 server) have a gate that also measures how long the person waits. It plays the
 caller and the voice itself, without sound, and runs the MCP server on your

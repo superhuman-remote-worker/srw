@@ -124,6 +124,7 @@ POST   /api/agents/jobs/{job_id}/subagents/live                                 
 POST   /api/agents/jobs/{job_id}/subagents/{thread_id}                                  pat=refused         internal:require_internal
 POST   /api/agents/jobs/{job_id}/subagents/{thread_id}/reopen                           pat=refused         internal:require_internal
 POST   /api/agents/jobs/{job_id}/subagents/{thread_id}/terminal                         pat=refused         internal:require_internal
+POST   /api/agents/mcp/selection                                                        pat=refused         internal:require_internal
 POST   /api/agents/register                                                             pat=refused         internal:require_internal
 POST   /api/agents/threads                                                              pat=refused         internal:require_internal
 POST   /api/agents/threads/{parent_thread_id}/subagents                                 pat=refused         internal:require_internal
@@ -218,6 +219,7 @@ POST   /api/datasources                                                         
 GET    /api/datasources/catalog                                                         pat=jobs:read       gated:require_project_member
 GET    /api/datasources/drivers                                                         pat=jobs:read       gated:require_approved_user
 GET    /api/datasources/eligible                                                        pat=jobs:read       gated:require_project_member
+POST   /api/datasources/mcp-tools                                                       pat=admin           gated:require_datasource_owner
 POST   /api/datasources/ssh-keys/generate                                               pat=admin           gated:require_approved_user
 DELETE /api/datasources/{datasource_id}                                                 pat=admin           gated:require_datasource_owner
 GET    /api/datasources/{datasource_id}                                                 pat=jobs:read       gated:require_datasource_access

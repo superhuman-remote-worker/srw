@@ -1290,6 +1290,7 @@ def create_dual_app(config_path: Optional[str] = None) -> FastAPI:
             session_identity_fingerprint = pa._session_identity.fingerprint()
             capabilities: dict[str, bool | int] = {
                 "durable_input_delivery": True,
+                "mcp_tool_selection_v1": True,
                 "pinned_session_identity_contract": (
                     PINNED_SESSION_READY_IDENTITY_CONTRACT
                 ),
@@ -1313,6 +1314,7 @@ def create_dual_app(config_path: Optional[str] = None) -> FastAPI:
         capabilities = {
             "resolved_config_resume": True,
             "pinned_recipient_binding": True,
+            "mcp_tool_selection_v1": True,
             PHASE_APPROVAL_CAPABILITY: True,
             # Harness capabilities: SRW's agent implements every mode and
             # optional control route; a custom harness image declares its own.

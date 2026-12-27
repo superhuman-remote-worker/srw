@@ -489,7 +489,21 @@ export interface DatasourceReindexResult {
 /**
  * Datasource configuration from the orchestrator.
  */
+export interface McpSelection {
+  mode: 'all' | 'selected';
+  names: string[];
+  revision?: number;
+}
+
+export interface McpCatalog {
+  complete: boolean;
+  retrieved_at?: string;
+  managed: boolean;
+  tools: Array<{name: string; description: string; effect: string; blocked: boolean}>;
+}
+
 export interface Datasource {
+  tool_selection?: McpSelection;
   id: string;
   name: string;
   /** Name the agent sees (not unique; several connectors may share it):
@@ -643,6 +657,7 @@ export interface DatasourceCatalogFilters {
  * Request body for creating a new datasource.
  */
 export interface DatasourceCreateRequest {
+  tool_selection?: McpSelection;
   name: string;
   /** Name the agent sees; left out = the connector's name. */
   tool_name?: string;
@@ -667,6 +682,7 @@ export interface DatasourceCreateRequest {
  * Request body for updating a datasource.
  */
 export interface DatasourceUpdateRequest {
+  tool_selection?: McpSelection;
   name?: string;
   /** Name the agent sees; null clears it, left out = unchanged. */
   tool_name?: string | null;

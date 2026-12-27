@@ -538,6 +538,17 @@
             "$ref": "#/$defs/SecretValue"
           }
         },
+        "toolSelection": {
+          "description": "Linked MCP connector's current selection. Edit through its connector.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["mode", "names", "revision"],
+          "properties": {
+            "mode": {"enum": ["all", "selected"]},
+            "names": {"type": "array", "uniqueItems": true, "items": {"type": "string"}},
+            "revision": {"type": "integer", "minimum": 1}
+          }
+        },
         "access": {
           "enum": [
             "ReadOnly",

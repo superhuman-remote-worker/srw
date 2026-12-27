@@ -2138,6 +2138,19 @@ $$;
 
 
 --
+-- Name: create_mcp_tool_selection(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.create_mcp_tool_selection() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    INSERT INTO public.mcp_tool_selections (connector_id) VALUES (NEW.id);
+    RETURN NEW;
+END $$;
+
+
+--
 -- Name: enforce_agent_thread_reciprocity_final(); Type: FUNCTION; Schema: public; Owner: -
 --
 
@@ -14436,6 +14449,18 @@ CREATE FUNCTION public.managed_repository_workspace_uidless_creation_is_authoriz
            AND reservation.cancel_requested_at IS NULL
     );
 $$;
+
+
+--
+-- Name: mcp_tool_selection(uuid); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.mcp_tool_selection(uuid) RETURNS jsonb
+    LANGUAGE sql STABLE STRICT
+    AS $_$
+    SELECT jsonb_build_object('mode', mode, 'names', names, 'revision', revision)
+      FROM public.mcp_tool_selections WHERE connector_id = $1
+$_$;
 
 
 --
@@ -31684,6 +31709,23 @@ CREATE SEQUENCE public.managed_repository_workspace_restore_work_claim_seq
 
 
 --
+-- Name: mcp_catalog_grants; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.mcp_catalog_grants (
+    id uuid NOT NULL,
+    editor_id uuid NOT NULL,
+    identity_hash bytea NOT NULL,
+    grant_hash bytea NOT NULL,
+    driver text NOT NULL,
+    image_digest text NOT NULL,
+    snapshot text NOT NULL,
+    credential text NOT NULL,
+    expires_at timestamp with time zone DEFAULT (now() + '00:02:00'::interval) NOT NULL
+);
+
+
+--
 -- Name: mcp_oauth_grants; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -31708,6 +31750,22 @@ CREATE TABLE public.mcp_oauth_grants (
 --
 
 COMMENT ON TABLE public.mcp_oauth_grants IS 'OAuth connections of the MCP server: the hashed refresh token that renews access_token_id (an auth_tokens kind=mcp row rotated in place). A refresh token is never an access token. Replaying a rotated refresh token (previous_refresh_hash) revokes the grant.';
+
+
+--
+-- Name: mcp_tool_selections; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.mcp_tool_selections (
+    connector_id uuid NOT NULL,
+    mode text DEFAULT 'all'::text NOT NULL,
+    names text[] DEFAULT '{}'::text[] NOT NULL,
+    revision bigint DEFAULT 1 NOT NULL,
+    CONSTRAINT mcp_tool_selections_check CHECK (((mode = 'selected'::text) OR (cardinality(names) = 0))),
+    CONSTRAINT mcp_tool_selections_mode_check CHECK ((mode = ANY (ARRAY['all'::text, 'selected'::text]))),
+    CONSTRAINT mcp_tool_selections_names_check CHECK (((array_position(names, NULL::text) IS NULL) AND (cardinality(names) <= 4096))),
+    CONSTRAINT mcp_tool_selections_revision_check CHECK (((revision >= 1) AND (revision <= '9007199254740991'::bigint)))
+);
 
 
 --
@@ -38137,6 +38195,30 @@ ALTER TABLE ONLY public.managed_repository_workspace_creation_reservations
 
 
 --
+-- Name: mcp_catalog_grants mcp_catalog_grants_grant_hash_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.mcp_catalog_grants
+    ADD CONSTRAINT mcp_catalog_grants_grant_hash_key UNIQUE (grant_hash);
+
+
+--
+-- Name: mcp_catalog_grants mcp_catalog_grants_identity_hash_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.mcp_catalog_grants
+    ADD CONSTRAINT mcp_catalog_grants_identity_hash_key UNIQUE (identity_hash);
+
+
+--
+-- Name: mcp_catalog_grants mcp_catalog_grants_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.mcp_catalog_grants
+    ADD CONSTRAINT mcp_catalog_grants_pkey PRIMARY KEY (id);
+
+
+--
 -- Name: mcp_oauth_grants mcp_oauth_grants_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -38166,6 +38248,14 @@ ALTER TABLE ONLY public.auth_tokens
 
 ALTER TABLE ONLY public.auth_tokens
     ADD CONSTRAINT mcp_tokens_token_hash_key UNIQUE (token_hash);
+
+
+--
+-- Name: mcp_tool_selections mcp_tool_selections_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.mcp_tool_selections
+    ADD CONSTRAINT mcp_tool_selections_pkey PRIMARY KEY (connector_id);
 
 
 --
@@ -43850,6 +43940,13 @@ CREATE TRIGGER compute_shadow_observations_immutable BEFORE INSERT OR DELETE OR 
 
 
 --
+-- Name: datasources create_mcp_tool_selection; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER create_mcp_tool_selection AFTER INSERT ON public.datasources FOR EACH ROW EXECUTE FUNCTION public.create_mcp_tool_selection();
+
+
+--
 -- Name: project_datasources datasource_project_policy_change; Type: TRIGGER; Schema: public; Owner: -
 --
 
@@ -46623,6 +46720,14 @@ ALTER TABLE ONLY public.managed_repository_legacy_reconciliation_rearms
 
 
 --
+-- Name: mcp_catalog_grants mcp_catalog_grants_editor_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.mcp_catalog_grants
+    ADD CONSTRAINT mcp_catalog_grants_editor_id_fkey FOREIGN KEY (editor_id) REFERENCES public.users(id) ON DELETE CASCADE;
+
+
+--
 -- Name: mcp_oauth_grants mcp_oauth_grants_access_token_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -46644,6 +46749,14 @@ ALTER TABLE ONLY public.mcp_oauth_grants
 
 ALTER TABLE ONLY public.auth_tokens
     ADD CONSTRAINT mcp_tokens_user_id_fkey FOREIGN KEY (user_id) REFERENCES public.users(id) ON DELETE CASCADE;
+
+
+--
+-- Name: mcp_tool_selections mcp_tool_selections_connector_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.mcp_tool_selections
+    ADD CONSTRAINT mcp_tool_selections_connector_id_fkey FOREIGN KEY (connector_id) REFERENCES public.datasources(id) ON DELETE CASCADE;
 
 
 --

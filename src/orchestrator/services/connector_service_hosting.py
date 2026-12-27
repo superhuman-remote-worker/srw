@@ -836,7 +836,11 @@ class ReconcileReport:
 
 
 def credential_generation(
-    spec: DriverSpec, connector: Mapping[str, Any], *, private_allowed: bool
+    spec: DriverSpec,
+    connector: Mapping[str, Any],
+    *,
+    private_allowed: bool,
+    front_image: str = "",
 ) -> str:
     """A keyed fingerprint of what a pod's immutable Secret and policy hold.
 
@@ -854,6 +858,11 @@ def credential_generation(
             "config": pod_config(spec, connector.get("config")),
             "credentials": (connector.get("credentials") or {}) if held else None,
             "private_allowed": private_allowed,
+            **(
+                {"front_image": front_image}
+                if front_image and spec.service and spec.service.mcp
+                else {}
+            ),
         },
         sort_keys=True,
         separators=(",", ":"),
@@ -1368,7 +1377,7 @@ class ServiceHostingReconciler:
                 if held:
                     return None
                 live = await conn.fetchval(
-                    "SELECT count(*) FROM connector_driver_identities "
+                    "SELECT count(*) + (SELECT count(*) FROM mcp_catalog_grants) FROM connector_driver_identities "
                     "WHERE credential_generation IS NOT NULL AND removed_at IS NULL"
                 )
                 if int(live) >= self.settings.max_installation:
@@ -1909,7 +1918,12 @@ class ServiceHostingReconciler:
             if spec is None or connector is None:
                 continue
             current[key] = (
-                credential_generation(spec, connector, private_allowed=private),
+                credential_generation(
+                    spec,
+                    connector,
+                    private_allowed=private,
+                    front_image=self.settings.front_image,
+                ),
                 private,
                 connector,
             )
@@ -2288,7 +2302,17 @@ class ServiceHostingReconciler:
                 )
             }
         swept = 0
-        for delete, name, identity in await self.runtime.managed_objects():
+        objects = await self.runtime.managed_objects()
+        # Read grants after listing objects. A draft can be launched concurrently.
+        async with self.store.acquire() as conn:
+            await conn.execute(
+                "DELETE FROM mcp_catalog_grants WHERE expires_at <= now()"
+            )
+            known.update(
+                str(row["id"])
+                for row in await conn.fetch("SELECT id FROM mcp_catalog_grants")
+            )
+        for delete, name, identity in objects:
             if identity in known:
                 continue
             try:

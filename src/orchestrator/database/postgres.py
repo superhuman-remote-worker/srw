@@ -1956,6 +1956,35 @@ async def _transaction_if(conn, enabled: bool):
         yield
 
 
+async def _write_tool_selection(conn, connector_id, selection, *, creating=False):
+    """Called under the datasource write lock, before projecting its manifest."""
+    from shared.mcp_selection import checked_selection
+
+    selection = checked_selection(selection, creating=creating)
+    row = await conn.fetchrow(
+        """UPDATE mcp_tool_selections
+              SET mode=$2, names=$3, revision=revision+
+                  CASE WHEN $5 OR (mode=$2 AND names=$3) THEN 0 ELSE 1 END
+            WHERE connector_id=$1 AND revision=$4
+        RETURNING revision""",
+        connector_id,
+        selection["mode"],
+        selection["names"],
+        selection.get("revision", 1),
+        creating,
+    )
+    if not row:
+        raise DatasourcePolicyConflictError(
+            "Tool selection changed. Reload the connector."
+        )
+    if not creating and row["revision"] != selection["revision"]:
+        # PostgreSQL delivers NOTIFY only on commit.
+        await conn.execute(
+            "SELECT pg_notify('mcp_selection', $1)",
+            f"{connector_id}:{row['revision']}",
+        )
+
+
 def _writes_connector(*, from_result: bool = False):
     """Write a datasource and its manifest Connector in one transaction.
 
@@ -2521,6 +2550,15 @@ def _datasource_row_to_dict(
     raw JSONB string).
     """
     d = dict(row)
+    if "tool_selection" in d:
+        from shared.connectors.builtin import spec_for_type
+
+        spec = spec_for_type(d.get("type"))
+        if spec is None or "mcp_client" not in spec.delivery_forms:
+            d.pop("tool_selection")
+            d.pop("selection_expires_at", None)
+        elif isinstance(d["tool_selection"], str):
+            d["tool_selection"] = json.loads(d["tool_selection"])
     if "credentials" in d:
         d["credentials"] = _decrypt_credentials_field(d["credentials"], field=field)
     if "config" in d:
@@ -58316,7 +58354,7 @@ class PostgresDB:
                 SELECT id, name, tool_name, description, type, connection_url, credentials,
                        config, cli_hint, default_branch, job_id, created_by, is_global,
                        read_only, scope_mode, auto_attach, policy_revision,
-                       managed_key, created_at, updated_at
+                       managed_key, created_at, updated_at, mcp_tool_selection(id) AS tool_selection
                 FROM datasources
                 {where_clause}
                 ORDER BY created_at DESC
@@ -58495,6 +58533,7 @@ class PostgresDB:
                        d.config, d.cli_hint, d.default_branch, d.job_id,
                        d.created_by, d.is_global, d.read_only, d.scope_mode,
                        d.auto_attach, d.policy_revision, d.managed_key,
+                       mcp_tool_selection(d.id) AS tool_selection,
                        d.created_at, d.updated_at,
                        CASE
                            WHEN $3::boolean OR (
@@ -58803,7 +58842,7 @@ class PostgresDB:
                 SELECT id, name, tool_name, description, type, connection_url, credentials,
                        config, cli_hint, default_branch, job_id, created_by, is_global,
                        read_only, scope_mode, auto_attach, policy_revision,
-                       managed_key, created_at, updated_at
+                       managed_key, created_at, updated_at, mcp_tool_selection(id) AS tool_selection
                 FROM datasources
                 WHERE id = $1
                 """,
@@ -58980,6 +59019,7 @@ class PostgresDB:
         driver_registration_id: str | None = None,
         managed_key: str | None = None,
         tool_name: str | None = None,
+        tool_selection: dict | None = None,
     ) -> Dict[str, Any] | None:
         """Create a new datasource.
 
@@ -59086,6 +59126,10 @@ class PostgresDB:
                 if row is None:
                     return None
                 datasource_uuid = row["id"]
+                if tool_selection is not None:
+                    await _write_tool_selection(
+                        conn, datasource_uuid, tool_selection, creating=True
+                    )
                 if driver_registration_id is not None:
                     # Locked against a delete or disable racing this create.
                     usable = await conn.fetchval(
@@ -59137,6 +59181,17 @@ class PostgresDB:
                         datasource_uuid,
                     )
 
+        from shared.connectors.builtin import spec_for_type
+
+        spec = spec_for_type(ds_type)
+        if spec and "mcp_client" in spec.delivery_forms:
+            row = {
+                **row,
+                "tool_selection": {
+                    **(tool_selection or {"mode": "all", "names": []}),
+                    "revision": 1,
+                },
+            }
         return _datasource_row_to_dict(row)
 
     @_writes_connector()
@@ -59154,6 +59209,7 @@ class PostgresDB:
         read_only: bool | None = None,
         authority_project_scope_id: str | None = None,
         tool_name: Any = TOOL_NAME_UNCHANGED,
+        tool_selection: dict | None = None,
     ) -> bool:
         """Update a datasource.
 
@@ -59250,6 +59306,8 @@ class PostgresDB:
             updates.append(f"tool_name = ${param_count}")
             values.append(tool_name)
 
+        if tool_selection is not None:
+            updates.append("updated_at = now()")
         if not updates:
             return False
 
@@ -59314,6 +59372,8 @@ class PostgresDB:
                             "Connector mutation exceeds the caller's project scope"
                         )
                 result = await conn.execute(query, *values)
+                if result == "UPDATE 1" and tool_selection is not None:
+                    await _write_tool_selection(conn, uuid_val, tool_selection)
                 if result == "UPDATE 1" and note_content_changed:
                     await conn.execute(
                         """
@@ -59402,6 +59462,7 @@ class PostgresDB:
         authority_is_admin: bool = False,
         authority_project_scope_id: str | None = None,
         tool_name: Any = TOOL_NAME_UNCHANGED,
+        tool_selection: dict | None = None,
     ) -> Dict[str, Any] | None:
         """Atomically update connector content, policy, and project links.
 
@@ -59665,13 +59726,15 @@ class PostgresDB:
                         datasource_uuid,
                     )
 
+                if tool_selection is not None:
+                    await _write_tool_selection(conn, datasource_uuid, tool_selection)
                 updated = await conn.fetchrow(
                     """
                     SELECT id, name, tool_name, description, type, connection_url,
                            credentials, config, job_id, cli_hint,
                            default_branch, created_by, is_global, read_only,
                            scope_mode, auto_attach, policy_revision,
-                           created_at, updated_at
+                           created_at, updated_at, mcp_tool_selection(id) AS tool_selection
                     FROM datasources
                     WHERE id = $1
                     """,
@@ -59965,6 +60028,8 @@ class PostgresDB:
                     d.cli_hint, d.default_branch, d.read_only,
                     d.created_by, d.is_global, d.scope_mode, d.auto_attach,
                     d.policy_revision, d.created_at, d.updated_at,
+                    mcp_tool_selection(d.id) AS tool_selection,
+                    extract(epoch from statement_timestamp())::float8 + 30 AS selection_expires_at,
                     pd.read_only AS project_read_only,
                     pd.description AS _project_note
                 FROM job_datasources jd
@@ -60044,6 +60109,8 @@ class PostgresDB:
                     d.cli_hint, d.default_branch, d.read_only,
                     d.created_by, d.is_global, d.scope_mode, d.auto_attach,
                     d.policy_revision, d.created_at, d.updated_at,
+                    mcp_tool_selection(d.id) AS tool_selection,
+                    extract(epoch from statement_timestamp())::float8 + 30 AS selection_expires_at,
                     project_policy.read_only AS project_read_only,
                     project_policy.note AS _project_note,
                     CASE WHEN {native_project} IS NOT NULL THEN (

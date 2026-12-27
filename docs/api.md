@@ -1164,6 +1164,78 @@ the new job running. It needs its own review when configured for review.
 See [Project manifests](../examples/manifests/README.md#project-officers)
 for the corresponding `spec.officers` mapping.
 
+## MCP connector tools
+
+The [choice of tools](concepts.md#choosing-mcp-tools) applies to every job
+and session using the connector. A personal access token needs `jobs:read`
+to read a connector and `admin` to browse its server, create it or edit it
+through these routes. The usual connector access checks also apply. Only
+editors can browse with a saved credential.
+
+### Browse before saving
+
+Send a draft to `POST /api/datasources/mcp-tools`. For example, to list the
+tools of a remote HTTP server that requires no authentication, send this body
+with your own server URL.
+
+```json
+{
+  "type": "mcp",
+  "connection_url": "https://example.org/mcp",
+  "credentials": {"transport": "http"}
+}
+```
+
+Use `"transport": "sse"` for SSE. For an installed managed server, use its
+driver type and the same config and credentials as for creation. SRW starts
+a temporary server for discovery. Neither path saves or attaches a connector.
+To browse a saved connector, send its `type` and `datasource_id` and include
+only the draft changes you want to test. Changing the server address may
+require fresh credentials.
+
+On success, `complete` is true and the response contains `managed`,
+`retrieved_at` and `tools`. Each tool has a `name`, `description`, `effect`
+and `blocked` flag. The list includes names outside the saved selection.
+A managed tool marked `blocked` remains subject to its access level. Remote
+effects come from the server's hints. If `complete` is false, keep the old
+selection and retry. An empty array in an incomplete response tells you
+nothing about which names still exist.
+
+### Save or replace the selection
+
+On `POST /api/datasources`, omit `tool_selection` to include all current and
+future tools, or supply it alongside the other connector fields. For example,
+to allow just two names on the same server, send the following body.
+
+```json
+{
+  "name": "Research",
+  "type": "mcp",
+  "connection_url": "https://example.org/mcp",
+  "credentials": {"transport": "http"},
+  "tool_selection": {"mode": "selected", "names": ["read.item", "search"]}
+}
+```
+
+Use exact, case-sensitive names from the server, before SRW adds a connector
+prefix. Each name must match `[a-zA-Z0-9_.-]{1,128}`. Duplicates and wildcards
+are rejected. The selection is limited to 4,096 names and 60 KiB including
+space for the revision.
+
+Read `tool_selection.revision` from `GET /api/datasources/{id}`. Include that
+revision when replacing the selection with `PUT /api/datasources/{id}`.
+For a connector at revision 1, this update disables every server tool.
+
+```json
+{"tool_selection": {"mode": "selected", "names": [], "revision": 1}}
+```
+
+To restore all current and future tools, use `"mode": "all"` with `"names": []`
+and the latest revision. Omitting `tool_selection` on an update preserves it.
+On `409 Conflict`, fetch the connector again and reconcile the edits before
+retrying. The separate `policy_revision` tracks availability and sharing.
+The linked connector manifest mirrors the selection as `spec.toolSelection`.
+
 ## Knowledge bases
 
 A project keeps its notes as Markdown files in a Git repository. Other

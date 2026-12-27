@@ -30,6 +30,7 @@ from fastapi import APIRouter, Depends, Query, Request
 
 from orchestrator.schemas.datasources import (
     DatasourceCreate,
+    McpCatalogRequest,
     DatasourceTestRequest,
     DatasourceUpdate,
     SSHKeyGenerateRequest,
@@ -329,6 +330,29 @@ async def get_datasource(
         datasource_id=datasource_id,
         dependencies=dependencies.operations,
     )
+
+
+@router.post("/api/datasources/mcp-tools")
+async def discover_mcp_tools(
+    body: McpCatalogRequest,
+    request: Request,
+    *,
+    dependencies: DatasourcesDependencies = Depends(get_datasources_dependencies),
+):
+    from fastapi.responses import JSONResponse
+    from orchestrator.services.mcp_catalog import discover
+
+    async def authorize():
+        if body.datasource_id is not None:
+            return await dependencies.require_datasource_owner(
+                request, dependencies.store, body.datasource_id
+            )
+        return await dependencies.require_approved_user(
+            request, dependencies.store
+        ), None
+
+    result = await discover(body, authorize, dependencies.operations)
+    return JSONResponse(result, headers={"Cache-Control": "no-store"})
 
 
 @router.post("/api/datasources")

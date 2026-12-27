@@ -1,6 +1,6 @@
 import {Injector, runInInjectionContext, signal} from '@angular/core';
 import {TranslocoService} from '@jsverse/transloco';
-import {of, throwError} from 'rxjs';
+import {of, Subject, throwError} from 'rxjs';
 import {describe, expect, it, vi} from 'vitest';
 
 import {Datasource, DatasourceIndexStatus} from '../../core/models/api.model';
@@ -91,6 +91,7 @@ function createComponent(
     getDatasourceIndexStatus: vi.fn().mockReturnValue(of(null)),
     createDatasource: vi.fn().mockReturnValue(of(ds)),
     updateDatasource: vi.fn().mockReturnValue(of({status: 'updated'})),
+    discoverMcpTools: vi.fn(),
     testDatasource: vi.fn().mockReturnValue(of({status: 'ok', message: 'ok'})),
     reindexDatasource: vi.fn().mockReturnValue(
       of({status: 'ready', indexed_commit: 'abcdef123456', full: false}),
@@ -771,6 +772,78 @@ describe('DatasourceListComponent MCP server questions', () => {
     if (choice) component.formData.serverQuestions = choice;
     return created;
   }
+
+  const catalog = {
+    complete: true, managed: false,
+    tools: ['search', 'read.item'].map(name => ({name, description: '', effect: 'read', blocked: false})),
+  };
+
+  it('tests a draft without creating it and selects across a search filter', () => {
+    const {api, component} = createRemote('accept');
+    api.discoverMcpTools.mockReturnValue(of(catalog));
+    component.testFromForm();
+    expect(api.createDatasource).not.toHaveBeenCalled();
+    expect(api.discoverMcpTools).toHaveBeenCalledWith(expect.objectContaining({
+      type: 'mcp', connection_url: component.formData.connection_url,
+    }));
+    const picker = component.picker;
+    picker.mode.set('selected');
+    picker.search.set('read');
+    expect(picker.rows().length).toBe(1);
+    picker.selectCurrent();
+    component.doSave();
+    expect(api.createDatasource.mock.calls[0][0]).toMatchObject({
+      tool_selection: {mode: 'selected', names: ['read.item', 'search']},
+      config: {server_questions: 'accept'},
+    });
+  });
+
+  it('retains missing tools until explicitly cleared and fences edits with their revision', () => {
+    const {api, component} = createComponent(false, null, INSTALLED);
+    component.openEditForm({...remote(), tool_selection: {mode: 'selected', names: ['gone'], revision: 7}});
+    api.discoverMcpTools.mockReturnValueOnce(of(catalog)).mockReturnValueOnce(of({complete: false}));
+    const picker = component.picker;
+    expect(picker.change()).toBeUndefined();
+    component.loadMcpTools();
+    expect(picker.unavailable()).toEqual(['gone']);
+    component.loadMcpTools();
+    expect(picker.stale()).toBe(true);
+    picker.selectCurrent();
+    expect([...picker.names()]).toEqual(['gone']);
+    picker.toggle('gone');
+    expect(picker.change()).toEqual({mode: 'selected', names: [], revision: 7});
+    picker.mode.set('all');
+    component.doSave();
+    expect(api.updateDatasource.mock.calls[0][1].tool_selection).toEqual({mode: 'all', names: [], revision: 7});
+  });
+
+  it('reopens the committed selection while the catalog refresh is pending', () => {
+    const {api, component} = createComponent(false, null, INSTALLED);
+    const row: Datasource = {...remote(), tool_selection: {mode: 'selected', names: ['search'], revision: 1}};
+    component.datasources.set([row]);
+    component.openEditForm(row);
+    component.picker.toggle('search');
+    api.getDatasources.mockReturnValue(new Subject<Datasource[]>());
+    api.updateDatasource.mockReturnValue(of({
+      ...row, tool_selection: {mode: 'selected', names: [], revision: 2},
+    }));
+    component.doSave();
+    component.openEditForm(component.datasources()[0]);
+    expect(component.picker.names().size).toBe(0);
+    component.picker.mode.set('all');
+    expect(component.picker.change()).toEqual({mode: 'all', names: [], revision: 2});
+  });
+
+  it('ignores a late response from an obsolete draft', () => {
+    const {api, component} = createRemote();
+    const pending = new Subject<typeof catalog>();
+    api.discoverMcpTools.mockReturnValue(pending);
+    component.loadMcpTools();
+    component.invalidateCatalog();
+    pending.next(catalog);
+    expect(component.picker.catalog()).toBeNull();
+    expect(component.isTesting()).toBe(false);
+  });
 
   it('offers the choice on remote and managed MCP connectors, and no other', () => {
     const {component} = createComponent(false, null, INSTALLED);

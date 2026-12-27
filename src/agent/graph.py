@@ -1037,6 +1037,25 @@ def create_execute_node(
 
     async def execute(state: UniversalAgentState) -> Dict[str, Any]:
         """Execute current todo using ReAct pattern."""
+        nonlocal llm_with_tools, tool_schemas, model_kwargs
+        from agent.tools.mcp.binding import LiveBinding
+
+        from shared.mcp_selection import provider_selection_guard
+
+        live = getattr(tool_context, "mcp_binding", None)
+        if not isinstance(live, LiveBinding):
+            provider_selection_guard.set(None)
+
+        async def refresh_tools():
+            nonlocal llm_with_tools, tool_schemas, model_kwargs
+            if isinstance(live, LiveBinding):
+                llm_with_tools, current = await live.refresh(context_mgr)
+                if tool_names is not None:
+                    tool_names[:] = [t.name for t in current]
+                tool_schemas = bound_tool_schemas(llm_with_tools)
+                model_kwargs = bound_model_kwargs(llm_with_tools)
+
+        await refresh_tools()
         job_id = state.get("job_id", "unknown")
         iteration = state.get("iteration", 0)
         messages = state.get("messages", [])
@@ -1889,6 +1908,7 @@ def create_execute_node(
                 # list, so a try that times out or raises still has them.
                 wire_attempts: List[Dict[str, Any]] = []
                 try:
+                    await refresh_tools()
                     with record_wire_attempts() as wire_attempts:
                         response = await asyncio.wait_for(
                             llm_with_tools.ainvoke(prepared_messages),
@@ -5764,6 +5784,17 @@ def create_audited_tool_node(
 
     async def audited_tools(state: UniversalAgentState) -> Dict[str, Any]:
         """Execute tools with audit logging and stuck detection."""
+        nonlocal tool_node, _tools_by_name
+        from agent.tools.mcp.binding import LiveBinding
+
+        live = getattr(tool_context, "mcp_binding", None)
+        if isinstance(live, LiveBinding):
+            # Execute only through wrappers belonging to this model request.
+            current = live.current[1]
+            tool_node = ToolNode(
+                current, handle_tool_errors=_handle_tool_errors_reraise_workspace
+            )
+            _tools_by_name = {t.name: t for t in current}
         job_id = state.get("job_id", "unknown")
         iteration = state.get("iteration", 0)
         messages = state.get("messages", [])

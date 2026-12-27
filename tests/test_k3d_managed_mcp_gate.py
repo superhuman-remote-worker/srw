@@ -51,6 +51,27 @@ def _args(*extra: str):
 
 
 @pytest.mark.parametrize(
+    "remaining,grants,passes",
+    [("old", "0", True), ("old\nnew", "0", False), ("old", "1", False)],
+)
+def test_draft_checks_new_ids_even_when_another_connector_disappears(
+    no_cluster, monkeypatch, remaining, grants, passes
+):
+    run = gate.ManagedMcpGate(_args())
+    run.owner_id = "editor"
+    replies = iter(["old\nremoved", remaining, grants])
+    monkeypatch.setattr(gate, "sql", lambda query: next(replies))
+    monkeypatch.setattr(
+        run.owner,
+        "ok",
+        lambda *args: {"complete": True, "tools": [{"name": "whoami"}]},
+    )
+    monkeypatch.setattr(run.owner, "call", lambda *args: (200, {"id": CONNECTOR}))
+    run.create_connector("notes", {}, "owner")
+    assert run.report.passed is passes
+
+
+@pytest.mark.parametrize(
     "argv",
     [
         ["--context", "k3d-other"],

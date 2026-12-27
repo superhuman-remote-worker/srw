@@ -424,6 +424,7 @@ class ToolContext:
     _job_metadata: Dict[str, Any] = field(
         default_factory=dict
     )  # job_id, project_id, priority, config_name, repo_name
+    mcp_binding: Any = field(default=None, repr=False)
     _resolved_tool_names: List[str] = field(
         default_factory=list
     )  # Parent's actually-loaded tool names, stashed post-load: the runtime

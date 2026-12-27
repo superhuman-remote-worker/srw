@@ -3771,7 +3771,16 @@ class PersistentSession:
 
         def _swap_harness(connections: Dict[str, Any], clients: Dict[str, Any]) -> None:
             nonlocal new_connection_count
-            register_mcp_tools(connections.get(MCP_SLOT))
+            from agent.tools.mcp import MCPManager
+
+            previous = self.datasources.get(MCP_SLOT)
+            replacement = connections.get(MCP_SLOT)
+            if isinstance(previous, MCPManager) and previous is not replacement:
+                if isinstance(replacement, MCPManager):
+                    replacement.replace(previous)
+                else:
+                    previous._closing = True
+            register_mcp_tools(replacement)
             stale["connections"] = dict(self.datasources)
             stale["clients"] = dict(self._datasource_clients)
             # ToolContext shares this dict by REFERENCE — mutate in place,
@@ -3854,14 +3863,38 @@ class PersistentSession:
         )
         return summary
 
-    def _bind_tools(self) -> None:
+    def _rebind_mcp(self):
+        from agent.core.datasource_setup import inject_workspace_facts
+
+        self._refresh_runtime_facts()
+        if self.workspace_manager:
+            try:
+                inject_workspace_facts(
+                    self.datasource_configs,
+                    self.workspace_manager,
+                    expert=getattr(self.config, "display_name", None),
+                    ssh_identity_status=self.workspace_ssh_identity_status,
+                )
+            except Exception:
+                logger.warning("Could not update workspace MCP facts")
+        self._load_tools_for_backend()
+        self._bind_tools(rebinding=True)
+        return self.llm_with_tools, self.tools
+
+    def _bind_tools(self, *, rebinding=False) -> None:
         """Bind tools to LLM."""
         if not self._llm or self.tools is None:
             return
+        from agent.tools.mcp.binding import install
+
         if not self.tools:
             # No tools at all: the plain model. An empty `tools` list is an
             # invalid request, and a set bound earlier must not stay.
             self.llm_with_tools = self._llm
+            if not rebinding and self.tool_context is not None:
+                install(
+                    self.tool_context, self._rebind_mcp, self.llm_with_tools, self.tools
+                )
             return
 
         bind_kwargs = {}
@@ -3874,6 +3907,10 @@ class PersistentSession:
 
         bound_tools = apply_guardrails_to_tools(self.tools, model=self.config.llm.model)
         self.llm_with_tools = self._llm.bind_tools(bound_tools, **bind_kwargs)
+        if not rebinding and self.tool_context is not None:
+            install(
+                self.tool_context, self._rebind_mcp, self.llm_with_tools, self.tools
+            )
 
     # --- Durable workspace undo ---
 

@@ -983,6 +983,7 @@ def rebase_context(
     ctx._limits = cfg.limits
     ctx._instruction_files = list(cfg.instruction_files)
     ctx._resolved_tool_names = []
+    ctx.mcp_binding = None
     return ctx
 
 
@@ -1261,6 +1262,26 @@ async def build_child(
 
         llm = (llm_factory or _default_llm_factory)(cfg.llm, cfg.limits)
         llm_with_tools = bind_child_tools(llm, tools, cfg)
+        from agent.tools.mcp.binding import install
+
+        def rebind_mcp():
+            from agent.tools.registry import TOOL_REGISTRY
+
+            # The child's ceiling is frozen at spawn, including parent restrictions.
+            allowed = [n for n in names if n in TOOL_REGISTRY]
+            fresh = load_tools(allowed, ctx)
+            ctx._resolved_tool_names = [t.name for t in fresh]
+            fresh = apply_instruction_enforcement(
+                apply_description_overrides(fresh), ctx
+            )
+            tools[:] = apply_write_policy(
+                fresh, policy=write_policy, handle=handle, owned_paths=owned
+            )
+            if env is not None:
+                env.tools[:] = tools
+            return bind_child_tools(llm, tools, cfg), tools
+
+        install(ctx, rebind_mcp, llm_with_tools, tools)
         subagent_environment = render_subagent_environment(
             entry,
             budgets,

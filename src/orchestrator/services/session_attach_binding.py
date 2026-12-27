@@ -76,6 +76,7 @@ from uuid import UUID, uuid4
 
 import httpx
 
+from orchestrator.services import mcp_policy
 from orchestrator.services import connector_credential_leases, run_record_capture
 from orchestrator.services.container_provisioner import (
     WORKSPACE_RUNTIME_INCARNATION_KEY,
@@ -1169,6 +1170,11 @@ async def send_session_attach_locked(
         agent_id=agent_id,
         runtime_generation=runtime_authority.generation,
         attach_token=attach_token,
+        **(
+            {"required_capability": mcp_policy.CAPABILITY}
+            if mcp_policy.needs_selection(payload.get("datasources"))
+            else {}
+        ),
         # The session agent Pod's images, from the attestation's own read.
         observations=[],
     )
@@ -1198,6 +1204,14 @@ async def send_session_attach_locked(
             )
         return release not in {"released", "already_detached"}
 
+    mcp_policy.bind_selection(
+        payload.get("datasources"),
+        kind="thread",
+        execution=thread_id,
+        agent=agent_id,
+        generation=runtime_authority.generation,
+        attach=attach_token,
+    )
     payload["_recipient"] = target.recipient
     agent_url = (
         f"http://{target.agent['pod_ip']}:"

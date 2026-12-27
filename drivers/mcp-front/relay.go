@@ -201,7 +201,7 @@ func readBody(body io.Reader, length int64, allot *allotment) ([]byte, error) {
 
 // relayJSON reads one answer within the budget, filters and scrubs it
 // (clean) and writes it with its status. It returns the bytes written.
-func relayJSON(ctx context.Context, w http.ResponseWriter, response *http.Response, buffers *budget, allowed func(string) bool, scrub *scrubber) (int, error) {
+func relayJSON(ctx context.Context, w http.ResponseWriter, response *http.Response, buffers *budget, filter func() func(string) bool, scrub *scrubber) (int, error) {
 	allot := buffers.allot(ctx)
 	defer allot.release()
 	raw, err := readBody(response.Body, response.ContentLength, allot)
@@ -209,7 +209,7 @@ func relayJSON(ctx context.Context, w http.ResponseWriter, response *http.Respon
 		return 0, err
 	}
 	if strings.Contains(strings.ToLower(response.Header.Get("Content-Type")), "json") {
-		if raw, err = clean(raw, allowed, scrub); err != nil {
+		if raw, err = clean(raw, filter(), scrub); err != nil {
 			return 0, errUnreadable
 		}
 	} else {
@@ -229,7 +229,7 @@ func relayJSON(ctx context.Context, w http.ResponseWriter, response *http.Respon
 // bounded by maxEventBytes. An event whose data the front cannot read as
 // JSON, where a tool list or an error may hide, is dropped (dropped is
 // told of it).
-func relayEvents(ctx context.Context, w http.ResponseWriter, body io.Reader, buffers *budget, allowed func(string) bool, scrub *scrubber, dropped func()) (int, error) {
+func relayEvents(ctx context.Context, w http.ResponseWriter, body io.Reader, buffers *budget, filter func() func(string) bool, scrub *scrubber, dropped func()) (int, error) {
 	flusher, _ := w.(http.Flusher)
 	reader := bufio.NewReaderSize(body, 64*1024)
 	written := 0
@@ -246,7 +246,7 @@ func relayEvents(ctx context.Context, w http.ResponseWriter, body io.Reader, buf
 			allot.release()
 			return written, readErr
 		}
-		n, err := writeEvent(w, raw, allowed, scrub, dropped)
+		n, err := writeEvent(w, raw, filter(), scrub, dropped)
 		allot.release()
 		written += n
 		if n > 0 && flusher != nil {

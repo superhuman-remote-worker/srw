@@ -4863,7 +4863,9 @@ class UniversalAgent:
         # Regenerated on every init — resume included — so it reflects the
         # current connector set; it replaced the connector index file and the
         # description-bearing job README.
-        if ws is not None:
+        def write_connector_facts():
+            if ws is None:
+                return
             metadata = self._job_metadata or {}
             context = metadata.get("context")
             project_name = metadata.get("project_name") or (
@@ -4882,6 +4884,8 @@ class UniversalAgent:
             )
             if readme:
                 self._agent_seed_files["README.md"] = readme
+
+        write_connector_facts()
 
         # Create tool context with dependencies
         # Merge agent_id and LLM settings into config for tools
@@ -5262,6 +5266,46 @@ class UniversalAgent:
 
         # Bind one stable union of the tools to the job's LLM for every phase.
         self._bind_job_tools()
+        from agent.tools.mcp.binding import install
+
+        def rebind_mcp():
+            # Keep the list object held by the graph and replace only MCP
+            # entries. Re-apply the original expert and backend restrictions.
+            from agent.tools.registry import TOOL_REGISTRY
+
+            try:
+                write_connector_facts()
+            except Exception:
+                logger.warning("Could not update workspace MCP facts")
+            names = filter_tools_by_backend(
+                expand_tool_wildcards(get_all_tool_names(self.config)),
+                self._workspace_manager.backend,
+            )
+            allowed = [
+                n for n in names if TOOL_REGISTRY.get(n, {}).get("category") == "mcp"
+            ]
+            fresh = load_tools(allowed, context) if allowed else []
+
+            def unchanged(tools):
+                return [
+                    t
+                    for t in tools
+                    if "mcp_tool_name" not in (getattr(t, "metadata", None) or {})
+                ]
+
+            self._full_description_tools = (
+                unchanged(self._full_description_tools) + fresh
+            )
+            self._tools[:] = unchanged(self._tools) + apply_instruction_enforcement(
+                apply_description_overrides(fresh), context
+            )
+            context._resolved_tool_names = [t.name for t in self._tools]
+            self._bind_job_tools()
+            return self._llm_with_tools, self._tools
+
+        install(
+            context, rebind_mcp, self._llm_with_tools, self._tools, job_listener=True
+        )
 
         # Auto-register input documents as CitationEngine sources (background)
         self._doc_registration_task = asyncio.create_task(

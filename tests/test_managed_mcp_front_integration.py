@@ -131,6 +131,7 @@ class Exchange:
     ) -> str:
         token = mint_token("scl")
         self.leases[token] = {
+            "tool_selection": {"mode": "all", "names": [], "revision": 1},
             "lease_id": f"lease-{len(self.leases)}",
             "connector_id": connector,
             "access": access,
@@ -459,3 +460,66 @@ async def test_a_pod_replaced_mid_session_reconnects(pod, when):
         assert len(handle.reconnects) == 1
     finally:
         await manager.aclose()
+
+
+async def _check_selection(pod, entry):
+    from mcp.shared.exceptions import MCPError
+
+    token = pod.exchange.issue("ReadWrite")
+    record = pod.exchange.leases[token]
+    record["tool_selection"] = {"mode": "selected", "names": ["whoami"], "revision": 2}
+    manager = await _connected(entry(pod, token))
+    try:
+        assert {t.metadata["mcp_tool_name"] for t in manager.get_langchain_tools()} == {
+            "whoami"
+        }
+        client = manager._handles[0].session
+        assert not (await client.call_tool("whoami", {})).is_error
+        with pytest.raises(MCPError, match="Unknown tool"):
+            await client.call_tool("notes_read", {})
+        record["tool_selection"] = {"mode": "selected", "names": [], "revision": 3}
+        with pytest.raises(
+            Exception, match="403|selection changed|Forbidden|terminated|closed"
+        ):
+            await client.call_tool("whoami", {})
+    finally:
+        await manager.aclose()
+    manager = await _connected(entry(pod, token))
+    try:
+        assert manager._handles[0].status == "connected"
+        assert not manager.get_langchain_tools()
+    finally:
+        await manager.aclose()
+
+
+async def _check_catalog(pod, entry):
+    from shared.mcp_selection import list_catalog
+
+    token = pod.exchange.issue("Catalog")
+    pod.exchange.leases[token]["tool_selection"] = {
+        "mode": "selected",
+        "names": [],
+        "revision": 1,
+    }
+    manager = await _connected(entry(pod, token))
+    try:
+        client = manager._handles[0].session
+        assert {"whoami", "notes_write"} <= {
+            tool.name for tool in await list_catalog(client, refresh=True)
+        }
+        with pytest.raises(
+            Exception, match="403|catalog only|Forbidden|terminated|closed"
+        ):
+            await client.call_tool("whoami", {})
+    finally:
+        await manager.aclose()
+
+
+@pytest.mark.asyncio
+async def test_front_enforces_selection_on_direct_requests(pod):
+    await _check_selection(pod, _entry)
+
+
+@pytest.mark.asyncio
+async def test_front_catalog_is_list_only(pod):
+    await _check_catalog(pod, _entry)

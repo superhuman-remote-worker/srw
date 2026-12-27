@@ -1752,7 +1752,10 @@ class TestGetThreadWorkspace:
             # (D7), so the orchestrator never takes it for an older one.
             mock_http.get.assert_called_once_with(
                 "http://localhost:8085/api/agents/threads/tid-1/workspace",
-                headers={"X-SRW-Cloud-Mount-Delivery": "sidecar"},
+                headers={
+                    "X-SRW-Cloud-Mount-Delivery": "sidecar",
+                    "X-SRW-MCP-Selection": "1",
+                },
             )
 
     @pytest.mark.asyncio
@@ -1773,6 +1776,7 @@ class TestGetThreadWorkspace:
             "http://localhost:8085/api/agents/threads/tid-1/workspace",
             headers={
                 "X-SRW-Cloud-Mount-Delivery": "sidecar",
+                "X-SRW-MCP-Selection": "1",
                 "X-Agent-ID": client.agent_id,
                 "X-Session-Runtime-Generation": RUNTIME_GENERATION,
                 "X-Session-Runtime-Attach-Token": RUNTIME_ATTACH_TOKEN,

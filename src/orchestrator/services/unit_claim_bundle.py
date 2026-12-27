@@ -39,6 +39,7 @@ from typing import Any, Awaitable, Callable
 from uuid import UUID, NAMESPACE_URL, uuid5
 
 from fastapi import HTTPException
+from orchestrator.services import mcp_policy
 from orchestrator.schemas.agent_runtime import WorkspaceRecoveryReport
 from shared.workspace_recovery import (
     WorkspaceRecoveryCode,
@@ -1189,6 +1190,18 @@ async def _assemble_claim_bundle(
                     # Credential leases (connector drivers C2), in the claim
                     # transaction: only the claimant whose run_queue lease was
                     # just re-checked receives a lease token.
+                    if mcp_policy.needs_selection(job_start.datasources):
+                        if mcp_policy.CAPABILITY not in claimant_capabilities:
+                            raise HTTPException(
+                                409, "Agent requires MCP tool selection support"
+                            )
+                        mcp_policy.bind_selection(
+                            job_start.datasources,
+                            kind="job",
+                            execution=unit_id,
+                            agent=pod_name,
+                            claim=lease_token,
+                        )
                     await _deliver_claim_leases(
                         conn,
                         job_start.datasources,
@@ -1498,6 +1511,18 @@ async def _assemble_claim_bundle(
                 if lease_still_current:
                     # Credential leases (C2), under the same thread row lock
                     # and claim stamp: the same token on every turn.
+                    if mcp_policy.needs_selection(attach.get("datasources")):
+                        if mcp_policy.CAPABILITY not in claimant_capabilities:
+                            raise HTTPException(
+                                409, "Agent requires MCP tool selection support"
+                            )
+                        mcp_policy.bind_selection(
+                            attach.get("datasources"),
+                            kind="thread",
+                            execution=unit_id,
+                            agent=pod_name,
+                            claim=lease_token,
+                        )
                     await _deliver_claim_leases(
                         conn,
                         attach.get("datasources"),

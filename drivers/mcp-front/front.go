@@ -224,6 +224,10 @@ func (f *front) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 			return
 		}
+		if found.access == "Catalog" && (message.response || message.Method == "tools/call") {
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "catalog only"})
+			return
+		}
 		if !message.response && !allowedMethods[message.Method] {
 			f.logf("refused method lease=%s method=%q", found.id, message.Method)
 			if message.notification() {
@@ -233,7 +237,7 @@ func (f *front) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 			return
 		}
-		if message.Method == "tools/call" && !f.cfg.allowed(message.tool, found.access) {
+		if message.Method == "tools/call" && !found.permits(f.cfg, message.tool) {
 			f.logf("refused call lease=%s tool=%q class=%s access=%s", found.id, message.tool, f.cfg.toolClass(message.tool), found.access)
 			if message.notification() {
 				// A notification is never answered.
@@ -435,6 +439,22 @@ func (f *front) forward(w http.ResponseWriter, r *http.Request, message *rpcMess
 		}
 		out.Header.Set(f.cfg.credential.Header, value)
 	}
+	// A body read or credential exchange can outlive the original decision.
+	// Refresh on calls even before expiry, including continuations.
+	current, checkErr := f.auth.lease(ctx, token)
+	if found.revision > 0 && message != nil && (message.Method == "tools/call" || message.Method == "tools/list" || message.response) {
+		current, checkErr = f.auth.leaseFresh(ctx, token)
+	}
+	if checkErr != nil || !current.active || current.id != found.id || current.connectorID != found.connectorID || current.access != found.access || !f.now().Before(current.deadline) {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "lease unavailable"})
+		return http.StatusServiceUnavailable, 0
+	}
+	if message != nil && ((message.Method == "tools/call" && !current.permits(f.cfg, message.tool)) ||
+		((message.Method == "tools/call" || message.response) && current.revision != found.revision)) {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "tool selection changed"})
+		return http.StatusForbidden, 0
+	}
+	found = current
 	response, err := f.upstream.Do(out)
 	if why := ended.Load(); err != nil && why != endNone {
 		return f.streamEnded(w, message, false, why), 0
@@ -483,7 +503,27 @@ func (f *front) forward(w http.ResponseWriter, r *http.Request, message *rpcMess
 		}
 	}
 	scrub := newScrubber(credential)
-	allowed := func(name string) bool { return f.cfg.allowed(name, found.access) }
+	// A server can delay the JSON body or an individual SSE event. Check
+	// once per actual listing, after buffering, including the first name.
+	filter := func() func(string) bool {
+		var live lease
+		var err error
+		checked := false
+		return func(name string) bool {
+			if !checked {
+				checked = true
+				if found.revision > 0 {
+					live, err = f.auth.leaseFresh(ctx, token)
+				} else {
+					live, err = f.auth.lease(ctx, token)
+				}
+			}
+			if err != nil || !live.active || !f.now().Before(live.deadline) || live.id != found.id || live.connectorID != found.connectorID || live.access != found.access {
+				return false
+			}
+			return live.access == "Catalog" || live.permits(f.cfg, name)
+		}
+	}
 	if strings.HasPrefix(strings.ToLower(response.Header.Get("Content-Type")), "text/event-stream") {
 		w.Header().Set("Cache-Control", "no-cache")
 		w.Header().Set("X-Accel-Buffering", "no")
@@ -491,7 +531,7 @@ func (f *front) forward(w http.ResponseWriter, r *http.Request, message *rpcMess
 		dropped := func() {
 			f.logf("lease=%s: dropped a stream event the front cannot read as JSON", found.id)
 		}
-		size, err := relayEvents(ctx, w, response.Body, f.buffers, allowed, scrub, dropped)
+		size, err := relayEvents(ctx, w, response.Body, f.buffers, filter, scrub, dropped)
 		if err != nil && r.Context().Err() == nil && ctx.Err() == nil {
 			f.logf("lease=%s: stream ended (%s)", found.id, scrubText(err.Error(), credential))
 		}
@@ -500,7 +540,7 @@ func (f *front) forward(w http.ResponseWriter, r *http.Request, message *rpcMess
 		}
 		return response.StatusCode, size
 	}
-	size, err := relayJSON(ctx, w, response, f.buffers, allowed, scrub)
+	size, err := relayJSON(ctx, w, response, f.buffers, filter, scrub)
 	switch {
 	case (errors.Is(err, errBusy) || errors.Is(err, errUnreadable)) && ended.Load() != endNone:
 		// Nothing written yet: the lease ended while the answer was read.

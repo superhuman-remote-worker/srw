@@ -578,6 +578,11 @@ NetworkPolicy and `/etc/hosts`. The pod has no DNS unless you set
 
 ## MCP servers
 
+For remote HTTP or SSE servers and installed managed HTTP or stdio drivers,
+owners [choose the tools](concepts.md#choosing-mcp-tools) on each connector.
+The [selection](api.md#mcp-connector-tools) is stored separately from driver
+config. A managed driver's access rules still apply to the selected names.
+
 A packaged MCP server from the MCP Registry registers from its `server.json`:
 
 ```bash
