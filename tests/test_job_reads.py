@@ -127,6 +127,8 @@ async def test_detail_reads_exact_authorized_row_and_preserves_optional_audit(
         # Nor a network (a job from before jobs had their own).
         "network_tier": None,
         "network_tier_source": None,
+        # Nor a memory: it is nobody in particular.
+        "memory": None,
         # Nobody cancelled it.
         "cancelled_by": None,
     }

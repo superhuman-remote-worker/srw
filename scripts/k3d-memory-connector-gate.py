@@ -299,6 +299,14 @@ class NamedMemoryGate(base.SessionGate):
                 f"/api/admin/users/{person['user_id']}",
                 {"is_approved": True},
             )
+        # An officer starts work on its own, which an administrator allows.
+        owner = self.people["owner"]["user_id"]
+        self.api(
+            "admin",
+            "PUT",
+            f"/api/admin/grants/user/{owner}/unattended_operations",
+            {"value_json": True},
+        )
         for project in ("one", "two"):
             made = self.api(
                 "owner",
@@ -671,6 +679,7 @@ class NamedMemoryGate(base.SessionGate):
                     "project_id": self.projects["one"],
                     "prompt": "Finish at once with job_complete. The summary is the check number from your memory.",
                     "trigger_type": "manual",
+                    "expert": "general-worker",
                     "memory": "Ben",
                     "config_override": {"llm": {"model": self.args.model}},
                 },
