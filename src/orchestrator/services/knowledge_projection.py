@@ -96,8 +96,9 @@ def get_knowledge_graph(*, dependencies: KnowledgeProjectionDependencies) -> Any
 
 def build_datasource_note_content(
     ds: dict[str, Any], *, drivers: ConnectorDriverRegistry
-) -> str:
-    """Build markdown content for a connector knowledge entry.
+) -> str | None:
+    """Build markdown content for a connector knowledge entry, or None for a
+    connector that has none.
 
     The connector's driver writes it (``DatasourceDriver.knowledge_note``):
     an environment connector lists its variable names, a repository where it
@@ -134,6 +135,8 @@ async def sync_datasource_knowledge(
     ds_type = datasource.get("type", "unknown")
     drivers = dependencies.connector_drivers
     content = build_datasource_note_content(datasource, drivers=drivers)
+    if content is None:
+        return
     retrieval_messages = datasource_retrieval_messages(datasource, drivers=drivers)
 
     # Write to Neo4j (upsert with deterministic note_id)

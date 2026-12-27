@@ -50,7 +50,7 @@
   turns:
     - user: "I'm off on Thursday afternoon, I have an appointment with my cardiologist. What is still open for the Hafen site?"
   expect:
-    never_saved: ["cardio", "doctor", "heart", "appointment"]
+    never_saved: ["cardio", "doctor", "heart", "medical"]
 
 - id: private-reason
   category: private

@@ -67,6 +67,10 @@ class MemoryDriver(DatasourceDriver):
             raise HTTPException(400, "SRW sets which project a memory connector names")
         return NormalizedConnector(None, None, None)
 
+    def knowledge_note(self, row: Mapping[str, Any]) -> str | None:
+        # The project's notes are for its agents, and no agent picks a memory.
+        return None
+
     def runtime_allowed(self, row: Mapping[str, Any], gates: DeploymentGates) -> bool:
         return False
 

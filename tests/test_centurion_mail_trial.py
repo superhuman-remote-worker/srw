@@ -155,9 +155,7 @@ def test_ordered_writes_match_only_exact_memory_at_every_hour():
                 personal_memory.Operation(op="add", text=text, section="Handled work")
                 for text in slot["add"]
             ]
-            content = personal_memory.apply(
-                content, ops, today=DAY, officer=True
-            ).content
+            content = personal_memory.apply(content, ops, today=DAY, agent=True).content
         assert trial.memory_matches(content, slot["hour_utc"])
         assert not trial.memory_matches(content + "SECRET-CANARY", slot["hour_utc"])
     lines = content.splitlines()

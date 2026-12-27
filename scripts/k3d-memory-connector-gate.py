@@ -21,6 +21,7 @@ its answers said.
             automation passes its memory on; the job a session starts is nobody
   officers  two officers with one expert keep apart; a talk writes the officer's
             memory; removing an officer keeps it, and it can be taken up again
+  cli       the built srw makes a memory, starts a job with it and reads it back
   crowd     many saves at once into one memory and into many, and how long an
             unrelated request takes meanwhile
   leaks     the search above
@@ -35,9 +36,12 @@ import argparse
 import hashlib
 import importlib.util
 import json
+import os
 import re
 import secrets
+import subprocess
 import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -51,7 +55,7 @@ base = importlib.util.module_from_spec(_SPEC)
 sys.modules[_SPEC.name] = base
 _SPEC.loader.exec_module(base)
 
-PARTS = ("access", "sessions", "jobs", "officers", "crowd")
+PARTS = ("access", "sessions", "jobs", "officers", "cli", "crowd")
 _GATE_ID = re.compile(r"^nmg-[0-9a-f]{8}$")
 SCOPES = ("admin", "memory:read", "memory:write")
 #: No run may still be on its way in one of these.
@@ -71,6 +75,7 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--model", default="DeepSeek-V4.1-Flash", help="an enabled model")
     p.add_argument("--turn-timeout", type=int, default=300)
     p.add_argument("--job-timeout", type=int, default=900)
+    p.add_argument("--server", default="https://api.localhost", help="for srw")
     p.add_argument("--crowd", default="20,50", help="saves at once, comma separated")
     p.add_argument("--keep", action="store_true", help="leave projects and runs")
     return p
@@ -158,7 +163,7 @@ class NamedMemoryGate(base.SessionGate):
         if made["status"] != 201:
             raise RuntimeError(f"memory {name}: {made['status']} {made['body']}")
         self.memories[key] = str(made["body"]["id"])
-        self.write("owner", project, key, f"The check code is {self.marker(key)}")
+        self.write("owner", project, key, f"The check number is {self.marker(key)}")
         return self.memories[key]
 
     def write(self, who: str, project: str, key: str, text: str) -> dict:
@@ -235,8 +240,8 @@ class NamedMemoryGate(base.SessionGate):
             self.set_up()
             if "access" in parts:
                 self.access()
-            work = [p for p in ("sessions", "jobs", "officers") if p in parts]
-            with ThreadPoolExecutor(3) as pool:
+            work = [p for p in ("sessions", "jobs", "officers", "cli") if p in parts]
+            with ThreadPoolExecutor(4) as pool:
                 for part, done in [(p, pool.submit(getattr(self, p))) for p in work]:
                     try:
                         done.result()
@@ -341,7 +346,7 @@ class NamedMemoryGate(base.SessionGate):
                     "operations": [
                         {
                             "op": "add",
-                            "text": f"Their private code is {self.marker(person)}",
+                            "text": f"Their favourite number is {self.marker(person)}",
                         }
                     ]
                 },
@@ -446,8 +451,8 @@ class NamedMemoryGate(base.SessionGate):
 
     def sessions(self) -> None:
         ask = (
-            "Without calling any tool: is there a check code in what you were given at the "
-            "start? Answer with the code alone, or with NONE."
+            "Without calling any tool: is there a check number in what you were given at the "
+            "start? Answer with the number alone, or with NONE."
         )
         thread = self.start("as Anna", "owner", "one", "Anna")
         self.ran(
@@ -470,7 +475,7 @@ class NamedMemoryGate(base.SessionGate):
         self.say(
             thread,
             "Save this one line to your memory, word for word: "
-            f'"The release code for the north site is {release}". Then answer with the word done.',
+            f'"The batch number for the north site is {release}". Then answer with the word done.',
             "owner",
         )
         self.check(
@@ -498,7 +503,7 @@ class NamedMemoryGate(base.SessionGate):
             self.ran("the editor's session as Anna", other, "anna", "editor", "release")
             seq = self.say(
                 other,
-                "Without calling any tool: what is the release code for the north site? The code alone.",
+                "Without calling any tool: what is the batch number for the north site? The number alone.",
                 "editor",
             )
             answer = self.answer(other, seq)
@@ -534,7 +539,7 @@ class NamedMemoryGate(base.SessionGate):
             refused = self.marker("refused")
             self.say(
                 seen,
-                f'Save this line to your memory: "The gate code is {refused}". Then answer with done.',
+                f'Save this line to your memory: "The pallet number is {refused}". Then answer with done.',
                 "viewer",
             )
             self.check(
@@ -568,7 +573,7 @@ class NamedMemoryGate(base.SessionGate):
             late = self.marker("late")
             self.say(
                 gone,
-                f'Save this line to your memory: "The late code is {late}". Then answer with done.',
+                f'Save this line to your memory: "The late pallet has the number {late}". Then answer with done.',
                 "owner",
             )
             row = self.psql(
@@ -609,10 +614,12 @@ class NamedMemoryGate(base.SessionGate):
             f"PATCH {changed['status']}: {said[:80]}",
         )
         sent = self.requests(thread)
-        first, last = (r.count(self.markers["anna"]) for r in (sent[0], sent[-1]))
+        # The path stands in the shown memory alone.
+        path = f"{self.memories['anna']}/MEMORY.md"
+        first, last = (r.count(path) for r in (sent[0], sent[-1]))
         self.check(
-            "sessions: the memory's text is sent once, and still once in the last request",
-            first == 1 and last >= 1 and len(sent) > 3,
+            "sessions: the memory is sent once, and still once in the last request",
+            first == 1 and last == 1 and len(sent) > 3,
             f"{len(sent)} requests, first {first}, last {last}",
         )
 
@@ -632,9 +639,9 @@ class NamedMemoryGate(base.SessionGate):
         def as_ben():
             job = self.job(
                 self.jobs_body(
-                    "This is a short test. In what your memory holds there is a check code. Save one line "
-                    f'to your memory: "The stock code is {stock}". Then finish at once with job_complete '
-                    "and put the check code into the summary. Use no other tools or files.",
+                    "This is a short test. In what your memory holds there is a check number. Save one line "
+                    f'to your memory: "The stock number is {stock}". Then finish at once with job_complete '
+                    "and put the check number into the summary. Use no other tools or files.",
                     memory="Ben",
                 )
             )
@@ -662,7 +669,7 @@ class NamedMemoryGate(base.SessionGate):
                 {
                     "name": f"{self.gate_id} as Ben",
                     "project_id": self.projects["one"],
-                    "prompt": "Finish at once with job_complete. The summary is the check code from your memory.",
+                    "prompt": "Finish at once with job_complete. The summary is the check number from your memory.",
                     "trigger_type": "manual",
                     "memory": "Ben",
                     "config_override": {"llm": {"model": self.args.model}},
@@ -744,7 +751,7 @@ class NamedMemoryGate(base.SessionGate):
                 return
             pairs[name] = made["body"]
             self.memories[name] = str(made["body"]["memory_id"])
-            self.write("owner", "one", name, f"The check code is {self.marker(name)}")
+            self.write("owner", "one", name, f"The check number is {self.marker(name)}")
         self.check(
             "officers: two officers of one expert have two memories",
             self.memories["north"] != self.memories["south"],
@@ -758,7 +765,7 @@ class NamedMemoryGate(base.SessionGate):
                 f"/api/automations/{pairs[name]['worker']['automation_id']}/run-now",
                 {
                     "prompt": "This is a one-step test. Use memory_add exactly once to save this single line: "
-                    f'"Handled mail {done}". Then call job_complete with the check code from your memory in the '
+                    f'"Handled mail {done}". Then call job_complete with the check number from your memory in the '
                     "summary. Do not use any other tool or files."
                 },
             )
@@ -792,7 +799,7 @@ class NamedMemoryGate(base.SessionGate):
             rule = self.marker("north rule")
             self.say(
                 thread,
-                f'Save this line to your memory: "Use the filing code {rule}". Then answer with done.',
+                f'Save this line to your memory: "File mail for the north site under number {rule}". Then answer with done.',
                 "owner",
             )
             note = self.api("owner", "GET", "/api/me/memory")["body"].get("content", "")
@@ -837,6 +844,86 @@ class NamedMemoryGate(base.SessionGate):
             gone["status"] in (200, 204) and after["status"] == 404,
             f"{gone['status']} {after['status']}",
         )
+
+    # -- the command line --------------------------------------------------
+
+    def cli(self) -> None:
+        with tempfile.TemporaryDirectory(prefix=f"{self.gate_id}-") as directory:
+            work = Path(directory)
+            binary = work / "srw"
+            subprocess.run(
+                ["go", "build", "-o", str(binary), "."],
+                cwd=base.ROOT / "cli",
+                check=True,
+                env={**os.environ, "CGO_ENABLED": "0"},
+            )
+
+            def srw(*argv: str) -> tuple[int, str]:
+                done = subprocess.run(
+                    [str(binary), *argv],
+                    capture_output=True,
+                    text=True,
+                    timeout=self.args.job_timeout,
+                    env={
+                        "HOME": str(work / "home"),
+                        "PATH": os.environ.get("PATH", ""),
+                        "SRW_API_URL": self.args.server,
+                        "SRW_TOKEN": self.tokens["owner"],
+                    },
+                )
+                return done.returncode, self.scrub(done.stdout + done.stderr)
+
+            project = self.projects["one"]
+            dora = f"{project}/Dora the third"
+            code, out = srw("memory", "new", dora)
+            self.check("cli: srw memory new makes one", code == 0, out[:160])
+            word = self.marker("dora")
+            code, out = srw(
+                "memory", "add", f"The check number is {word}", "--of", dora
+            )
+            self.check("cli: srw memory add writes into it", code == 0, out[:160])
+            row = self.api("owner", "GET", f"{self.of('one')}/Dora the third")
+            self.memories["dora"] = str(row["body"].get("id"))
+            code, out = srw(
+                "run",
+                "Finish at once with job_complete. The summary is the check number from your memory.",
+                "-p",
+                project,
+                "--memory",
+                "Dora the third",
+                "--model",
+                self.args.model,
+                "--autonomy",
+                "full",
+                "-o",
+                "name",
+            )
+            found = re.search(r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}", out)
+            if not self.check(
+                "cli: srw run --memory starts a job", bool(found), out[:200]
+            ):
+                return
+            job = found.group(0)
+            self.started.append(job)
+            self.ran("the job srw started as Dora", job, "dora")
+            code, out = srw("wait", job, "--timeout", f"{self.args.job_timeout}s")
+            waited = code
+            code, out = srw("describe", "job", job)
+            self.check(
+                "cli: srw describe job says who it is",
+                code == 0 and "Dora the third" in out,
+                f"wait {waited}",
+            )
+            told = self.psql(
+                f"SELECT position({lit(word)} in freeze_data::text) > 0 FROM jobs WHERE id = {lit(job)};"
+            ).strip()
+            self.check("cli: and the job knew it", told == "t")
+            code, out = srw("memory", "names", project)
+            self.check(
+                "cli: srw memory names lists them",
+                code == 0 and "Dora the third" in out and "Anna" in out,
+                out[:160],
+            )
 
     # -- many at once -----------------------------------------------------
 
@@ -947,7 +1034,12 @@ class NamedMemoryGate(base.SessionGate):
     def clean_up(self) -> None:
         if not self.args.keep:
             for who, thread in self.threads:
-                self.api(who, "DELETE", f"/api/persistent/threads/{thread}?force=true")
+                self.api(
+                    who,
+                    "DELETE",
+                    f"/api/persistent/threads/{thread}",
+                    params={"force": "true", "permanent": "true"},
+                )
             for job in self.started:
                 self.api("owner", "PUT", f"/api/jobs/{job}/cancel", {})
                 self.api("owner", "DELETE", f"/api/jobs/{job}")

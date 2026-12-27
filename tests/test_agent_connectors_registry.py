@@ -143,8 +143,8 @@ def test_every_agent_form_has_a_materializer():
     assert set(registry.by_form) == set(AGENT_FORMS)
     # The generic-hosting forms are delivered into a pod, never by the agent,
     # a cloud folder is mounted into the workspace by SRW, a project
-    # folder's checkout is copied into the job's repository by SRW, and a
-    # Virtual Session's cloud folder arrives in its workspace configuration
+    # folder's checkout is copied into the job's repository by SRW, a project's
+    # memories are asked for by the run, and a Virtual Session's cloud folder arrives in its workspace configuration
     # (the mount list), never as a connector entry.
     assert set(DELIVERY_FORMS) - set(AGENT_FORMS) == {
         "pod_env",
@@ -152,6 +152,7 @@ def test_every_agent_form_has_a_materializer():
         "cloud_mount",
         "cloud_checkout",
         "cloud_remote",
+        "memory",
     }
 
 

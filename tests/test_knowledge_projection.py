@@ -471,6 +471,21 @@ async def test_sync_writes_the_pgvector_row_when_neo4j_is_absent():
 
 
 @pytest.mark.asyncio
+async def test_a_projects_memory_connector_writes_no_note():
+    """The notes are for the project's agents, and no agent picks a memory."""
+    conn = SimpleNamespace(execute=AsyncMock())
+    graph, kg = _graph()
+    await subject.sync_datasource_knowledge(
+        PROJECT_ID,
+        {"id": DS_ID, "name": "P Memory", "type": "project_memory"},
+        strict=True,
+        dependencies=_deps(conn=conn, graph=graph),
+    )
+    conn.execute.assert_not_awaited()
+    kg._db.execute_write.assert_not_called()
+
+
+@pytest.mark.asyncio
 async def test_sync_without_neo4j_is_not_a_strict_failure():
     deps = _deps(graph=SimpleNamespace(get=lambda: None))
 
