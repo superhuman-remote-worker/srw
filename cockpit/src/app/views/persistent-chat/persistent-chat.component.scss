@@ -832,6 +832,10 @@
         margin: 0 auto;
       }
 
+      .system-message:has(> .peer-message) {
+        align-items: flex-start;
+      }
+
       .peer-message {
         display: flex;
         flex-direction: column;
