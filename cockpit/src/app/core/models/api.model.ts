@@ -2600,6 +2600,17 @@ export interface KnowledgeNoteDetail extends KnowledgeNote {
   relationships_total?: number;
 }
 
+export interface KnowledgeTarget {
+  ref: string;
+  embed: boolean;
+  markdown: boolean;
+  kind: 'note' | 'file' | null;
+  path: string | null;
+  id: string | null;
+  version: string | null;
+  size: number | null;
+}
+
 /**
  * Knowledge base summary statistics.
  */

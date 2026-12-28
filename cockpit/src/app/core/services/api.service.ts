@@ -70,6 +70,7 @@ import {
     KnowledgeNoteDetail,
     KnowledgeSearchResponse,
     KnowledgeSummary,
+    KnowledgeTarget,
     MemoryListResponse,
     MemoryStats,
     OfficerCommissionResult,
@@ -3721,8 +3722,31 @@ export class ApiService {
 
   getKnowledgeNote(projectId: string, noteId: string): Observable<KnowledgeNoteDetail | null> {
     return this.http.get<KnowledgeNoteDetail>(
-      `${this.baseUrl}/projects/${projectId}/knowledge/${noteId}`,
+      `${this.baseUrl}/projects/${projectId}/knowledge/${encodeURIComponent(noteId)}`,
     ).pipe(catchError(() => of(null)));
+  }
+
+  getKnowledgeTargets(projectId: string, noteId: string): Observable<KnowledgeTarget[]> {
+    return this.http.get<{targets: KnowledgeTarget[]}>(
+      `${this.baseUrl}/knowledge/bases/${encodeURIComponent(projectId)}/notes/${encodeURIComponent(noteId)}`,
+      {params: {include: 'targets'}},
+    ).pipe(map(({targets}) => {
+      if (!Array.isArray(targets)) throw new Error('Missing knowledge targets');
+      return targets;
+    }));
+  }
+
+  getKnowledgeFile(projectId: string, path: string): Observable<Blob> {
+    const parts = path.split('/');
+    if (parts[0] !== 'knowledge' || parts.length < 2 ||
+        parts.some(part => !part || part === '.' || part === '..' || part.includes('\\'))) {
+      return throwError(() => new Error('Invalid knowledge file path'));
+    }
+    const encoded = parts.map(encodeURIComponent).join('/');
+    return this.http.get(
+      `${this.baseUrl}/knowledge/bases/${encodeURIComponent(projectId)}/files/${encoded}`,
+      {responseType: 'blob'},
+    );
   }
 
   searchKnowledge(projectId: string, query: string, limit: number = 10): Observable<KnowledgeSearchResponse | null> {

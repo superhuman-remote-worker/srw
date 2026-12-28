@@ -1,0 +1,123 @@
+import {ChangeDetectionStrategy, Component, Input} from '@angular/core';
+import {TranslocoPipe} from '@jsverse/transloco';
+import {KnowledgeReference} from '../../core/markdown/knowledge-markdown';
+import {AppButtonComponent} from '../../ui/button';
+import {AppIconComponent} from '../../ui/icon';
+import {KnowledgeFile} from './knowledge-file';
+
+@Component({
+  selector: 'app-knowledge-file',
+  changeDetection: ChangeDetectionStrategy.OnPush,
+  imports: [AppButtonComponent, AppIconComponent, TranslocoPipe],
+  template: `
+    @let state = file.state();
+    @let name = file.name || reference.ref.split('/').pop();
+    @if (plain || (!reference.embed && !file.path)) {
+      <ng-content />
+    } @else if (reference.embed) {
+      <span class="picture" [style.--picture-width]="reference.width ? reference.width + 'px' : null">
+        @if (state === 'ready') {
+          <a [href]="file.url" target="_blank" rel="noopener noreferrer"
+             [title]="'projectDetail.knowledge.openPicture' | transloco">
+            <img [src]="file.url" [alt]="reference.label || file.name"
+                 decoding="async" (error)="file.failed()" />
+          </a>
+        } @else {
+          <span class="notice" role="status">
+            <app-icon size="lg">{{ state === 'failed' || state === 'missing' ? 'broken_image' : 'image' }}</app-icon>
+            <span class="description">
+              <strong>{{ name }}</strong>
+              @switch (state) {
+                @case ('missing') { {{ 'projectDetail.knowledge.pictureMissing' | transloco }} }
+                @case ('failed') { {{ 'projectDetail.knowledge.pictureFailed' | transloco }} }
+                @case ('unsupported') { {{ 'projectDetail.knowledge.pictureUnsupported' | transloco }} }
+                @default { {{ 'projectDetail.knowledge.pictureLoading' | transloco }} }
+              }
+            </span>
+            @if (state === 'failed') {
+              <app-button size="md" variant="secondary" (clicked)="file.load()"
+                          [ariaLabel]="('projectDetail.knowledge.tryAgain' | transloco) + ' · ' + name">
+                {{ 'projectDetail.knowledge.tryAgain' | transloco }}
+              </app-button>
+            } @else if (state === 'unsupported') {
+              <app-button size="md" variant="secondary" (clicked)="file.download()"
+                          [ariaLabel]="('projectDetail.knowledge.download' | transloco) + ' ' + name">
+                <app-icon size="sm">download</app-icon>
+                {{ 'projectDetail.knowledge.download' | transloco }}
+              </app-button>
+            }
+          </span>
+        }
+      </span>
+    } @else {
+      <button type="button" class="workspace-file-link" [title]="file.name" (click)="file.download()"
+              [attr.aria-busy]="state === 'loading' || null"
+              [attr.aria-label]="('projectDetail.knowledge.download' | transloco) + ' ' + (reference.label || reference.ref)">
+        {{ reference.label || reference.ref }}<app-icon size="sm">download</app-icon>
+      </button>
+      @if (state === 'failed' || state === 'missing') {
+        <span role="status"> {{ 'projectDetail.knowledge.downloadFailed' | transloco }}</span>
+      }
+    }
+    @if (!reference.embed && !file.path && state === 'failed') {
+      <span role="status"> {{ 'projectDetail.knowledge.downloadFailed' | transloco }}</span>
+      <app-button size="sm" variant="secondary" (clicked)="file.load()">
+        {{ 'projectDetail.knowledge.tryAgain' | transloco }}
+      </app-button>
+    }
+  `,
+  styles: `
+    :host { overflow-wrap: anywhere; }
+    button { max-width: 100%; overflow-wrap: anywhere; }
+    button app-icon { vertical-align: middle; margin-inline-start: 3px; }
+    .picture {
+      --preview-height: clamp(6.75rem, calc(var(--picture-width, 24rem) * 0.625), 17.5rem);
+
+      display: grid;
+      grid-template-columns: minmax(0, 1fr);
+      align-items: center;
+      max-width: 100%;
+      margin-block: 0.75rem;
+      min-height: var(--preview-height);
+    }
+    a {
+      display: block;
+      width: fit-content;
+      max-width: min(100%, var(--picture-width, 100%));
+      border-radius: var(--radius-surface);
+      cursor: zoom-in;
+    }
+    a:focus-visible {
+      outline: 2px solid var(--accent-color);
+      outline-offset: 3px;
+    }
+    img {
+      display: block;
+      max-width: 100%;
+      max-height: 75vh;
+      border-radius: inherit;
+      object-fit: contain;
+    }
+    .notice {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 0.75rem;
+      width: min(100%, 36rem);
+      min-height: min(7.5rem, var(--preview-height));
+      padding: 1rem;
+      color: var(--text-secondary);
+      background: var(--surface-0);
+      border: 1px solid var(--border-color);
+      border-radius: var(--radius-surface);
+      line-height: 1.5;
+    }
+    .description { flex: 1 1 12rem; min-width: 0; }
+    strong { display: block; color: var(--text-primary); }
+  `,
+})
+export class KnowledgeFileComponent {
+  @Input() reference!: KnowledgeReference;
+  @Input() file!: KnowledgeFile;
+  @Input() plain = false;
+}
