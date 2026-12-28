@@ -74,13 +74,16 @@ var (
 	// the server also asks for chat:read.
 	ProjectRunRecords = Route{"GET", "/api/projects/{project_id}/run-records", "jobs:read"}
 
-	KnowledgeBases  = Route{"GET", "/api/knowledge/bases", "knowledge:read"}
-	KnowledgeNotes  = Route{"GET", "/api/knowledge/bases/{kb_id}/notes", "knowledge:read"}
-	KnowledgeNote   = Route{"GET", "/api/knowledge/bases/{kb_id}/notes/{note_id}", "knowledge:read"}
-	KnowledgeSearch = Route{"POST", "/api/knowledge/search", "knowledge:read"}
-	KnowledgeCreate = Route{"POST", "/api/knowledge/bases/{kb_id}/notes", "knowledge:write"}
-	KnowledgeChange = Route{"PATCH", "/api/knowledge/bases/{kb_id}/notes/{note_id}", "knowledge:write"}
-	KnowledgeDelete = Route{"DELETE", "/api/knowledge/bases/{kb_id}/notes/{note_id}", "knowledge:write"}
+	KnowledgeBases    = Route{"GET", "/api/knowledge/bases", "knowledge:read"}
+	KnowledgeNotes    = Route{"GET", "/api/knowledge/bases/{kb_id}/notes", "knowledge:read"}
+	KnowledgeNote     = Route{"GET", "/api/knowledge/bases/{kb_id}/notes/{note_id}", "knowledge:read"}
+	KnowledgeVersions = Route{"GET", "/api/knowledge/bases/{kb_id}/notes/{note_id}/versions", "knowledge:read"}
+	KnowledgeDeleted  = Route{"GET", "/api/knowledge/bases/{kb_id}/deleted", "knowledge:read"}
+	KnowledgeSearch   = Route{"POST", "/api/knowledge/search", "knowledge:read"}
+	KnowledgeCreate   = Route{"POST", "/api/knowledge/bases/{kb_id}/notes", "knowledge:write"}
+	KnowledgeChange   = Route{"PATCH", "/api/knowledge/bases/{kb_id}/notes/{note_id}", "knowledge:write"}
+	KnowledgeDelete   = Route{"DELETE", "/api/knowledge/bases/{kb_id}/notes/{note_id}", "knowledge:write"}
+	KnowledgeRestore  = Route{"POST", "/api/knowledge/bases/{kb_id}/notes/{note_id}/restore", "knowledge:write"}
 
 	OfficerMemoryGet      = Route{"GET", "/api/projects/{project_id}/officers/{name}/memory", "memory:read"}
 	OfficerMemoryEdits    = Route{"POST", "/api/projects/{project_id}/officers/{name}/memory/edits", "memory:write"}
@@ -120,8 +123,8 @@ var All = []Route{
 	JobCancel, JobPause, JobResume, JobApprove, JobRepoContents, JobRepoFile, JobRunRecord,
 	ScheduledJobList, ScheduledJobCreate, ScheduledJobGet, ScheduledJobCancel,
 	SessionList, SessionRunRecord, ProjectRunRecords,
-	KnowledgeBases, KnowledgeNotes, KnowledgeNote, KnowledgeSearch,
-	KnowledgeCreate, KnowledgeChange, KnowledgeDelete,
+	KnowledgeBases, KnowledgeNotes, KnowledgeNote, KnowledgeVersions, KnowledgeDeleted, KnowledgeSearch,
+	KnowledgeCreate, KnowledgeChange, KnowledgeDelete, KnowledgeRestore,
 	OfficerMemoryGet, OfficerMemoryEdits, ProjectMemories, ProjectMemoryNew, ProjectMemoryGet, ProjectMemoryRename,
 	ProjectMemoryDelete, ProjectMemoryEdits, ProjectMemoryHistory, ProjectMemoryVersion, ProjectMemoryRestore, MemoryGet, MemoryEdits, MemoryHistory, MemoryVersion, MemoryRestore, MemoryPause, MemoryClear,
 	ProjectPersonalMemory, MemoryReview, MemoryReviewStatus,

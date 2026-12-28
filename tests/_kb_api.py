@@ -295,6 +295,7 @@ async def stage(pg_dsn):
     ) as pool:
         for table in (
             "knowledge_index",
+            "knowledge_note_revisions",
             "kb_index_watermark",
             "knowledge_skipped_files",
             "knowledge_write_requests",

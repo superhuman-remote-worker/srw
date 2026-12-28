@@ -859,6 +859,102 @@ def test_notes_are_created_changed_and_deleted(srw, installation, user, knowledg
     assert refused.code == 3 and "knowledge:write" in refused.err
 
 
+def test_knowledge_history_and_restore(srw, installation, user, knowledge):
+    project, _ = knowledge
+    reader = installation.token(user, f"knowledge:read:{project}")
+    writer = installation.token(user, "knowledge:write")
+    edit = srw(
+        writer,
+        "kb",
+        "edit",
+        project,
+        "shopping",
+        "--append",
+        "- [ ] Soap",
+        "-o",
+        "json",
+    )
+    assert edit.code == 0, edit.err
+    changed = json.loads(edit.out)
+
+    history = srw(reader, "kb", "history", "Home", "note/shopping", "-o", "json")
+    assert history.code == 0, history.err
+    latest, first = json.loads(history.out)["items"]
+    assert latest["change"] == "changed" and latest["commit"] == changed["commit"]
+    assert latest["by"] == {"id": user, "name": "Wire test user"}
+    assert latest["via"] == "api"
+    assert first["change"] == "created" and first["via"] == "git"
+    commit = first["commit"]
+    shown = srw(reader, "kb", "history", project, "shopping")
+    assert shown.code == 0, shown.err
+    _, newest, oldest = shown.out.splitlines()
+    assert "Wire test user" in newest and changed["commit"] in newest
+    assert commit in oldest
+    before = srw(reader, "kb", "history", project, "shopping", commit)
+    assert before.out == "# Shopping\n\n- [ ] Milk\n- [x] Bread\n"
+    missing = srw(reader, "kb", "history", project, "shopping", "0" * 40, "-o", "json")
+    assert missing.code == 4
+    assert json.loads(missing.err)["error"]["code"] == "version_not_found"
+
+    restore = ("kb", "restore", project, "shopping", commit)
+    assert srw(reader, *restore, "--overwrite").code == 3
+    required = srw(writer, *restore)
+    assert required.code == 2 and "--version" in required.err
+    stale = srw(writer, *restore, "--version", first["version"])
+    assert stale.code == 5, stale.err
+    restored = srw(writer, *restore, "--version", changed["version"], "-o", "json")
+    assert restored.code == 0, restored.err
+    result = json.loads(restored.out)
+    assert result["previous_version"] == changed["version"]
+    assert result["version"] == first["version"] and result["body"] == before.out
+    shown = srw(reader, "kb", "history", project, "shopping", "--limit", "1")
+    assert (
+        "restored" in shown.out
+        and result["commit"] in shown.out
+        and commit in shown.out
+    )
+
+
+def test_deleted_note_can_come_back_or_be_copied(srw, installation, user, knowledge):
+    project, _ = knowledge
+    token = installation.token(user, f"knowledge:write:{project}")
+    gone = srw(token, "kb", "rm", "Home", "party", "--yes")
+    assert gone.code == 0, gone.err
+    deleted = srw(token, "kb", "deleted", "Home")
+    assert deleted.code == 0, deleted.err
+    assert "party" in deleted.out and "knowledge/party.md" in deleted.out
+    history = srw(token, "kb", "history", "Home", "party", "-o", "json")
+    assert history.code == 0, history.err
+    deletion, first = json.loads(history.out)["items"]
+    assert deletion["change"] == "deleted" and deletion["version"] is None
+    before = srw(token, "kb", "history", "Home", "party", first["commit"], "-o", "json")
+    assert before.code == 0, before.err
+    old = json.loads(before.out)
+    assert old["index"] is None and old["links"] is None
+
+    copy = srw(
+        token,
+        "kb",
+        "restore",
+        "Home",
+        "party",
+        "--id",
+        "picnic",
+        "--path",
+        "knowledge/plans/picnic.md",
+    )
+    assert copy.code == 0, copy.err
+    assert copy.out == "note/picnic restored (knowledge/plans/picnic.md)\n"
+    assert srw(token, "kb", "get", "Home", "picnic").out == old["body"]
+    assert srw(token, "kb", "get", "Home", "party").code == 4
+    restored = srw(token, "kb", "restore", "Home", "party")
+    assert restored.code == 0, restored.err
+    assert restored.out == "note/party restored (knowledge/party.md)\n"
+    assert srw(token, "kb", "get", "Home", "party").out == old["body"]
+    deleted = srw(token, "kb", "deleted", "Home", "-o", "json")
+    assert deleted.code == 0 and json.loads(deleted.out) == {"items": []}
+
+
 def test_a_job_is_planned_listed_and_cancelled(srw, installation, user):
     project, _ = project_with_jobs(installation, user, 1)
     token = installation.token(user, "jobs:read", "jobs:write")

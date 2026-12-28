@@ -27,9 +27,10 @@ import itertools
 import tarfile
 from collections import deque
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 
 from orchestrator.services.gitea import FileCommit, FileRead
-from shared.runtime.services.forge import FilesCommit
+from shared.runtime.services.forge import FilesCommit, commit_page
 
 
 def blob_id(text: str) -> str:
@@ -82,11 +83,17 @@ class ForgeFake:
         """A commit made in the forge, not by SRW."""
         return self.push(name, {path: text})
 
-    def push(self, name: str, changes: dict[str, str | None]) -> str:
+    def push(
+        self,
+        name: str,
+        changes: dict[str, str | None],
+        *,
+        message: str = "Update MEMORY.md",
+    ) -> str:
         """Several files in one such commit; None takes one out."""
         files = {**self.repos[name].files, **changes}
         kept = {path: text for path, text in files.items() if text is not None}
-        return self._land(name, "Update MEMORY.md", kept)
+        return self._land(name, message, kept)
 
     def script(self, *outcomes: str) -> None:
         """Outcomes of the next commits, in order: ``ok``, ``collide`` (500,
@@ -110,14 +117,22 @@ class ForgeFake:
                 sha,
                 message,
                 dict(files),
-                f"2026-11-23T10:{len(self.repos[name].commits):02d}:00Z",
+                (
+                    datetime(2026, 11, 23, 10, tzinfo=timezone.utc)
+                    + timedelta(minutes=len(self.repos[name].commits))
+                )
+                .isoformat()
+                .replace("+00:00", "Z"),
             )
         )
         return sha
 
-    def _history(self, name: str, path: str | None) -> list[dict]:
+    def _history(
+        self, name: str, path: str | None, ref: str | None = None
+    ) -> list[dict]:
         out = []
         previous: dict[str, str] = {}
+        parents = []
         for commit in self.repos[name].commits:
             changed = [
                 p
@@ -128,16 +143,20 @@ class ForgeFake:
                 out.append(
                     {
                         "sha": commit.sha,
+                        "parents": parents,
                         "message": commit.message,
                         "date": commit.date,
                         "files": changed,
                     }
                 )
+            parents = [{"sha": commit.sha}]
             previous = commit.files
+            if commit.sha == ref:
+                break
         return list(reversed(out))
 
-    def _last_commit_of(self, name: str, path: str) -> str | None:
-        history = self._history(name, path)
+    def _last_commit_of(self, name: str, path: str, ref: str | None) -> str | None:
+        history = self._history(name, path, ref)
         return history[0]["sha"] if history else None
 
     # -- the GiteaClient calls ------------------------------------------------
@@ -170,7 +189,7 @@ class ForgeFake:
             "found",
             text=text,
             blob_sha=blob_id(text),
-            last_commit_sha=self._last_commit_of(repo_name, path),
+            last_commit_sha=self._last_commit_of(repo_name, path, ref),
         )
 
     async def commit_text_file(
@@ -235,23 +254,28 @@ class ForgeFake:
     async def get_commits(
         self, repo_name, sha="main", page=1, limit=20, path=None, files=False
     ):
-        if self.down:
+        if self._files_at(repo_name, sha) is None:
             return None
-        if repo_name not in self.repos:
-            return None
-        history = self._history(repo_name, path)
-        start = (page - 1) * limit
-        return [
+        history = self._history(repo_name, path, sha)
+        if path and not history:
+            return []  # Gitea answers 404 for a path it never had.
+        # With a path Gitea 1.22 ignores limit and overlaps pages after the first.
+        start = (page - 1) * (50 if path else limit)
+        count = page * 50 if path else limit
+        raw = [
             {
                 "sha": c["sha"],
-                "message": c["message"],
-                "author": "srw-admin",
-                "date": c["date"],
-                "committed_at": c["date"],
-                **({"files": c["files"]} if files else {}),
+                "parents": c["parents"],
+                "commit": {
+                    "message": c["message"],
+                    "author": {"name": "srw-admin", "date": c["date"]},
+                    "committer": {"date": c["date"]},
+                },
+                "files": [{"filename": p} for p in c["files"]],
             }
-            for c in history[start : start + limit]
+            for c in history[start : start + count]
         ]
+        return commit_page(raw, path=path, files=files)
 
     # -- the knowledge base's calls -------------------------------------------
 

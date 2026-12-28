@@ -8,6 +8,9 @@ A per-repository token is the universal credential here — every forge
 supports one, unlike GitHub Apps which are GitHub-only.
 """
 
+import base64
+import binascii
+import hashlib
 import json
 import logging
 import os
@@ -159,6 +162,80 @@ class ForgeRepo:
         # or future -- ever sees one. Frozen: validate, never normalise.
         validate_forge_name(self.owner, kind="owner")
         validate_forge_name(self.repo)
+
+
+def git_blob_sha(data: bytes) -> str:
+    """The object id Git gives these bytes as a blob."""
+    return hashlib.sha1(
+        b"blob %d\0" % len(data) + data, usedforsecurity=False
+    ).hexdigest()
+
+
+@dataclass(frozen=True)
+class FileRead:
+    """Distinguish a missing file from a silent forge or unreadable text."""
+
+    status: str
+    text: str = ""
+    blob_sha: Optional[str] = None
+    last_commit_sha: Optional[str] = None
+
+    @classmethod
+    def from_response(cls, response: httpx.Response) -> "FileRead":
+        if response.status_code == 404:
+            return cls("missing")
+        if response.status_code != 200:
+            return cls("unavailable")
+        try:
+            body = response.json()
+        except ValueError:
+            return cls("unavailable")
+        if not isinstance(body, dict) or body.get("type") != "file":
+            return cls("unreadable")
+        blob_sha = str(body.get("sha") or "") or None
+        last_commit = str(body.get("last_commit_sha") or "") or None
+        encoded = body.get("content")
+        if (
+            body.get("encoding") != "base64"
+            or not isinstance(encoded, str)
+            # Large files can come back with only their size.
+            or (not encoded and body.get("size"))
+        ):
+            return cls("unreadable", blob_sha=blob_sha, last_commit_sha=last_commit)
+        try:
+            data = base64.b64decode(encoded)
+            # Contents can follow a symlink while reporting the link's id.
+            if git_blob_sha(data) != blob_sha:
+                return cls("unreadable", blob_sha=blob_sha, last_commit_sha=last_commit)
+            text = data.decode("utf-8")
+        except (binascii.Error, UnicodeDecodeError):
+            return cls("unreadable", blob_sha=blob_sha, last_commit_sha=last_commit)
+        return cls("found", text=text, blob_sha=blob_sha, last_commit_sha=last_commit)
+
+
+def commit_page(
+    commits: list[dict], *, path: str | None, files: bool = False
+) -> list[dict]:
+    """The fields both forges give us, without overlapping path pages."""
+    if not isinstance(commits, list):
+        raise ValueError("Expected a list of commits")
+    page = []
+    for item in commits[:50] if path else commits:
+        commit = item["commit"]
+        author = commit.get("author") or {}
+        entry = {
+            "sha": item["sha"],
+            "parents": [parent["sha"] for parent in item.get("parents") or []],
+            "message": commit.get("message", ""),
+            "author": author.get("name", ""),
+            "date": author.get("date", ""),
+        }
+        if path or files:
+            entry["committed_at"] = (commit.get("committer") or {}).get("date", "")
+        if files:
+            entry["files"] = [f["filename"] for f in item.get("files") or []]
+        page.append(entry)
+    return page
 
 
 @dataclass(frozen=True)
@@ -388,32 +465,68 @@ class GitHubClient:
         )
 
     async def get_commits(
-        self, repo_name: str, sha: str = "main", page: int = 1, limit: int = 20
+        self,
+        repo_name: str,
+        sha: str = "main",
+        page: int = 1,
+        limit: int = 20,
+        path: str | None = None,
+        files: bool = False,
     ) -> list[dict] | None:
         """The branch's commits, newest first, as ``GiteaClient.get_commits``."""
-        if not self._matches_repo(repo_name):
+        # GitHub's list has no changed files. The index falls back to the
+        # header date when the forge cannot give it that list.
+        if files or not self._matches_repo(repo_name):
             return None
         try:
             async with httpx.AsyncClient(timeout=30.0, transport=_transport) as client:
                 response = await client.get(
                     f"{self._repo_api()}/commits",
-                    params={"sha": sha, "page": page, "per_page": limit},
+                    params={
+                        "sha": sha,
+                        "page": page,
+                        "per_page": min(limit, 50) if path else limit,
+                        **({"path": path} if path else {}),
+                    },
                     headers=self._headers(),
                 )
             if response.status_code != 200:
                 return None
-            return [
-                {
-                    "sha": commit["sha"],
-                    "message": commit["commit"]["message"],
-                    "author": (commit["commit"].get("author") or {}).get("name", ""),
-                    "date": (commit["commit"].get("author") or {}).get("date", ""),
-                }
-                for commit in response.json()
-            ]
-        except (httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
+            return commit_page(response.json(), path=path)
+        except (
+            httpx.HTTPError,
+            ValueError,
+            KeyError,
+            TypeError,
+            AttributeError,
+        ) as exc:
             logger.warning("GitHub KB commit list failed: %s", exc)
             return None
+
+    async def read_text_file(
+        self,
+        repo_name: str,
+        path: str,
+        *,
+        ref: str | None = None,
+        timeout: float = 10.0,
+    ) -> FileRead:
+        """Read a single file at a branch or commit without fetching the archive."""
+        safe_path = self._content_path(path)
+        if not self._matches_repo(repo_name) or safe_path is None:
+            return FileRead("unavailable")
+        try:
+            async with httpx.AsyncClient(
+                timeout=timeout, transport=_transport
+            ) as client:
+                response = await client.get(
+                    f"{self._repo_api()}/contents/{safe_path}",
+                    params={"ref": ref} if ref else None,
+                    headers=self._headers(),
+                )
+        except httpx.HTTPError:
+            return FileRead("unavailable")
+        return FileRead.from_response(response)
 
     async def delete_path(
         self,

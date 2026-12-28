@@ -137,9 +137,16 @@ async def test_github_lists_commits_as_gitea_does(monkeypatch):
     }
     client, seen = _github(lambda _: httpx.Response(200, json=[commit]), monkeypatch)
     assert await client.get_commits("vault", sha="main", limit=50) == [
-        {"sha": "c1", "message": "m", "author": "a", "date": "2026-12-25"}
+        {
+            "sha": "c1",
+            "parents": [],
+            "message": "m",
+            "author": "a",
+            "date": "2026-12-25",
+        }
     ]
     assert dict(seen[0].url.params) == {"sha": "main", "page": "1", "per_page": "50"}
+    assert await client.get_commits("vault", files=True) is None
 
 
 @pytest.mark.asyncio
@@ -191,3 +198,84 @@ async def test_a_wait_has_a_limit_and_leaves_nothing_behind():
     await asyncio.gather(first, second, third, return_exceptions=True)
     assert order == [("first", True), ("third", True)]
     assert turns._lines == {}
+
+
+@pytest.mark.asyncio
+async def test_path_pages_end_before_the_next_one_begins(monkeypatch):
+    history = [
+        {
+            "sha": str(i),
+            "parents": [{"sha": str(i - 1)}],
+            "commit": {"message": "Groceries", "committer": {"date": "2026-01-03"}},
+        }
+        for i in range(130, 0, -1)
+    ]
+
+    def page(request):
+        params = request.url.params
+        assert params["sha"] == "start" and params["path"] == CREATE["path"]
+        number = int(params["page"])
+        start = (number - 1) * 50
+        if "per_page" in params:
+            assert params["per_page"] == "50"
+            return httpx.Response(200, json=history[start : start + 50])
+        assert params["limit"] == "50" and params["files"] == "false"
+        return httpx.Response(200, json=history[start : start + number * 50])
+
+    for client, _ in (_github(page, monkeypatch), _gitea(page)):
+        seen = []
+        for number in range(1, 5):
+            seen.extend(
+                await client.get_commits(
+                    "vault", sha="start", page=number, limit=100, path=CREATE["path"]
+                )
+            )
+        assert [c["sha"] for c in seen] == [c["sha"] for c in history]
+        assert seen[0]["parents"] == ["129"]
+        assert seen[0]["committed_at"] == "2026-01-03"
+
+
+@pytest.mark.asyncio
+async def test_a_missing_path_and_a_failed_request(monkeypatch):
+    for status, expected in ((404, []), (500, None)):
+        client, _ = _gitea(lambda _: httpx.Response(status))
+        assert await client.get_commits("vault", path=CREATE["path"]) is None
+        client, _ = _gitea(
+            lambda r: httpx.Response(status)
+            if "path" in r.url.params
+            else httpx.Response(200, json=[{"sha": "a", "commit": {}}])
+        )
+        assert await client.get_commits("vault", path=CREATE["path"]) == expected
+        client, _ = _github(
+            lambda _: httpx.Response(200 if status == 404 else status, json=[]),
+            monkeypatch,
+        )
+        assert await client.get_commits("vault", path=CREATE["path"]) == expected
+
+
+@pytest.mark.asyncio
+async def test_github_reads_text_at_a_commit(monkeypatch):
+    blob = forge.git_blob_sha(b"x")
+    content = {"type": "file", "encoding": "base64", "content": "eA==\n", "sha": blob}
+    client, seen = _github(lambda _: httpx.Response(200, json=content), monkeypatch)
+    assert await client.read_text_file(
+        "vault", "knowledge/a #.md", ref="old"
+    ) == forge.FileRead("found", "x", blob)
+    assert str(seen[0].url).endswith("/vault/contents/knowledge/a%20%23.md?ref=old")
+    assert (await client.read_text_file("vault", "a/../b")).status == "unavailable"
+    assert len(seen) == 1
+    content["sha"] = forge.git_blob_sha(b"target.md")
+    link = await client.read_text_file("vault", "link.md")
+    assert link.status == "unreadable" and not link.text
+    for status, verdict in (
+        (404, "missing"),
+        (500, "unavailable"),
+        (200, "unreadable"),
+    ):
+        client, _ = _github(
+            lambda _: httpx.Response(status, json={**content, "encoding": "none"}),
+            monkeypatch,
+        )
+        assert (
+            await client.read_text_file("vault", "knowledge/a.md")
+        ).status == verdict

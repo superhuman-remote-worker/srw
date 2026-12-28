@@ -441,22 +441,30 @@ CREATE FUNCTION public.knowledge_index_capture_revision() RETURNS trigger
     LANGUAGE plpgsql
     AS $$
 DECLARE
-    v_action TEXT := 'delete';
-    v_replaced_by UUID := NULL;        -- a deleted version was replaced by nothing
+    in_git BOOLEAN := OLD.path IS NOT NULL AND OLD.blob_sha IS NOT NULL;
+    action_taken TEXT := 'delete';
+    replaced_by UUID;
 BEGIN
     IF TG_OP = 'UPDATE' THEN
-        v_action := 'update';
-        v_replaced_by := NEW.job_id;
+        -- Giving a file another id removes the old note even if the body stayed.
+        IF NEW.note_id = OLD.note_id THEN
+            IF in_git THEN
+                RETURN NEW;
+            END IF;
+            action_taken := 'update';
+            replaced_by := NEW.job_id;
+        END IF;
     END IF;
-    INSERT INTO knowledge_note_revisions (
-        project_id, note_id, title, note_type, status, confidence,
-        tags, keywords, job_id, phase, content, created_at, modified_at,
+    INSERT INTO public.knowledge_note_revisions (
+        kb_id, path, blob_sha, project_id, note_id, title, note_type, status,
+        confidence, tags, keywords, job_id, phase, content, created_at, modified_at,
         action, replaced_by_job_id
     ) VALUES (
-        OLD.project_id, OLD.note_id, OLD.title, OLD.note_type, OLD.status,
-        OLD.confidence, OLD.tags, OLD.keywords, OLD.job_id, OLD.phase,
-        OLD.content, OLD.created_at, OLD.modified_at,
-        v_action, v_replaced_by
+        OLD.kb_id, OLD.path, OLD.blob_sha, OLD.project_id, OLD.note_id, OLD.title,
+        COALESCE(OLD.derived_type, OLD.note_type), OLD.status, OLD.confidence,
+        OLD.tags, OLD.keywords, OLD.job_id, OLD.phase,
+        CASE WHEN NOT in_git THEN OLD.content END, OLD.created_at, OLD.modified_at,
+        action_taken, replaced_by
     );
     IF TG_OP = 'DELETE' THEN
         RETURN OLD;
@@ -1020,12 +1028,15 @@ CREATE TABLE public.knowledge_note_revisions (
     keywords text[] DEFAULT '{}'::text[],
     job_id uuid,
     phase integer,
-    content text NOT NULL,
+    content text,
     created_at timestamp with time zone,
     modified_at timestamp with time zone,
     action character varying(10) NOT NULL,
     replaced_by_job_id uuid,
     changed_at timestamp with time zone DEFAULT now() NOT NULL,
+    kb_id uuid,
+    path text,
+    blob_sha text,
     CONSTRAINT valid_revision_action CHECK (((action)::text = ANY ((ARRAY['update'::character varying, 'delete'::character varying])::text[])))
 );
 
@@ -1628,6 +1639,13 @@ CREATE INDEX idx_knowledge_content_trgm ON public.knowledge_index USING gin (con
 
 
 --
+-- Name: idx_knowledge_deleted_notes; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_knowledge_deleted_notes ON public.knowledge_note_revisions USING btree (kb_id, note_id, changed_at DESC, id DESC) WHERE (((action)::text = 'delete'::text) AND (path IS NOT NULL));
+
+
+--
 -- Name: idx_knowledge_embedding_halfvec; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -1960,7 +1978,7 @@ CREATE TRIGGER trg_knowledge_index_revision_delete BEFORE DELETE ON public.knowl
 -- Name: knowledge_index trg_knowledge_index_revision_update; Type: TRIGGER; Schema: public; Owner: -
 --
 
-CREATE TRIGGER trg_knowledge_index_revision_update BEFORE UPDATE ON public.knowledge_index FOR EACH ROW WHEN (((old.content IS DISTINCT FROM new.content) OR (old.title IS DISTINCT FROM new.title))) EXECUTE FUNCTION public.knowledge_index_capture_revision();
+CREATE TRIGGER trg_knowledge_index_revision_update BEFORE UPDATE ON public.knowledge_index FOR EACH ROW WHEN (((old.content IS DISTINCT FROM new.content) OR (old.title IS DISTINCT FROM new.title) OR ((old.note_id)::text IS DISTINCT FROM (new.note_id)::text))) EXECUTE FUNCTION public.knowledge_index_capture_revision();
 
 
 --

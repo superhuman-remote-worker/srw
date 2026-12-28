@@ -656,6 +656,9 @@ class KnowledgeStore:
                 keywords = EXCLUDED.keywords,
                 job_id = EXCLUDED.job_id,
                 phase = EXCLUDED.phase,
+                blob_sha = CASE WHEN knowledge_index.content IS NOT DISTINCT FROM EXCLUDED.content
+                                     AND knowledge_index.title IS NOT DISTINCT FROM EXCLUDED.title
+                                THEN knowledge_index.blob_sha END,
                 content = EXCLUDED.content,
                 retrieval_messages = EXCLUDED.retrieval_messages,
                 embedding = EXCLUDED.embedding,
@@ -741,16 +744,14 @@ class KnowledgeStore:
         note_id: str,
         limit: int = 20,
     ) -> List[Dict[str, Any]]:
-        """Prior versions of a note, newest change first (attributable history).
+        """What a trigger kept of a note before it was changed or deleted.
 
-        Reads ``knowledge_note_revisions`` — rows cut by the ``knowledge_index``
-        capture triggers (vector migration 0016, workspace_and_change_records.md
-        §6.2), one per content/title-changing UPDATE and one per DELETE. Each
-        dict is the note as it stood BEFORE that change, plus the change
-        envelope: ``action`` ('update'|'delete'), ``replaced_by_job_id`` (the
-        job whose write displaced this version; NULL for deletes) and
-        ``changed_at``. Revisions carry no embedding/search_doc by design —
-        a restore re-embeds through the normal upsert path.
+        The text of a note with a file is in Git: a change of it leaves nothing
+        here, and a delete (or another id for the file) only what it was called
+        and where it was, with ``content`` None. A note without a file keeps
+        its old text here, for a change as well. Newest first, each with its
+        ``action`` ('update'|'delete'), ``changed_at`` and, for a change,
+        ``replaced_by_job_id``.
 
         Args:
             project_id: Project UUID
@@ -1235,24 +1236,12 @@ class KnowledgeStore:
     ) -> Optional[Dict[str, Any]]:
         """The row that currently owns ``(project_id, note_id)``, if any.
 
-        Purely diagnostic — the reindexer calls this *after* an INSERT has
-        already failed, to turn an opaque ``uq_knowledge_project_note``
-        duplicate-key error into a statement of what is actually wrong. The
-        constraint fires when one note id exists at two paths (the classic
-        cause: a vault where a note filename was used as a directory, so
-        ``knowledge/<slug>.md`` and ``knowledge/<other>.md/<slug>.md`` both
-        parse to the same OKF id). Neither :meth:`adopt_legacy_row` nor
-        ``upsert_kb_note``'s ``(kb_id, path)`` arbiter can absorb that — one
-        of the two paths must lose, every run, forever — and the raw Postgres
-        error names only the id, never the path the index is holding.
-
-        Returns ``{"id", "path", "status", "indexed_at"}`` for the incumbent
-        row, or None when nothing owns the id (in which case the failure was
-        something other than this condition — a genuine race, say).
+        A writer can adopt its path after a push, and a delete needs to
+        know whether it has the version the row is about to record.
         """
         row = await self.db.fetchrow(
             """
-            SELECT id, path, status, indexed_at
+            SELECT id, path, status, indexed_at, blob_sha
               FROM knowledge_index
              WHERE project_id = $1 AND note_id = $2
              LIMIT 1
@@ -1665,6 +1654,17 @@ class KnowledgeStore:
                 and held_sha not in (expected, blob_sha)
             ):
                 return StoredNote(stored=False, blob_sha=held_sha)
+            if held and movable_paths:
+                # The destination has a row already. Release its incoming id
+                # before changing the destination, in the same transaction.
+                await conn.execute(
+                    "DELETE FROM knowledge_index WHERE kb_id = $1 AND note_id = $2 "
+                    "AND path = ANY($3::text[]) AND path <> $4",
+                    kb_id,
+                    fields["note_id"],
+                    movable_paths,
+                    path,
+                )
             await self.adopt_legacy_row(
                 kb_id, fields["note_id"], path, movable_paths=movable_paths, conn=conn
             )

@@ -15,11 +15,12 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Awaitable, Callable
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, Mapping
 
 from fastapi import HTTPException
 
@@ -37,6 +38,7 @@ from shared.runtime.knowledge.note_changes import NoteChange
 from shared.runtime.services.knowledge_store import SHOWN_NOTE_TYPE_SQL, json_object
 
 if TYPE_CHECKING:  # pragma: no cover - import cycle-free typing only
+    from orchestrator.services.kb_note_commands import Actor
     from orchestrator.services.knowledge_index import KnowledgeIndexDependencies
 
 # The note view lists at most this many direct links; the answer's
@@ -370,8 +372,11 @@ async def materialize_knowledge_note(
             slug=body.slug,
             change=NoteChange.from_json(body.change.model_dump()),
             job_id=body.job_id,
+            session_id=body.session_id,
             expected_blob_sha=body.expected_blob_sha,
-            path_hint=await _indexed_note_path(dependencies, project_id, body.slug),
+            path_hint=await indexed_note_path(
+                dependencies.vector_db, project_id, body.slug
+            ),
             store=store,
             embedding_service=svc,
             retrieval_messages=body.retrieval_messages,
@@ -385,6 +390,7 @@ async def materialize_knowledge_note(
         slug=body.slug,
         content=body.content,
         job_id=body.job_id,
+        session_id=body.session_id,
         store=store,
         embedding_service=svc,
         retrieval_messages=body.retrieval_messages,
@@ -511,13 +517,44 @@ async def search_knowledge(
         raise HTTPException(status_code=500, detail=str(e)) from e
 
 
+async def _not_owner() -> bool:
+    return False
+
+
+def _charter_forbidden() -> HTTPException:
+    return HTTPException(
+        status_code=403, detail="Only the project owner can change the charter note"
+    )
+
+
+async def _editable_note(
+    dependencies: KnowledgeOperationDependencies,
+    project_id: str,
+    note_id: str,
+    owner_authority: Callable[[], Awaitable[bool]],
+) -> Mapping[str, Any] | None:
+    """Check charter authority before opening a write intent."""
+    async with dependencies.vector_db.acquire() as conn:
+        row = await conn.fetchrow(
+            "SELECT note_id, note_type, path FROM knowledge_index "
+            "WHERE project_id = $1 AND note_id = $2 "
+            "ORDER BY path IS NULL LIMIT 1",
+            project_id,
+            note_id,
+        )
+    if row and row.get("note_type") == "charter" and not await owner_authority():
+        raise _charter_forbidden()
+    return row
+
+
 async def update_knowledge_note(
     project_id: str,
     note_id: str,
     body: KnowledgeNoteUpdate,
     *,
     dependencies: KnowledgeOperationDependencies,
-    owner_authority: Callable[[], Awaitable[bool]] | None = None,
+    actor: Actor | None = None,
+    owner_authority: Callable[[], Awaitable[bool]] = _not_owner,
 ) -> dict[str, Any]:
     """Update a knowledge note's status or tags (the router requires editor).
 
@@ -537,15 +574,12 @@ async def update_knowledge_note(
     if not (body.status or body.add_tags or body.remove_tags):
         return {"status": "no_changes"}
 
-    async def _has_owner_authority() -> bool:
-        return owner_authority is not None and bool(await owner_authority())
-
     requested_tags = {
         normalize_tag(str(tag))
         for tag in [*(body.add_tags or []), *(body.remove_tags or [])]
     }
     officer_tags = sorted(requested_tags & OFFICER_ONLY_TAGS)
-    if officer_tags and not await _has_owner_authority():
+    if officer_tags and not await owner_authority():
         raise HTTPException(
             status_code=403,
             detail=(
@@ -556,25 +590,11 @@ async def update_knowledge_note(
 
     materialization: dict[str, Any] | None = None
     try:
-        # The index proves the public note exists, but is never mutated before
-        # the canonical git boundary succeeds.
-        async with dependencies.vector_db.acquire() as conn:
-            row = await conn.fetchrow(
-                "SELECT note_id, note_type, path FROM knowledge_index "
-                "WHERE project_id = $1 AND note_id = $2 "
-                "ORDER BY path IS NULL LIMIT 1",
-                project_id,
-                note_id,
-            )
-            if not row:
-                raise HTTPException(
-                    status_code=404,
-                    detail=f"Note '{note_id}' not found in project '{project_id}'",
-                )
-        if row.get("note_type") == "charter" and not await _has_owner_authority():
+        row = await _editable_note(dependencies, project_id, note_id, owner_authority)
+        if not row:
             raise HTTPException(
-                status_code=403,
-                detail="Only the project owner can change the charter note",
+                status_code=404,
+                detail=f"Note '{note_id}' not found in project '{project_id}'",
             )
 
         from orchestrator.services.kb_materialize import (
@@ -586,6 +606,7 @@ async def update_knowledge_note(
             gitea_client=dependencies.gitea_client,
             project_id=project_id,
             slug=note_id,
+            actor=actor,
             status=body.status,
             add_tags=body.add_tags,
             remove_tags=body.remove_tags,
@@ -783,61 +804,70 @@ async def update_knowledge_note(
         raise HTTPException(status_code=500, detail=str(e)) from e
 
 
-async def _indexed_note_path(
-    dependencies: KnowledgeOperationDependencies, project_id: str, note_id: str
+async def indexed_note_path(
+    vector_db: Any, project_id: str, note_id: str
 ) -> str | None:
-    """The file the index says holds the note, or None (best-effort).
-
-    Lets the purge find a nested note, or one whose id is not its filename;
-    without it the delete falls back to locating the file by name.
-    """
+    """Give the resolver a hint when a note's id differs from its filename."""
     try:
-        async with dependencies.vector_db.acquire() as conn:
-            path = await conn.fetchval(
-                "SELECT path FROM knowledge_index "
-                "WHERE project_id = $1 AND note_id = $2 AND path IS NOT NULL "
-                "LIMIT 1",
-                project_id,
-                note_id,
-            )
-    except Exception:  # noqa: BLE001 — the resolver still finds it by name
-        dependencies.logger.debug(
+        return await vector_db.fetchval(
+            "SELECT path FROM knowledge_index "
+            "WHERE project_id = $1 AND note_id = $2 AND path IS NOT NULL "
+            "LIMIT 1",
+            project_id,
+            note_id,
+        )
+    except Exception:  # The resolver can still find the file by name.
+        logging.getLogger(__name__).debug(
             "indexed path lookup failed for %s/%s", project_id, note_id, exc_info=True
         )
         return None
-    return str(path) if path else None
 
 
 async def delete_knowledge_note(
-    project_id: str, note_id: str, *, dependencies: KnowledgeOperationDependencies
+    project_id: str,
+    note_id: str,
+    *,
+    actor: Actor,
+    dependencies: KnowledgeOperationDependencies,
+    owner_authority: Callable[[], Awaitable[bool]] = _not_owner,
 ) -> dict[str, Any]:
-    """Purge a knowledge note: file-removal commit, then both index stores.
-
-    F5: member-only. A human's delete is immediate and unconditional (no
-    compare-and-swap token) — that authority is the point of the cockpit
-    button. Before kb_gardening G2 this removed only the index row, and the
-    next sweep resurrected the note from the file it never touched.
-    """
+    """Remove the file before dropping the note from the indexes."""
     from orchestrator.services.kb_materialize import materialize_knowledge_note_delete
     from shared.runtime.services.knowledge_store import KnowledgeStore
 
     store = KnowledgeStore(db=dependencies.vector_db, embedding_service=None)
-    path_hint = await _indexed_note_path(dependencies, project_id, note_id)
     try:
+        row = await _editable_note(dependencies, project_id, note_id, owner_authority)
+        reason = {
+            "cockpit": "deleted from the cockpit",
+            "api": "deleted through the API",
+            "mcp": "deleted through MCP",
+        }[actor.via]
         result = await materialize_knowledge_note_delete(
             postgres_db=dependencies.store,
             gitea_client=dependencies.gitea_client,
             project_id=project_id,
             slug=note_id,
-            reason="deleted from the cockpit",
+            actor=actor,
+            owner_authority=owner_authority,
+            reason=reason,
             store=store,
-            path_hint=path_hint,
+            path_hint=row.get("path") if row else None,
         )
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e)) from e
 
     status, reason = result.get("status"), result.get("reason")
     if status == "failed":
+        if reason == "owner-only":
+            raise _charter_forbidden()
+        if reason == "frontmatter-id-mismatch":
+            raise HTTPException(
+                status_code=404,
+                detail=f"Note '{note_id}' not found in project '{project_id}'",
+            )
         raise HTTPException(
             status_code=409 if reason == "precondition-failed" else 502,
             detail=f"Note '{note_id}' was not removed from the knowledge repo ({reason}).",
@@ -896,6 +926,7 @@ async def delete_knowledge_note_internal(
         project_id=project_id,
         slug=body.slug,
         job_id=body.job_id,
+        session_id=body.session_id,
         reason=body.reason,
         expected_blob_sha=body.expected_blob_sha,
         store=store,

@@ -450,7 +450,7 @@ def note_fields(path: str, fm: Optional[Dict[str, Any]], body: str) -> Dict[str,
         if not isinstance(raw_priority, bool):
             try:
                 as_rank: Optional[int] = int(raw_priority)
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 as_rank = None
             if as_rank in PRIORITY_RANKS.values():
                 priority = as_rank
@@ -1856,6 +1856,7 @@ async def kb_sweep_tick(
     for intent in due:
         try:
             await retry_knowledge_materialization_intent(
+                store=store,
                 postgres_db=postgres_db,
                 gitea_client=gitea_client,
                 intent=intent,

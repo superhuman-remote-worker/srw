@@ -24,6 +24,8 @@ Phases:
   read      lists by a header field, search by words and line by line, files
   changes   the feed while two applications write and somebody pushes with git;
             a copy kept from it ends as the list of files
+  history   move, delete and restore a note, read old texts, follow 130 commits
+            and keep private files out of history
   cleanup   delete the project; revoke the tokens
 
   .venv/bin/python scripts/k3d-knowledge-api-gate.py             # the plan
@@ -34,9 +36,11 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import base64
 import hashlib
 import re
 import secrets
+import shlex
 import subprocess
 import sys
 import time
@@ -109,11 +113,15 @@ cd "$checkout"
 helper='!f() { echo "username=$GITEA_ADMIN_USER"; echo "password=$GITEA_ADMIN_PASSWORD"; }; f'
 git -c credential.helper="$helper" clone -q --depth 1 \\
     "$GITEA_INTERNAL_URL/$GITEA_ADMIN_USER/%(repo)s.git" .
+base=$(git rev-parse HEAD)
 %(work)s
 git add -A
-git -c user.name=Gate -c user.email=gate@example.invalid commit -q -m "A push"
+git -c user.name=Gate -c user.email=gate@example.invalid commit -q -m %(message)s
 for attempt in 1 2 3 4 5; do
-    git -c credential.helper="$helper" push -q && exit 0
+    if git -c credential.helper="$helper" push -q; then
+        git rev-list "$base..HEAD"
+        exit 0
+    fi
     git -c credential.helper="$helper" -c user.name=Gate \\
         -c user.email=gate@example.invalid pull -q --rebase
 done
@@ -121,20 +129,21 @@ exit 1
 """
 
 
-def push(repo: str, work: str) -> None:
+def push(repo: str, work: str, message: str = "A push") -> list[str]:
     command = f"kubectl --context={CONTEXT} -n {NAMESPACE} exec -i"
     done = subprocess.run(
         [
             *command.split(),
             *"deploy/srw-orchestrator -c orchestrator -- sh -s".split(),
         ],
-        input=PUSH % {"repo": repo, "work": work},
+        input=PUSH % {"repo": repo, "work": work, "message": shlex.quote(message)},
         capture_output=True,
         text=True,
         timeout=60,
     )
     if done.returncode != 0:
         raise RuntimeError("push failed: " + done.stderr.strip())
+    return done.stdout.splitlines()
 
 
 def psql(sql: str) -> str:
@@ -190,10 +199,11 @@ class Gate:
     async def access(self) -> None:
         self.admin = self.mint("admin", "admin")
         me = await self.http.get("/api/auth/me", headers=self.admin)
+        self.user = me.json()["user"]
         made = await self.http.post(
             "/api/projects",
             headers=self.admin,
-            json={"name": self.gate_id, "user_id": me.json()["user"]["id"]},
+            json={"name": self.gate_id, "user_id": self.user["id"]},
         )
         if made.status_code >= 300:
             raise RuntimeError(f"no project: {made.text[:300]}")
@@ -491,14 +501,14 @@ class Gate:
             answer,
         )
 
-        repo = psql(
+        self.repo = psql(
             "SELECT name FROM project_repositories "
             f"WHERE project_id = '{self.project}' AND role = 'knowledge';\n"
         )
         waiting = asyncio.create_task(ask(since=answer["cursor"], wait=30))
         await asyncio.to_thread(
             push,
-            repo,
+            self.repo,
             "mkdir -p knowledge/house\n"
             "git mv knowledge/roof.md knowledge/house/roof.md\n"
             "echo '- Gutter' >> knowledge/house/roof.md\n"
@@ -565,7 +575,7 @@ class Gate:
                     f"echo {n} >> knowledge/house/roof.md\n"
                     "rm -f knowledge/note-%d.md" % n
                 )
-                await asyncio.to_thread(push, repo, work)
+                await asyncio.to_thread(push, self.repo, work)
 
         following = asyncio.create_task(follow())
         left, right, _ = await asyncio.gather(
@@ -592,6 +602,258 @@ class Gate:
             {p: (copy.get(p), there.get(p)) for p in copy.keys() ^ there.keys()},
         )
 
+    async def history(self) -> None:
+        notes = f"{self.base}/notes"
+        note = f"{notes}/menu"
+        old, new = "knowledge/menu.md", "knowledge/party/menu.md"
+        first = await self.ask(
+            "POST", notes, 201, "start a menu", json={"title": "Menu", "body": "Pie\n"}
+        )
+        file = await self.ask(
+            "GET", f"{self.base}/files/{old}", 200, "save its first file"
+        )
+        edited = await self.ask("PATCH", note, 200, "add cake", json={"append": "Cake"})
+        [move] = await asyncio.to_thread(
+            push,
+            self.repo,
+            f"mkdir -p knowledge/party\ngit mv {old} {new}\necho Tea >> {new}",
+        )
+        changed = await self.ask(
+            "PATCH",
+            note,
+            200,
+            "add coffee after a pushed move",
+            json={"append": "Coffee"},
+        )
+        body = "Pie\nCake\nTea\nCoffee\n"
+        self.check(
+            "the change kept the pushed text",
+            changed["body"] == body and changed["path"] == new,
+            (changed["path"], changed["body"]),
+        )
+        gone = await self.ask("DELETE", note, 200, "delete the menu")
+        deleted = await self.ask(
+            "GET", f"{self.base}/deleted", 200, "list deleted notes"
+        )
+        menu = [
+            (n["path"], n["version"]) for n in deleted["notes"] if n["id"] == "menu"
+        ]
+        self.check(
+            "the menu is there once at its last path",
+            menu == [(new, changed["version"])],
+            menu,
+        )
+        old_note = await self.ask(
+            "GET",
+            note,
+            200,
+            "read the menu before the move",
+            params={"commit": edited["commit"]},
+        )
+        raw = await self.ask(
+            "GET",
+            f"{self.base}/files/{old}",
+            200,
+            "read its old file",
+            params={"commit": edited["commit"]},
+        )
+        self.check(
+            "the old text, path and bytes match",
+            old_note["body"] == "Pie\nCake\n"
+            and old_note["path"] == old
+            and old_note["commit"] == edited["commit"]
+            and raw.content == file.content + b"Cake\n"
+            and raw.headers["etag"] == f'"{edited["version"]}"',
+        )
+        back = await self.ask("POST", f"{note}/restore", 200, "undo deletion", json={})
+        self.check(
+            "the last text is back at its last path",
+            (back["body"], back["path"], back["version"])
+            == (body, new, changed["version"]),
+            (back["path"], back["body"], back["version"]),
+        )
+        deleted = await self.ask(
+            "GET", f"{self.base}/deleted", 200, "list after restore"
+        )
+        self.check(
+            "the menu left the list", all(n["id"] != "menu" for n in deleted["notes"])
+        )
+        stale = await self.ask(
+            "POST",
+            f"{note}/restore",
+            412,
+            "refuse a stale restore",
+            json={"commit": first["commit"], "version": first["version"]},
+        )
+        self.check(
+            "the refusal carries the current version",
+            stale.get("detail", {}).get("code") == "version_changed"
+            and stale["detail"]["note"]["version"] == back["version"],
+        )
+        reset = await self.ask(
+            "POST",
+            f"{note}/restore",
+            200,
+            "restore the first text",
+            json={"commit": first["commit"], "version": back["version"]},
+        )
+        self.check(
+            "the first text at the new path",
+            (reset["path"], reset["body"], reset["version"])
+            == (new, "Pie\n", first["version"]),
+            (reset["path"], reset["body"], reset["version"]),
+        )
+
+        name = self.user["display_name"]
+        user = {
+            "id": self.user["id"],
+            "name": name if name and "@" not in name else None,
+        }
+        author = {"id": None, "name": "Gate"}
+        page = await self.ask("GET", f"{note}/versions", 200, "read the whole history")
+        self.check(
+            "one history with the writer and the source of each restore",
+            page["cursor"] is None
+            and [
+                (
+                    v["commit"],
+                    v["change"],
+                    v["path"],
+                    v["via"],
+                    v["by"],
+                    v["moved_from"],
+                    v["restored_from"],
+                )
+                for v in page["versions"]
+            ]
+            == [
+                (reset["commit"], "restored", new, "api", user, None, first["commit"]),
+                (back["commit"], "restored", new, "api", user, None, changed["commit"]),
+                (gone["commit"], "deleted", new, "api", user, None, None),
+                (changed["commit"], "changed", new, "api", user, None, None),
+                (move, "moved", new, "git", author, old, None),
+                (edited["commit"], "changed", old, "api", user, None, None),
+                (first["commit"], "created", old, "api", user, None, None),
+            ],
+            page,
+        )
+        await self.history_pages()
+        await self.history_privacy()
+
+    async def history_pages(self) -> None:
+        commits = await asyncio.to_thread(
+            push,
+            self.repo,
+            """
+            i=1
+            while [ "$i" -lt 130 ]; do
+                echo "$i" > knowledge/servings.md
+                git add knowledge/servings.md
+                git -c user.name=Gate -c user.email=gate@example.invalid commit -qm "Servings $i"
+                i=$((i + 1))
+            done
+            echo 130 > knowledge/servings.md
+            """,
+        )
+        path = f"{self.base}/notes/servings/versions"
+        seen = []
+        params = {"limit": 20}
+        for number in range(1, 132):
+            began = time.monotonic()
+            page = await self.ask(
+                "GET", path, 200, f"history page {number}", params=params
+            )
+            seconds = time.monotonic() - began
+            if len(page["versions"]) > 20:
+                self.check("the limit of 20 holds", False, len(page["versions"]))
+            if number == 1:
+                self.check(
+                    f"20 versions in {seconds:.3f} s",
+                    seconds < 1 and len(page["versions"]) == 20,
+                )
+            seen.extend(v["commit"] for v in page["versions"])
+            if page["cursor"] is None:
+                break
+            params["cursor"] = page["cursor"]
+        self.check(
+            "all 130 commits in Git order across overlapping forge pages",
+            page["cursor"] is None and len(set(commits)) == 130 and seen == commits,
+            f"{len(seen)} entries, {len(set(seen))} distinct",
+        )
+
+    async def history_privacy(self) -> None:
+        private, public = "memory/rolls.md", "knowledge/rolls.md"
+        marker = secrets.token_hex(16)
+        [before] = await asyncio.to_thread(
+            push, self.repo, f"mkdir -p memory\necho {marker} > {private}"
+        )
+        [made] = await asyncio.to_thread(
+            push,
+            self.repo,
+            f"echo {marker} >> {private}\necho Rolls > {public}",
+            f'Bread\n\nSRW-Moved: ["{private}", "{public}"]',
+        )
+        [moved] = await asyncio.to_thread(
+            push, self.repo, f"git mv {public} knowledge/buns.md"
+        )
+
+        async def read(path, status, label, **params):
+            response = await self.http.get(
+                f"{self.base}/{path}", headers=self.app, params=params
+            )
+            self.check(
+                label,
+                response.status_code == status
+                and marker not in response.text
+                and "memory/" not in response.text,
+                response.status_code,
+            )
+            return response.json()
+
+        await read(
+            f"files/{private}", 422, "the private file stays private", commit=before
+        )
+        await read("notes/rolls", 404, "no note in the private folder", commit=before)
+        visible = await read("notes/rolls", 200, "only the public text", commit=made)
+        self.check(
+            "the public file wins",
+            visible["path"] == public and visible["body"] == "Rolls\n",
+        )
+        new = await read("notes/buns/versions", 200, "a pushed rename without an id")
+        self.check(
+            "the new id starts at the move",
+            new["cursor"] is None
+            and [(v["commit"], v["change"], v["moved_from"]) for v in new["versions"]]
+            == [(moved, "moved", public)],
+        )
+        path = "notes/rolls/versions"
+        first = await read(path, 200, "the old id is gone", limit=1)
+        self.check(
+            "the old history ends in deletion",
+            [(v["commit"], v["change"]) for v in first["versions"]]
+            == [(moved, "deleted")],
+        )
+        cursor = first["cursor"]
+        last = await read(path, 200, "a false move discloses nothing", cursor=cursor)
+        self.check(
+            "the public history begins at creation",
+            last["cursor"] is None
+            and [(v["commit"], v["change"], v["moved_from"]) for v in last["versions"]]
+            == [(made, "created", None)],
+        )
+        # Both files changed at the cursor's commit and have the same stem.
+        raw = base64.urlsafe_b64decode(cursor + "=" * (-len(cursor) % 4))
+        forged = (
+            base64.urlsafe_b64encode(raw.replace(public.encode(), private.encode()))
+            .decode()
+            .rstrip("=")
+        )
+        self.check("the forged cursor names the private file", public.encode() in raw)
+        refused = await read(
+            path, 422, "a forged path discloses nothing", cursor=forged
+        )
+        self.check("invalid cursor", refused["detail"]["code"] == "invalid_cursor")
+
     async def cleanup(self) -> None:
         if self.project:
             response = await self.http.delete(
@@ -606,7 +868,14 @@ async def run(args: argparse.Namespace) -> int:
     gate = Gate(args)
     print(f"gate {gate.gate_id} against {args.server}")
     try:
-        for phase in (gate.access, gate.write, gate.crowd, gate.read, gate.changes):
+        for phase in (
+            gate.access,
+            gate.write,
+            gate.crowd,
+            gate.read,
+            gate.changes,
+            gate.history,
+        ):
             print(f"-- {phase.__name__}")
             await phase()
     finally:

@@ -408,6 +408,17 @@ class TestOverCapFile:
 
 class TestHistoryAndRestore:
     @pytest.mark.asyncio
+    async def test_history_pages_cross_the_forge_boundary_once(self, world):
+        commits = [
+            world.forge.write_outside(VAULT, PATH, f"- {n} apples\n") for n in range(57)
+        ]
+        pages = [await pm.history(USER, page=n, deps=world.deps) for n in range(1, 5)]
+        assert [len(page) for page in pages] == [20, 20, 17, 0]
+        assert [entry["commit"] for page in pages for entry in page] == commits[::-1]
+        custom = await pm.history(USER, page=2, deps=world.deps, limit=30)
+        assert [entry["commit"] for entry in custom] == commits[::-1][30:]
+
+    @pytest.mark.asyncio
     async def test_history_reads_the_commit_messages(self, world):
         await save(world, add("Uses pnpm"), session_id="t-1", seq=3)
         await save(world, add("Answers in German"), writer="user")

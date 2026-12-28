@@ -132,6 +132,7 @@ func (a *App) knowledgeCommand() *cobra.Command {
 	command.AddCommand(
 		a.knowledgeList(), a.knowledgeGet(), a.knowledgeSearch(),
 		a.knowledgeCreate(), a.knowledgeEdit(), a.knowledgeRemove(),
+		a.knowledgeHistory(), a.knowledgeRestore(), a.knowledgeDeleted(),
 	)
 	return command
 }
@@ -159,14 +160,11 @@ func (a *App) knowledgeList() *cobra.Command {
 						return exit.Usagef("--%s chooses notes; name the knowledge base as well", name)
 					}
 				}
-			}
-			_, client, err := a.connect(true)
-			if err != nil {
-				return err
-			}
-			ctx := command.Context()
-			if len(args) == 0 {
-				bases, err := a.listBases(ctx, client)
+				_, client, err := a.connect(true)
+				if err != nil {
+					return err
+				}
+				bases, err := a.listBases(command.Context(), client)
 				if err != nil {
 					return err
 				}
@@ -176,10 +174,6 @@ func (a *App) knowledgeList() *cobra.Command {
 					kindName = "kb"
 				}
 				return a.printRows(format, kindName, bases, columns, "id", false, table)
-			}
-			base, err := a.resolveBase(ctx, client, args[0])
-			if err != nil {
-				return err
 			}
 			query, err := filters.query()
 			if err != nil {
@@ -192,7 +186,7 @@ func (a *App) knowledgeList() *cobra.Command {
 					query.Set("order", order)
 				}
 			}
-			notes, err := a.listNotes(ctx, client, base, query, limit)
+			notes, err := a.knowledgePages(command.Context(), routes.KnowledgeNotes, args[0], "", query, limit)
 			if err != nil {
 				return err
 			}
@@ -217,43 +211,46 @@ func (a *App) knowledgeGet() *cobra.Command {
 		Example: "  srw kb get Home shopping\n  srw kb get Home shopping -o json",
 		Args:    exactArgs(2, "a knowledge base and a note's id"),
 		RunE: func(command *cobra.Command, args []string) error {
-			format, err := a.format()
-			if err != nil {
-				return err
-			}
-			_, client, err := a.connect(true)
-			if err != nil {
-				return err
-			}
-			base, err := a.resolveBase(command.Context(), client, args[0])
-			if err != nil {
-				return err
-			}
-			note := strings.TrimPrefix(args[1], "note/")
-			path := strings.NewReplacer("{kb_id}", base, "{note_id}", url.PathEscape(note)).Replace(routes.KnowledgeNote.Path)
-			response, err := client.Send(command.Context(), api.Request{
-				Method: routes.KnowledgeNote.Method, Path: path, Query: url.Values{"include": {"links"}}, Known: true,
-			})
-			if err != nil {
-				return err
-			}
-			switch format {
-			case output.Name:
-				fmt.Fprintln(a.Out, "note/"+note)
-				return nil
-			case output.JSON, output.YAML:
-				return output.Document(a.Out, format, response.Body)
-			}
-			var answer struct {
-				Body string `json:"body"`
-			}
-			if err := json.Unmarshal(response.Body, &answer); err != nil {
-				return exit.New(exit.Failed, "%s did not answer a note", path)
-			}
-			_, err = fmt.Fprintln(a.Out, strings.TrimSuffix(answer.Body, "\n"))
-			return err
+			return a.showNote(command.Context(), args[0], args[1], url.Values{"include": {"links"}})
 		},
 	}
+}
+
+func (a *App) showNote(ctx context.Context, kb, note string, query url.Values) error {
+	format, err := a.format()
+	if err != nil {
+		return err
+	}
+	client, request, err := a.knowledgeRequest(ctx, routes.KnowledgeNote, kb, note)
+	if err != nil {
+		return err
+	}
+	request.Query = query
+	response, err := client.Send(ctx, request)
+	if err != nil {
+		return err
+	}
+	var answer struct {
+		Body   string `json:"body"`
+		Commit string `json:"commit"`
+	}
+	if err := json.Unmarshal(response.Body, &answer); err != nil {
+		return exit.New(exit.Failed, "%s did not answer a note", request.Path)
+	}
+	// Older servers ignore the commit and return today's note.
+	if commit := query.Get("commit"); commit != "" && !strings.EqualFold(answer.Commit, commit) {
+		return exit.New(exit.Failed, "the server did not return the note at commit %s", commit).
+			WithHint("check that the server supports note history")
+	}
+	switch format {
+	case output.Name:
+		fmt.Fprintln(a.Out, "note/"+strings.TrimPrefix(note, "note/"))
+		return nil
+	case output.JSON, output.YAML:
+		return output.Document(a.Out, format, response.Body)
+	}
+	_, err = fmt.Fprintln(a.Out, strings.TrimSuffix(answer.Body, "\n"))
+	return err
 }
 
 // knowledgeHit is the part of a search hit the text output shows.
@@ -283,7 +280,7 @@ func (a *App) knowledgeSearch() *cobra.Command {
 			"by line and in any upper or lower case. Without --status only active notes are\n" +
 			"searched, and without --kb every knowledge base you can reach.",
 		Example: "  srw kb search 'how do we renew certificates'\n" +
-			"  srw kb search --kb Home --mode exact '- [ ]'\n" +
+			"  srw kb search --kb Home --mode exact -- '- [ ]'\n" +
 			"  srw kb search --tag recipe --mode words soup",
 		Args: exactArgs(1, "the text to search for, in quotes when it has spaces"),
 		RunE: func(command *cobra.Command, args []string) error {
@@ -422,32 +419,76 @@ func (a *App) resolveBase(ctx context.Context, client *api.Client, wanted string
 		WithHint("use the id instead of the name")
 }
 
-// listNotes walks the pages of a list, up to limit notes (0: all of them).
-func (a *App) listNotes(ctx context.Context, client *api.Client, base string, query url.Values, limit int) ([]row, error) {
-	const page = 500
-	path := strings.Replace(routes.KnowledgeNotes.Path, "{kb_id}", base, 1)
-	var notes []row
+// The client escapes the whole path. A note id must stay one path segment.
+func (a *App) knowledgeRequest(ctx context.Context, route routes.Route, kb, note string) (*api.Client, api.Request, error) {
+	note = strings.TrimPrefix(note, "note/")
+	if strings.Contains(route.Path, "{note_id}") && (note == "" || note == "." || note == ".." || strings.Contains(note, "/")) {
+		return nil, api.Request{}, exit.Usagef("give the note's id, not a path")
+	}
+	_, client, err := a.connect(true)
+	if err != nil {
+		return nil, api.Request{}, err
+	}
+	base, err := a.resolveBase(ctx, client, kb)
+	if err != nil {
+		return nil, api.Request{}, err
+	}
+	path := strings.NewReplacer("{kb_id}", base, "{note_id}", note).Replace(route.Path)
+	return client, api.Request{Method: route.Method, Path: path, Known: true}, nil
+}
+
+// knowledgePages follows the cursor until the requested number of rows or the last page.
+func (a *App) knowledgePages(ctx context.Context, route routes.Route, kb, note string, query url.Values, limit int) ([]row, error) {
+	if limit < 0 {
+		return nil, exit.Usagef("--limit cannot be negative")
+	}
+	client, request, err := a.knowledgeRequest(ctx, route, kb, note)
+	if err != nil {
+		return nil, err
+	}
+	page := 500
+	switch route {
+	case routes.KnowledgeVersions:
+		page = 50
+	case routes.KnowledgeDeleted:
+		page = 200
+	}
+	request.Query = query
+	var rows []row
 	for {
 		size := page
-		if limit > 0 && limit-len(notes) < page {
-			size = limit - len(notes)
+		if limit > 0 {
+			size = min(page, limit-len(rows))
 		}
 		query.Set("limit", strconv.Itoa(size))
 		var answer struct {
-			Notes   []json.RawMessage `json:"notes"`
-			Cursor  string            `json:"cursor"`
-			Unknown []string          `json:"unknown_properties"`
+			Notes    []json.RawMessage `json:"notes"`
+			Versions []json.RawMessage `json:"versions"`
+			Cursor   string            `json:"cursor"`
+			Unknown  []string          `json:"unknown_properties"`
 		}
-		request := api.Request{Method: routes.KnowledgeNotes.Method, Path: path, Query: query, Known: true}
 		if err := client.JSON(ctx, request, &answer); err != nil {
 			return nil, err
 		}
-		if notes == nil {
+		items := answer.Notes
+		if route == routes.KnowledgeVersions {
+			items = answer.Versions
+		}
+		if items == nil {
+			return nil, exit.New(exit.Failed, "%s did not answer a list", request.Path)
+		}
+		if rows == nil {
 			a.warnUnknownFields(answer.Unknown)
 		}
-		notes = append(notes, decodeRows(answer.Notes)...)
-		if answer.Cursor == "" || len(answer.Notes) == 0 || (limit > 0 && len(notes) >= limit) {
-			return notes, nil
+		rows = append(rows, decodeRows(items)...)
+		if limit > 0 && len(rows) >= limit {
+			return rows[:limit], nil
+		}
+		if answer.Cursor == "" {
+			return rows, nil
+		}
+		if answer.Cursor == query.Get("cursor") {
+			return nil, exit.New(exit.Failed, "%s returned the same cursor twice", request.Path)
 		}
 		query.Set("cursor", answer.Cursor)
 	}

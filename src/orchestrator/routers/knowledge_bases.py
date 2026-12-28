@@ -22,6 +22,7 @@ from orchestrator.schemas.knowledge_bases import (
     KnowledgeSearch,
     NoteChangeRequest,
     NoteCreate,
+    NoteRestore,
 )
 from orchestrator.security.knowledge_access import (
     KnowledgeApiError,
@@ -29,7 +30,12 @@ from orchestrator.security.knowledge_access import (
     require_knowledge_reader,
 )
 from orchestrator.services import kb_note_commands as commands
-from orchestrator.services import kb_changes, kb_note_requests, knowledge_bases
+from orchestrator.services import (
+    kb_changes,
+    kb_history,
+    kb_note_requests,
+    knowledge_bases,
+)
 
 router = APIRouter(prefix="/api/knowledge", tags=["knowledge bases"])
 
@@ -44,8 +50,32 @@ class KnowledgeBasesDependencies:
     feeds: kb_changes.FeedMemory
 
 
-def get_knowledge_bases_dependencies(request: Request) -> KnowledgeBasesDependencies:
-    """Resolve collaborators only from the application handling this request."""
+def _has_nul(value: Any) -> bool:
+    if isinstance(value, dict):
+        return any(_has_nul(k) or _has_nul(v) for k, v in value.items())
+    if isinstance(value, (list, tuple)):
+        return any(map(_has_nul, value))
+    return isinstance(value, str) and "\x00" in value
+
+
+async def get_knowledge_bases_dependencies(
+    request: Request,
+) -> KnowledgeBasesDependencies:
+    """Reject NUL before a parameter can reach PostgreSQL or Git."""
+    if _has_nul(request.path_params.get("note_id")):
+        raise KnowledgeApiError(404, "not_found", "There is no such note")
+    body = None
+    if request.scope["route"].body_field is not None and await request.body():
+        try:
+            body = await request.json()
+        except ValueError:
+            raise KnowledgeApiError(
+                422, "invalid_parameter", "Send a JSON body"
+            ) from None
+    if _has_nul((request.path_params, request.query_params.multi_items(), body)):
+        raise KnowledgeApiError(
+            422, "invalid_parameter", "Parameters cannot contain NUL"
+        )
     return request.app.state.knowledge_bases_dependencies_factory()
 
 
@@ -131,6 +161,7 @@ async def get_note(
     request: Request,
     kb_id: str,
     note_id: str,
+    commit: str | None = None,
     include: str = Query("", description="`links` names the notes on both ends"),
     dependencies: KnowledgeBasesDependencies = Depends(
         get_knowledge_bases_dependencies
@@ -138,10 +169,79 @@ async def get_note(
 ) -> dict[str, Any]:
     """One note with its text."""
     _user, kb = await require_knowledge_base(request, dependencies.store, kb_id)
+    if commit is not None:
+        if "include" in request.query_params:
+            raise KnowledgeApiError(
+                422,
+                "invalid_parameter",
+                "Leave out include when asking for an older version",
+            )
+        history = await kb_history.history(kb, dependencies.service, dependencies.feeds)
+        return await history.note(note_id, kb_history.commit_id(commit))
     if include not in ("", "links"):
         raise KnowledgeApiError(422, "invalid_parameter", "include knows only links")
     return await knowledge_bases.get_note(
         kb, note_id, include=[include], dependencies=dependencies.service
+    )
+
+
+@router.get("/bases/{kb_id}/notes/{note_id}/versions")
+async def note_versions(
+    request: Request,
+    kb_id: str,
+    note_id: str,
+    limit: int = Query(20, ge=1, le=50),
+    cursor: str | None = Query(None, max_length=4000),
+    dependencies: KnowledgeBasesDependencies = Depends(
+        get_knowledge_bases_dependencies
+    ),
+) -> dict[str, Any]:
+    """The changes to a note, newest first, even after its deletion."""
+    _user, kb = await require_knowledge_base(request, dependencies.store, kb_id)
+    history = await kb_history.history(kb, dependencies.service, dependencies.feeds)
+    return await history.versions(note_id, limit, cursor)
+
+
+@router.get("/bases/{kb_id}/deleted")
+async def deleted_notes(
+    request: Request,
+    kb_id: str,
+    limit: int = Query(50, ge=1, le=200),
+    cursor: str | None = Query(None, max_length=4000),
+    dependencies: KnowledgeBasesDependencies = Depends(
+        get_knowledge_bases_dependencies
+    ),
+) -> dict[str, Any]:
+    """Notes that can be brought back, most recently deleted first."""
+    _user, kb = await require_knowledge_base(request, dependencies.store, kb_id)
+    return await kb_history.deleted(
+        kb, limit, cursor, dependencies=dependencies.service, memory=dependencies.feeds
+    )
+
+
+@router.post("/bases/{kb_id}/notes/{note_id}/restore")
+async def restore_note(
+    request: Request,
+    kb_id: str,
+    note_id: str,
+    body: NoteRestore = NoteRestore(),
+    if_match: str | None = Header(None),
+    dependencies: KnowledgeBasesDependencies = Depends(
+        get_knowledge_bases_dependencies
+    ),
+) -> dict[str, Any]:
+    """Restore a note in a new commit. Replacing a note needs its version."""
+    user, kb = await require_knowledge_base(
+        request, dependencies.store, kb_id, need="write"
+    )
+    return await commands.run(
+        kb_note_requests.restore(note_id, body, if_match, dependencies.feeds),
+        kb,
+        actor=commands.Actor.of(user),
+        message=body.message,
+        idempotency_key=body.idempotency_key,
+        digest=kb_note_requests.digest("restore", kb.id, note_id, body, if_match),
+        dependencies=dependencies.service,
     )
 
 
@@ -298,15 +398,21 @@ async def get_file(
     request: Request,
     kb_id: str,
     path: str,
+    commit: str | None = None,
     dependencies: KnowledgeBasesDependencies = Depends(
         get_knowledge_bases_dependencies
     ),
 ) -> Response:
     """The Markdown file of a note, byte for byte, with its version as ``ETag``."""
     _user, kb = await require_knowledge_base(request, dependencies.store, kb_id)
-    text, version = await knowledge_bases.read_file(
-        kb, commands.check_note_path(path), dependencies=dependencies.service
-    )
+    path = commands.check_note_path(path)
+    if commit is not None:
+        history = await kb_history.history(kb, dependencies.service, dependencies.feeds)
+        text, version = await history.read_file(path, kb_history.commit_id(commit))
+    else:
+        text, version = await knowledge_bases.read_file(
+            kb, path, dependencies=dependencies.service
+        )
     return Response(
         text.encode("utf-8"),
         media_type="text/markdown; charset=utf-8",

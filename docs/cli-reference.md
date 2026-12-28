@@ -632,6 +632,26 @@ Examples:
   echo '- [ ] Milk' | srw kb create Home Shopping --folder knowledge/lists -f -
 ```
 
+## srw kb deleted
+
+List deleted notes you can bring back, newest first.
+
+```text
+srw kb deleted KB [flags]
+```
+
+| Flag | Meaning |
+|---|---|
+| `--limit int` | At most this many notes (default all) |
+| `--no-headers` | Leave the table's header line out |
+| `--no-trunc` | Print ids in full on a terminal as well |
+
+Examples:
+
+```text
+  srw kb deleted Home
+```
+
 ## srw kb edit
 
 Change the text or the fields of a note.
@@ -696,6 +716,32 @@ Examples:
   srw kb get Home shopping -o json
 ```
 
+## srw kb history
+
+List a note's changes or show its text at one commit.
+
+```text
+srw kb history KB NOTE [COMMIT] [flags]
+```
+
+```text
+List the changes, newest first, even for a deleted note. FROM gives the old
+path for a move and the source commit for a restore. Pass a full commit id
+to read the note as it was then.
+```
+
+| Flag | Meaning |
+|---|---|
+| `--limit int` | At most this many changes (default all) |
+| `--no-headers` | Leave the table's header line out |
+
+Examples:
+
+```text
+  srw kb history Home shopping --limit 5
+  srw kb history Home shopping 8fc251949677d7e3a58f6ef427cb6035bf92fb88
+```
+
 ## srw kb list
 
 List your knowledge bases, or the notes of one.
@@ -723,6 +769,39 @@ Examples:
   srw kb list
   srw kb list Home --tag family --sort title
   srw kb list Home --type plan --property 'due<=2027-01-31' --sort property.due
+```
+
+## srw kb restore
+
+Bring back a deleted note or an earlier version.
+
+```text
+srw kb restore KB NOTE [COMMIT] [flags]
+```
+
+```text
+Without COMMIT, bring back a deleted note as it was before deletion. With
+COMMIT, use the note as it was at that commit. Find it with `srw kb history`.
+
+To replace a note, give --version with the version you read from
+`srw kb get KB NOTE -o json`, or use --overwrite. With --id you get a new
+note and the original stays as it is.
+```
+
+| Flag | Meaning |
+|---|---|
+| `--id string` | Create a new note with this id beside the original |
+| `--message string` | Commit message |
+| `--overwrite` | Replace whatever text is there |
+| `--path string` | Where to put a deleted or new note, e.g. knowledge/lists/shopping.md |
+| `--version string` | Change it only if it still is this version |
+
+Examples:
+
+```text
+  srw kb restore Home shopping
+  srw kb restore Home shopping COMMIT --version VERSION
+  srw kb restore Home shopping COMMIT --id old-list
 ```
 
 ## srw kb rm
@@ -774,7 +853,7 @@ Examples:
 
 ```text
   srw kb search 'how do we renew certificates'
-  srw kb search --kb Home --mode exact '- [ ]'
+  srw kb search --kb Home --mode exact -- '- [ ]'
   srw kb search --tag recipe --mode words soup
 ```
 

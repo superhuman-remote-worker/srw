@@ -54,10 +54,31 @@ class KnowledgeSearch(NoteFilters):
     )
 
 
-class _NoteWrite(BaseModel):
-    """What creating and changing a note have in common."""
-
+class _CommitRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
+
+    message: str | None = Field(
+        None, max_length=2000, description="Commit message; SRW writes one otherwise"
+    )
+    idempotency_key: str | None = Field(
+        None,
+        min_length=1,
+        max_length=200,
+        description="Send the same key and body again to repeat a request safely",
+    )
+
+
+class NoteRestore(_CommitRequest):
+    """Bring back a previous file, optionally as a new note."""
+
+    commit: str | None = None
+    version: str | None = Field(None, max_length=64)
+    id: str | None = None
+    path: str | None = None
+
+
+class _NoteWrite(_CommitRequest):
+    """What creating and changing a note have in common."""
 
     description: str | None = Field(None, max_length=1000)
     aliases: list[str] | None = Field(None, max_length=50)
@@ -69,15 +90,6 @@ class _NoteWrite(BaseModel):
             "Header fields of your own, e.g. due or person. A value sets a field "
             "and null removes it; fields you do not name stay"
         ),
-    )
-    message: str | None = Field(
-        None, max_length=2000, description="Commit message; SRW writes one otherwise"
-    )
-    idempotency_key: str | None = Field(
-        None,
-        min_length=1,
-        max_length=200,
-        description="Send the same key and body again to repeat a request safely",
     )
 
 
@@ -143,6 +155,7 @@ __all__ = [
     "NoteChangeRequest",
     "NoteCreate",
     "NoteFilters",
+    "NoteRestore",
     "NoteStatus",
     "NoteTextEdit",
     "SearchMode",

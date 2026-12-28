@@ -17,6 +17,7 @@ import httpx
 import pytest
 
 from orchestrator.services import gitea as gitea_mod
+from shared.runtime.services.forge import git_blob_sha
 from orchestrator.services import project_loops, subjob_output
 from orchestrator.services.cloud.base import SessionFolderHandle
 from orchestrator.services.job_export import JobExportDependencies, deliver_job_outbox
@@ -51,7 +52,7 @@ class _Gitea:
                 "encoding": "base64",
                 "size": len(body),
                 "content": base64.b64encode(shown).decode(),
-                "sha": "blob1",
+                "sha": git_blob_sha(body),
                 "last_commit_sha": "commit1",
             },
         )
@@ -132,7 +133,7 @@ class TestRead:
         read = await _Gitea({"m.md": video}).client().read_text_file("job-1", "m.md")
         empty = await _Gitea({"m.md": b""}).client().read_text_file("job-1", "m.md")
 
-        assert (read.status, read.blob_sha) == ("unreadable", "blob1")
+        assert (read.status, read.blob_sha) == ("unreadable", git_blob_sha(video))
         assert (empty.status, empty.text) == ("found", "")
 
 

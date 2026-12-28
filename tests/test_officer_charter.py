@@ -136,7 +136,7 @@ def _session_context(
             runtime_actor=actor,
         )
     ]
-    ctx._thread_id = thread_id
+    ctx.thread_id = thread_id
     ctx.has_git = MagicMock(return_value=False)
     return ctx
 
@@ -384,6 +384,8 @@ class TestCharterWriteAuthority:
         )
         if allowed:
             canonical_write.assert_called_once()
+            assert canonical_write.call_args.args[3] is None
+            assert canonical_write.call_args.kwargs["session_id"] == ctx.thread_id
         else:
             canonical_write.assert_not_called()
             assert "No changes were made" in result

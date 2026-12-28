@@ -300,10 +300,11 @@ class TestNoteFields:
         f = note_fields("knowledge/n.md", None, "# N\n\nbody")
         assert f["priority"] is None
 
-    def test_invalid_priority_falls_back_to_normal(self):
+    @pytest.mark.parametrize("value", ["URGENT!!", float("inf")])
+    def test_invalid_priority_falls_back_to_normal(self, value):
         # Present but unparseable (a human typo) -- still a safe default,
         # unlike the absent case above.
-        fm = {"id": "n", "type": "feature", "priority": "URGENT!!"}
+        fm = {"id": "n", "type": "feature", "priority": value}
         f = note_fields("knowledge/n.md", fm, "b")
         assert f["priority"] == 1
 

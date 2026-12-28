@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/url"
 	"strings"
 	"unicode/utf8"
 
@@ -230,16 +229,9 @@ func (a *App) knowledgeRemove() *cobra.Command {
 					return err
 				}
 			}
-			_, client, err := a.connect(true)
+			client, request, err := a.knowledgeRequest(command.Context(), routes.KnowledgeDelete, args[0], args[1])
 			if err != nil {
 				return err
-			}
-			base, err := a.resolveBase(command.Context(), client, args[0])
-			if err != nil {
-				return err
-			}
-			request := api.Request{
-				Method: routes.KnowledgeDelete.Method, Path: notePath(routes.KnowledgeDelete, base, args[1]), Known: true,
 			}
 			if version != "" {
 				request.Header = http.Header{"If-Match": {`"` + version + `"`}}
@@ -256,20 +248,11 @@ func (a *App) knowledgeRemove() *cobra.Command {
 	return command
 }
 
-func notePath(route routes.Route, base, note string) string {
-	note = strings.TrimPrefix(note, "note/")
-	return strings.NewReplacer("{kb_id}", base, "{note_id}", url.PathEscape(note)).Replace(route.Path)
-}
-
 // writeNote sends a change and prints what became of it. A change whose
 // answer is lost is sent again with the same key, which cannot do it twice.
 func (a *App) writeNote(command *cobra.Command, kb, note string, route routes.Route, body map[string]any, done string) error {
 	ctx := command.Context()
-	_, client, err := a.connect(true)
-	if err != nil {
-		return err
-	}
-	base, err := a.resolveBase(ctx, client, kb)
+	client, request, err := a.knowledgeRequest(ctx, route, kb, note)
 	if err != nil {
 		return err
 	}
@@ -278,7 +261,7 @@ func (a *App) writeNote(command *cobra.Command, kb, note string, route routes.Ro
 		return err
 	}
 	body["idempotency_key"] = key
-	request := api.Request{Method: route.Method, Path: notePath(route, base, note), Body: body, Known: true}
+	request.Body = body
 	response, err := a.sendUntilAnswered(ctx, client, request)
 	if err != nil {
 		return err
