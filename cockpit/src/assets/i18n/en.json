@@ -72,6 +72,8 @@
       "message_agent": "Message subagent",
       "stop_agent": "Stop subagent",
       "list_agents": "List subagents",
+      "list_peers": "List other agents",
+      "message_peer": "Message another agent",
       "job_complete": "Complete job",
       "mark_complete": "Mark complete",
       "set_canvas": "Present in Canvas",
@@ -3166,6 +3168,7 @@
         "control_pending": "A session change is still being applied.",
         "pending_input_delivery": "New session input is still being settled.",
         "pending_scheduled_wake": "A scheduled update is still pending.",
+        "pending_peer_message": "A message from another agent is still on its way.",
         "pending_child": "A delegated task is still reporting back.",
         "pending_job_wake": "A job result is still being delivered.",
         "active_job": "A delegated job is still running.",
@@ -3225,6 +3228,8 @@
       "resumeSession": "Resume Session",
       "resuming": "Resuming...",
       "resumeFailed": "Failed to resume session",
+      "peerMessage": "Message from {{from}}",
+      "peerUnread": "{{from}} did not read this message",
       "subagentRecovery": {
         "resumed": "Resumed after the agent process was replaced",
         "finished": "{{done}} of {{total}} subagents finished",
@@ -3703,6 +3708,8 @@
       "message_agent": "Messaging subagent",
       "stop_agent": "Stopping subagent",
       "list_agents": "Listing subagents",
+      "list_peers": "Looking for other agents",
+      "message_peer": "Messaging another agent",
       "mark_complete": "Marking complete",
       "job_complete": "Completing job"
     },
@@ -3724,6 +3731,7 @@
       "cloud": "Cloud storage",
       "communication": "Communication",
       "delegation": "Delegating work",
+      "peers": "Other agents",
       "orchestrator": "Fleet management",
       "agent_catalog": "Looking up experts and skills",
       "catalog_authoring": "Authoring experts and automations",
@@ -3744,6 +3752,7 @@
       "communication": "messages",
       "core": "tasks",
       "delegation": "delegations",
+      "peers": "agent lookups",
       "email": "mail ops",
       "evaluation": "evals",
       "git": "git ops",
@@ -3782,6 +3791,7 @@
       "communication": "message",
       "core": "task",
       "delegation": "delegation",
+      "peers": "agent lookup",
       "email": "mail op",
       "evaluation": "eval",
       "git": "git op",
@@ -6145,6 +6155,7 @@
     },
     "iter": "iter {{n}}",
     "human": "Human",
+    "event": "Event",
     "assistant": "Assistant",
     "reasoning": "Reasoning",
     "context": "Injected context",
@@ -6479,6 +6490,10 @@
       "delegation": {
         "label": "Delegation",
         "description": "Ability to spawn and control foreground or background subagents"
+      },
+      "peers": {
+        "label": "Other Agents",
+        "description": "Ability to see the other agents running in the same project and to message them. They see this agent too"
       },
       "email": {
         "label": "Email",

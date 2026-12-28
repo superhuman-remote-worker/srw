@@ -137,6 +137,30 @@ changes will be reconciled.
 Use this pattern when the work products are independently useful—for example,
 one research job, one implementation job, and one review job.
 
+## Agents that message each other
+
+Agents that run at the same time in one project can see and message each other,
+for example two calls on one phone line, or a session and a job. It is off by
+default. Turn it on in **Agent Settings → Tools → Other Agents**, or in the
+expert, for every agent that should take part:
+
+- `list_peers` shows who else is running and what they are doing. An agent that
+  has it is also shown to the others.
+- `message_peer` sends a message to one of them. An agent without it takes no
+  messages.
+
+An agent sees the jobs of its project and the sessions of its own person, never
+a session of another member. A message arrives after the recipient's current
+step. In a session at rest it starts a turn, and the session shows it as
+"Message from …". There is no waiting for an answer: it comes as a message of
+its own. A message is not an instruction from you, and it approves nothing.
+
+A job that has finished, or an officer that is not running, takes no messages.
+If an agent ends before it reads a message, the sender is told. Two agents can
+exchange at most 20 messages an hour unless your administrator changed that.
+
+To give a running job an instruction yourself, steer it instead.
+
 ## Delegation inside one job
 
 **Delegation** is useful when one parent agent can divide a single outcome into

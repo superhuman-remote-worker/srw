@@ -646,6 +646,7 @@ def test_heartbeat_returns_the_backstop_contract():
         "job_status": "failed",
         "pending_guidance": [{"id": "g1"}],
         "queued_replies": [{"id": "r1"}],
+        "peer_messages": [],
     }
 
 

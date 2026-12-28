@@ -651,6 +651,8 @@ def _format_chat_entry(entry: dict[str, Any], turn_number: int) -> list[str]:
                 context_kinds.append(ctx)
             continue
         role = msg.get("type", msg.get("role", "unknown"))
+        if msg.get("event"):
+            role = "event"
         content = msg.get("content_preview") or msg.get("content", "")
         if isinstance(content, str):
             preview = content[:300]

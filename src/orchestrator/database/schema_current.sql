@@ -32381,6 +32381,43 @@ COMMENT ON TABLE public.officer_ticket_deliverable_requirements IS 'Monotonic pe
 
 
 --
+-- Name: peer_messages; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.peer_messages (
+    id uuid NOT NULL,
+    kind text DEFAULT 'message'::text NOT NULL,
+    about_id uuid,
+    project_id uuid NOT NULL,
+    sender_kind text NOT NULL,
+    sender_id uuid NOT NULL,
+    sender_label text NOT NULL,
+    recipient_kind text NOT NULL,
+    recipient_id uuid NOT NULL,
+    recipient_label text NOT NULL,
+    body text NOT NULL,
+    state text DEFAULT 'sent'::text NOT NULL,
+    reason text,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    checked_at timestamp with time zone,
+    settled_at timestamp with time zone,
+    CONSTRAINT peer_messages_about_check CHECK (((kind = 'notice'::text) = (about_id IS NOT NULL))),
+    CONSTRAINT peer_messages_kind_check CHECK ((kind = ANY (ARRAY['message'::text, 'notice'::text]))),
+    CONSTRAINT peer_messages_recipient_kind_check CHECK ((recipient_kind = ANY (ARRAY['session'::text, 'job'::text]))),
+    CONSTRAINT peer_messages_sender_kind_check CHECK ((sender_kind = ANY (ARRAY['session'::text, 'job'::text]))),
+    CONSTRAINT peer_messages_settled_check CHECK (((state = 'sent'::text) = (settled_at IS NULL))),
+    CONSTRAINT peer_messages_state_check CHECK ((state = ANY (ARRAY['sent'::text, 'delivered'::text, 'not_delivered'::text])))
+);
+
+
+--
+-- Name: TABLE peer_messages; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.peer_messages IS 'Messages between running agents (list_peers / message_peer). It is the queue a job reads its messages from; a session gets them as input deliveries with the same id. A notice tells a sender that a message was not read, once.';
+
+
+--
 -- Name: pinned_job_deliveries; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -38571,6 +38608,14 @@ ALTER TABLE ONLY public.officer_ticket_deliverable_requirements
 
 
 --
+-- Name: peer_messages peer_messages_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.peer_messages
+    ADD CONSTRAINT peer_messages_pkey PRIMARY KEY (id);
+
+
+--
 -- Name: pinned_job_deliveries pinned_job_deliveries_job_id_marker_digest_key; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -41859,6 +41904,41 @@ CREATE INDEX idx_officer_ticket_claims_project_ticket ON public.officer_ticket_c
 
 
 --
+-- Name: idx_peer_messages_pair; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_peer_messages_pair ON public.peer_messages USING btree (sender_id, recipient_id, created_at);
+
+
+--
+-- Name: idx_peer_messages_project; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_peer_messages_project ON public.peer_messages USING btree (project_id);
+
+
+--
+-- Name: idx_peer_messages_received; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_peer_messages_received ON public.peer_messages USING btree (recipient_id, created_at);
+
+
+--
+-- Name: idx_peer_messages_settled; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_peer_messages_settled ON public.peer_messages USING btree (settled_at) WHERE (state <> 'sent'::text);
+
+
+--
+-- Name: idx_peer_messages_waiting; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_peer_messages_waiting ON public.peer_messages USING btree (recipient_id, created_at) WHERE (state = 'sent'::text);
+
+
+--
 -- Name: idx_project_contacts_contact; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -43326,6 +43406,13 @@ CREATE UNIQUE INDEX uq_notifications_recipient_dedup ON public.notifications USI
 --
 
 CREATE UNIQUE INDEX uq_officer_floor_wake_active_episode ON public.officer_floor_wake_episodes USING btree (project_id, officer_incarnation, pool) WHERE (resolved_at IS NULL);
+
+
+--
+-- Name: uq_peer_messages_notice; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX uq_peer_messages_notice ON public.peer_messages USING btree (about_id) WHERE (about_id IS NOT NULL);
 
 
 --
@@ -47138,6 +47225,14 @@ ALTER TABLE ONLY public.officer_ticket_claims
 
 ALTER TABLE ONLY public.officer_ticket_deliverable_requirements
     ADD CONSTRAINT officer_ticket_deliverable_requirements_project_id_fkey FOREIGN KEY (project_id) REFERENCES public.projects(id) ON DELETE CASCADE;
+
+
+--
+-- Name: peer_messages peer_messages_project_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.peer_messages
+    ADD CONSTRAINT peer_messages_project_id_fkey FOREIGN KEY (project_id) REFERENCES public.projects(id) ON DELETE CASCADE;
 
 
 --

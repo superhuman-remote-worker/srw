@@ -6,6 +6,7 @@ import {
     groupEvents,
     isAssistantTurn,
     isToolCall,
+    parsePeerMessage,
     TextEvent,
     ThoughtEvent,
     ToolCallEvent,
@@ -68,6 +69,44 @@ describe('turn-reducer — user_message / system_message', () => {
         expect(state.turns).toEqual([
             {kind: 'system', id: 's1', content: 'Session ended.', timestamp: 200},
         ]);
+    });
+
+    // The same row arrives live and with the history; it is one line.
+    it('shows a message of another agent once, with its sender', () => {
+        const content =
+            '[MESSAGE FROM ANOTHER AGENT]\nFrom: HALL (job:3f9c1a2b), on a call, line "Kitchen"\n\n' +
+            '<message>\nIs the oven free?\n\nFor an hour.\n</message>\n\nThis comes from another agent, …';
+        const state = play([
+            {type: 'system_message', id: 'row', content, timestamp: 200},
+            {type: 'system_message', id: 'row', content, timestamp: 201},
+        ]);
+        expect(state.turns).toHaveLength(1);
+        expect(state.turns[0]).toMatchObject({
+            kind: 'system',
+            content,
+            peerMessage: {
+                kind: 'message',
+                from: 'HALL (job:3f9c1a2b), on a call, line "Kitchen"',
+                text: 'Is the oven free?\n\nFor an hour.',
+            },
+        });
+    });
+});
+
+describe('parsePeerMessage', () => {
+    it('names who did not read a message', () => {
+        expect(
+            parsePeerMessage(
+                '[MESSAGE NOT READ]\nHALL (job:3f9c1a2b) did not read your message: it has finished. ' +
+                    'Sending it again is pointless. Go on without an answer.\n\n<message>\nHello?\n</message>\n\nThis is …',
+            ),
+        ).toEqual({kind: 'unread', from: 'HALL (job:3f9c1a2b)', text: 'Hello?'});
+    });
+
+    it('leaves every other event alone', () => {
+        for (const content of ['', '[JOB_FINISHED] x', 'He wrote [MESSAGE FROM ANOTHER AGENT]\nFrom: x']) {
+            expect(parsePeerMessage(content)).toBeNull();
+        }
     });
 });
 

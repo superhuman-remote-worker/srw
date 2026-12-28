@@ -16,6 +16,7 @@ leaves it out.
 from typing import Any, Dict
 
 from shared.orch_surface.jobs import registry_metadata
+from shared.orch_surface.peers import PEER_DESCRIPTORS
 
 from shared.tool_catalog.names import (
     APP_GUIDE_LOADER_TOOL,
@@ -1131,6 +1132,11 @@ ORCHESTRATOR_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
     },
     **_orchestrator_api_calls(registry_metadata()),
 }
+
+# orch_surface/peers: the other running agents of the project
+PEER_TOOLS_METADATA: Dict[str, Dict[str, Any]] = _orchestrator_api_calls(
+    {item.name: item.registry_metadata() for item in PEER_DESCRIPTORS}
+)
 
 
 # orchestrator/projects

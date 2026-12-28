@@ -637,6 +637,7 @@ def _settings(**over: Any) -> DeploymentSettings:
         completion_commands_enabled=False,
         completion_status_reorder_enabled=False,
         persistent_agent_reconciliation_enabled=False,
+        peer_messages_per_hour=20,
         officer_runtime_verification_enabled=False,
         officer_auto_pull_release_enabled=False,
         completion_finalizer_inline_delay_seconds=0.0,

@@ -59,6 +59,7 @@ from orchestrator.services import (
     notification_steps,
     officer_watchdog as officer_watchdog_service,
     openrouter_pricing,
+    peer_messages,
     persistent_provisioner as persistent_provisioner_module,
     pinned_k8s_reconciliation as pinned_k8s_reconciliation_service,
     project_loop_advance as project_loop_advance_service,
@@ -166,6 +167,7 @@ BACKGROUND_TASK_SHUTDOWN_ORDER: tuple[str, ...] = (
     "main_cloud_listen",
     "automation_cron",
     "scheduled_jobs",
+    "peer_messages",
     "project_loop_sweeper",
     "stale_verification_sweeper",
     "session_wake_sweeper",
@@ -919,6 +921,12 @@ async def start_background_tasks(
             resources.shutdown_event,
             jobs_composition.scheduled_jobs_dependencies(resources),
         ),
+    )
+    # Messages between running agents: closes the read ones and tells the
+    # sender of one that nobody will read.
+    tasks.start(
+        "peer_messages",
+        peer_messages.sweep_loop(resources.shutdown_event, resources.postgres_db),
     )
     # Safety-net for project self-improvement loops: recover any loop whose
     # current job went terminal without the completion hook advancing it.

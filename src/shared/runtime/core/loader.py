@@ -2475,6 +2475,10 @@ class ToolsConfig:
     mcp: List[str] = field(default_factory=list)
     communication: List[str] = field(default_factory=list)
     delegation: List[str] = field(default_factory=list)
+    # The other running agents of the project (list_peers). Naming the tool is
+    # also what makes an agent visible to them.
+    # knowledge-base/knowledge/features/agent_to_agent_messages.md
+    peers: List[str] = field(default_factory=list)
     # Descriptor-backed orchestrator job surface. The flat ``orchestrator``
     # category below remains for non-job application tools.
     job_control: List[str] = field(default_factory=list)
@@ -3804,6 +3808,7 @@ def load_agent_config(
         mcp=tools_data.get("mcp", []),
         communication=tools_data.get("communication", []),
         delegation=tools_data.get("delegation", []),
+        peers=tools_data.get("peers", []),
         job_control=tools_data.get("job_control", []),
         job_inspection=tools_data.get("job_inspection", []),
         orchestrator=tools_data.get("orchestrator", []),
@@ -4098,6 +4103,7 @@ def load_agent_config_from_dict(
         mcp=tools_data.get("mcp", []),
         communication=tools_data.get("communication", []),
         delegation=tools_data.get("delegation", []),
+        peers=tools_data.get("peers", []),
         job_control=tools_data.get("job_control", []),
         job_inspection=tools_data.get("job_inspection", []),
         orchestrator=tools_data.get("orchestrator", []),
@@ -7006,6 +7012,25 @@ def past_sessions_system_floor(
     return PAST_SESSIONS_FLOOR
 
 
+#: Measured with DeepSeek V4.1 Flash and gemma 4 (28 December 2026): with the
+#: tool alone they looked in 10 and 0 of 16 calls, with this in 16 and 14.
+PEERS_FLOOR = """<other_agents>
+When a person asks who else you are talking with, or what other agents are doing, look with list_peers first: you cannot know it otherwise. A row marked "you, in another run" is you, talking with somebody else or working on something else: say so. Say nothing about other agents unasked.
+</other_agents>"""
+
+
+def peers_system_floor(
+    tool_names: "set[str] | frozenset[str] | list[str] | tuple[str, ...] | None",
+) -> str:
+    """When to look for the other running agents, or "" without the tool.
+
+    knowledge-base/knowledge/features/agent_to_agent_messages.md §4.3. Here
+    for the reasons :func:`scheduled_work_system_floor` gives, in sessions and
+    jobs alike.
+    """
+    return PEERS_FLOOR if "list_peers" in set(tool_names or ()) else ""
+
+
 def scheduled_work_system_floor(
     tool_names: "set[str] | frozenset[str] | list[str] | tuple[str, ...] | None",
 ) -> str:
@@ -7412,6 +7437,11 @@ def get_phase_system_prompt(
         if delegation_floor:
             rendered = f"{rendered}\n\n{delegation_floor}"
 
+        # The other running agents of the project. Empty without the tool.
+        peers_floor = peers_system_floor(tool_names)
+        if peers_floor:
+            rendered = f"{rendered}\n\n{peers_floor}"
+
         # This session's cloud folders: what is mounted and what is not (D7,
         # main cloud slice 3). Empty for a session without cloud folders.
         cloud_floor = cloud_mount_system_floor(
@@ -7589,6 +7619,10 @@ def _render_worker_prompt(
     delegation_floor = delegation_system_floor(tool_names)
     if delegation_floor:
         rendered = f"{rendered}\n\n{delegation_floor}"
+
+    peers_floor = peers_system_floor(tool_names)
+    if peers_floor:
+        rendered = f"{rendered}\n\n{peers_floor}"
 
     return with_current_date(rendered, config_timezone(config))
 

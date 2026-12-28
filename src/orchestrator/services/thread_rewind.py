@@ -152,6 +152,13 @@ async def _unsettled_reason(
         thread_id,
     ):
         return "pending_scheduled_wake"
+    if await conn.fetchval(
+        "SELECT EXISTS (SELECT 1 FROM peer_messages WHERE recipient_id=$1 "
+        "AND recipient_kind='session' AND state='sent' AND NOT EXISTS ("
+        "SELECT 1 FROM thread_input_deliveries WHERE delivery_id=peer_messages.id))",
+        thread_id,
+    ):
+        return "pending_peer_message"
     if await conn.fetchval(LIVE_SESSION_CHILD_EXISTS_SQL, thread_id):
         return "pending_child"
 

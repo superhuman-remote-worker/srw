@@ -87,6 +87,7 @@ from orchestrator.services.session_runtime_admission import (
     thread_runtime_refusal_detail,
 )
 from orchestrator.services.stateless_workspace_gate import thread_metadata_object
+from shared.peer_messages import waiting_for_job
 from shared.run_queue import LANE_PINNED
 from shared.session_subagent_batch import (
     SESSION_SUBAGENT_BATCH_SETTLE_CONTRACT,
@@ -794,6 +795,19 @@ async def agent_heartbeat(
                 pending_guidance = None
                 queued_replies = None
 
+        # Messages of other running agents, in a field of their own: an agent
+        # from before does not know it, so it never shows one as a person's.
+        # None means "no information", as above.
+        peer_messages: list[dict[str, str]] | None = None
+        if heartbeat.current_job_id:
+            try:
+                async with postgres_db.acquire() as conn:
+                    peer_messages = await waiting_for_job(
+                        conn, heartbeat.current_job_id
+                    )
+            except Exception:
+                logger.debug("peer messages of a job not read", exc_info=True)
+
         # A pinned session's fan-out switch (P5). Best-effort like the rest:
         # an absent pair means "no change" to the agent, never "off".
         try:
@@ -816,6 +830,7 @@ async def agent_heartbeat(
             "job_status": job_status,
             "pending_guidance": pending_guidance,
             "queued_replies": queued_replies,
+            "peer_messages": peer_messages,
             **advertisement,
         }
     except HTTPException:

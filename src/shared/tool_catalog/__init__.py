@@ -46,6 +46,7 @@ for _metadata_group in (
     _definitions.MEMORY_TOOLS_METADATA,
     _definitions.COMMUNICATION_TOOLS_METADATA,
     _definitions.ORCHESTRATOR_TOOLS_METADATA,
+    _definitions.PEER_TOOLS_METADATA,
     _definitions.PROJECT_TOOLS_METADATA,
     _definitions.REPOSITORY_TOOLS_METADATA,
     _definitions.CATALOG_TOOLS_METADATA,

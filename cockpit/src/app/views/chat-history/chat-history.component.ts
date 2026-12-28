@@ -175,7 +175,13 @@ interface Body {
               @for (h of t.humans; track h.key) {
                 <div class="message input-message">
                   <div class="message-header">
-                    <span class="message-type human">&#x1F464; {{ 'chatHistory.human' | transloco }}</span>
+                    <span class="message-type human">
+                      @if (h.input.event) {
+                        {{ 'chatHistory.event' | transloco }}
+                      } @else {
+                        &#x1F464; {{ 'chatHistory.human' | transloco }}
+                      }
+                    </span>
                   </div>
                   <div class="message-content" [class.expanded]="isExpanded(h.key)">{{ bodyText(h.input, h.key) }}</div>
                   @if (canExpand(h.input)) {
