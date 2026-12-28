@@ -17,16 +17,6 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from shared.runtime.services.knowledge_store import (
-    ANY_VERSION,
-    KbWatermark,
-    StoredNote,
-)
-from shared.runtime.knowledge.chunker import CHUNKER_VERSION
-from shared.runtime.knowledge.gardener import parse_note_md
-
-from orchestrator.services.kb_task_registry import KbDatasourceTaskRegistry
-from orchestrator.services.knowledge_index import KnowledgeIndexDependencies
 from orchestrator.services.kb_reindex import (
     FIRST_SWEEP_DELAY_SECONDS,
     SWEEP_TICK_SECONDS,
@@ -38,9 +28,18 @@ from orchestrator.services.kb_reindex import (
     knowledge_blob_map,
     note_fields,
     plan_reindex,
-    reindex_pipeline_version,
     reindex_kb,
+    reindex_pipeline_version,
     resolve_kb_repo,
+)
+from orchestrator.services.kb_task_registry import KbDatasourceTaskRegistry
+from orchestrator.services.knowledge_index import KnowledgeIndexDependencies
+from shared.runtime.knowledge.chunker import CHUNKER_VERSION
+from shared.runtime.knowledge.gardener import parse_note_md
+from shared.runtime.services.knowledge_store import (
+    ANY_VERSION,
+    KbWatermark,
+    StoredNote,
 )
 
 EMBEDDING_VERSION = f"qwen3-embedding-8b:4096:{CHUNKER_VERSION}"
@@ -1587,7 +1586,7 @@ class TestReindexKbIncremental:
         ("pipeline", "stored"),
         [
             # Files are read as text differently: every one is read again.
-            (CURRENT_VERSION.replace("parser-v2", "parser-v1"), 2),
+            (CURRENT_VERSION.replace("okf-parser-", "old-parser-"), 2),
             # Another model: the stored text gets other vectors, no file is read.
             (CURRENT_VERSION.replace("qwen3", "old-model"), 0),
         ],

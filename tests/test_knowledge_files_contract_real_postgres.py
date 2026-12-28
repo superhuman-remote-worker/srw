@@ -1225,7 +1225,7 @@ async def test_large_reads_hold_capacity_through_send_and_disconnect(api, monkey
             == size
         )
         assert budget.available == budget.capacity - 4 * size
-        # Leave room for one writer only after three phones disconnect.
+        # One phone frees less than a writer needs. Two free enough.
         reserved = budget.available
         await budget.acquire(reserved)
         start = time.monotonic()
@@ -1242,12 +1242,14 @@ async def test_large_reads_hold_capacity_through_send_and_disconnect(api, monkey
         tasks.append(moving)
         await asyncio.sleep(0.25)
         assert not pending.done() and not moving.done()
-        for task in tasks[:3]:
-            task.cancel()
+        tasks[0].cancel()
+        await asyncio.gather(tasks[0], return_exceptions=True)
+        assert not pending.done() and not moving.done()
+        tasks[1].cancel()
         async with asyncio.timeout(5):
             await asyncio.gather(pending, moving)
         release.set()
-        await tasks[3]
+        await asyncio.gather(*tasks[2:4])
         budget.release(reserved)
         assert budget.available == budget.capacity
     finally:

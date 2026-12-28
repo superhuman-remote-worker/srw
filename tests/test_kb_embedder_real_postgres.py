@@ -22,7 +22,8 @@ import pytest_asyncio  # noqa: E402
 from pgvector.asyncpg import register_vector  # noqa: E402
 
 from orchestrator.database.migrate import run_migrations  # noqa: E402
-from orchestrator.services import kb_embedder, kb_materialize as km  # noqa: E402
+from orchestrator.services import kb_embedder  # noqa: E402
+from orchestrator.services import kb_materialize as km
 from orchestrator.services.kb_embedder import KbEmbedder, embed_due_notes  # noqa: E402
 from orchestrator.services.kb_reindex import (  # noqa: E402
     KbRepoRef,
@@ -137,29 +138,25 @@ class Desk:
 
     async def change(self, change, *, slug="plants", store=None, **kw):
         """An agent's change through the real function, commit and store."""
-        with (
-            patch.object(km, "resolve_kb_repo", AsyncMock(return_value=REF)),
-            patch.object(km, "pause_before_attempt", AsyncMock()),
-        ):
-            self.ledger.begin_knowledge_materialization.return_value = {
-                "id": uuid.uuid4(),
-                "attempt_claimed": True,
+        self.ledger.begin_knowledge_materialization.return_value = {
+            "id": uuid.uuid4(),
+            "attempt_claimed": True,
+        }
+        self.ledger.finish_knowledge_materialization.side_effect = (
+            lambda _id, *, canonical, **_: {
+                "canonical_state": "canonical" if canonical else "failed"
             }
-            self.ledger.finish_knowledge_materialization.side_effect = (
-                lambda _id, *, canonical, **_: {
-                    "canonical_state": "canonical" if canonical else "failed"
-                }
-            )
-            return await km.materialize_knowledge_change(
-                postgres_db=self.ledger,
-                gitea_client=self.forge,
-                project_id=str(self.kb),
-                slug=slug,
-                change=change,
-                store=store or self.store,
-                embedding_service=self.embeddings,
-                **kw,
-            )
+        )
+        return await km.materialize_knowledge_change(
+            postgres_db=self.ledger,
+            gitea_client=self.forge,
+            project_id=str(self.kb),
+            slug=slug,
+            change=change,
+            store=store or self.store,
+            embedding_service=self.embeddings,
+            **kw,
+        )
 
     async def row(self, path=PATH):
         return await self.pool.fetchrow(
@@ -214,7 +211,10 @@ class _Reads:
 
 
 @pytest_asyncio.fixture
-async def desk(pool):
+async def desk(pool, monkeypatch):
+    # All concurrent writers share the same repository.
+    monkeypatch.setattr(km, "resolve_kb_repo", AsyncMock(return_value=REF))
+    monkeypatch.setattr(km, "pause_before_attempt", AsyncMock())
     return Desk(pool)
 
 

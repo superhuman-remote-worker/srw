@@ -1698,6 +1698,8 @@ SRW can also repair a link that worked only by name. For example,
 `knowledge/recipes/stew.md`, the link becomes `[Soup](../recipes/stew.md)`.
 Paths starting with `/` or `knowledge/` keep that start. SRW keeps headings,
 labels, titles, `.md`, angle brackets and percent encoding where used.
+It reads escaped punctuation such as `bowl\(new\).png` and accepts titles
+in single quotes, double quotes or parentheses.
 It changes no other text or line endings.
 
 In the header, SRW updates links in `related` (including bare names) and
@@ -1709,8 +1711,12 @@ spoil the YAML or change another value, the header stays as it was.
 
 SRW leaves unresolved links, links within a page (`[[#Stock]]` or `#Stock`)
 and external addresses (including `mailto:` and `//…`) alone. It never
-changes a link in inline code or a fenced code block. The index counts
-such examples, so one can show up in `unresolved` after a move.
+changes a link in inline code or a fenced code block. Four spaces or a
+tab at the start of the text or after a blank line also mark code, except
+in lists and quotes. When the indentation is unclear, SRW treats it as
+text. The index counts examples, so one can show up in `unresolved`
+after a move. Link repair skips files with NUL bytes, a picture signature
+or invalid UTF-8, even with a Markdown name.
 
 #### Repeat a write safely
 
@@ -1749,6 +1755,9 @@ You can create a note and then edit it, or move it and then change its
 text. A `version` always names what you read **before the batch**. If you
 append to a note and then replace its `body`, give the version you read
 before the append. The usual rules for replacing a whole text still apply.
+If another note takes the old path, use that note's original version
+for an operation at that path. Moving a file to its own path leaves
+the other operations in a chain unchanged.
 
 | `op` | What to send |
 |---|---|
@@ -1994,6 +2003,13 @@ have leading or trailing spaces. You can read or delete existing dot files.
 A bad path gives `422 invalid_path`. A folder at the file's path or a file
 in the way of a folder gives `409 path_exists`.
 
+Many computers cannot tell paths apart if they differ only in case or
+in the Unicode spelling of the same characters. Creating, storing,
+moving or restoring a note or file at such a new path also gives
+`409 path_exists`. You can still rename `bowl.png` to `Bowl.png`.
+If another file uses the name, move it away or delete it first. You can
+do both in one batch. SRW leaves existing names from Git pushes alone.
+
 `GET /api/knowledge/bases/{id}` reports the limits in bytes. The defaults are
 `"limits": {"note_bytes": 1000000, "file_bytes": 26214400}`. A note holds
 up to 1,000,000 bytes. A file holds up to 25 MB by default (1 MB = 1,048,576
@@ -2003,8 +2019,10 @@ An oversized note gets `413 note_too_large`.
 
 Each application shares a 256 MB memory budget across reads, writes and
 moves. A file up to 1 MB is free. A larger read counts its size. A write
-or move counts about 2.4 times its size to allow for encoding. A batch
-counts the estimated bytes held at once, up to the whole budget.
+or move counts the bytes to send plus 384 KB for streaming. A batch
+also counts the request body and text held during link repair, up to
+the whole budget. If a plan needs more space than is free, SRW releases
+the branch and plans again from the latest commit when space is available.
 Requests wait in order of arrival for up to 15 seconds, then get
 `503 storage_unavailable` with `Retry-After`.
 

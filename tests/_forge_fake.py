@@ -409,7 +409,11 @@ class ForgeFake:
                 f["path"],
                 None
                 if f["operation"] == "delete"
-                else _stored(base64.b64decode(f["content_b64"])),
+                else _stored(
+                    f["content"]
+                    if "content" in f
+                    else base64.b64decode(f["content_b64"])
+                ),
                 f.get("sha"),
             )
             for f in files

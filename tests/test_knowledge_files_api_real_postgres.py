@@ -566,10 +566,10 @@ async def test_picture_move_checks_indexed_text_and_only_reads_candidates(api):
     )
     await api.pool.execute(
         """
-        INSERT INTO knowledge_index(kb_id, project_id, path, note_id, title, note_type, content, blob_sha)
+        INSERT INTO knowledge_index(kb_id, project_id, path, note_id, title, note_type, content, blob_sha, properties)
         SELECT $1,$1,'knowledge/n'||i||'.md','n'||i,'Tea','plan',
                CASE WHEN i=0 THEN $2 ELSE '![Other](plate.png)' END,
-               CASE WHEN i=0 THEN $3 ELSE $4 END
+               CASE WHEN i=0 THEN $3 ELSE $4 END, '{}'::jsonb
         FROM generate_series(0,2999) AS i""",
         HOME,
         text,
@@ -825,7 +825,7 @@ async def test_disconnected_write_and_repeat(api, server_stops):
 
 
 async def test_two_text_batches_can_take_turns_with_space_for_one(api, monkeypatch):
-    budget = kb_files.FileBudget(9 * MB)
+    budget = kb_files.FileBudget(7 * MB)
     configure(api, file_budget=budget)
     monkeypatch.setattr(kb_files, "WAIT_SECONDS", 2)
     sent, release = asyncio.Event(), asyncio.Event()
@@ -856,3 +856,302 @@ async def test_two_text_batches_can_take_turns_with_space_for_one(api, monkeypat
             release.set()
             await asyncio.gather(first, second)
     assert budget.available == budget.capacity
+
+
+@pytest.mark.parametrize("op", ["delete_file", "put_file", "move_file"])
+async def test_guard_after_path_reuse(api, op):
+    cup = "knowledge/cup.md"
+    soup = "knowledge/soup.md"
+    api.forge.push(REPO, {cup: "Cup", soup: "Soup"})
+    last = {"op": op, "path": cup, "version": blob_id("Cup")}
+    if op == "put_file":
+        last["text"] = "---\nid: soup\n---\nHot"
+    if op == "move_file":
+        last["to"] = "knowledge/pot.md"
+    body = {
+        "operations": [
+            {"op": "move_file", "path": cup, "to": "knowledge/cup2.md"},
+            {"op": "move_file", "path": soup, "to": cup},
+            last,
+        ]
+    }
+    refused = await api.ask("POST", CHANGES, json=body, status=422)
+    assert refused["detail"]["errors"][0]["status"] == 412
+    assert not api.forge.commit_calls
+    last["version"] = blob_id("Soup")
+    done = await api.ask("POST", CHANGES, json=body)
+    result = done["results"][-1]
+    assert result["id"] == "soup" and result["previous_version"] == blob_id("Soup")
+    assert api.forge.text(REPO, "knowledge/cup2.md").endswith("Cup")
+
+
+async def test_new_note_at_vacated_path_has_no_previous_version(api):
+    api.forge.push(REPO, {MENU: "Menu"})
+    ops = [
+        {"op": "move_file", "path": MENU, "to": "knowledge/list.md"},
+        {"op": "put_file", "path": MENU, "text": "---\nid: dinner\n---\nSoup"},
+    ]
+    done = await api.ask("POST", CHANGES, json={"operations": ops})
+    assert done["results"][-1]["previous_version"] is None
+
+
+async def test_binary_link_candidates_keep_their_bytes(api):
+    original = {
+        "knowledge/log.md": b"\0![Bowl](bowl.png)",
+        "knowledge/pic.gif": b"GIF89a![Bowl](bowl.png)",
+        "knowledge/raw/index.md": b"\xff![Bowl](../bowl.png)",
+        "knowledge/food.md": "GIF89a![Bowl](bowl.png)",
+    }
+    api.forge.push(REPO, {PIC: PNG, **original})
+    dest = "knowledge/pics/index.md"
+    ops = [
+        {"op": "move_file", "path": PIC, "to": NEW},
+        {"op": "move_file", "path": "knowledge/pic.gif", "to": dest},
+    ]
+    done = await api.ask("POST", CHANGES, json={"operations": ops})
+    assert not done["links_updated"]
+    assert api.forge.raw(REPO, dest) == original.pop("knowledge/pic.gif")
+    for path, data in original.items():
+        assert api.forge.raw(REPO, path) == (
+            data.encode() if isinstance(data, str) else data
+        )
+
+
+async def test_oversize_header_is_a_candidate(api):
+    text = '---\nphoto: "[Bowl](bowl.png)"\ninfo: ' + "x" * 65536 + "\n---\n# Menu\n"
+    api.forge.push(REPO, {PIC: PNG, MENU: text})
+    await api.sweep()
+    assert await api.pool.fetchval(
+        "SELECT properties IS NULL FROM knowledge_index WHERE path=$1", MENU
+    )
+    await api.ask("PATCH", f"{FILES}/{PIC}", json={"to": "knowledge/cup.png"})
+    assert api.forge.text(REPO, MENU) == text.replace("bowl.png", "cup.png")
+
+
+async def test_folded_path_conflicts_and_case_rename(api):
+    other = "knowledge/Bowl.png"
+    api.forge.push(REPO, {PIC: PNG, MENU: "Menu", "knowledge/café": "Cup"})
+    for method, url, kwargs in [
+        ("PUT", f"{FILES}/{other}", {"content": PNG}),
+        ("PUT", f"{FILES}/knowledge/cafe\u0301", {"content": "Cup"}),
+        ("PUT", f"{FILES}/knowledge/Menu.md", {"content": "Hot"}),
+        (
+            "POST",
+            f"{BASE}/notes",
+            {"json": {"id": "pot", "title": "Pot", "path": "knowledge/Menu.md"}},
+        ),
+        ("PATCH", f"{FILES}/knowledge/café", {"json": {"to": other}}),
+    ]:
+        detail = (await api.ask(method, url, status=409, **kwargs))["detail"]
+        assert detail["code"] == "path_exists" and "computers" in detail["message"]
+    await api.ask("PATCH", f"{FILES}/{PIC}", json={"to": other})
+    await api.ask("PATCH", f"{FILES}/{MENU}", json={"to": "knowledge/Menu.md"})
+    api.forge.push(REPO, {PIC: "pushed"})
+    await api.ask("PUT", f"{FILES}/{PIC}", headers={"If-Match": "*"}, content="edited")
+    ops = [
+        {"op": "delete_file", "path": other},
+        {"op": "move_file", "path": PIC, "to": other},
+    ]
+    await api.ask("POST", CHANGES, json={"operations": ops})
+    assert api.forge.text(REPO, other) == "edited"
+
+
+@pytest.mark.parametrize("broken", [False, True])
+async def test_actual_changes_wake_feed(api, broken):
+    text = "---\ntags: [bad\n---\n[Bowl](bowl.png)" if broken else "# Menu"
+    api.forge.push(REPO, {PIC: PNG, MENU: text})
+    await api.sweep()
+    since = (await api.get(CHANGES, since="now"))["cursor"]
+    waiting = asyncio.create_task(api.get(CHANGES, since=since, wait=4))
+    try:
+        await asyncio.sleep(0.2)
+        ops = (
+            [{"op": "move_file", "path": PIC, "to": NEW}]
+            if broken
+            else [
+                {"op": "move_file", "path": MENU, "to": MENU},
+                {"op": "put_file", "path": NEW, "text": "Cup"},
+            ]
+        )
+        result = await api.ask("POST", CHANGES, json={"operations": ops})
+        await asyncio.gather(*api.index.tasks.pending())
+        assert (await api.get(BASE))["index"]["indexed_commit"] == result["commit"]
+        assert (await asyncio.wait_for(waiting, 2))["changes"]
+        if broken:
+            assert await api.pool.fetchval(
+                "SELECT blob_sha FROM knowledge_skipped_files WHERE path=$1", MENU
+            ) == blob_id(api.forge.text(REPO, MENU))
+    finally:
+        waiting.cancel()
+        await asyncio.gather(waiting, return_exceptions=True)
+
+
+async def test_delete_needs_no_size(api):
+    api.forge.push(REPO, {PIC: PNG})
+    tree = api.forge.list_tree
+
+    async def without_size(*args, **kwargs):
+        rows = await tree(*args, **kwargs)
+        for row in rows:
+            row.pop("size")
+        return rows
+
+    with patch.object(api.forge, "list_tree", without_size):
+        result = await api.ask(
+            "DELETE", f"{FILES}/{PIC}", headers={"If-Match": blob_id(PNG)}
+        )
+    assert result["deleted"]
+
+
+async def test_budget_wait_releases_branch_and_replans(api):
+    data = b"x" * (2 * MB)
+    api.forge.push(REPO, {PIC: data})
+    budget = configure(api).file_budget
+    await budget.acquire(budget.capacity)
+    pending = asyncio.create_task(
+        api.ask(
+            "PATCH",
+            f"{FILES}/{PIC}",
+            status=412,
+            json={"to": NEW, "version": blob_id(data)},
+        )
+    )
+    try:
+        async with asyncio.timeout(2):
+            while not budget._waiting:
+                await asyncio.sleep(0.01)
+        await asyncio.wait_for(
+            api.ask("PUT", f"{FILES}/{PIC}", content=PNG, headers={"If-Match": "*"}), 1
+        )
+    finally:
+        budget.release(budget.capacity)
+        await asyncio.gather(pending, return_exceptions=True)
+    assert (await pending)["detail"]["code"] == "version_changed"
+    assert api.forge.raw(REPO, PIC) == PNG and api.forge.raw(REPO, NEW) is None
+    assert budget.available == budget.capacity
+
+
+async def test_repair_stops_at_commit_limit(api, monkeypatch):
+    docs = {
+        f"knowledge/{i}/index.md": "[Bowl](../bowl.png)" + "x" * 200 for i in range(9)
+    }
+    api.forge.push(REPO, {PIC: PNG, **docs})
+    monkeypatch.setattr(kb_files, "commit_limit", lambda _: 500)
+    with patch.object(api.forge, "read_blob", wraps=api.forge.read_blob) as read:
+        result = await api.ask("PATCH", f"{FILES}/{PIC}", json={"to": NEW}, status=413)
+    assert result["detail"]["code"] == "commit_too_large"
+    assert sum(call.args[1] in docs for call in read.await_args_list) == 3
+
+
+@pytest.mark.parametrize("cleanup", ["give_back", "let_go"])
+async def test_key_cleanup_is_bounded(api, cleanup, monkeypatch):
+    from orchestrator.services import kb_note_commands, kb_write_requests
+
+    async def stall(*args, **kwargs):
+        await asyncio.Event().wait()
+
+    api.forge.push(REPO, {PIC: PNG})
+    monkeypatch.setattr(kb_note_commands, "DEADLINE_SECONDS", 3)
+    with patch.object(kb_write_requests, cleanup, side_effect=stall) as stuck:
+        if cleanup == "give_back":
+            path, status = NEW, 404
+        else:
+            path, status = PIC, 503
+            monkeypatch.setattr(api.forge, "commit_files", stall)
+        async with asyncio.timeout(3.2):
+            response = await api.ask(
+                "PATCH",
+                f"{FILES}/{path}",
+                json={"to": MENU if status == 404 else NEW, "idempotency_key": "soup"},
+                status=status,
+            )
+        stuck.assert_awaited_once()
+        assert response["detail"]["code"] == (
+            "not_found" if status == 404 else "storage_unavailable"
+        )
+
+
+async def test_busy_repeat_includes_retry_after(api, monkeypatch):
+    from orchestrator.services import kb_write_requests
+
+    api.forge.push(REPO, {PIC: PNG})
+    body = {"to": NEW, "idempotency_key": "busy"}
+    await api.ask("PATCH", f"{FILES}/{PIC}", json=body)
+    await api.pool.execute(
+        "UPDATE knowledge_write_requests SET finished_at=NULL WHERE idempotency_key='busy'"
+    )
+    monkeypatch.setattr(kb_write_requests, "_WAIT_SECONDS", 0.05)
+    response = await api.http.patch(
+        f"/api/knowledge{FILES}/{PIC}", json=body, headers=auth(api)
+    )
+    assert response.status_code == 503
+    assert int(response.headers["retry-after"]) > 0
+
+
+async def test_delete_and_recreate_cannot_reuse_old_guard(api):
+    api.forge.push(REPO, {MENU: "Old"})
+    ops = [
+        {"op": "delete", "id": "menu"},
+        {"op": "create", "id": "menu", "title": "Menu", "path": MENU},
+        {"op": "delete_file", "path": MENU, "version": blob_id("Old")},
+    ]
+    error = await api.ask("POST", CHANGES, json={"operations": ops}, status=422)
+    assert error["detail"]["errors"][0]["status"] == 412
+
+
+async def test_folded_path_conflict_on_restore_and_note_move(api):
+    first = api.forge.push(REPO, {MENU: "Menu", "knowledge/soup.md": "Soup"})
+    for method, url, data in [
+        (
+            "POST",
+            f"{BASE}/notes/menu/restore",
+            {"commit": first, "id": "copy", "path": "knowledge/Soup.md"},
+        ),
+        ("PATCH", f"{BASE}/notes/menu", {"path": "knowledge/Soup.md"}),
+        (
+            "POST",
+            f"{BASE}/notes",
+            {"title": "Soup", "id": "soup", "path": "knowledge/Soup.md"},
+        ),
+    ]:
+        answer = await api.ask(method, url, json=data, status=409)
+        assert answer["detail"]["code"] == "path_exists"
+
+
+async def test_removing_skipped_note_refreshes_head(api):
+    broken = "knowledge/broken.md"
+    assert await api.pool.fetchval(
+        "SELECT 1 FROM knowledge_skipped_files WHERE path=$1", broken
+    )
+    result = await api.ask("DELETE", f"{FILES}/{broken}")
+    await asyncio.gather(*api.index.tasks.pending())
+    assert (await api.get(BASE))["index"]["indexed_commit"] == result["commit"]
+
+
+async def test_mixed_batch_refresh_follows_inline_index(api, monkeypatch):
+    from orchestrator.services import kb_materialize, knowledge_bases
+
+    stored = kb_materialize.store_committed_note
+    look = knowledge_bases.look_at_git
+    events = []
+
+    async def record_store(**kwargs):
+        result = await stored(**kwargs)
+        events.append("stored")
+        return result
+
+    def record_refresh(*args, **kwargs):
+        if kwargs.get("after_write"):
+            events.append("refresh")
+        return look(*args, **kwargs)
+
+    monkeypatch.setattr(kb_materialize, "store_committed_note", record_store)
+    monkeypatch.setattr(knowledge_bases, "look_at_git", record_refresh)
+    ops = [
+        {"op": "delete_file", "path": "knowledge/broken.md"},
+        {"op": "create", "title": "Bowl"},
+    ]
+    result = await api.ask("POST", CHANGES, json={"operations": ops})
+    await asyncio.gather(*api.index.tasks.pending())
+    assert events == ["stored", "refresh"]
+    assert not result["pending"]

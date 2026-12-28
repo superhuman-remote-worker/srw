@@ -23,6 +23,7 @@ from typing import Any, Mapping, Optional
 from uuid import UUID, uuid4
 
 from orchestrator.security.knowledge_access import KnowledgeApiError
+from orchestrator.services.kb_files import storage_unavailable
 from shared.runtime.services.knowledge_store import json_object
 
 #: A request is over by then, whatever happened to it.
@@ -122,9 +123,7 @@ async def begin(
             if taken is not None:
                 return WriteRequest(taken, caller, key, planned=outcome)
         await asyncio.sleep(_LOOK_AGAIN_SECONDS)
-    raise KnowledgeApiError(
-        503,
-        "storage_unavailable",
+    raise storage_unavailable(
         "The first request with this idempotency key is still at work. Try again soon",
     )
 

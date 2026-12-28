@@ -33,7 +33,9 @@ def _stem(name: str) -> str:
 
 
 def _decoded(ref: str, markdown: bool) -> str:
-    return unquote(ref) if markdown else ref
+    if not markdown:
+        return ref
+    return unquote(_ESCAPE.sub(r"\1", ref) if "\\" in ref else ref)
 
 
 _STRENGTH = {"alias": 1, "id": 2, "name": 3, "relative": 4, "root": 4, "repo": 4}
@@ -223,7 +225,7 @@ _LINK = re.compile(
     r"|(?P<bare>(?:https?://(?:[^/@\s\[\]()]+@)?\[[^\[\]\s()]++\])?"
     r"(?:[^\s()\[]++|\([^()\[]*+\))*+)"
     r'|(?P<loose>[^()\[\r\n"]++)'
-    r')(?:[ \t\r\n]*+(?<=[ \t\r\n])"[^"\r\n]*+")?[ \t\r\n]*+\)',
+    r""")(?:[ \t\r\n]*+(?<=[ \t\r\n])(?:"[^"\r\n]*+"|'[^'\r\n]*+'|\([^\r\n()]*+\)))?[ \t\r\n]*+\)""",
     re.IGNORECASE,
 )
 _SCHEME = re.compile(r"[a-zA-Z][a-zA-Z0-9+.\-]*:(?!\s)")
@@ -232,7 +234,9 @@ _FENCE = re.compile(
 )
 _BLOCK_START = re.compile(r"[ \t]*(?:[-*+][ \t]|\d{1,9}[.)][ \t]|#{1,6}[ \t]|\|)")
 _TICKS = re.compile(r"\\[\\`]|`+")
-_ESCAPED_BRACKET = re.compile(r"\\[\\\[\]]")
+_ESCAPE = re.compile(r"\\([!-/:-@\[-\x60{-~])")
+_INDENT = re.compile(r" {4}| {0,3}\t")
+_CONTAINER = re.compile(r"[ \t]*(?:>|(?:[-*+]|\d{1,9}[.)])[ \t])")
 
 
 def _external(ref: str) -> bool:
@@ -261,12 +265,33 @@ def _inline_code(body: str, start: int, end: int, mask: bytearray) -> None:
 
 def _code(body: str) -> bytearray:
     mask = bytearray(len(body))
-    if "`" not in body and "~~~" not in body:
+    if (
+        "`" not in body
+        and "~~~" not in body
+        and "    " not in body
+        and "\t" not in body
+    ):
         return mask
     start = pos = 0
     fence = ""
+    blank = True
+    indented = container = False
     for line in body.splitlines(keepends=True):
         end = pos + len(line)
+        if not fence and line.strip():
+            if (blank or indented) and not container and _INDENT.match(line):
+                _inline_code(body, start, pos, mask)
+                mask[pos:end] = b"\1" * len(line)
+                start = pos = end
+                indented = True
+                blank = False
+                continue
+            indented = False
+            if _CONTAINER.match(line):
+                container = True
+            elif not line.startswith((" ", "\t")):
+                container = False
+        blank = not line.strip()
         match = _FENCE.match(line.removeprefix("\ufeff") if pos == 0 else line)
         marker, rest = match.groups() if match else ("", "")
         if fence or (marker and not (marker[0] == "`" and "`" in rest)):
@@ -288,7 +313,8 @@ def _code(body: str) -> bytearray:
 def _target(raw: str, start: int, markdown: bool, **options: bool) -> Link | None:
     if not markdown:
         raw = raw.partition("|")[0].rstrip("\\")
-    raw = raw.partition("#")[0]
+    scan = _ESCAPE.sub("xx", raw) if markdown and "\\" in raw else raw
+    raw = raw[: len(scan.partition("#")[0])]
     ref = raw.strip()
     if not ref or _external(ref):
         return None
@@ -299,7 +325,7 @@ def _target(raw: str, start: int, markdown: bool, **options: bool) -> Link | Non
 def _matches(body: str) -> Iterator[re.Match[str]]:
     # Keep offsets in the original text. A linked picture has two
     # destinations, in the label and after it, in that order.
-    scan = _ESCAPED_BRACKET.sub("  ", body) if "\\" in body else body
+    scan = _ESCAPE.sub("xx", body) if "\\" in body else body
     for match in _LINK.finditer(scan):
         if match["label"] and "[" in match["label"]:
             yield from _LINK.finditer(scan, *match.span("label"))
@@ -557,7 +583,7 @@ def repoint(
         new, via = after._lookup(ref, now_at, markdown)
         # Markdown readers have just one starting point, no fallback, and tell
         # upper from lower case. Repair a relative path when either end moves.
-        decoded = unquote(ref) if markdown else ref
+        decoded = _decoded(ref, markdown)
         base = _base(decoded, before.root) if markdown else style
         touched = old != wanted or at != now_at
         if markdown and base == "relative" and touched:

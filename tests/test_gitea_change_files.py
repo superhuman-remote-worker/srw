@@ -271,12 +271,14 @@ async def test_commits_between_head_listing_failure_returns_none():
 
 
 @pytest.mark.asyncio
-async def test_commit_streams_large_files_in_small_blocks():
+@pytest.mark.parametrize("raw", [True, False])
+async def test_commit_streams_large_files_in_small_blocks(raw):
     import base64
 
     import httpx
 
-    content = base64.b64encode(b"\xff" * (25 * 1024 * 1024)).decode()
+    data = b"\xff" * (25 * 1024 * 1024)
+    content = base64.b64encode(data).decode()
 
     class Receiver(httpx.AsyncBaseTransport):
         async def handle_async_request(self, request):
@@ -299,7 +301,7 @@ async def test_commit_streams_large_files_in_small_blocks():
                 {
                     "operation": "create",
                     "path": "knowledge/garden",
-                    "content_b64": content,
+                    **({"content": data} if raw else {"content_b64": content}),
                 }
             ],
             "Garden",
