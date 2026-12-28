@@ -1414,12 +1414,16 @@ class TestDeleteEndpoints:
     ):
         from orchestrator.routers.knowledge import delete_knowledge_note
 
-        g = _make_gitea(files={PATH: BODY.replace("id:", "type: charter\nid:")})
+        charter = BODY.replace("id:", "type: charter\nid:")
+        g = _make_gitea(files={PATH: charter})
         g.delete_path = AsyncMock(return_value="deleted")
         db = _ledger_db()
         db.get_user_role_in_project.return_value = role
         deps = _knowledge_deps(
             store=db, gitea=g, member_gate=AsyncMock(return_value=({"id": USER}, {}))
+        )
+        deps.operations.vector_db.fetchrow = AsyncMock(
+            return_value={"path": PATH, "blob_sha": _blob_sha(charter)}
         )
         with _patch_resolve(_ref()):
             if role == "editor":
