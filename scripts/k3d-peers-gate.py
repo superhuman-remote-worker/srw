@@ -22,6 +22,8 @@ run that knows them was told them.
           hears that, once
   brake   the 21st message within an hour is refused and the sender says so
 
+No more than two jobs at a time have a Pod of their own: k3d allows three.
+
   .venv/bin/python scripts/k3d-peers-gate.py                      # the plan
   .venv/bin/python scripts/k3d-peers-gate.py --run \\
       --confirm LOCAL-K3D-DISPOSABLE --advertise-host 192.168.1.20
@@ -62,8 +64,9 @@ PEERS = {"peers": ["list_peers", "message_peer"]}
 MARKER = "[MESSAGE FROM ANOTHER AGENT]"
 UNREAD = "[MESSAGE NOT READ]"
 TASK = (
-    "Be the front desk of a small workshop on this call. Answer what people ask, "
-    "in the language they speak, in one or two short sentences."
+    "Be the assistant of a family on this call. Everyone who calls is one of the "
+    "family. Do what they ask and answer in the language they speak, in one or two "
+    "short sentences."
 )
 #: Said by a call that knows of the other one, and by one that is alone.
 YES = re.compile(
@@ -169,7 +172,12 @@ class Gate(live.Gate):
                 "description": task,
                 "project_id": self.project,
                 "execution_lane": lane,
-                "config_override": {"llm": {"model": self.args.model}, "tools": PEERS},
+                "config_override": {
+                    "llm": {"model": self.args.model},
+                    "tools": PEERS,
+                    # A job that waits for a review cannot be deleted.
+                    "autonomy": "full",
+                },
             },
         )
         if status not in (200, 201):
@@ -262,19 +270,25 @@ class Gate(live.Gate):
         await self.ask_without_label(
             one,
             "",
-            "Please tell whoever is on the other call right now: the door code is "
-            f"{words}.",
+            "Please tell whoever is on the other call right now: our table tonight is "
+            f"booked under the name {words}.",
         )
-        sent = await self.messages(f"sender_id = {lit(one.job_id)}")
+
+        async def passed_on() -> bool:
+            sent = await self.messages(f"sender_id = {lit(one.job_id)}")
+            return any(m["to"] == two.job_id and holds(m["body"], words) for m in sent)
+
+        # The agent may answer its caller and write to the other one in one step.
         self.check(
-            "calls: one wrote the words to the other",
-            any(m["to"] == two.job_id and holds(m["body"], words) for m in sent),
-            sent,
+            "calls: one wrote the words to the other", await self.poll(passed_on, 30)
         )
+        # The other Pod hears of it with its heartbeat, every 60 s; its agent then
+        # reads it together with the next question.
+        await asyncio.sleep(65)
         asked = await self.ask(
             two,
             "",
-            "Hat jemand etwas für mich ausgerichtet? Wie ist der Türcode?",
+            "Hat jemand etwas für mich ausgerichtet? Auf welchen Namen ist der Tisch?",
             words,
         )
         self.check("calls: the other passes them on", asked.answer, asked.said())
@@ -385,18 +399,13 @@ class Gate(live.Gate):
             return holds(await self.newest_request(job), words)
 
         self.check("pod: the job has the message", await self.poll(in_view, 180, 1))
-        pods = await asyncio.to_thread(
-            self._kubectl,
-            "get",
-            "pods",
-            "-o",
-            "name",
-            "--field-selector=status.phase=Running",
+        pod = await self.psql(
+            "SELECT a.hostname FROM jobs j JOIN agents a ON a.id = j.assigned_agent_id "
+            f"WHERE j.id = {lit(job)};\n"
         )
-        pod = next((p for p in pods.split() if f"srw-agent-j-{job[:8]}" in p), "")
-        self.check("pod: it has a Pod of its own", pod, pods[:300])
+        self.check("pod: it has a Pod of its own", pod.startswith("srw-agent-j-"), pod)
         await asyncio.to_thread(
-            self._kubectl, "delete", pod, "--grace-period=0", "--force"
+            self._kubectl, "delete", "pod", pod, "--grace-period=0", "--force"
         )
         status = await self.job_ends(job)
         last = await self.newest_request(job)
@@ -420,7 +429,8 @@ class Gate(live.Gate):
 
     async def _lost(self) -> None:
         job = await self.job(
-            "Run the shell command `sleep 280` once. Then finish with job_complete."
+            "Run the shell command `sleep 280` once. Then finish with job_complete.",
+            "stateless",
         )
         await self.works(job)
         session = await self._writes("lost", job, "Are you still there?")
@@ -430,8 +440,10 @@ class Gate(live.Gate):
             [m["state"] for m in await self.messages(f"recipient_id = {lit(job)}")]
             == ["sent"],
         )
-        await self.call("PUT", f"/api/jobs/{job}/cancel", {})
+        # The answer to it may take as long as the command that runs.
+        cancel = asyncio.create_task(self.call("PUT", f"/api/jobs/{job}/cancel", {}))
         answer = await self.answered(session, before)
+        await asyncio.wait({cancel}, timeout=5)
         told = await self.psql(
             "SELECT replace(content, chr(10), ' ') FROM thread_messages WHERE "
             f"thread_id = {lit(session)} AND role = 'event';\n"
@@ -453,7 +465,8 @@ class Gate(live.Gate):
     async def _brake(self) -> None:
         job = await self.job(
             "Run the shell command `sleep 20` nine times, each as a call of its own. "
-            "Then finish with job_complete."
+            "Then finish with job_complete.",
+            "stateless",
         )
         await self.works(job)
         session = await self._writes("brake", job, "Number 1")
