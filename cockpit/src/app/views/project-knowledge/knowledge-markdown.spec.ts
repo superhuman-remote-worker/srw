@@ -1,13 +1,13 @@
 import {TestBed} from '@angular/core/testing';
 import {afterEach, beforeEach, describe, expect, it} from 'vitest';
 import {MARKED_EXTENSIONS, MARKED_OPTIONS, MarkdownService, SANITIZE, provideMarkdown} from 'ngx-markdown';
-import {KnowledgeTarget} from '../models/api.model';
-import {citationExtension} from './citation-extension';
-import {externalImageExtension} from './external-image-extension';
+import {KnowledgeTarget} from '../../core/models/knowledge.model';
+import {citationExtension} from '../../core/markdown/citation-extension';
+import {externalImageExtension} from '../../core/markdown/external-image-extension';
 import {KnowledgeMarkdownService, indexKnowledgeTargets} from './knowledge-markdown';
-import {markdownLinkExtension} from './link-extension';
-import {sanitizeMarkdownHtml} from './markdown-sanitizer';
-import {mathExtension} from './math-extension';
+import {markdownLinkExtension} from '../../core/markdown/link-extension';
+import {sanitizeMarkdownHtml} from '../../core/markdown/markdown-sanitizer';
+import {mathExtension} from '../../core/markdown/math-extension';
 
 describe('Knowledge Markdown', () => {
   let notes: KnowledgeMarkdownService;

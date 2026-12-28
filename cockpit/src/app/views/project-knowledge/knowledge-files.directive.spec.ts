@@ -1,3 +1,4 @@
+import {provideRouter} from '@angular/router';
 import {provideHttpClient, withInterceptors} from '@angular/common/http';
 import {HttpTestingController, provideHttpClientTesting} from '@angular/common/http/testing';
 import {Component, signal} from '@angular/core';
@@ -11,7 +12,7 @@ import {authInterceptor} from '../../core/interceptors/auth.interceptor';
 import {externalImageExtension} from '../../core/markdown/external-image-extension';
 import {markdownLinkExtension} from '../../core/markdown/link-extension';
 import {sanitizeMarkdownHtml} from '../../core/markdown/markdown-sanitizer';
-import {KnowledgeTarget} from '../../core/models/api.model';
+import {KnowledgeTarget} from '../../core/models/knowledge.model';
 import {SessionService} from '../../core/services/session.service';
 import {AppButtonComponent} from '../../ui/button';
 import {ExternalImageDirective} from '../../ui/external-image';
@@ -20,10 +21,11 @@ import {KnowledgeFilesDirective} from './knowledge-files.directive';
 
 @Component({
   imports: [MarkdownComponent, ExternalImageDirective, KnowledgeFilesDirective],
-  template: '<markdown [data]="note().content" appKnowledgeFiles="garden" [knowledgeNote]="note()" />',
+  template: '<markdown [data]="note().body" appKnowledgeFiles="garden" [filesSupported]="filesSupported()" [knowledgeNote]="note()" />',
 })
 class Host {
-  readonly note = signal({note_id: 'soup', content: ''});
+  readonly filesSupported = signal(true);
+  readonly note = signal({id: 'soup', body: ''});
 }
 
 const base = environment.apiUrl + '/knowledge/bases/garden';
@@ -58,6 +60,7 @@ describe('KnowledgeFilesDirective', () => {
         langs: {en}, translocoConfig: {availableLangs: ['en'], defaultLang: 'en'}, preloadLangs: true,
       })],
       providers: [
+        provideRouter([]),
         provideHttpClient(withInterceptors([authInterceptor])),
         provideHttpClientTesting(),
         {provide: SessionService, useValue: {}},
@@ -83,12 +86,12 @@ describe('KnowledgeFilesDirective', () => {
     clicks.length = 0;
   });
 
-  async function render(content: string, note_id = 'soup') {
-    fixture.componentInstance.note.set({note_id, content});
+  async function render(content: string, id = 'soup') {
+    fixture.componentInstance.note.set({id, body: content});
     fixture.detectChanges();
     await fixture.whenStable();
     fixture.detectChanges();
-    const req = http.expectOne(base + '/notes/' + note_id + '?include=targets');
+    const req = http.expectOne(base + '/notes/' + id + '?include=targets');
     expect(req.request.method).toBe('GET');
     expect(req.request.withCredentials).toBe(true);
     return req;
@@ -120,6 +123,31 @@ describe('KnowledgeFilesDirective', () => {
     expect(revoke).toHaveBeenCalledExactlyOnceWith('blob:picture');
   });
 
+  it('keeps the picture and object URL when only note metadata changes', async () => {
+    const req = await render('![Bowl](bowl.png)');
+    req.flush({targets: [file('bowl.png')]});
+    http.expectOne(files + 'bowl.png').flush(png());
+    fixture.detectChanges();
+    const img = root.querySelector('img');
+    fixture.componentInstance.note.update(note => ({...note, status: 'resolved'}));
+    fixture.detectChanges();
+    await fixture.whenStable();
+    expect(root.querySelector('img')).toBe(img);
+    expect(revoke).not.toHaveBeenCalled();
+    http.expectNone(() => true);
+  });
+
+  it('keeps labels without per-link retries when an older base lacks targets', async () => {
+    fixture.componentInstance.filesSupported.set(false);
+    const req = await render('[[mint|Fresh mint]] ![Bowl](bowl.png) [[list.pdf]]');
+    req.flush({}, {status: 422, statusText: 'Unknown include'});
+    fixture.detectChanges();
+    expect(Array.from(root.querySelectorAll('.unavailable'), el => el.textContent))
+      .toEqual(['Fresh mint', 'Bowl', 'list.pdf']);
+    expect(root.querySelector('button, a, img, .missing')).toBeNull();
+    http.expectNone(() => true);
+  });
+
   it('shows the text and retries target lookup without replacing the note or loading the web', async () => {
     const req = await render('Serve warm. ![[bowl.png]] ![Web](https://images.example/web.png)');
     req.flush(null, {status: 503, statusText: 'Busy'});
@@ -136,6 +164,19 @@ describe('KnowledgeFilesDirective', () => {
     expect(root.querySelector('.external-image-card')).toBeTruthy();
   });
 
+  it('opens wiki and Markdown links by resolved id and marks an unresolved note', async () => {
+    const req = await render('[[soup]] [[soup|Lunch]] [Recipe](bowl.md) [[gone]]');
+    req.flush({targets: [file('soup', {kind: 'note', id: 'peas', embed: false, markdown: false}),
+      file('bowl.md', {kind: 'note', id: 'peas', embed: false}), file('gone', {kind: null, embed: false, markdown: false})]});
+    fixture.detectChanges();
+    const links = Array.from(root.querySelectorAll('a'));
+    expect(links.map(a => a.textContent?.trim())).toEqual(['soup', 'Lunch', 'Recipe']);
+    for (const link of links) expect(link.getAttribute('href')).toBe('/projects/garden?tab=knowledge&note=peas');
+    const missing = root.querySelector('.missing')!;
+    expect(missing.getAttribute('title')).toBe('There is no such note');
+    expect(missing.textContent).toContain('There is no such note');
+  });
+
   it('leaves code and note references alone and distinguishes missing from failed', async () => {
     const req = await render([
       '[[soup]] ![Gone](gone.png) ![Failed](bowl.png)',
@@ -148,7 +189,7 @@ describe('KnowledgeFilesDirective', () => {
     ]});
     http.expectOne(files + 'bowl.png').flush(null, {status: 503, statusText: 'Busy'});
     fixture.detectChanges();
-    expect(root.textContent).toContain('[[soup]]');
+    expect(root.textContent).toContain('soup');
     expect(root.querySelectorAll('.notice')).toHaveLength(2);
     expect(root.textContent).toContain('This picture is not in the knowledge base');
     expect(root.querySelector('button')?.textContent).toContain('Try again');

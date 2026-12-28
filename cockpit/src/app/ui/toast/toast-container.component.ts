@@ -19,6 +19,11 @@ import {AppToastService, ToastEntry} from './toast.service';
           [attr.aria-live]="toast.tone === 'danger' ? 'assertive' : 'polite'"
         >
           <span class="app-toast__message">{{ toast.message }}</span>
+          @if (toast.action; as action) {
+            <button type="button" class="app-toast__action" (click)="dismiss(toast); action.run()">
+              {{ action.label }}
+            </button>
+          }
           @if (toast.dismissible) {
             <button
               type="button"

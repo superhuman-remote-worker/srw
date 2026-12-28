@@ -1,11 +1,9 @@
-import {ChangeDetectionStrategy, Component, computed, DestroyRef, inject, OnDestroy, OnInit, signal} from '@angular/core';
+import {ChangeDetectionStrategy, Component, computed, DestroyRef, inject, OnDestroy, OnInit, signal, ViewChild} from '@angular/core';
 import {ProjectNamePipe} from '../../core/pipes/project-name.pipe';
 import {takeUntilDestroyed} from '@angular/core/rxjs-interop';
-import {forkJoin, Subscription} from 'rxjs';
+import {forkJoin} from 'rxjs';
 import {ActivatedRoute, Router} from '@angular/router';
 import {TranslocoPipe, TranslocoService} from '@jsverse/transloco';
-import {MarkdownComponent} from 'ngx-markdown';
-import {stripMarkdown} from '../../core/util/strip-markdown';
 import {effectiveJobStatus} from '../../core/util/job-status';
 import {jobDisplayName} from '../../core/util/job-name';
 import {isNetworkTier, networkOptions, networkTierKey} from '../../core/util/network-tier';
@@ -38,7 +36,6 @@ import {
 import {connectorTypeIcon} from '../../core/models/connector-icons';
 import {ErrorMessageService} from '../../core/services/error-message.service';
 import {UserService} from '../../core/services/user.service';
-import {ViewportService} from '../../core/services/viewport.service';
 import {SidebarToggleComponent} from '../../shell/sidebar-toggle/sidebar-toggle.component';
 import {AppIconComponent} from '../../ui/icon';
 import {AppSpinnerComponent} from '../../ui/spinner';
@@ -53,22 +50,17 @@ import {AppCheckboxComponent} from '../../ui/checkbox';
 import {AppBadgeComponent} from '../../ui/badge';
 import {AppFormFieldComponent} from '../../ui/form-field';
 import {ProjectLoopComponent} from './project-loop.component';
-import {KnowledgeFilesDirective} from './knowledge-files.directive';
+import {ProjectKnowledgeComponent} from '../project-knowledge/project-knowledge.component';
 import {HUMAN_ORIGINS, KNOWN_JOB_ORIGINS} from '../jobs/job-filters';
 import {ProjectOfficersComponent} from './project-officers.component';
 import {ProjectMemoriesComponent} from '../memories/project-memories.component';
 import {CloudRootStateComponent} from '../datasources/cloud-root-state.component';
 import {ProjectBacklogComponent} from './project-backlog.component';
-import {ExternalImageDirective} from '../../ui/external-image';
 import {
     ConnectorAccessChoiceLevel,
     Datasource,
     Expert,
     Job,
-    KnowledgeNote,
-    KnowledgeNoteDetail,
-    KnowledgeRelationship,
-    KnowledgeSummary,
     NetworkTier,
     Project,
     ProjectArchiveReport,
@@ -127,9 +119,6 @@ export interface ConnectorGroup {
 
 type Tab = 'overview' | 'jobs' | 'knowledge' | 'memories' | 'datasources' | 'repos' | 'experts' | 'members' | 'loop' | 'officers' | 'settings';
 
-/** The tabs a link can open (`?tab=`): the ones other pages point at. */
-const LINKED_TABS: ReadonlySet<string> = new Set<Tab>(['officers', 'memories']);
-
 @Component({
   selector: 'app-project-detail-page',
   standalone: true,
@@ -150,9 +139,7 @@ const LINKED_TABS: ReadonlySet<string> = new Set<Tab>(['officers', 'memories']);
     AppCheckboxComponent,
     AppBadgeComponent,
     AppFormFieldComponent,
-    MarkdownComponent,
-    KnowledgeFilesDirective,
-    ExternalImageDirective,
+    ProjectKnowledgeComponent,
     ProjectLoopComponent,
     ProjectOfficersComponent,
     ProjectMemoriesComponent,
@@ -450,202 +437,8 @@ const LINKED_TABS: ReadonlySet<string> = new Set<Tab>(['officers', 'memories']);
                     <p class="kb-attach-error" role="alert">{{ kbAttachError() }}</p>
                   }
                 </div>
-              }
-              <!-- Stats + search/filters act on the list; on mobile, hide them while a
-                   single note is open so the note isn't buried under chrome. Desktop
-                   keeps them visible (master/detail, plenty of vertical room). -->
-              @if (!viewport.isMobile() || !kbSelectedNote()) {
-              <!-- Summary Stats -->
-              @if (kbSummary(); as summary) {
-                <div class="kb-stats-row">
-                  <div class="kb-stat">
-                    <span class="kb-stat-value">{{ summary.total }}</span>
-                    <span class="kb-stat-label">{{ 'projectDetail.knowledge.totalLabel' | transloco }}</span>
-                  </div>
-                  @for (entry of kbTypeEntries(summary); track entry[0]) {
-                    <div class="kb-stat">
-                      <span class="kb-stat-value">{{ entry[1] }}</span>
-                      <span class="kb-stat-label">{{ entry[0] }}</span>
-                    </div>
-                  }
-                </div>
-              }
-
-              <!-- Filters + Search -->
-              <div class="kb-toolbar">
-                <div class="kb-search-wrap">
-                  <app-input
-                    size="sm"
-                    [placeholder]="'projectDetail.knowledge.searchPlaceholder' | transloco"
-                    [value]="kbSearchQuery()"
-                    (changed)="kbSearchQuery.set($event)"
-                    (keydown.enter)="searchKB()"
-                  />
-                </div>
-                <app-button
-                  variant="primary"
-                  size="sm"
-                  [disabled]="!kbSearchQuery()"
-                  (clicked)="searchKB()"
-                >
-                  {{ 'projectDetail.knowledge.search' | transloco }}
-                </app-button>
-                <app-select
-                  size="sm"
-                  [fullWidth]="false"
-                  [value]="kbFilterType()"
-                  (changed)="onKbFilterTypeChange($event ?? '')"
-                >
-                  <option value="">{{ 'projectDetail.knowledge.filterAllTypes' | transloco }}</option>
-                  <option value="decision">{{ 'projectDetail.knowledge.typeDecision' | transloco }}</option>
-                  <option value="learning">{{ 'projectDetail.knowledge.typeLearning' | transloco }}</option>
-                  <option value="goal">{{ 'projectDetail.knowledge.typeGoal' | transloco }}</option>
-                  <option value="plan">{{ 'projectDetail.knowledge.typePlan' | transloco }}</option>
-                  <option value="code">{{ 'projectDetail.knowledge.typeCode' | transloco }}</option>
-                  <option value="question">{{ 'projectDetail.knowledge.typeQuestion' | transloco }}</option>
-                  <option value="state">{{ 'projectDetail.knowledge.typeState' | transloco }}</option>
-                  <option value="source">{{ 'projectDetail.knowledge.typeSource' | transloco }}</option>
-                  <option value="retrospective">{{ 'projectDetail.knowledge.typeRetrospective' | transloco }}</option>
-                </app-select>
-                <app-select
-                  size="sm"
-                  [fullWidth]="false"
-                  [value]="kbFilterStatus()"
-                  (changed)="onKbFilterStatusChange($event ?? '')"
-                >
-                  <option value="">{{ 'projectDetail.knowledge.filterAllStatuses' | transloco }}</option>
-                  <option value="active">{{ 'projectDetail.knowledge.statusActive' | transloco }}</option>
-                  <option value="resolved">{{ 'projectDetail.knowledge.statusResolved' | transloco }}</option>
-                  <option value="superseded">{{ 'projectDetail.knowledge.statusSuperseded' | transloco }}</option>
-                  <option value="archived">{{ 'projectDetail.knowledge.statusArchived' | transloco }}</option>
-                </app-select>
-                <app-button variant="ghost" size="sm" (clicked)="clearKBFilters()">
-                  {{ 'projectDetail.knowledge.clear' | transloco }}
-                </app-button>
-                <span class="grow-spacer"></span>
-                <app-button variant="ghost" size="sm" (clicked)="exportKB()">
-                  {{ 'projectDetail.knowledge.export' | transloco }}
-                </app-button>
-              </div>
-              }
-
-              <!-- Note Detail View -->
-              @if (kbSelectedNote(); as note) {
-                <div class="kb-detail">
-                  <div class="kb-detail-header">
-                    <app-button variant="ghost" size="sm" (clicked)="closeNote()">
-                      <app-icon size="sm">arrow_back</app-icon>
-                      {{ 'projectDetail.knowledge.back' | transloco }}
-                    </app-button>
-                    <span class="grow-spacer"></span>
-                    @if (canEditKnowledgeNote(note)) {
-                      <app-select
-                        size="sm"
-                        [fullWidth]="false"
-                        [value]="note.status"
-                        (changed)="updateNoteStatus(note.note_id, $event ?? '')"
-                      >
-                        <option value="active">{{ 'projectDetail.knowledge.statusActive' | transloco }}</option>
-                        <option value="resolved">{{ 'projectDetail.knowledge.statusResolved' | transloco }}</option>
-                        <option value="superseded">{{ 'projectDetail.knowledge.statusSuperseded' | transloco }}</option>
-                        <option value="archived">{{ 'projectDetail.knowledge.statusArchived' | transloco }}</option>
-                      </app-select>
-                      <app-button variant="danger" size="sm" (clicked)="deleteNote(note.note_id)">
-                        {{ 'projectDetail.knowledge.delete' | transloco }}
-                      </app-button>
-                    }
-                  </div>
-                  <div class="kb-detail-meta">
-                    <span class="kb-type-badge" [attr.data-type]="note.note_type">{{ note.note_type }}</span>
-                    @if (note.confidence) {
-                      <span class="kb-confidence">{{ note.confidence }}</span>
-                    }
-                    @if (note.phase) {
-                      <span class="text-muted">{{ 'projectDetail.knowledge.phaseLabel' | transloco:{ phase: note.phase } }}</span>
-                    }
-                    <span class="text-muted">{{ formatDate(note.modified_at) }}</span>
-                  </div>
-                  <h2 class="kb-detail-title">{{ note.title }}</h2>
-                  @if (note.tags && note.tags.length > 0) {
-                    <div class="kb-tags">
-                      @for (tag of note.tags; track tag) {
-                        <span class="kb-tag">{{ tag }}</span>
-                      }
-                    </div>
-                  }
-                  <div class="kb-detail-content">
-                    <markdown [data]="note.content" [appKnowledgeFiles]="proj.id" [knowledgeNote]="note" />
-                  </div>
-                  @if (note.relationships && note.relationships.length > 0) {
-                    <div class="kb-relationships">
-                      <h4>{{ 'projectDetail.knowledge.relationships' | transloco }}</h4>
-                      @for (rel of note.relationships; track rel.target) {
-                        <div class="kb-rel-item">
-                          <span class="kb-rel-type">
-                            @if (relationshipLabel(rel); as labelKey) {
-                              {{ labelKey | transloco }}
-                            } @else {
-                              {{ rel.type }}
-                            }
-                          </span>
-                          <button class="kb-rel-link" (click)="openNote(rel.target)">
-                            {{ rel.target_title || rel.target }}
-                          </button>
-                        </div>
-                      }
-                      @if (relationshipsNotShown(note) > 0) {
-                        <div class="kb-rel-more">{{ 'projectDetail.knowledge.relationshipsMore' | transloco:{ count: relationshipsNotShown(note) } }}</div>
-                      }
-                    </div>
-                  }
-                </div>
               } @else {
-                <!-- Note List -->
-                @if (kbIsLoading()) {
-                  <div class="loading-state">
-                    <app-spinner size="lg" tone="accent" />
-                    <span>{{ 'projectDetail.knowledge.loading' | transloco }}</span>
-                  </div>
-                } @else if (kbNotes().length === 0) {
-                  <div class="empty-inline">{{ 'projectDetail.knowledge.empty' | transloco }}</div>
-                } @else {
-                  <div class="kb-note-list">
-                    @for (note of kbNotes(); track note.note_id) {
-                      <div class="kb-note-card" (click)="openNote(note.note_id)">
-                        <div class="kb-note-header">
-                          <span class="kb-type-badge" [attr.data-type]="note.note_type">{{ note.note_type }}</span>
-                          <span class="kb-note-title">{{ note.title }}</span>
-                          <span class="kb-note-status" [attr.data-status]="note.status">{{ note.status }}</span>
-                        </div>
-                        @if (note.content_preview) {
-                          <div class="kb-note-preview">{{ notePreview(note.content_preview) }}</div>
-                        }
-                        <div class="kb-note-footer">
-                          @if (note.tags && note.tags.length > 0) {
-                            @for (tag of note.tags.slice(0, 4); track tag) {
-                              <span class="kb-tag-sm">{{ tag }}</span>
-                            }
-                            @if (note.tags.length > 4) {
-                              <span class="text-muted">+{{ note.tags.length - 4 }}</span>
-                            }
-                          }
-                          @if (note.confidence) {
-                            <span class="kb-confidence-sm">{{ note.confidence }}</span>
-                          }
-                          <span class="text-muted footer-date">{{ formatDate(note.modified_at) }}</span>
-                        </div>
-                      </div>
-                    }
-                  </div>
-                  @if (kbTotal() > kbNotes().length) {
-                    <div class="kb-pagination">
-                      <span class="text-muted">{{ 'projectDetail.knowledge.pagination' | transloco:{ current: kbNotes().length, total: kbTotal() } }}</span>
-                      <app-button variant="ghost" size="sm" (clicked)="loadMoreKBNotes()">
-                        {{ 'projectDetail.knowledge.loadMore' | transloco }}
-                      </app-button>
-                    </div>
-                  }
-                }
+                <app-project-knowledge [project]="proj.id" [noteId]="openKnowledgeNote()" />
               }
             </div>
           }
@@ -1593,6 +1386,8 @@ const LINKED_TABS: ReadonlySet<string> = new Set<Tab>(['officers', 'memories']);
 
     :host { display: block; height: 100%; overflow: auto; overflow-x: hidden; }
 
+    :host:has(app-knowledge-editor) { scroll-padding-top: 7rem; }
+    .page-container:has(app-knowledge-editor) { overflow-x: clip; }
     .page-container {
       padding: 24px;
       max-width: var(--content-max-width-wide);
@@ -2437,267 +2232,6 @@ const LINKED_TABS: ReadonlySet<string> = new Set<Tab>(['officers', 'memories']);
       color: var(--danger);
     }
 
-    .kb-stats-row {
-      display: flex; gap: 12px; flex-wrap: wrap;
-    }
-
-    .kb-stat {
-      flex: 1; min-width: 70px;
-      background: var(--panel-bg);
-      border: 1px solid var(--border-color);
-      border-radius: var(--radius-surface);
-      padding: 12px;
-      text-align: center;
-    }
-
-    .kb-stat-value {
-      display: block; font-size: 22px; font-weight: 700;
-      color: var(--accent-color);
-    }
-
-    .kb-stat-label {
-      display: block; font-size: 10px;
-      color: var(--text-muted);
-      text-transform: capitalize; margin-top: 2px;
-    }
-
-    .kb-toolbar {
-      display: flex; gap: 8px; align-items: center; flex-wrap: wrap;
-    }
-
-    .kb-search-wrap { flex: 1; min-width: 180px; }
-
-    .kb-note-list { display: flex; flex-direction: column; gap: 8px; }
-
-    .kb-note-card {
-      background: var(--panel-bg);
-      border: 1px solid var(--border-color);
-      border-radius: var(--radius-surface);
-      padding: 14px;
-      cursor: pointer;
-      transition: border-color 0.15s ease;
-    }
-
-    .kb-note-card:hover { border-color: var(--accent-color); }
-
-    .kb-note-header {
-      display: flex; align-items: center; gap: 8px; margin-bottom: 6px;
-    }
-
-    .kb-note-title {
-      font-size: 14px; font-weight: 600;
-      color: var(--text-primary);
-      flex: 1; min-width: 0;
-      overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-    }
-
-    .kb-note-status {
-      font-size: 10px; padding: 2px 6px; border-radius: var(--radius-tag);
-      font-weight: 500; text-transform: capitalize;
-    }
-
-    .kb-note-status[data-status="active"] { background: var(--success-tint); color: var(--success); }
-    .kb-note-status[data-status="resolved"] { background: var(--accent-color); color: var(--app-bg); }
-    .kb-note-status[data-status="superseded"] { background: var(--warning-tint); color: var(--warning); }
-    .kb-note-status[data-status="archived"] { background: var(--surface-0); color: var(--text-muted); }
-
-    .kb-type-badge {
-      font-size: 10px; padding: 2px 8px; border-radius: var(--radius-tag);
-      font-weight: 600; text-transform: capitalize; white-space: nowrap;
-      background: var(--surface-0); color: var(--text-secondary);
-    }
-
-    .kb-type-badge[data-type="decision"] { background: color-mix(in srgb, var(--accent-color) 20%, transparent); color: var(--accent-color); }
-    .kb-type-badge[data-type="learning"] { background: var(--success-tint); color: var(--success); }
-    .kb-type-badge[data-type="goal"] { background: var(--warning-tint); color: var(--warning); }
-
-    .kb-note-preview {
-      font-size: 12px; color: var(--text-secondary);
-      line-height: 1.5; margin-bottom: 8px;
-      display: -webkit-box; -webkit-line-clamp: 2;
-      -webkit-box-orient: vertical; overflow: hidden;
-    }
-
-    .kb-note-footer {
-      display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
-    }
-    .kb-note-footer .footer-date { margin-left: auto; }
-
-    .kb-tag-sm {
-      font-size: 10px; padding: 1px 5px; border-radius: var(--radius-tag);
-      background: var(--surface-0); color: var(--text-muted);
-    }
-
-    .kb-confidence-sm {
-      font-size: 10px; padding: 1px 5px; border-radius: var(--radius-tag);
-      background: var(--surface-0); color: var(--accent-color);
-      text-transform: capitalize;
-    }
-
-    .kb-pagination {
-      display: flex; align-items: center; justify-content: center; gap: 12px;
-      padding: 12px;
-    }
-
-    /* Detail view */
-    .kb-detail {
-      background: var(--panel-bg);
-      border: 1px solid var(--border-color);
-      border-radius: var(--radius-surface);
-      padding: 20px;
-    }
-
-    .kb-detail-header {
-      display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 12px;
-    }
-
-    .kb-detail-meta {
-      display: flex; align-items: center; gap: 8px; margin-bottom: 8px;
-      font-size: 12px;
-    }
-
-    .kb-detail-title {
-      font-size: 20px; font-weight: 700; margin: 0 0 12px 0;
-      color: var(--text-primary);
-    }
-
-    .kb-tags { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 14px; }
-
-    .kb-tag {
-      font-size: 11px; padding: 3px 8px; border-radius: var(--radius-tag);
-      background: var(--surface-0); color: var(--accent-color);
-    }
-
-    .kb-confidence {
-      font-size: 12px; padding: 2px 6px; border-radius: var(--radius-tag);
-      background: var(--surface-0); color: var(--accent-color);
-      text-transform: capitalize;
-    }
-
-    .kb-detail-content {
-      font-size: 13px; line-height: 1.7;
-      color: var(--text-primary);
-      overflow-wrap: anywhere;
-    }
-
-    /* Rendered markdown — mirrors the chat renderer's cascade so KB notes
-       read the same as agent messages. */
-    .kb-detail-content ::ng-deep > :first-child { margin-top: 0; }
-    .kb-detail-content ::ng-deep > :last-child { margin-bottom: 0; }
-
-    .kb-detail-content ::ng-deep p { margin: 8px 0; }
-
-    .kb-detail-content ::ng-deep h1,
-    .kb-detail-content ::ng-deep h2,
-    .kb-detail-content ::ng-deep h3,
-    .kb-detail-content ::ng-deep h4,
-    .kb-detail-content ::ng-deep h5,
-    .kb-detail-content ::ng-deep h6 {
-      color: var(--text-primary);
-      font-weight: 700; line-height: 1.3;
-      margin: 16px 0 8px 0;
-    }
-
-    .kb-detail-content ::ng-deep h1 { font-size: 18px; }
-    .kb-detail-content ::ng-deep h2 { font-size: 16px; }
-    .kb-detail-content ::ng-deep h3 { font-size: 14px; }
-    .kb-detail-content ::ng-deep h4,
-    .kb-detail-content ::ng-deep h5,
-    .kb-detail-content ::ng-deep h6 {
-      font-size: 13px;
-      color: var(--text-secondary);
-    }
-
-    .kb-detail-content ::ng-deep ul,
-    .kb-detail-content ::ng-deep ol {
-      margin: 6px 0; padding-left: 20px;
-    }
-    .kb-detail-content ::ng-deep ul { list-style-type: disc; }
-    .kb-detail-content ::ng-deep ol { list-style-type: decimal; }
-    .kb-detail-content ::ng-deep li { margin: 3px 0; }
-    .kb-detail-content ::ng-deep li > ul,
-    .kb-detail-content ::ng-deep li > ol { margin: 2px 0; }
-
-    .kb-detail-content ::ng-deep code {
-      background: color-mix(in srgb, var(--accent-color) 20%, transparent);
-      padding: 1px 5px; border-radius: var(--radius-tag);
-      font-family: 'JetBrains Mono', monospace; font-size: 0.9em;
-    }
-
-    .kb-detail-content ::ng-deep pre {
-      background: var(--surface-0);
-      border: 1px solid var(--border-color);
-      border-radius: var(--radius-surface);
-      padding: 12px 16px; margin: 8px 0;
-      overflow-x: auto;
-      font-family: 'JetBrains Mono', monospace; font-size: 12px; line-height: 1.5;
-    }
-    .kb-detail-content ::ng-deep pre code { background: transparent; padding: 0; }
-
-    .kb-detail-content ::ng-deep blockquote {
-      border-left: 3px solid var(--accent-color);
-      margin: 8px 0; padding: 4px 12px;
-      color: var(--text-secondary);
-    }
-
-    .kb-detail-content ::ng-deep a { color: var(--info); text-decoration: none; }
-    .kb-detail-content ::ng-deep a:hover { text-decoration: underline; }
-
-    .kb-detail-content ::ng-deep table {
-      border-collapse: collapse;
-      display: block; width: max-content; max-width: 100%;
-      overflow-x: auto; margin: 8px 0; font-size: 12px;
-    }
-    .kb-detail-content ::ng-deep th,
-    .kb-detail-content ::ng-deep td {
-      padding: 6px 12px;
-      border-bottom: 1px solid var(--border-color);
-      text-align: left;
-    }
-    .kb-detail-content ::ng-deep th {
-      font-weight: 600; color: var(--accent-color);
-      font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em;
-    }
-
-    .kb-detail-content ::ng-deep hr {
-      border: none; border-top: 1px solid var(--border-color);
-      margin: 16px 0;
-    }
-
-    .kb-detail-content ::ng-deep img { max-width: 100%; height: auto; }
-
-    .kb-relationships {
-      margin-top: 16px; padding-top: 16px;
-      border-top: 1px solid var(--border-color);
-    }
-
-    .kb-relationships h4 {
-      font-size: 12px; text-transform: uppercase; letter-spacing: 0.06em;
-      color: var(--text-muted); margin: 0 0 8px 0;
-    }
-
-    .kb-rel-item {
-      display: flex; align-items: center; gap: 8px;
-      font-size: 12px; margin-bottom: 4px;
-    }
-
-    .kb-rel-type {
-      font-size: 10px; padding: 2px 6px; border-radius: var(--radius-tag);
-      background: var(--surface-0); color: var(--text-secondary);
-      font-weight: 500;
-    }
-
-    .kb-rel-link {
-      background: none; border: none; padding: 0;
-      color: var(--accent-color);
-      cursor: pointer; font-size: 12px; font-family: inherit;
-      text-decoration: underline;
-    }
-
-    .kb-rel-link:hover { opacity: 0.8; }
-
-    .kb-rel-more { font-size: 12px; color: var(--text-muted); margin-top: 4px; }
-
     .table-scroll {
       overflow-x: auto;
       -webkit-overflow-scrolling: touch;
@@ -2732,8 +2266,6 @@ const LINKED_TABS: ReadonlySet<string> = new Set<Tab>(['officers', 'memories']);
       .data-table { min-width: 500px; }
 
       .inline-form { flex-direction: column; align-items: stretch; }
-      .kb-stats-row { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
-      .kb-toolbar { flex-direction: column; align-items: stretch; gap: 8px; }
     }
   `],
 })
@@ -2749,7 +2281,6 @@ export class ProjectDetailPageComponent implements OnInit, OnDestroy {
   private readonly errors = inject(ErrorMessageService);
   private readonly destroyRef = inject(DestroyRef);
   private readonly connectorDrivers = inject(ConnectorDriversService);
-  protected readonly viewport = inject(ViewportService);
   readonly effectiveJobStatus = effectiveJobStatus;
 
   readonly project = signal<Project | null>(null);
@@ -2896,15 +2427,6 @@ export class ProjectDetailPageComponent implements OnInit, OnDestroy {
     if (!me) return null;
     return this.members().find((m) => m.user_id === me)?.role ?? null;
   });
-  /** Mirrors the server's knowledge gates (routers/knowledge.py): changing or
-   *  deleting a note needs editor, a charter note needs the owner; admins pass
-   *  both. Viewers see the note read-only instead of buttons that answer 403. */
-  canEditKnowledgeNote(note: { note_type?: string | null }): boolean {
-    if (this.isAdmin()) return true;
-    const role = this.myProjectRole();
-    if (note.note_type === 'charter') return role === 'owner';
-    return role === 'owner' || role === 'editor';
-  }
   /** Worker mode base from GET /api/experts/worker_base — toggle fallback. */
   private readonly frameworkDefaults = signal<Record<string, unknown> | null>(null);
   readonly projectMemoryShared = computed(() => {
@@ -2951,16 +2473,12 @@ export class ProjectDetailPageComponent implements OnInit, OnDestroy {
       : ['none', 'virtual', 'container', 'vm'],
   );
 
-  // Knowledge tab
-  readonly kbSummary = signal<KnowledgeSummary | null>(null);
-  readonly kbNotes = signal<KnowledgeNote[]>([]);
-  readonly kbTotal = signal(0);
-  readonly kbSelectedNote = signal<KnowledgeNoteDetail | null>(null);
-  private noteRequest?: Subscription;
-  readonly kbIsLoading = signal(false);
-  readonly kbSearchQuery = signal('');
-  readonly kbFilterType = signal('');
-  readonly kbFilterStatus = signal('');
+  readonly openKnowledgeNote = signal<string | null>(null);
+  @ViewChild(ProjectKnowledgeComponent) private knowledge?: ProjectKnowledgeComponent;
+
+  canLeaveKnowledge(): boolean {
+    return this.knowledge?.canLeave() ?? true;
+  }
 
   /** The Officers tab loads its own read and management permissions. */
   readonly canRunUnattendedOperations = this.capabilities.canRunUnattendedOperations;
@@ -3006,13 +2524,14 @@ export class ProjectDetailPageComponent implements OnInit, OnDestroy {
         if (this.projectId) this.loadDatasourceCandidates(true);
       });
     this.route.paramMap.subscribe((params) => {
-      this.closeNote();
       this.projectId = params.get('id') ?? '';
       if (this.projectId) this.loadAll();
     });
     this.route.queryParamMap?.pipe(takeUntilDestroyed(this.destroyRef)).subscribe((query) => {
       const tab = query.get('tab');
-      if (tab && LINKED_TABS.has(tab)) this.activeTab.set(tab as Tab);
+      if (tab && this.baseTabs.some(t => t.id === tab)) this.activeTab.set(tab as Tab);
+      else if (this.activeTab() === 'knowledge') this.activeTab.set('overview');
+      this.openKnowledgeNote.set(tab === 'knowledge' ? query.get('note') : null);
       this.openMemory.set(tab === 'memories' ? uuidParam(query.get('memory')) : null);
     });
     this.api.getUsers().subscribe((users) => this.allUsers.set(users));
@@ -3035,9 +2554,13 @@ export class ProjectDetailPageComponent implements OnInit, OnDestroy {
     }
   }
 
-  /** A tab picked by hand. The address then names no tab any more, or the
-   *  next link to the same one would go nowhere. */
   selectTab(tab: Tab): void {
+    if (tab === 'knowledge' || this.activeTab() === 'knowledge') {
+      if (tab !== this.activeTab()) {
+        void this.router.navigate([], {relativeTo: this.route, queryParams: {tab}});
+      }
+      return;
+    }
     this.activeTab.set(tab);
     if (this.route.snapshot?.queryParamMap?.has('tab')) {
       void this.router.navigate([], {relativeTo: this.route, queryParams: {}, replaceUrl: true});
@@ -3066,7 +2589,6 @@ export class ProjectDetailPageComponent implements OnInit, OnDestroy {
     this.loadMembers();
     this.loadExperts();
     this.loadProjectDatasources();
-    this.loadKBSummary();
     // Re-grant the project's Gitea repos (knowledge vault, jobs repo) to the
     // viewer: the creation-time grant is otherwise never retried.
     this.api.ensureProjectRepoAccess(this.projectId).subscribe();
@@ -3132,7 +2654,6 @@ export class ProjectDetailPageComponent implements OnInit, OnDestroy {
         }
         this.kbAttachSelection.set('');
         this.loadRepos();
-        this.loadKBSummary();
       },
       error: (err: unknown) => {
         this.isAttachingKb.set(false);
@@ -4109,141 +3630,6 @@ export class ProjectDetailPageComponent implements OnInit, OnDestroy {
     });
   }
 
-  // Knowledge
-  loadKBSummary(): void {
-    this.api.getKnowledgeSummary(this.projectId).subscribe((s) => {
-      this.kbSummary.set(s);
-      if (s && s.total > 0) this.loadKBNotes();
-    });
-  }
-
-  loadKBNotes(): void {
-    this.kbIsLoading.set(true);
-    this.api.getKnowledgeNotes(this.projectId, {
-      type: this.kbFilterType() || undefined,
-      status: this.kbFilterStatus() || undefined,
-      limit: 50,
-      offset: 0,
-    }).subscribe({
-      next: (res) => {
-        this.kbNotes.set(res?.notes ?? []);
-        this.kbTotal.set(res?.total ?? 0);
-        this.kbIsLoading.set(false);
-      },
-      error: () => this.kbIsLoading.set(false),
-    });
-  }
-
-  onKbFilterTypeChange(value: string): void {
-    this.kbFilterType.set(value);
-    this.loadKBNotes();
-  }
-
-  onKbFilterStatusChange(value: string): void {
-    this.kbFilterStatus.set(value);
-    this.loadKBNotes();
-  }
-
-  loadMoreKBNotes(): void {
-    const current = this.kbNotes();
-    this.api.getKnowledgeNotes(this.projectId, {
-      type: this.kbFilterType() || undefined,
-      status: this.kbFilterStatus() || undefined,
-      limit: 50,
-      offset: current.length,
-    }).subscribe((res) => {
-      if (res) this.kbNotes.set([...current, ...res.notes]);
-    });
-  }
-
-  searchKB(): void {
-    const q = this.kbSearchQuery().trim();
-    if (!q) { this.loadKBNotes(); return; }
-    this.kbIsLoading.set(true);
-    this.api.searchKnowledge(this.projectId, q, 20).subscribe({
-      next: (res) => {
-        this.kbNotes.set(res?.notes ?? []);
-        this.kbTotal.set(res?.total ?? 0);
-        this.kbIsLoading.set(false);
-      },
-      error: () => this.kbIsLoading.set(false),
-    });
-  }
-
-  clearKBFilters(): void {
-    this.kbSearchQuery.set('');
-    this.kbFilterType.set('');
-    this.kbFilterStatus.set('');
-    this.loadKBNotes();
-  }
-
-  openNote(noteId: string): void {
-    this.noteRequest?.unsubscribe();
-    this.noteRequest = this.api.getKnowledgeNote(this.projectId, noteId)
-      .pipe(takeUntilDestroyed(this.destroyRef))
-      .subscribe(note => {
-        if (note) this.kbSelectedNote.set(note);
-      });
-  }
-
-  closeNote(): void {
-    this.noteRequest?.unsubscribe();
-    this.kbSelectedNote.set(null);
-  }
-
-  /**
-   * The translation key of a linked note's badge, which the template pipes;
-   * null for an entry without a direction (an older orchestrator), whose badge
-   * is its link type.
-   */
-  relationshipLabel(rel: KnowledgeRelationship): string | null {
-    switch (rel.direction) {
-      case 'outgoing':
-        return 'projectDetail.knowledge.linkOutgoing';
-      case 'incoming':
-        return 'projectDetail.knowledge.linkIncoming';
-      case 'both':
-        return 'projectDetail.knowledge.linkBoth';
-      default:
-        return null;
-    }
-  }
-
-  /** Direct links of the note that the answer counts but does not list. */
-  relationshipsNotShown(note: KnowledgeNoteDetail): number {
-    return Math.max(0, (note.relationships_total ?? 0) - (note.relationships?.length ?? 0));
-  }
-
-  updateNoteStatus(noteId: string, status: string): void {
-    this.api.updateKnowledgeNote(this.projectId, noteId, { status }).subscribe((res) => {
-      if (res) {
-        this.openNote(noteId);
-        this.loadKBSummary();
-      }
-    });
-  }
-
-  deleteNote(noteId: string): void {
-    if (!confirm(this.transloco.translate('projectDetail.knowledge.deleteConfirm', {noteId}))) return;
-    this.api.deleteKnowledgeNote(this.projectId, noteId).subscribe((res) => {
-      if (res) {
-        this.closeNote();
-        this.loadKBNotes();
-        this.loadKBSummary();
-      }
-    });
-  }
-
-  exportKB(): void {
-    this.api.exportKnowledge(this.projectId).subscribe((res) => {
-      if (res) alert(this.transloco.translate('projectDetail.knowledge.exportedAlert', {count: res.note_count, path: res.path}));
-    });
-  }
-
-  kbTypeEntries(summary: KnowledgeSummary): [string, number][] {
-    return Object.entries(summary.by_type).slice(0, 6);
-  }
-
   // Helpers
   boolToText(v: boolean | null | undefined): string {
     if (v === null || v === undefined) return '';
@@ -4265,11 +3651,6 @@ export class ProjectDetailPageComponent implements OnInit, OnDestroy {
   truncate(text: string | undefined, max: number): string {
     if (!text) return '';
     return text.length <= max ? text : text.slice(0, max) + '...';
-  }
-
-  /** Flatten a note's Markdown to plain prose, then truncate, for the card preview. */
-  notePreview(text: string | undefined): string {
-    return this.truncate(stripMarkdown(text), 180);
   }
 
   formatDate(dateString: string): string {

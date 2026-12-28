@@ -1,8 +1,8 @@
 import {Injectable, inject} from '@angular/core';
 import {Marked, MarkedExtension} from 'marked';
 import {MARKED_EXTENSIONS, MarkdownService} from 'ngx-markdown';
-import {KnowledgeTarget} from '../models/api.model';
-import {sanitizeMarkdownHtml} from './markdown-sanitizer';
+import {KnowledgeTarget} from '../../core/models/knowledge.model';
+import {sanitizeMarkdownHtml} from '../../core/markdown/markdown-sanitizer';
 
 export type KnowledgeReference = Pick<KnowledgeTarget, 'ref' | 'markdown' | 'embed'> & {
   label: string;
@@ -70,6 +70,22 @@ function knowledgeExtension(references: KnowledgeReference[]): MarkedExtension {
       },
     }],
   };
+}
+
+export function localReferences(text: string, extensions: MarkedExtension[] = []): Set<string> {
+  const references: KnowledgeReference[] = [];
+  new Marked(...extensions, knowledgeExtension(references)).parse(text, {async: false, gfm: true, breaks: true});
+  return new Set(references.map(link => link.ref));
+}
+
+/** Mark each occurrence in a copy. Only a parsed destination can select a source offset. */
+export function renameReference(body: string, from: string, to: string, extensions: MarkedExtension[]): string {
+  if (from === to) return body;
+  let prefix = 'kb-ref-';
+  while (body.includes(prefix)) prefix += '-';
+  const tag = (_: string, offset: number) => prefix + offset;
+  const destinations = localReferences(body.replaceAll(from, tag), extensions);
+  return body.replaceAll(from, (text, offset) => destinations.has(tag(text, offset)) ? to : text);
 }
 
 /** A local Marked instance keeps wiki syntax and relative paths out of chat. */

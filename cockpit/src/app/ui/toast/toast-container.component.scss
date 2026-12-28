@@ -114,3 +114,13 @@
     max-width: 100%;
   }
 }
+
+.app-toast__action {
+  background: none;
+  border: none;
+  color: var(--text-primary);
+  font: inherit;
+  font-weight: 600;
+  text-decoration: underline;
+  cursor: pointer;
+}

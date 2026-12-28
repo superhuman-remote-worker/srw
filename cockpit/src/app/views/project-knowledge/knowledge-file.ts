@@ -1,7 +1,7 @@
 import {signal} from '@angular/core';
 import {rasterImageType} from '../../ui/external-image';
 
-type FileState = 'idle' | 'loading' | 'missing' | 'failed' | 'unsupported' | 'ready';
+type FileState = 'idle' | 'loading' | 'missing' | 'failed' | 'unsupported' | 'unavailable' | 'ready';
 
 /** All occurrences of a path in one note share the request and its result. */
 export class KnowledgeFile {

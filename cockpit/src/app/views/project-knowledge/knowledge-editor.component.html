@@ -1,0 +1,133 @@
+<div class="stack panel">
+  <div class="row editor-head">
+    <h2>{{ (note() ? 'knowledge.editNote' : 'knowledge.new') | transloco }}</h2>
+    <div class="row end">
+      <app-button variant="secondary" [disabled]="busy()" (clicked)="cancel.emit()">{{ 'knowledge.cancel' | transloco }}</app-button>
+      <app-button class="save" [loading]="busy()" [disabled]="!canSave() || !!draft.conflict() || !!draft.retry()"
+        (clicked)="save()">{{ 'knowledge.save' | transloco }}</app-button>
+    </div>
+  </div>
+  <div class="feedback" aria-live="polite" tabindex="-1">
+    @if (filesFailed()) {
+      <div class="row warning">
+        {{ 'knowledge.filesFailed' | transloco }}
+        <app-button variant="secondary" (clicked)="loadFiles()">{{ 'knowledge.retry' | transloco }}</app-button>
+      </div>
+    }
+    @if (uploadUnknown()) {
+      <div class="row warning">
+        {{ 'knowledge.uploadUnknown' | transloco }}
+        <app-button variant="secondary" [disabled]="!canSave()" (clicked)="save(!!draft.conflict())">{{ 'knowledge.retry' | transloco }}</app-button>
+      </div>
+    }
+    @if (draft.retry()) {
+      <div class="row warning">
+        <p>{{ 'knowledge.uncertain' | transloco }}</p>
+        <app-button variant="secondary" [disabled]="busy()" (clicked)="save()">{{ 'knowledge.retry' | transloco }}</app-button>
+        <app-button variant="ghost" [disabled]="busy()" (clicked)="draft.retry.set(null)">{{ 'knowledge.continue' | transloco }}</app-button>
+      </div>
+    } @else if (draft.conflict(); as current) {
+      <div class="stack warning">
+        <p>{{ 'knowledge.conflict' | transloco }}</p>
+        <div class="row">
+          <app-button variant="secondary" (clicked)="draft.comparing.set(!draft.comparing())">{{ 'knowledge.compare' | transloco }}</app-button>
+          <app-button variant="secondary" [disabled]="busy()" (clicked)="useCurrent()">{{ 'knowledge.use' | transloco }}</app-button>
+          <app-button variant="danger" [disabled]="!canSave()" (clicked)="save(true)">{{ 'knowledge.force' | transloco }}</app-button>
+        </div>
+        @if (draft.comparing()) {
+          <app-knowledge-compare [draft]="true" [before]="current.body" [after]="draft.value().body" />
+        }
+      </div>
+    }
+    @if (error() && !field()) { <p class="error" role="alert">{{ error() }}</p> }
+  </div>
+  @let v = draft.value();
+  <fieldset class="stack" [disabled]="locked()">
+    <div>
+      <label for="kb-title">{{ 'knowledge.title' | transloco }}</label>
+      <app-input inputId="kb-title" [value]="v.title" [maxLength]="300" [required]="true" [invalid]="field() === 'title'"
+        (valueChange)="draft.update({title:$event})" />
+      @if (field() === 'title') {
+        <div class="error" role="alert">{{ error() }}
+          @if (existing(); as other) {
+            <a [routerLink]="['/projects', base().id]" [queryParams]="{tab:'knowledge', note:other.id}">{{ other.title }}</a>
+          }
+        </div>
+      }
+    </div>
+    <div class="pair">
+      <div>
+        <label for="kb-type">{{ 'knowledge.type' | transloco }}</label>
+        <app-select inputId="kb-type" [value]="v.type" (changed)="draft.update({type:$event || v.type})">
+          @for (t of types; track t) { <option [value]="t">{{ 'knowledge.types.' + t | transloco }}</option> }
+        </app-select>
+      </div>
+      <div>
+        <label for="kb-status">{{ 'knowledge.status' | transloco }}</label>
+        <app-select inputId="kb-status" [value]="v.status" (changed)="draft.update({status:$event || v.status})">
+          @for (s of statuses; track s) { <option [value]="s">{{ 'knowledge.statuses.' + s | transloco }}</option> }
+        </app-select>
+      </div>
+    </div>
+    <div>
+      <label for="kb-tags">{{ 'knowledge.tagHint' | transloco }}</label>
+      <app-input inputId="kb-tags" [value]="v.tags" (valueChange)="draft.update({tags:$event})"
+        (focused)="suggest.set(true)" (blurred)="hideTags($event)" />
+      @if (suggest() && suggestions().length) {
+        <div class="row suggestions" (focusout)="hideTags($event)">
+          @for (tag of suggestions(); track tag) {
+            <button type="button" class="tag" (mousedown)="$event.preventDefault()" (click)="addTag(tag)">{{ tag }}</button>
+          }
+        </div>
+      }
+    </div>
+    <div class="stack text" (paste)="paste($event)" (dragover)="drag($event)" (drop)="drop($event)">
+      <div class="row">
+        <label for="kb-body">{{ 'knowledge.text' | transloco }}</label>
+        <div class="row end">
+          <app-button size="sm" [variant]="preview() ? 'ghost' : 'secondary'" (clicked)="preview.set(false)">
+            {{ 'knowledge.write' | transloco }}
+          </app-button>
+          <app-button size="sm" [variant]="preview() ? 'secondary' : 'ghost'" (clicked)="preview.set(true)">
+            {{ 'knowledge.preview' | transloco }}
+          </app-button>
+        </div>
+      </div>
+      @if (field() === 'body') { <p class="error" role="alert">{{ error() }}</p> }
+      <div [hidden]="preview()">
+        <app-textarea inputId="kb-body" [value]="v.body" [rows]="14" [invalid]="field() === 'body'"
+          (valueChange)="draft.update({body:$event})" (keydown)="indent($event)" />
+      </div>
+      @if (base().limits?.file_bytes && !preview()) {
+        <div>
+          <input #picker type="file" multiple hidden (change)="add(picker.files); picker.value = ''" />
+          <app-button variant="secondary" size="sm" (clicked)="picker.click()">{{ 'knowledge.add' | transloco }}</app-button>
+        </div>
+      }
+      @if (preview()) {
+        <app-knowledge-body [project]="base().id" [note]="previewNote()" [filesSupported]="!!base().limits?.file_bytes" />
+      }
+    </div>
+    <details [open]="field() === 'folder'">
+      <summary>{{ 'knowledge.details' | transloco }}</summary>
+      <div class="stack details">
+        <div>
+          <label for="kb-description">{{ 'knowledge.description' | transloco }}</label>
+          <app-input inputId="kb-description" [value]="v.description" [maxLength]="1000" (valueChange)="draft.update({description:$event})" />
+        </div>
+        @if (!note()) {
+          <div>
+            <label for="kb-folder">{{ 'knowledge.folder' | transloco }}</label>
+            <app-input inputId="kb-folder" listId="kb-folders" [value]="v.folder" [invalid]="field() === 'folder'"
+              (valueChange)="draft.update({folder:$event})" />
+            <datalist id="kb-folders">
+              @for (folder of folders(); track folder) { <option [value]="folder"></option> }
+            </datalist>
+            @if (field() === 'folder') { <p class="error" role="alert">{{ error() }}</p> }
+          </div>
+        }
+      </div>
+    </details>
+    @if (note()) { <p class="quiet">{{ 'knowledge.preserve' | transloco }}</p> }
+  </fieldset>
+</div>
