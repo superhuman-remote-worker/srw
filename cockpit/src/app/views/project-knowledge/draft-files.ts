@@ -12,7 +12,7 @@ interface Attachment {
   file: File;
   name: string;
   ref: string;
-  uploaded?: string;
+  uploaded?: {path: string; version: string};
   uncertain?: string;
 }
 
@@ -34,6 +34,7 @@ function numbered(name: string, n: number) {
 }
 
 function relative(folder: string, path: string) {
+  if (path.slice(0, path.lastIndexOf('/')) === folder) return path.slice(folder.length + 1);
   const from = folder.split('/');
   const to = path.split('/');
   while (from.length && to.length && from[0] === to[0]) { from.shift(); to.shift(); }
@@ -43,6 +44,7 @@ function relative(folder: string, path: string) {
 export class DraftFiles {
   readonly items = signal<Attachment[]>([]);
 
+  private insertion?: {before: string; after: string; start: number; end: number; native: boolean};
   private readonly references = computed(() => localReferences(this.draft.value().body, this.extensions));
 
   constructor(private readonly draft: NoteDraft, private readonly extensions: MarkedExtension[] = []) {}
@@ -57,15 +59,32 @@ export class DraftFiles {
       name = Array.from(clean(title || 'note')).slice(0, 98).join('') + '-' + date + '.' + ext;
     }
     // A .md upload would create a second note.
-    if (name.endsWith('.md')) name += '.txt';
-    const used = new Set(files.map(f => f.path));
+    if (key(name).endsWith('.md')) name += '.txt';
+    const {used} = this.reserved(files);
     let index = 1;
     let ref = numbered(name, index);
-    while (used.has(this.folder() + '/' + ref) || this.items().some(a => a.ref === ref) || this.references().has(ref)) {
-      ref = numbered(name, ++index);
-    }
+    while (used.has(key(ref))) ref = numbered(name, ++index);
     this.items.update(items => [...items, {name, file, ref}]);
     return (image ? '!' : '') + '[' + ref + '](' + ref + ')';
+  }
+
+  rememberInsertion(selection: {before: string; start: number; end: number}, after: string, native: boolean) {
+    if (selection.before !== after) this.insertion = {...selection, after, native};
+  }
+
+  undoInsertion(field: HTMLTextAreaElement) {
+    const undo = this.insertion;
+    if (!undo || undo.native || field.value !== undo.after) return false;
+    field.value = undo.before;
+    field.setSelectionRange(undo.start, undo.end);
+    this.draft.update({body: undo.before});
+    this.insertion = undefined;
+    return true;
+  }
+
+  clear() {
+    this.insertion = undefined;
+    this.items.set([]);
   }
 
   folder() {
@@ -73,61 +92,109 @@ export class DraftFiles {
   }
 
   private rename(item: Attachment, ref: string) {
+    if (item.ref === ref) return;
     const body = renameReference(this.draft.value().body, item.ref, ref, this.extensions);
-    if (body === this.draft.value().body && ref !== item.ref) throw new Error('Could not rename the file link');
+    if (body === this.draft.value().body) throw new Error('Could not rename the file link');
+    // Replacing a destination through the textarea value clears its native undo stack.
+    const undo = this.insertion;
+    if (undo && undo.after === this.draft.value().body) {
+      undo.before = renameReference(undo.before, item.ref, ref, this.extensions);
+      undo.after = body;
+      undo.native = false;
+    }
     this.draft.update({body});
     item.ref = ref;
     this.items.update(items => [...items]);
   }
 
+  private reserved(files: FileEntry[]) {
+    const taken = new Set<string>();
+    const prefix = key(this.folder()) + '/';
+    for (const file of files) {
+      const path = key(file.path);
+      if (path.startsWith(prefix)) taken.add(path.slice(prefix.length).split('/', 1)[0]);
+    }
+    const used = new Set(taken);
+    for (const item of this.items()) used.add(key(item.ref));
+    for (const ref of this.references()) used.add(key(ref));
+    return {taken, used};
+  }
+
   async send(api: KnowledgeService, project: string, owner?: DestroyRef) {
-    const folder = this.folder();
-    for (const item of this.items()) {
-      if (!this.references().has(item.ref)) continue;
+    const linked = this.items().filter(item => this.references().has(item.ref));
+    if (!linked.length) return;
+    const note = this.draft.original();
+    if (note) {
+      const current = await firstValueFrom(api.note(project, note.id));
+      this.draft.update({folder: current.path.slice(0, current.path.lastIndexOf('/'))});
+    }
+    const files = await firstValueFrom(api.files(project));
+    const {taken, used} = this.reserved(files);
+    for (const item of linked) {
+      if (owner?.destroyed) return;
+      if (item.uncertain && await this.checkUpload(api, project, item)) continue;
       if (item.uploaded) {
-        this.rename(item, relative(folder, item.uploaded));
-        continue;
-      }
-      let index = 1;
-      while (!item.uploaded && !owner?.destroyed) {
-        const path = folder + '/' + item.ref;
-        if (item.uncertain === path) {
-          try {
-            const found = await firstValueFrom(api.file(project, path));
-            if (found.size === item.file.size) {
-              const stored = new Uint8Array(await found.arrayBuffer());
-              const bytes = new Uint8Array(await item.file.arrayBuffer());
-              if (bytes.every((b, i) => b === stored[i])) {
-                item.uploaded = path;
-                break;
-              }
-            }
-          } catch (error) {
-            if (!(error instanceof HttpErrorResponse && error.status === 404)) throw error;
-          }
-          item.uncertain = undefined;
+        const {path, version} = item.uploaded;
+        if (version && files.some(file => file.path === path && file.version === version)) {
+          this.rename(item, relative(this.folder(), path));
+          continue;
         }
+      }
+      if (item.uploaded || taken.has(key(item.ref))) {
+        this.number(item, used);
+        item.uploaded = undefined;
+      }
+      for (let attempt = 0; !owner?.destroyed; attempt++) {
+        const path = this.folder() + '/' + item.ref;
         try {
-          if (owner?.destroyed) return;
-          await firstValueFrom(api.upload(project, path, item.file));
-          item.uploaded = path;
+          const saved = await firstValueFrom(api.upload(project, path, item.file));
+          item.uploaded = {path, version: saved.version};
+          break;
         } catch (error) {
           if (!(error instanceof HttpErrorResponse)) throw error;
           if (!error.status || error.status === 503) item.uncertain = path;
-          if (error.status !== 412 && error.error?.detail?.code !== 'path_exists') throw error;
-          if (error.status === 409 && index > 1) throw error;
-          let ref: string;
-          do { ref = numbered(item.name, ++index); }
-          while (this.items().some(a => a.ref === ref) || this.references().has(ref));
-          this.rename(item, ref);
+          const collision = error.status === 412 || (error.status === 409 && error.error?.detail?.code === 'path_exists');
+          if (!collision || attempt >= 99) throw error;
+          this.number(item, used);
         }
       }
     }
   }
+
+  private number(item: Attachment, used: Set<string>) {
+    let index = 2;
+    let ref = numbered(item.name, index);
+    while (used.has(key(ref))) ref = numbered(item.name, ++index);
+    used.add(key(ref));
+    this.rename(item, ref);
+  }
+
+  private async checkUpload(api: KnowledgeService, project: string, item: Attachment) {
+    const path = item.uncertain!;
+    try {
+      const {body, version} = await firstValueFrom(api.fileWithVersion(project, path));
+      if (body.size === item.file.size && version) {
+        const stored = new Uint8Array(await body.arrayBuffer());
+        const bytes = new Uint8Array(await item.file.arrayBuffer());
+        if (bytes.every((b, i) => b === stored[i])) {
+          item.uploaded = {path, version};
+          item.uncertain = undefined;
+          this.rename(item, relative(this.folder(), path));
+          return true;
+        }
+      }
+    } catch (error) {
+      if (!(error instanceof HttpErrorResponse && error.status === 404)) throw error;
+    }
+    item.uncertain = undefined;
+    return false;
+  }
 }
 
+// Fold per code point to expand sharp s and avoid context-sensitive final sigma.
+// Dotless i has no default case fold.
 function key(path: string) {
-  return path.normalize('NFC').toLowerCase();
+  return Array.from(path.normalize('NFC'), c => c === 'ı' ? c : c.toLowerCase().toUpperCase().toLowerCase()).join('');
 }
 
 /** Resolve only paths within knowledge and unambiguous file names. */

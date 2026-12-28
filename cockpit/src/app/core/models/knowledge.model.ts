@@ -52,13 +52,22 @@ export interface Note extends NoteCard {
   access: Access;
   description: string | null;
   properties: Record<string, unknown> | null;
-  links: {incoming?: Link[]; outgoing?: Link[]; unresolved?: string[]} | null;
+  index?: {text: 'ready' | 'pending'};
+  links: {in?: number; out?: number; open?: number; incoming?: Link[]; outgoing?: Link[]; unresolved?: string[]} | null;
 }
 
 export type NoteWrite = Partial<Pick<Note, 'title' | 'body' | 'description' | 'type' | 'status'
-  | 'tags' | 'version' | 'path'>> & {folder?: string; update_links?: boolean; idempotency_key?: string};
+  | 'tags' | 'version' | 'path'>> & {folder?: string; tags_add?: string[]; tags_remove?: string[]; update_links?: boolean; idempotency_key?: string};
+
+export interface DeletedWrite {
+  id: string;
+  path: string;
+  repeated: true;
+  deleted: true;
+}
 
 export interface WrittenNote extends Note {
+  deleted?: false;
   links_updated: {id: string | null; path: string; version: string}[];
 }
 
@@ -79,6 +88,7 @@ export type DeletedNote = Pick<Note, 'id' | 'path' | 'type' | 'title'> & {delete
 
 export interface FileEntry {
   path: string;
+  version?: string;
   kind: 'note' | 'file';
   note_id?: string | null;
   error?: string | null;

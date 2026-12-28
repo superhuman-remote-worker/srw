@@ -1,4 +1,4 @@
-import {ChangeDetectionStrategy, Component, DestroyRef, OnInit, inject, input, output, signal} from '@angular/core';
+import {afterNextRender, ChangeDetectionStrategy, Component, DestroyRef, ElementRef, OnInit, inject, input, output, signal} from '@angular/core';
 import {takeUntilDestroyed} from '@angular/core/rxjs-interop';
 import {TranslocoPipe, TranslocoService} from '@jsverse/transloco';
 import {EMPTY, expand, filter, finalize, map, switchMap, take, throwIfEmpty} from 'rxjs';
@@ -18,7 +18,7 @@ import {detail, message} from './knowledge-error';
     <div class="stack">
       <div class="row">
         <app-button variant="ghost" (clicked)="back.emit()">{{ 'knowledge.back' | transloco }}</app-button>
-        <h2>{{ 'knowledge.deleted' | transloco }}</h2>
+        <h2 tabindex="-1">{{ 'knowledge.deleted' | transloco }}</h2>
       </div>
       @for (n of rows(); track n.id) {
         <article class="panel stack">
@@ -73,6 +73,11 @@ export class KnowledgeDeletedComponent implements OnInit {
   readonly taken = signal('');
   readonly path = signal('');
   readonly error = signal('');
+
+  constructor() {
+    const host = inject<ElementRef<HTMLElement>>(ElementRef);
+    afterNextRender(() => host.nativeElement.querySelector('h2')?.focus());
+  }
 
   ngOnInit() {
     this.load();

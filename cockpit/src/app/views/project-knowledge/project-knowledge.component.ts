@@ -59,6 +59,7 @@ export class ProjectKnowledgeComponent implements OnChanges {
   private readonly editor = viewChild(KnowledgeEditorComponent);
   private readonly destroyRef = inject(DestroyRef);
   private request = new Subscription();
+  private opening?: Note;
   private undo?: {id: string; toast: number};
   readonly project = input.required<string>();
   readonly noteId = input<string | null>(null);
@@ -91,14 +92,23 @@ export class ProjectKnowledgeComponent implements OnChanges {
       this.visitedList = false;
     }
     if (!this.noteId()) this.visitedList = true;
-    this.reload();
+    const saved = this.opening;
+    this.opening = undefined;
+    if (saved && saved.kb_id === this.project() && saved.id === this.noteId()) {
+      this.resetRequests();
+      this.show(saved);
+    } else this.reload();
+  }
+
+  private resetRequests() {
+    this.request.unsubscribe();
+    this.request = new Subscription();
+    this.failure.set(null);
   }
 
   reload(inPlace = false) {
-    this.request.unsubscribe();
-    this.request = new Subscription();
+    this.resetRequests();
     if (!inPlace) this.note.set(null);
-    this.failure.set(null);
     const error = (err: unknown) => this.failure.set(err);
     const id = this.noteId();
     if (!this.base() || !id) {
@@ -116,22 +126,23 @@ export class ProjectKnowledgeComponent implements OnChanges {
   }
 
   update(note: Note) {
-    const previous = this.note();
-    if (previous?.id !== note.id || previous.kb_id !== note.kb_id) return;
-    if (note.links?.outgoing && note.links.incoming) {
-      this.note.set(note);
-    } else if (previous.path === note.path && previous.body === note.body) {
-      this.note.set({...note, links: previous.links});
-    } else {
-      this.note.set(note);
-      // Writes include link counts. Only add names for the version still on screen.
-      this.request.add(this.api.note(note.kb_id, note.id).subscribe({
-        next: full => {
-          if (this.note() === note && full.version === note.version) this.note.set({...note, links: full.links});
-        },
-        error: err => this.toast.warning(message(err, this.i18n)),
-      }));
-    }
+    const current = this.note();
+    if (current?.id === note.id && current.kb_id === note.kb_id) this.show(note, false);
+  }
+
+  private show(note: Note, focus = true) {
+    this.note.set(note);
+    if (focus) this.focus('.edit button, h2');
+    if (note.links?.outgoing && note.links.incoming) return;
+    this.request.add(this.api.note(note.kb_id, note.id).subscribe({
+      next: full => {
+        if (this.note() !== note || full.version !== note.version || full.path !== note.path) return;
+        if (full.links?.incoming && full.links.outgoing) this.note.set({...note, links: full.links});
+      },
+      error: err => {
+        if (this.note() === note && note.index?.text !== 'pending') this.toast.warning(message(err, this.i18n));
+      },
+    }));
   }
 
   canLeave(): boolean {
@@ -141,8 +152,13 @@ export class ProjectKnowledgeComponent implements OnChanges {
   cancel() {
     if (!this.canLeave()) return;
     this.editing.set(false);
-    if (this.note() && !this.note()?.links) this.reload();
-    this.focus(this.note() ? '.edit button' : '.new button');
+    if (this.editor()?.recovering() && this.noteId()) {
+      this.open(this.project(), null);
+      return;
+    }
+    const note = this.note();
+    if (note) this.show(note);
+    else this.focus('.new button');
   }
 
   back() {
@@ -153,20 +169,28 @@ export class ProjectKnowledgeComponent implements OnChanges {
   saved(note: Note) {
     if (this.undo?.id === note.id) this.toast.dismiss(this.undo.toast);
     this.editing.set(false);
-    if (this.noteId() === note.id) this.reload();
-    else this.open(note.kb_id, note.id);
+    if (this.noteId() === note.id) this.show(note);
+    else {
+      this.opening = note;
+      this.open(note.kb_id, note.id);
+    }
   }
 
   removed(n: Note) {
     this.open(n.kb_id, null);
-    const toast = this.toast.show(this.i18n.translate('knowledge.removed', {title: n.title}), {
+    const removed = this.i18n.translate('knowledge.removed', {title: n.title});
+    if (!n.access.can_edit) {
+      this.toast.show(removed);
+      return;
+    }
+    const toast = this.toast.show(removed, {
       duration: 12000,
       action: {
         label: this.i18n.translate('knowledge.undo'),
         run: () => this.api.restore(n.kb_id, n.id).subscribe({
-          next: () => {
+          next: note => {
             if (!this.destroyRef.destroyed && this.project() === n.kb_id && !this.noteId() && !this.editing()) {
-              this.open(n.kb_id, n.id);
+              this.saved(note);
             } else this.toast.success(this.i18n.translate('knowledge.restored'));
           },
           error: err => this.toast.danger(message(err, this.i18n)),

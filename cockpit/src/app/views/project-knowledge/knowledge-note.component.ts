@@ -82,6 +82,9 @@ import {KnowledgeMoveComponent} from './knowledge-move.component';
               {{ n.path }}
             </div>
           </div>
+          @if (n.index?.text === 'pending') {
+            <p class="quiet" role="status">{{ 'knowledge.indexPending' | transloco }}</p>
+          }
           <h2 tabindex="-1">{{ n.title }}</h2>
           @if (n.description) { <p>{{ n.description }}</p> }
           @if (n.tags.length) {
@@ -118,10 +121,10 @@ import {KnowledgeMoveComponent} from './knowledge-move.component';
         }
       </article>
       @if (history()) {
-        <app-knowledge-history [note]="n" [writing]="busy()" (restoring)="busy.set($event)"
+        <app-knowledge-history [note]="n" [writing]="busy()" (restoring)="restoring($event)"
           (changed)="changed.emit($event)" (reload)="reload.emit()" />
       }
-      @if (moving()) { <app-knowledge-move [note]="n" (cancel)="closeMove()" (moved)="moving.set(false); reload.emit()" /> }
+      @if (moving()) { <app-knowledge-move [note]="n" (cancel)="closeMove()" (moved)="closeMove(); changed.emit($event)" /> }
     </div>
   `,
 })
@@ -131,6 +134,7 @@ export class KnowledgeNoteComponent {
   private readonly api = inject(KnowledgeService);
   private readonly i18n = inject(TranslocoService);
   private readonly destroyRef = inject(DestroyRef);
+  private stopWatching?: () => void;
   readonly note = input.required<Note>();
   readonly filesSupported = input(true);
   readonly changed = output<Note>();
@@ -148,6 +152,36 @@ export class KnowledgeNoteComponent {
     ([key, value]) => !['title', 'tags', 'description'].includes(key) &&
       !(key === 'type' && value === this.note().type) && !(key === 'status' && value === this.note().status)));
 
+  constructor() {
+    this.destroyRef.onDestroy(() => this.stopWatching?.());
+  }
+
+  restoring(active: boolean) {
+    this.busy.set(active);
+    if (active) this.rememberScroll();
+  }
+
+  // Pictures, history and link lists can resize the page after the write.
+  private rememberScroll() {
+    this.stopWatching?.();
+    const host = this.host.nativeElement;
+    const page = host.closest('app-project-detail-page');
+    if (!page) return;
+    const top = page.scrollTop;
+    const events = new AbortController();
+    const observer = new ResizeObserver(() => { page.scrollTop = top; });
+    const stop = () => {
+      observer.disconnect();
+      events.abort();
+      this.stopWatching = undefined;
+    };
+    for (const event of ['pointerdown', 'wheel', 'touchstart', 'keydown']) {
+      page.addEventListener(event, stop, {capture: true, signal: events.signal});
+    }
+    observer.observe(host);
+    this.stopWatching = stop;
+  }
+
   closeMove() {
     this.moving.set(false);
     afterNextRender(() => this.host.nativeElement.querySelector<HTMLElement>('.actions button')?.focus(),
@@ -158,6 +192,7 @@ export class KnowledgeNoteComponent {
     const n = this.note();
     if (!status || this.busy() || status === n.status) return;
     const select = this.host.nativeElement.querySelector<HTMLElement>('.status select:focus');
+    this.rememberScroll();
     this.status.set(status);
     this.busy.set(true);
     this.error.set('');
@@ -169,14 +204,18 @@ export class KnowledgeNoteComponent {
           if (document.activeElement === document.body) select.focus({preventScroll: true});
         }, {injector: this.injector});
       })).subscribe({
-      next: note => this.changed.emit(note),
+      next: note => {
+        if (note.deleted) this.error.set(this.i18n.translate('knowledge.savedThenDeleted'));
+        else this.changed.emit(note);
+      },
       error: err => this.error.set(message(err, this.i18n)),
     });
   }
 
   remove() {
     const n = this.note();
-    if (this.busy() || !window.confirm(this.i18n.translate('knowledge.deleteConfirm', {title: n.title}))) return;
+    if (this.busy() || !window.confirm(this.i18n.translate(
+      n.access.can_edit ? 'knowledge.deleteConfirm' : 'knowledge.deleteOnly', {title: n.title}))) return;
     this.busy.set(true);
     this.error.set('');
     this.api.delete(n.kb_id, n).pipe(takeUntilDestroyed(this.destroyRef), finalize(() => this.busy.set(false))).subscribe({

@@ -20,14 +20,14 @@ import en from '../../../assets/i18n/en.json';
 import de from '../../../assets/i18n/de-DE.json';
 
 const n = {kb_id: 'garden', id: 'soup', title: 'Soup', version: 'v3', status: 'active', type: 'plan',
-  properties: {type: 'plan', status: 'draft', season: 'summer'}, path: 'knowledge/soup.md'} as unknown as Note;
+  access: {can_edit: true, can_delete: true}, properties: {type: 'plan', status: 'draft', season: 'summer'}, path: 'knowledge/soup.md'} as unknown as Note;
 const earlier = {commit: 'abc', version: 'v2'} as Version;
 const deleted = {...n, deleted_at: '2026-10-10'};
 const api = {
   save: vi.fn(), restore: vi.fn(), note: vi.fn(), delete: vi.fn(), versions: vi.fn(), base: vi.fn(),
   list: vi.fn(), search: vi.fn(), deleted: vi.fn(),
 };
-const toast = {success: vi.fn(), warning: vi.fn(), show: vi.fn()};
+const toast = {success: vi.fn(), warning: vi.fn(), show: vi.fn(), dismiss: vi.fn()};
 const i18n = {translate: (key: string) => key};
 const router = {navigate: vi.fn()};
 const failure = (status: number, code: string) => throwError(() =>
@@ -155,10 +155,11 @@ describe('Knowledge list and note', () => {
     note.changed.subscribe(saved => page.update(saved));
     const saved = {...n, status: 'resolved', version: 'v4', links: {in: 1, out: 0}};
     api.save.mockReturnValue(of(saved));
+    api.note.mockReturnValue(of({...saved, links}));
     note.changeStatus('resolved');
     expect(page.note()).toEqual({...saved, links});
     expect(note.history()).toBe(true);
-    expect(api.note).not.toHaveBeenCalled();
+    expect(api.note).toHaveBeenCalledWith('garden', 'soup');
   });
 
   it('uses the restored text immediately and ignores late link names after navigation', () => {
@@ -204,10 +205,14 @@ describe('Knowledge list and note', () => {
     expect(move.links()).toBe(true);
     move.path.set('knowledge/recipes/soup.md');
     move.links.set(false);
-    api.save.mockReturnValue(of({links_updated: [{id: 'peas'}, {id: null}]}));
+    const moved = vi.fn();
+    move.moved.subscribe(moved);
+    const answer = {...n, path: move.path(), links_updated: [{id: 'peas'}, {id: null}]};
+    api.save.mockReturnValue(of(answer));
     const translate = vi.spyOn(i18n, 'translate');
     move.move();
     expect(api.save).toHaveBeenCalledWith('garden', n.id, {path: move.path(), update_links: false});
+    expect(moved).toHaveBeenCalledWith(answer);
     expect(translate).toHaveBeenCalledWith('knowledge.movedOne', {count: 1});
   });
 });

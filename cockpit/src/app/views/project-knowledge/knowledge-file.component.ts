@@ -13,7 +13,9 @@ import {KnowledgeFile} from './knowledge-file';
   template: `
     @let state = file.state();
     @let name = file.name || reference.ref.split('/').pop();
-    @if (state === 'unavailable') {
+    @if (heading) {
+      <a [href]="heading.href" (click)="follow($event)">{{ reference.label || reference.fragment }}</a>
+    } @else if (state === 'unavailable') {
       <span class="unavailable">{{ reference.label || reference.ref }}</span>
     } @else if (link) {
       <a [routerLink]="['/projects', link.project]"
@@ -135,4 +137,11 @@ export class KnowledgeFileComponent {
   @Input() reference!: KnowledgeReference;
   @Input() file!: KnowledgeFile;
   @Input() link?: {project: string; id: string};
+  @Input() heading?: {element: HTMLElement; href: string};
+
+  follow(event: MouseEvent) {
+    event.preventDefault();
+    this.heading?.element.focus({preventScroll: true});
+    this.heading?.element.scrollIntoView({block: 'start'});
+  }
 }

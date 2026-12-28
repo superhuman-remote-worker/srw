@@ -123,6 +123,20 @@ describe('KnowledgeFilesDirective', () => {
     expect(revoke).toHaveBeenCalledExactlyOnceWith('blob:picture');
   });
 
+  it.each([{version: 'v1', path: 'knowledge/soup.md'}, {version: 'v2', path: 'knowledge/old/soup.md'}])(
+    'does not use inline targets from another revision or path %o', async stale => {
+      const current = {id: 'soup', body: '[[mint]]', version: 'v2', path: 'knowledge/soup.md', index: {text: 'pending'}};
+      fixture.componentInstance.note.set(current);
+      fixture.detectChanges();
+      await fixture.whenStable();
+      http.expectOne(targets).flush({...stale, targets: [
+        file('mint', {kind: 'note', id: 'old', embed: false, markdown: false}),
+      ]});
+      fixture.detectChanges();
+      expect(root.textContent).toContain('mint');
+      expect(root.querySelector('a, .missing, button')).toBeNull();
+    });
+
   it('keeps the picture and object URL when only note metadata changes', async () => {
     const req = await render('![Bowl](bowl.png)');
     req.flush({targets: [file('bowl.png')]});
@@ -162,6 +176,25 @@ describe('KnowledgeFilesDirective', () => {
     fixture.detectChanges();
     expect(root.querySelector('img')?.src).toBe('blob:picture');
     expect(root.querySelector('.external-image-card')).toBeTruthy();
+  });
+
+  it('scrolls Markdown and wiki heading links within this note using generated ids', async () => {
+    const req = await render('[See](#Pan) [[#Pan]] [[soup#Pan]] [[herbs#Pan]]\n\n## Pan\n\n## Pan');
+    req.flush({targets: ['soup', 'herbs'].map(id => file(id, {kind: 'note', id, embed: false, markdown: false}))});
+    fixture.detectChanges();
+    const [pan, other] = root.querySelectorAll('h2');
+    expect(pan.id).toBeTruthy();
+    expect(pan.id).not.toContain('Pan');
+    expect(other.id).not.toBe(pan.id);
+    pan.scrollIntoView = vi.fn();
+    const links = root.querySelectorAll('a');
+    expect(links).toHaveLength(4);
+    for (const a of Array.from(links).slice(0, 3)) {
+      expect(a.hash).toBe('#' + pan.id);
+      expect(a.dispatchEvent(new MouseEvent('click', {cancelable: true, bubbles: true}))).toBe(false);
+    }
+    expect(pan.scrollIntoView).toHaveBeenCalledTimes(3);
+    expect(links[3].href).toContain('note=herbs');
   });
 
   it('opens wiki and Markdown links by resolved id and marks an unresolved note', async () => {

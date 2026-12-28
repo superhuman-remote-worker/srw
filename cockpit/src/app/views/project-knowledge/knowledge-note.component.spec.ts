@@ -29,7 +29,7 @@ describe('Note actions', () => {
       const note = signal({
         id: 'soup', kb_id: 'garden', type: 'charter', status: 'active', tags: ['peas'],
         title: 'Soup', path: 'knowledge/recipes/soup.md', modified_at: '2026-12-28T11:01:00', description: 'Lunch', properties: {season: 'summer'},
-        access: {can_edit, can_delete}, links: {
+        index: {text: 'pending'}, access: {can_edit, can_delete}, links: {
           incoming: [{id: 'herbs', title: 'Herbs'}], outgoing: [{id: 'mint', title: 'Mint'}],
         },
       });
@@ -44,6 +44,7 @@ describe('Note actions', () => {
       expect(host.textContent?.includes(en.knowledge.move)).toBe(can_edit);
       expect(host.textContent?.includes(en.knowledge.delete)).toBe(can_delete);
       expect(host.textContent).toContain(en.knowledge.history);
+      expect(host.textContent).toContain('Links and search will follow in a moment');
       expect(host.querySelector('.location')?.textContent).toContain('knowledge/recipes/soup.md');
       expect(host.querySelector('time')?.textContent).toContain('28 Dec 2026, 11:01');
       expect(host.querySelector('td')?.textContent).toContain('summer');

@@ -38,7 +38,7 @@ export class KnowledgeMoveComponent implements OnInit {
   private readonly i18n = inject(TranslocoService);
   private readonly destroyRef = inject(DestroyRef);
   readonly note = input.required<Note>();
-  readonly moved = output<void>();
+  readonly moved = output<Note>();
   readonly cancel = output<void>();
   readonly path = signal('');
   readonly links = signal(true);
@@ -57,9 +57,13 @@ export class KnowledgeMoveComponent implements OnInit {
     this.api.save(n.kb_id, n.id, {path: this.path(), update_links: this.links()}).pipe(
       takeUntilDestroyed(this.destroyRef), finalize(() => this.busy.set(false))).subscribe({
       next: result => {
+        if (result.deleted) {
+          this.error.set(this.i18n.translate('knowledge.savedThenDeleted'));
+          return;
+        }
         const count = result.links_updated.filter(link => link.id !== null).length;
         this.toast.success(this.i18n.translate(count === 1 ? 'knowledge.movedOne' : 'knowledge.moved', {count}));
-        this.moved.emit();
+        this.moved.emit(result);
       },
       error: err => this.error.set(message(err, this.i18n)),
     });
