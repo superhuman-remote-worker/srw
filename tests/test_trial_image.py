@@ -268,3 +268,23 @@ echo '<app-root></app-root>'
         assert (subprocess.run(["sh", "-c", check]).returncode == 0) == (
             fallback == "none"
         )
+
+
+@pytest.mark.parametrize("preloaded", [True, False])
+def test_distribution_inventory_tracks_actual_bundles_and_notices(tmp_path, preloaded):
+    build = builder()
+    image = "docker.io/test/app:v1"
+    digest = "sha256:" + "a" * 64
+    build.distribution(tmp_path, [image], [digest] if preloaded else None)
+    directory = tmp_path / "distribution"
+    for name in ("NOTICE", "LICENSE", "THIRD_PARTY_LICENSES.md"):
+        assert (directory / name).read_bytes() == (ROOT / name).read_bytes()
+    lines = (directory / "inventory.txt").read_text().splitlines()
+    assert lines[0].startswith(f"base docker.io/rancher/k3s:{build.K3S}@sha256:")
+    if preloaded:
+        assert lines[1:] == [
+            f"k3s {build.K3S} {build.AIRGAP} sha256:{build.AIRGAP_SHA256}",
+            f"workload {image} {digest}",
+        ]
+    else:
+        assert len(lines) == 1

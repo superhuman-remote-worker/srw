@@ -4,10 +4,13 @@ name: main
 #
 # Every RELEASE RUN runs ALL lint, tests, and builds (not change-based). A
 # release run is a push to main or a workflow_dispatch on main; nothing else.
-# Lint and test failures block builds. On success: all images are rebuilt
+# Lint and test failures block builds. On success: component images are rebuilt
 # with :sha, :latest, and :vX.Y.Z tags, the Helm chart is published to
 # OCI under its real name (superhuman-remote-worker), the annotated git tag
 # is pushed, and a GitHub Release with generated notes is created.
+# The two privileged trial tests run after the component pushes on release
+# runs only. Both gate the chart and git tag. Each trial tag also requires
+# its own distribution opt-in (docs/versioning.md).
 #
 # Versioning (docs/versioning.md): resolve-version runs
 # scripts/release/next_version.py. Before 1.0 a release bumps MINOR when it
@@ -2766,11 +2769,11 @@ jobs:
           cache-to: type=registry,ref=${{ env.REGISTRY }}/${{ env.REPO_LOWER }}-cli:buildcache-main,mode=max,image-manifest=true,oci-mediatypes=true,compression=zstd,ignore-error=true
 
   # ---------------------------------------------------------------------------
-  # Package and publish Helm chart at the resolved release version.
+  # Verify and package the Helm chart once for both trials and publication.
   # Git tag goes LAST so a failed chart push doesn't leave dangling tags.
   # ---------------------------------------------------------------------------
   release-chart:
-    name: Package and publish Helm chart
+    name: Verify and package Helm chart
     needs: [architecture, resolve-version, build-agent, build-orchestrator, build-cockpit, build-mcp, build-workspace, build-vm-controller, build-vm-preparer, build-driver-shim, build-driver-mcp-front, build-driver-git-swap, build-driver-gpt-live-sip, build-voice-gateway, build-asterisk, build-fuse-opener, build-cli, build-agent-vm-base, chart-test, chart-schema-negative, chart-helm-3]
     if: >-
       always() && !cancelled() &&
@@ -2799,13 +2802,19 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
-      contents: write
-      packages: write
+      contents: read
+      packages: read
+    outputs:
+      sha256: ${{ steps.package.outputs.sha256 }}
+      connected_ref: ${{ steps.package.outputs.connected_ref }}
+      offline_ref: ${{ steps.package.outputs.offline_ref }}
+      connected: ${{ vars.PUBLISH_TRIAL_IMAGE }}
+      offline: ${{ vars.PUBLISH_TRIAL_OFFLINE_IMAGE }}
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.sha }}
-          fetch-depth: 0
+          persist-credentials: false
       - name: Install Helm
         uses: azure/setup-helm@v4
         with:
@@ -2876,21 +2885,156 @@ jobs:
             --version "${{ needs.resolve-version.outputs.version }}" \
             --app-version "${{ needs.resolve-version.outputs.version }}" \
             --destination ./dist
-      # Use the verified, version-stamped package byte for byte. Preloaded
-      # bundles with third-party workloads stay local to the operator.
-      - name: Build the Linux amd64 trial image
+      - id: package
+        name: Record the exact release package
         env:
-          CHART_VERSION: ${{ needs.resolve-version.outputs.version }}
-          TRIAL_IMAGE: ${{ env.REGISTRY }}/${{ env.REPO_LOWER }}-trial:${{ needs.resolve-version.outputs.tag }}
+          TAG: ${{ needs.resolve-version.outputs.tag }}
         run: |
-          python3 -m venv "$RUNNER_TEMP/trial"
-          "$RUNNER_TEMP/trial/bin/pip" install PyYAML==6.0.3
-          "$RUNNER_TEMP/trial/bin/python" scripts/build-trial.py "./dist/superhuman-remote-worker-${CHART_VERSION}.tgz" --tag "$TRIAL_IMAGE"
-          docker run --rm --entrypoint /bin/sh "$TRIAL_IMAGE" -c 'test -x /bin/srw-password && cat /opt/srw/chart.tgz' | cmp - "./dist/superhuman-remote-worker-${CHART_VERSION}.tgz"
-      - name: Push trial image
-        # Opt in after reviewing the bundled K3s base for distribution.
-        if: vars.PUBLISH_TRIAL_IMAGE == 'true'
-        run: docker push "${{ env.REGISTRY }}/${{ env.REPO_LOWER }}-trial:${{ needs.resolve-version.outputs.tag }}"
+          {
+            echo "connected_ref=$REGISTRY/$REPO_LOWER-trial:$TAG"
+            echo "offline_ref=$REGISTRY/$REPO_LOWER-trial:offline-$TAG"
+            echo "sha256=$(sha256sum dist/superhuman-remote-worker-*.tgz | cut -d' ' -f1)"
+          } >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: srw-release-chart
+          path: dist/superhuman-remote-worker-*.tgz
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
+
+  # No registry credentials or write permissions on the privileged test hosts.
+  # Each leg gets a fresh Docker daemon. Run both even when distribution is off.
+  trial-images:
+    name: Test trial image (${{ matrix.variant }})
+    needs: [resolve-version, release-chart]
+    if: >-
+      always() && !cancelled() &&
+      github.ref == 'refs/heads/main' &&
+      needs.resolve-version.result == 'success' &&
+      needs.release-chart.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - variant: connected
+            image: ${{ needs.release-chart.outputs.connected_ref }}
+            publish: ${{ needs.release-chart.outputs.connected }}
+          - variant: offline
+            image: ${{ needs.release-chart.outputs.offline_ref }}
+            publish: ${{ needs.release-chart.outputs.offline }}
+    env:
+      CHART: dist/superhuman-remote-worker-${{ needs.resolve-version.outputs.version }}.tgz
+      CHART_SHA256: ${{ needs.release-chart.outputs.sha256 }}
+      TRIAL_IMAGE: ${{ matrix.image }}
+      VARIANT: ${{ matrix.variant }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: srw-release-chart
+          path: dist/
+      - name: Check release package
+        run: echo "$CHART_SHA256  $CHART" | sha256sum --check --strict
+      - uses: ./.github/actions/trial
+        with:
+          chart: ${{ env.CHART }}
+          version: ${{ needs.resolve-version.outputs.version }}
+          image: ${{ matrix.image }}
+          variant: ${{ matrix.variant }}
+      # Actions artifacts are themselves a form of distribution. Only transfer
+      # approved variants, even between two jobs of this workflow.
+      - name: Export the tested image
+        if: matrix.publish == 'true'
+        run: scripts/release/trial.sh export "$VARIANT" "$TRIAL_IMAGE" "$CHART" dist/trial
+      - uses: actions/upload-artifact@v4
+        if: matrix.publish == 'true'
+        with:
+          name: trial-image-${{ matrix.variant }}
+          path: dist/trial/
+          compression-level: 0
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 3
+      - name: Report a test-only build
+        if: matrix.publish != 'true'
+        run: echo "Tested $TRIAL_IMAGE. Distribution is disabled." >> "$GITHUB_STEP_SUMMARY"
+
+  # Both tests and all selected imports must pass before the first image push.
+  # The publisher never runs either image, and never rebuilds it.
+  publish-release:
+    name: Publish tested trial images, Helm chart and git tag
+    needs: [resolve-version, release-chart, trial-images]
+    if: >-
+      always() && !cancelled() &&
+      github.ref == 'refs/heads/main' &&
+      needs.resolve-version.result == 'success' &&
+      needs.release-chart.result == 'success' &&
+      needs.trial-images.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: write
+      packages: write
+    outputs:
+      connected: ${{ steps.connected.outputs.pin }}
+      offline: ${{ steps.offline.outputs.pin }}
+    env:
+      CHART: dist/superhuman-remote-worker-${{ needs.resolve-version.outputs.version }}.tgz
+      CHART_SHA256: ${{ needs.release-chart.outputs.sha256 }}
+      CONNECTED: ${{ needs.release-chart.outputs.connected_ref }}
+      OFFLINE: ${{ needs.release-chart.outputs.offline_ref }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+      - uses: azure/setup-helm@v4
+        with:
+          version: v4.3.3
+      - uses: actions/download-artifact@v4
+        with:
+          name: srw-release-chart
+          path: dist/
+      - name: Check release package
+        run: echo "$CHART_SHA256  $CHART" | sha256sum --check --strict
+      - uses: actions/download-artifact@v4
+        if: needs.release-chart.outputs.connected == 'true'
+        with:
+          name: trial-image-connected
+          path: dist/connected
+      - uses: actions/download-artifact@v4
+        if: needs.release-chart.outputs.offline == 'true'
+        with:
+          name: trial-image-offline
+          path: dist/offline
+      - name: Import tested connected image
+        if: needs.release-chart.outputs.connected == 'true'
+        run: scripts/release/trial.sh load connected "$CONNECTED" "$CHART" dist/connected
+      - name: Import tested offline image
+        if: needs.release-chart.outputs.offline == 'true'
+        run: scripts/release/trial.sh load offline "$OFFLINE" "$CHART" dist/offline
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Push and verify connected image
+        id: connected
+        if: needs.release-chart.outputs.connected == 'true'
+        run: scripts/release/trial.sh push connected "$CONNECTED" "$CHART" dist/connected
+      - name: Push and verify offline image
+        id: offline
+        if: needs.release-chart.outputs.offline == 'true'
+        run: scripts/release/trial.sh push offline "$OFFLINE" "$CHART" dist/offline
       - name: Push chart to OCI registry
         run: |
           helm push "./dist/superhuman-remote-worker-${{ needs.resolve-version.outputs.version }}.tgz" \
@@ -2906,18 +3050,18 @@ jobs:
           git push origin "${{ needs.resolve-version.outputs.tag }}"
 
   # ---------------------------------------------------------------------------
-  # GitHub Release for the tag release-chart just pushed, with the notes
+  # GitHub Release for the tag publish-release just pushed, with the notes
   # resolve-version rendered. Its own job so a failure here re-runs alone,
   # without re-pushing the chart or the tag.
   # ---------------------------------------------------------------------------
   github-release:
     name: Publish GitHub Release
-    needs: [resolve-version, release-chart]
+    needs: [resolve-version, publish-release]
     if: >-
       always() && !cancelled() &&
       github.ref == 'refs/heads/main' &&
       needs.resolve-version.result == 'success' &&
-      needs.release-chart.result == 'success'
+      needs.publish-release.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -2938,8 +3082,21 @@ jobs:
           GH_REPO: ${{ github.repository }}
           TAG: ${{ needs.resolve-version.outputs.tag }}
           TITLE: ${{ needs.resolve-version.outputs.title }}
+          CONNECTED: ${{ needs.publish-release.outputs.connected }}
+          OFFLINE: ${{ needs.publish-release.outputs.offline }}
         run: |
           set -euo pipefail
+          if [[ -n $CONNECTED || -n $OFFLINE ]]; then
+            {
+              echo
+              echo '## Docker trial (Linux amd64)'
+              echo
+              echo '[Startup and offline transfer instructions](https://docs.superhuman-remote-worker.com/trial/)'
+              echo
+              if [[ -n $CONNECTED ]]; then echo "- Connected — \`$CONNECTED\`"; fi
+              if [[ -n $OFFLINE ]]; then echo "- Offline — \`$OFFLINE\`"; fi
+            } >> release-notes.md
+          fi
           assets=(dist/cli/srw_*.tar.gz dist/cli/srw_*.zip dist/cli/checksums.txt dist/cli/install.sh)
           test "${#assets[@]}" -eq 8
           # missing, or isDraft as true or false.

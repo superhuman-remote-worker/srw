@@ -27,13 +27,12 @@ Software. This file discharges that obligation for every bundled dependency.
   program, in their own hand-maintained file; see
   [Command-line client](#command-line-client-srw).
 
-**NOT covered, by design** — server software we deploy but do **not** redistribute:
+**Direct pulls** for the standard Helm installation and connected trial:
 
 - **Neo4j, PostgreSQL, MongoDB server images** are pulled by the customer's cluster
   **directly from their official public registries** via our Helm chart. We reference
-  them; we never make or transfer a copy, so we are not "conveying" them under their
-  licenses (this is why Neo4j Community Edition's GPLv3 does not reach us). Their
-  notices travel with the official images.
+  them in those installations. Their notices travel with the official images.
+  See [Trial image](#trial-image) for the preloaded variant.
 - We **do** bundle their **client drivers** (`neo4j`, `psycopg`/`psycopg2-binary`,
   `pymongo`/`motor`) into our image — those are libraries we convey, so they **are**
   listed below.
@@ -49,16 +48,27 @@ Software. This file discharges that obligation for every bundled dependency.
 The [trial Dockerfile](docker/Dockerfile.trial) uses the upstream
 `rancher/k3s` Linux amd64 image pinned by digest. The connected image
 includes the K3s binary and its filesystem utilities, including BusyBox
-and coreutils. The inventories below do not describe that base. Check
-the [upstream release](https://github.com/k3s-io/k3s/releases/tag/v1.36.7%2Bk3s1)
-and record notices and corresponding source for the pinned build before
+and coreutils. The inventories below do not describe that base. The
+[K3s source revision](https://github.com/k3s-io/k3s/tree/d20a2d79cff642dac3cf3639c768944f95f4d106)
+of the [pinned release](https://github.com/k3s-io/k3s/releases/tag/v1.36.7%2Bk3s1)
+[selects](https://github.com/k3s-io/k3s/blob/d20a2d79cff642dac3cf3639c768944f95f4d106/scripts/version.sh)
+[k3s-root v0.15.4](https://github.com/k3s-io/k3s-root/tree/v0.15.4).
+Record notices and corresponding source for the pinned build before
 enabling trial image publication.
 
 The [preloaded build](docs/trial.md#preload-images-for-offline-use)
 also includes the matching K3s air-gap archive and workload images.
-Its workload inventory lives at `/opt/srw/images.txt` inside the image.
-Include the K3s archive and every workload in a separate review before
-redistributing a local bundle. Release CI only builds the connected variant.
+Review the [K3s image list](https://github.com/k3s-io/k3s/releases/download/v1.36.7%2Bk3s1/k3s-images.txt)
+and each bundled workload separately.
+Include the applicable notices and corresponding source or source offers
+for those components before enabling offline distribution.
+
+Both images carry SRW's `LICENSE`, `NOTICE`, this file and `inventory.txt`
+under `/opt/srw/distribution/`. The inventory identifies the K3s base by
+digest. For offline builds it also records the air-gap archive checksum
+and each workload's reference and OCI digest. The inventory supports the
+review and does not establish redistribution rights. Release CI builds
+and tests both variants and [controls publication separately](docs/versioning.md#trial-image-publication).
 
 ## Components with NOTICE-file obligations (Apache-2.0 §4(d))
 

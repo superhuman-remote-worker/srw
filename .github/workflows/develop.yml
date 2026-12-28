@@ -826,6 +826,7 @@ jobs:
       vm-base-sha: ${{ steps.check.outputs.vm-base-sha }}
       vm-base-stage1-sha: ${{ steps.check.outputs.vm-base-stage1-sha }}
       chart: ${{ steps.check.outputs.chart }}
+      trial: ${{ steps.test-paths.outputs.trial }}
       python-changed: ${{ steps.test-paths.outputs.python }}
       cockpit-changed: ${{ steps.test-paths.outputs.cockpit }}
       mcp-test-changed: ${{ steps.test-paths.outputs.mcp-test }}
@@ -919,6 +920,7 @@ jobs:
             echo "mcp-test=true" >> "$GITHUB_OUTPUT"
             echo "voice=true" >> "$GITHUB_OUTPUT"
             echo "cli=true" >> "$GITHUB_OUTPUT"
+            echo "trial=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
@@ -933,6 +935,7 @@ jobs:
             'cli/' \
             '.github/actions/' \
             'docker/prepare-tokenizer-cache.py' \
+            'docker/Dockerfile.trial' 'docker/trial/' 'helm/profiles/small.yaml' \
             'docker/workspace-entrypoint.sh' 'docker/assert-workspace-contract.sh' \
             'cockpit/angular.json' 'docker/cockpit-nginx.conf' \
             'docker/Dockerfile.cockpit' \
@@ -942,6 +945,16 @@ jobs:
             echo "python=true" >> "$GITHUB_OUTPUT"
           else
             echo "python=false" >> "$GITHUB_OUTPUT"
+          fi
+
+          # Exercise the privileged Docker trial on trusted pushes only.
+          if git diff --quiet "$BASE" HEAD -- 'docker/Dockerfile.trial' 'docker/trial/' \
+            'helm/profiles/small.yaml' 'scripts/build-trial.py' 'scripts/release/trial.sh' \
+            'tests/e2e/trial/' 'tests/e2e/app/deterministic_provider/' '.github/actions/trial/' \
+            '.github/workflows/develop.yml' '.github/workflows/main.yml'; then
+            echo "trial=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "trial=true" >> "$GITHUB_OUTPUT"
           fi
 
           # The charts skill's Canvas page is served by the Canvas e2e
@@ -3454,6 +3467,9 @@ jobs:
       contents: read
       packages: write
 
+    outputs:
+      chart-version: ${{ steps.tag.outputs.chart_version }}
+      chart-sha256: ${{ steps.package.outputs.sha256 }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -3511,7 +3527,8 @@ jobs:
           echo "chart_version=0.0.${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
 
       # -- Publish dev chart (only when helm/ changed or any build succeeded) --
-      - name: Package and push dev chart
+      - name: Decide whether to publish the dev chart
+        id: publish
         if: >-
           needs.changes.outputs.chart == 'true' ||
           needs.build-agent.result == 'success' ||
@@ -3528,6 +3545,10 @@ jobs:
           needs.build-voice-gateway.result == 'success' ||
           needs.build-asterisk.result == 'success' ||
           needs.build-fuse-opener.result == 'success'
+        run: echo "enabled=true" >> "$GITHUB_OUTPUT"
+      - name: Package the dev chart
+        id: package
+        if: steps.publish.outputs.enabled == 'true' || needs.changes.outputs.trial == 'true'
         env:
           SHA_ORCHESTRATOR: ${{ needs.changes.outputs.orchestrator-sha }}
           SHA_AGENT: ${{ needs.changes.outputs.agent-sha }}
@@ -3670,7 +3691,57 @@ jobs:
             --version "${{ steps.tag.outputs.chart_version }}" \
             --app-version "${{ steps.tag.outputs.sha }}" \
             --destination ./dist
-          helm push ./dist/srw-dev-${{ steps.tag.outputs.chart_version }}.tgz \
-            oci://ghcr.io/superhuman-remote-worker/charts
+          echo "sha256=$(sha256sum dist/srw-dev-*.tgz | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
           # Restore working copy (never commit the name override or baked tags)
           git checkout helm/Chart.yaml helm/values.yaml
+      # A trial-only rebuild must not cause a Fleet rollout.
+      - name: Push dev chart
+        if: steps.publish.outputs.enabled == 'true'
+        run: |
+          helm push ./dist/srw-dev-${{ steps.tag.outputs.chart_version }}.tgz \
+            oci://ghcr.io/superhuman-remote-worker/charts
+      - uses: actions/upload-artifact@v4
+        if: needs.changes.outputs.trial == 'true'
+        with:
+          name: srw-dev-trial-chart
+          path: dist/srw-dev-*.tgz
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 3
+
+  trial-images:
+    name: Test dev trial (${{ matrix.variant }})
+    needs: [changes, deploy-experimental]
+    if: >-
+      always() && !cancelled() &&
+      github.event_name == 'push' && github.ref == 'refs/heads/develop' &&
+      needs.deploy-experimental.result == 'success' &&
+      needs.changes.outputs.trial == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [connected, offline]
+    env:
+      CHART: dist/srw-dev-${{ needs.deploy-experimental.outputs.chart-version }}.tgz
+      CHART_SHA256: ${{ needs.deploy-experimental.outputs.chart-sha256 }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: srw-dev-trial-chart
+          path: dist/
+      - name: Check dev package
+        run: echo "$CHART_SHA256  $CHART" | sha256sum --check --strict
+      - uses: ./.github/actions/trial
+        with:
+          chart: ${{ env.CHART }}
+          version: ${{ needs.deploy-experimental.outputs.chart-version }}
+          image: srw-trial:dev-${{ matrix.variant }}-${{ github.run_number }}
+          variant: ${{ matrix.variant }}

@@ -11,6 +11,7 @@ import subprocess
 import tarfile
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 from pathlib import Path
 
 import yaml
@@ -101,6 +102,7 @@ def archive(ref, destination):
         check_descriptor(ref, manifest)
         if manifest["annotations"]["org.opencontainers.image.ref.name"] != tag:
             raise ValueError(f"Missing OCI image name for {ref}")
+        return manifest["digest"]
 
 
 def preload(images, directory):
@@ -117,8 +119,26 @@ def preload(images, directory):
             pool.submit(archive, ref, directory / f"{i:02}.tar")
             for i, ref in enumerate(images)
         ]
-        for task in tasks:
-            task.result()
+        return [task.result() for task in tasks]
+
+
+def distribution(context, images, digests):
+    """Keep actual archive digests distinct from the runtime pull list."""
+    directory = context / "distribution"
+    directory.mkdir()
+    for name in ("LICENSE", "NOTICE", "THIRD_PARTY_LICENSES.md"):
+        shutil.copyfile(ROOT / name, directory / name)
+    base = next(
+        line.split()[1]
+        for line in (ROOT / "docker/Dockerfile.trial").read_text().splitlines()
+        if line.startswith("FROM ")
+    )
+    lines = [f"base {base}"]
+    if digests is not None:
+        lines.append(f"k3s {K3S} {AIRGAP} sha256:{AIRGAP_SHA256}")
+        for ref, digest in zip(images, digests, strict=True):
+            lines.append(f"workload {ref} {digest}")
+    (directory / "inventory.txt").write_text("\n".join(lines) + "\n")
 
 
 def image_ref(image):
@@ -171,6 +191,12 @@ def main():
     )
     parser.add_argument("--tag", required=True, help="local image tag")
     parser.add_argument(
+        "--version", default="local", help="release version for OCI metadata"
+    )
+    parser.add_argument(
+        "--revision", default="local", help="source commit for OCI metadata"
+    )
+    parser.add_argument(
         "--preloaded",
         action="store_true",
         help="bundle default workload images using skopeo",
@@ -180,8 +206,8 @@ def main():
     with tempfile.TemporaryDirectory(prefix="srw-trial-") as tmp:
         context = Path(tmp)
         images = prepare(args.chart, context)
-        if args.preloaded:
-            preload(images, context / "images")
+        digests = preload(images, context / "images") if args.preloaded else None
+        distribution(context, images, digests)
         subprocess.run(
             [
                 args.engine,
@@ -189,6 +215,12 @@ def main():
                 # Podman's default OCI format discards HEALTHCHECK.
                 *(["--format=docker"] if args.engine == "podman" else []),
                 "--platform=linux/amd64",
+                "--build-arg",
+                f"VERSION={args.version}",
+                "--build-arg",
+                f"REVISION={args.revision}",
+                "--build-arg",
+                f"CREATED={datetime.now(timezone.utc).isoformat(timespec='seconds')}",
                 "--target",
                 "preloaded" if args.preloaded else "thin",
                 "-f",

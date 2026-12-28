@@ -1,0 +1,74 @@
+name: Build and test a trial image
+description: Run on a disposable Linux amd64 host with a verified chart and no publication credentials.
+inputs:
+  chart:
+    description: Path to the stamped chart archive
+    required: true
+  image:
+    description: Local image name and tag
+    required: true
+  variant:
+    description: connected or offline
+    required: true
+  version:
+    description: Chart version for OCI metadata
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Make room for the nested node and image archives
+      if: runner.environment == 'github-hosted'
+      shell: bash
+      run: |
+        sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/share/swift
+        df -h /var/lib/docker
+    - uses: azure/setup-helm@v4
+      with:
+        version: v4.3.3
+    - uses: actions/setup-python@v5
+      with:
+        python-version: "3.12"
+    - uses: actions/setup-node@v4
+      with:
+        node-version: "22"
+    - name: Install offline packaging tools
+      if: inputs.variant == 'offline'
+      shell: bash
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y --no-install-recommends skopeo
+    - name: Install build tools and the pinned Chromium client
+      working-directory: cockpit
+      shell: bash
+      run: |
+        python -m pip install PyYAML==6.0.3
+        npm ci --ignore-scripts
+        npx --no-install playwright install --with-deps chromium
+    - name: Build from the verified chart
+      shell: bash
+      env:
+        BUILDX_NO_DEFAULT_ATTESTATIONS: "1"
+        VARIANT: ${{ inputs.variant }}
+        TRIAL_IMAGE: ${{ inputs.image }}
+        VERSION: ${{ inputs.version }}
+        CHART: ${{ inputs.chart }}
+      run: |
+        args=()
+        if [[ $VARIANT == offline ]]; then args+=(--preloaded); fi
+        python scripts/build-trial.py "$CHART" --tag "$TRIAL_IMAGE" \
+          --version "$VERSION" --revision "$GITHUB_SHA" "${args[@]}"
+    - name: Test login, chat, concurrent jobs, restart and replacement
+      shell: bash
+      env:
+        VARIANT: ${{ inputs.variant }}
+        TRIAL_IMAGE: ${{ inputs.image }}
+        CHART: ${{ inputs.chart }}
+      run: scripts/release/trial.sh test "$VARIANT" "$TRIAL_IMAGE" "$CHART" dist/trial
+    - name: Record the bundled inventory for distribution review
+      uses: actions/upload-artifact@v4
+      with:
+        name: trial-inventory-${{ inputs.variant }}
+        path: dist/trial/inventory.txt
+        if-no-files-found: error
+        overwrite: true
+        retention-days: 7

@@ -140,10 +140,13 @@ then:
 
 1. computes the version with `scripts/release/next_version.py`,
 2. renders the release notes with `scripts/release/release_notes.py`,
-3. builds and pushes every image (`sha-<commit>`, `latest`, `vX.Y.Z`),
-4. publishes the chart,
-5. pushes the annotated tag `vX.Y.Z` with the message `Release vX.Y.Z`, and
-6. creates the GitHub Release, marked as latest.
+3. builds and pushes the component images (`sha-<commit>`, `latest`, `vX.Y.Z`),
+4. verifies those images and packages the chart once,
+5. builds and tests both [trial images](#trial-image-publication) and publishes
+   the variants enabled for distribution,
+6. publishes that same chart,
+7. pushes the annotated tag `vX.Y.Z` with the message `Release vX.Y.Z`, and
+8. creates the GitHub Release, marked as latest.
 
 The script takes the last release to be the highest `vX.Y.Z` tag the
 workflow wrote. It ignores pre-release tags such as `v0.2.0-rc.1`. If the
@@ -185,6 +188,54 @@ refuses to start until you delete it with `git push --delete origin vX.Y.Z`.
 
 If a run fails after the tag push, re-run the failed jobs. `github-release` is
 a separate job, and it leaves an existing GitHub Release alone.
+
+### Trial image publication
+
+On a release run, two fresh Linux amd64 runners build the
+[Docker trial](trial.md) from the same verified Helm package. Neither
+runner has registry write access. Both tests must pass before the workflow
+can publish any trial image, the chart or the git tag. Component images
+already exist at this point because the trial needs to pull them.
+
+Pushes to `develop` that change trial packaging, the small profile, the
+test fixture or the CI setup exercise both variants with the stamped
+`srw-dev` package. These checks publish no trial images. A change to the
+trial scripts alone packages the chart for testing without pushing it to
+the registry. Pull requests run repository checks without privileged
+trial containers.
+
+Each test checks the embedded chart, signs in through Chromium, chats with
+a deterministic model endpoint and verifies two concurrent jobs through Git.
+It checks the login, chat, files, secrets and persistent volumes again after
+a restart and container replacement. The offline test uses an internal
+Docker network with no external route and checks every preloaded workload.
+
+Publication is independent for each variant. Review the
+[bundled software](../THIRD_PARTY_LICENSES.md#trial-image) and the corresponding
+`trial-inventory-connected` or `trial-inventory-offline` Actions artifact.
+Set the appropriate [repository Actions variable](https://docs.github.com/en/actions/how-tos/write-workflows/choose-what-workflows-do/use-variables#creating-configuration-variables-for-a-repository)
+to `true` for approved variants before starting the release. In GitHub,
+open **Settings → Secrets and variables → Actions → Variables**.
+
+| Variable | Published tag under `ghcr.io/superhuman-remote-worker/srw-trial` |
+|---|---|
+| `PUBLISH_TRIAL_IMAGE` | `vX.Y.Z` |
+| `PUBLISH_TRIAL_OFFLINE_IMAGE` | `offline-vX.Y.Z` |
+
+With a variable unset, CI still builds and tests that variant. Only its
+inventory is uploaded. To suspend publication while reviewing changes to
+bundled software, remove the corresponding variable before the next run.
+
+A separate publisher checks the archive checksums, Docker image IDs and
+chart checksum before pushing. It verifies the registry digests and lists
+the published references in the GitHub Release. GHCR
+[defaults new packages to private](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry#pushing-container-images).
+On first publication, [set the package visibility](https://docs.github.com/en/packages/learn-github-packages/configuring-a-packages-access-control-and-visibility)
+of `srw-trial` to public for anonymous pulls. Both tags share the same
+package visibility. Verify a pull on a machine without GHCR credentials.
+
+For a failed upload, rerun failed jobs while the image artifacts are available
+(three days). If they expire before tagging, rerun the full workflow.
 
 ### Marking operator-action commits
 

@@ -40,8 +40,12 @@ and data.
 
 ## Start the trial
 
-Choose a release that provides an `srw-trial` image. Replace `vX.Y.Z` with
-its tag. For a build from a checkout, see [Build the image](#build-the-image).
+Check the **Docker trial** section of the
+[GitHub Release](https://github.com/superhuman-remote-worker/srw/releases)
+for published images and their digests. Use `vX.Y.Z` for the connected trial
+or [transfer the preloaded image](#preload-images-for-offline-use) for an
+offline host. Replace `vX.Y.Z` below with the release tag. If a release
+has the small profile but no image, [build it from the chart](#build-the-image).
 
 ```bash
 docker run -d --name srw --privileged --stop-timeout 60 \
@@ -142,14 +146,9 @@ python3 scripts/build-trial.py "superhuman-remote-worker-$version.tgz" \
 ```
 
 Use that local tag in the run command. The builder uses a temporary
-directory for the chart, scripts and image inventory. It sends only those
-inputs to the container engine.
-
-Release CI builds the connected image from the same package as the Helm
-release. Publishing the image to GHCR is opt-in. Maintainers can set the
-repository variable `PUBLISH_TRIAL_IMAGE` to `true` after reviewing the
-[bundled K3s base](../THIRD_PARTY_LICENSES.md#trial-image). A release
-without an image tag can still be built locally from its chart.
+directory for the chart, scripts, notices and image inventory. See
+[trial publication](versioning.md#trial-image-publication) for how
+maintainers test and publish the two variants.
 
 For a development build, use a matching `srw-dev` package from the
 `develop` workflow that includes the small profile. Set `version` to that
@@ -162,13 +161,28 @@ python3 scripts/build-trial.py "srw-dev-$version.tgz" --tag "srw-trial:dev-$vers
 
 ## Preload images for offline use
 
-On a connected build machine with `skopeo` and `curl`, use the same release
-package. Allow several GiB in the temporary directory or point `TMPDIR`
-at a larger disk.
+On a connected Linux amd64 machine, choose **one** of these sources.
+If the release lists an offline image, pull it and give it a local tag.
+
+```bash
+version=X.Y.Z
+image="ghcr.io/superhuman-remote-worker/srw-trial:offline-v$version"
+docker pull "$image"
+docker tag "$image" "srw-trial:offline-$version"
+```
+
+Alternatively, start with the [matching release package](#build-the-image)
+and build the bundle with `skopeo` and `curl`. Allow several GiB in the
+temporary directory or point `TMPDIR` at a larger disk.
 
 ```bash
 python3 scripts/build-trial.py "superhuman-remote-worker-$version.tgz" \
   --preloaded --tag "srw-trial:offline-$version"
+```
+
+Save the local tag and compute a checksum on the connected machine.
+
+```bash
 docker save -o srw-trial.tar "srw-trial:offline-$version"
 sha256sum srw-trial.tar > srw-trial.tar.sha256
 ```
@@ -183,7 +197,9 @@ docker load -i srw-trial.tar
 Use the loaded tag with `--pull=never` before the image name in the run
 command. The preloaded image imports the matching K3s air-gap bundle,
 chart workloads and default on-demand images before starting pods. The
-inventory is available via `docker exec srw cat /opt/srw/images.txt`.
+runtime image list is available via `docker exec srw cat /opt/srw/images.txt`.
+For the K3s base, air-gap checksum and bundled manifest digests, run
+`docker exec srw cat /opt/srw/distribution/inventory.txt`.
 The bundled registry configuration disables external fallback. Custom
 images and other workspace templates require separate preparation.
 

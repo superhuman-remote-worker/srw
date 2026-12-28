@@ -122,7 +122,9 @@ See [measurements and production sizing](docs/getting-started.md#requirements).
 The [Docker trial](docs/trial.md#start-the-trial) runs its own K3s node,
 serves Cockpit at <https://localhost:8443>
 and generates an administrator login. It needs privileged Docker access on
-a trusted machine. A preloaded build can start without registry access.
+a trusted machine. Check the [release notes](https://github.com/superhuman-remote-worker/srw/releases)
+for available image tags and digests. The [preloaded image](docs/trial.md#preload-images-for-offline-use)
+can start without registry access.
 
 ### Install on Kubernetes
 

@@ -46,7 +46,6 @@ async function api(page, path, body) {
 }
 
 async function deliver(page, user, run) {
-  fixture(run, 'delivery-job', 100);
   const {id} = await api(page, '/api/jobs', {
     description: 'E2E-' + run + ' create trial.txt, read it back and deliver it.',
     execution_lane: 'pinned',
@@ -92,6 +91,14 @@ function git(repo, ...args) {
 }
 
 async function verify(page) {
+  // Keep the failing method and transport error in CI without printing URLs,
+  // headers, login redirects, request bodies or generated credentials.
+  page.on('requestfailed', (request) => {
+    const path = new URL(request.url()).pathname;
+    if (path === '/api/jobs' || path.startsWith('/api/jobs/')) {
+      console.error(request.method(), '/api/jobs', request.failure()?.errorText);
+    }
+  });
   await page.goto('/auth/login?return_to=/', {waitUntil: 'domcontentloaded'});
   await page.locator('#username').fill('srwadmin');
   await page.locator('#password').fill(docker('srw-password').trim());
@@ -114,7 +121,10 @@ async function verify(page) {
     }
     const path = new URL(page.url()).pathname;
     assert.match(path, /^\/sessions\/[0-9a-f-]+$/);
-    const jobs = await Promise.all(['trial-one', 'trial-two'].map((run) => deliver(page, me.id, run)));
+    const runs = ['trial-one', 'trial-two'];
+    // Finish both blocking kubectl calls before starting concurrent requests.
+    for (const run of runs) fixture(run, 'delivery-job', 100);
+    const jobs = await Promise.all(runs.map((run) => deliver(page, me.id, run)));
     assert.equal(fixture('trial-chat').consumed_required_responses, 2);
     for (const run of ['trial-chat', 'trial-one', 'trial-two']) {
       const result = fixture(run);
