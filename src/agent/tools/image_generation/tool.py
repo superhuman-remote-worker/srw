@@ -12,6 +12,10 @@ What the tool guarantees whether or not the ``image`` skill was loaded
   Session's cap before the call (a durable counter, shared with delegated
   children); a subscription row asks the orchestrator whether the shared
   Codex quota has room (D3) and runs one call at a time per agent process.
+- **The subscription draws what it can.** ChatGPT's backend ignores ``size``,
+  ``quality`` and ``n``: the shape goes into the prompt as one sentence, ``n``
+  images are ``n`` one-image calls side by side, and the result says what came
+  back (count, pixels, the model the reply names) next to what was asked.
 - **One attempt.** No retry: the proxy already retries, a moderation refusal
   must not be retried, and every attempt costs.
 - **Context stays small.** One image comes back to the model; several come
@@ -25,8 +29,10 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import dataclasses
 import json
 import logging
+import math
 import os
 import posixpath
 import re
@@ -52,8 +58,11 @@ from agent.tools.context import ToolContext
 from agent.tools.image_generation.adapters import (
     ADAPTERS,
     MAX_REFERENCES,
+    ImageCallResult,
     ImageProviderError,
     ImageRequest,
+    SubscriptionPrompt,
+    subscription_prompt,
 )
 from shared.image_generation import BILLING_SUBSCRIPTION
 
@@ -75,6 +84,17 @@ _proxy_lock: asyncio.Lock | None = None
 _NOT_BILLED_KINDS = frozenset(
     {"no_plan", "auth", "quota", "rate_limit", "bad_request", "certificate"}
 )
+
+#: Appended to the tool's description on a subscription row, so the model
+#: knows before its first call what the backend does with its arguments.
+SUBSCRIPTION_DESCRIPTION = (
+    " This installation's image model runs on a ChatGPT subscription, which "
+    "picks the pixels itself: size sets only the shape (an aspect ratio; resize "
+    "or crop the file afterwards when exact pixels matter), quality has no "
+    f"effect, and n is at most {MAX_PROXY_IMAGES_PER_CALL} per call."
+)
+#: Two shapes within this share of each other count as the same.
+_SHAPE_TOLERANCE = 0.03
 
 _EXT = {
     "image/png": ".png",
@@ -131,6 +151,60 @@ class GenerateImageArguments(BaseModel):
         ),
     )
     overwrite: bool = Field(False, description="Replace existing files at path.")
+
+
+async def _one_image_calls(
+    adapter: Any, section: Mapping[str, Any], request: ImageRequest, count: int
+) -> ImageCallResult:
+    """``count`` one-image calls side by side, merged.
+
+    The subscription backend draws one image per call whatever ``n`` says;
+    two calls in parallel took the wall time of one (main dev, 2026-12-16).
+    The images that came back are kept when some calls fail; when all fail,
+    the first failure is raised.
+    """
+    single = dataclasses.replace(request, n=1)
+    outcomes = await asyncio.gather(
+        *(adapter(section, single) for _ in range(count)), return_exceptions=True
+    )
+    merged = ImageCallResult(images=[])
+    failures: list[ImageProviderError] = []
+    for outcome in outcomes:
+        if isinstance(outcome, ImageProviderError):
+            failures.append(outcome)
+            continue
+        if isinstance(outcome, BaseException):
+            raise outcome
+        merged.images.extend(outcome.images[:1])
+        for key, value in outcome.usage.items():
+            merged.usage[key] = merged.usage.get(key, 0) + value
+        merged.reported = merged.reported or dict(outcome.reported)
+        merged.finish_note = merged.finish_note or outcome.finish_note
+    if not merged.images:
+        raise failures[0]
+    if failures:
+        merged.finish_note = (
+            f"{len(failures)} of {count} calls failed ({failures[0].kind}): "
+            f"{str(failures[0]).rstrip('.')}"
+        )
+    return merged
+
+
+def _same_shape(dims: tuple[int, int], ratio: tuple[int, int]) -> bool:
+    return (
+        abs(math.log((dims[0] / dims[1]) / (ratio[0] / ratio[1]))) <= _SHAPE_TOLERANCE
+    )
+
+
+def _asked_pixels(size: str) -> tuple[int, int] | None:
+    parts = (size or "").strip().lower().replace("\u00d7", "x").split("x")
+    if len(parts) != 2:
+        return None
+    try:
+        width, height = int(parts[0]), int(parts[1])
+    except ValueError:
+        return None
+    return (width, height) if width > 0 and height > 0 else None
 
 
 def _slug(text: str, limit: int = 40) -> str:
@@ -230,6 +304,8 @@ def _archive(
     paths: list[str],
     usage: Mapping[str, int],
     latency_ms: int,
+    requested: int | None = None,
+    reported: Mapping[str, str] | None = None,
 ) -> None:
     """One audit row per call, metered by the orchestrator (unit ``image``)."""
     ref = _ref(context)
@@ -243,17 +319,33 @@ def _archive(
         archiver = get_archiver()
         if not archiver:
             return
+        tokens_in = int(usage.get("input_text_tokens", 0)) + int(
+            usage.get("input_image_tokens", 0)
+        )
+        tokens_out = int(usage.get("output_image_tokens", 0)) + int(
+            usage.get("output_text_tokens", 0)
+        )
+        response = AIMessage(content="\n".join(paths))
+        if tokens_in or tokens_out:
+            # The audit list reads token counts from here; metering skips
+            # image rows' tokens and prices the images from ``usage`` below.
+            response.usage_metadata = {
+                "input_tokens": tokens_in,
+                "output_tokens": tokens_out,
+                "total_tokens": tokens_in + tokens_out,
+            }
         archiver.archive(
             job_id=ref[1],
             agent_type="persistent" if ref[0] == "thread" else "universal",
             messages=[HumanMessage(content=f"[generate_image] {prompt[:2000]}")],
-            response=AIMessage(content="\n".join(paths)),
+            response=response,
             model=model,
             latency_ms=latency_ms,
             call_type="image_generation",
             auxiliary_metadata={
                 "image_generation": {
                     "count": count,
+                    "requested": requested if requested is not None else count,
                     "size": size or None,
                     "quality": quality,
                     "references": references,
@@ -261,6 +353,7 @@ def _archive(
                     "billing": section.get("billing"),
                     "catalog_model": section.get("catalog_model"),
                     "usage": dict(usage),
+                    **({"reported": dict(reported)} if reported else {}),
                 }
             },
         )
@@ -282,6 +375,65 @@ def _can_look(context: ToolContext) -> bool:
         return bool(get_vision_helper().api_key)
     except Exception:  # noqa: BLE001
         return False
+
+
+def _delivery_notes(
+    *,
+    requested: int,
+    made: int,
+    subscription: bool,
+    size: str,
+    shape: SubscriptionPrompt | None,
+    dims: list[tuple[int, int]],
+    asked_model: str,
+    reported: Mapping[str, str],
+) -> list[str]:
+    """What came back next to what was asked, where they differ."""
+    notes: list[str] = []
+    if made < requested:
+        why = []
+        if subscription and requested > MAX_PROXY_IMAGES_PER_CALL:
+            why.append(
+                f"a subscription model makes at most {MAX_PROXY_IMAGES_PER_CALL} per call"
+            )
+        notes.append(
+            f"Asked for {requested}, got {made}"
+            + (f" ({'; '.join(why)})" if why else "")
+            + "; call again for more."
+        )
+    asked = _asked_pixels(size)
+    if subscription and shape is not None and shape.ratio is not None:
+        label = f"{shape.ratio[0]}:{shape.ratio[1]}"
+        if not shape.added:
+            notes.append(
+                "Shape: your prompt names its own shape, so it decides; size does "
+                "not on this subscription."
+            )
+        elif dims and all(_same_shape(d, shape.ratio) for d in dims):
+            if asked is not None and any(d != asked for d in dims):
+                notes.append(
+                    f"Shape: {label} as asked for {size}; the subscription picks the "
+                    "pixels for a shape, so resize or crop the file if exact pixels "
+                    "matter."
+                )
+        elif dims:
+            off = ", ".join(
+                f"{d[0]}x{d[1]}" for d in dims if not _same_shape(d, shape.ratio)
+            )
+            notes.append(
+                f"Warning: the subscription drew {off}, not the {label} shape asked "
+                "for. Crop the file, or try again with the shape named in the prompt."
+            )
+    elif asked is not None and dims and any(d != asked for d in dims):
+        made_sizes = ", ".join(sorted({f"{d[0]}x{d[1]}" for d in dims}))
+        notes.append(
+            f"Size: asked for {asked[0]}x{asked[1]}, the model made {made_sizes} "
+            "(the nearest size it accepts); resize the file if exact pixels matter."
+        )
+    served = reported.get("model")
+    if served and served != asked_model:
+        notes.append(f"The provider reports the image was drawn by {served}.")
+    return notes
 
 
 def create_image_generation_tools(context: ToolContext) -> List[Any]:
@@ -351,9 +503,12 @@ def create_image_generation_tools(context: ToolContext) -> List[Any]:
             return "Error: prompt is empty."
         if not context.has_workspace():
             return "Error: this agent has no workspace to save images into."
-        count = max(1, min(int(n), MAX_IMAGES_PER_CALL))
+        requested = max(1, min(int(n), MAX_IMAGES_PER_CALL))
+        count = requested
         if subscription:
             count = min(count, MAX_PROXY_IMAGES_PER_CALL)
+        shape = subscription_prompt(text, size) if subscription else None
+        sent = shape.text if shape is not None else text
         limit = MAX_REFERENCES.get(str(provider), 0)
         if len(refs) > limit:
             return f"Error: at most {limit} reference images for this model."
@@ -400,7 +555,7 @@ def create_image_generation_tools(context: ToolContext) -> List[Any]:
                 reservation = ref
 
         request = ImageRequest(
-            prompt=text,
+            prompt=sent,
             n=count,
             size=size or None,
             quality=quality,
@@ -410,7 +565,7 @@ def create_image_generation_tools(context: ToolContext) -> List[Any]:
         try:
             if subscription:
                 async with _proxy_serializer():
-                    result = await adapter(section, request)
+                    result = await _one_image_calls(adapter, section, request, count)
             else:
                 result = await adapter(section, request)
         except ImageProviderError as exc:
@@ -448,8 +603,10 @@ def create_image_generation_tools(context: ToolContext) -> List[Any]:
         first_mime = sniff_mime(images[0].data) or images[0].mime_type
         targets = _target_paths(path, text, len(images), first_mime)
         saved: list[str] = []
+        saved_dims: list[tuple[int, int] | None] = []
         problems: list[str] = []
         now = datetime.now(timezone.utc).isoformat()
+        reported = dict(result.reported)
         for image, target in zip(images, targets):
             dims = image_size(image.data)
             provenance = {
@@ -465,12 +622,23 @@ def create_image_generation_tools(context: ToolContext) -> List[Any]:
                 "width": dims[0] if dims else None,
                 "height": dims[1] if dims else None,
             }
+            if sent != text:
+                provenance["prompt_sent"] = sent
+            if reported:
+                provenance["reported_by_provider"] = reported
+            if subscription:
+                # The name asked for is not proof of what drew it: the
+                # subscription backend picks its own image model.
+                provenance["rendered_by"] = reported.get("model") or (
+                    "not reported by the ChatGPT subscription backend, which "
+                    "picks its own image model"
+                )
             # The prompt also travels inside a PNG (A1111/ComfyUI convention),
             # so a copied file keeps it; the sidecar is the readable record.
             stamped = with_png_text(
                 image.data,
                 {
-                    "parameters": text,
+                    "parameters": sent,
                     "srw-provenance": json.dumps(provenance, ensure_ascii=False),
                 },
             )
@@ -479,6 +647,7 @@ def create_image_generation_tools(context: ToolContext) -> List[Any]:
                 problems.append(f"{target}: {outcome}")
                 continue
             saved.append(target)
+            saved_dims.append(dims)
             await _save(
                 posixpath.join(PROVENANCE_DIR, target + ".json"),
                 json.dumps(provenance, indent=2).encode(),
@@ -488,7 +657,7 @@ def create_image_generation_tools(context: ToolContext) -> List[Any]:
             context,
             model=str(section.get("catalog_model") or section.get("model")),
             section=section,
-            prompt=text,
+            prompt=sent,
             count=len(images),
             size=size,
             quality=quality,
@@ -496,6 +665,8 @@ def create_image_generation_tools(context: ToolContext) -> List[Any]:
             paths=saved,
             usage=result.usage,
             latency_ms=latency_ms,
+            requested=requested,
+            reported=reported,
         )
         if not saved:
             return (
@@ -507,11 +678,24 @@ def create_image_generation_tools(context: ToolContext) -> List[Any]:
             f"Generated {len(saved)} image(s) with {section.get('model')} "
             f"({'subscription' if subscription else 'paid API'}) in {latency_ms / 1000:.0f}s:"
         ]
-        lines += [f"{i + 1}. {p}" for i, p in enumerate(saved)]
+        lines += [
+            f"{i + 1}. {p}" + (f" ({d[0]}x{d[1]})" if d else "")
+            for i, (p, d) in enumerate(zip(saved, saved_dims))
+        ]
         if problems:
             lines.append("Not saved: " + "; ".join(problems))
         if result.finish_note:
             lines.append(f"Provider note: {result.finish_note}")
+        lines += _delivery_notes(
+            requested=requested,
+            made=len(images),
+            subscription=subscription,
+            size=size,
+            shape=shape,
+            dims=[d for d in saved_dims if d],
+            asked_model=str(section.get("model") or ""),
+            reported=reported,
+        )
         lines.append(
             f"Provenance: {PROVENANCE_DIR}/<path>.json next to each image's path."
         )
@@ -575,4 +759,6 @@ def create_image_generation_tools(context: ToolContext) -> List[Any]:
             )
         return "\n".join(lines)
 
+    if subscription:
+        generate_image.description += SUBSCRIPTION_DESCRIPTION
     return [generate_image]
