@@ -39,6 +39,7 @@ from orchestrator.security.access import (
     require_project_member,
 )
 from orchestrator.services import knowledge_operations
+from orchestrator.services.kb_note_commands import Actor
 
 router = APIRouter()
 
@@ -236,6 +237,7 @@ async def update_knowledge_note(
         note_id,
         body,
         dependencies=dependencies.operations,
+        actor=Actor.of(user),
         owner_authority=owner_authority,
     )
 
@@ -255,11 +257,11 @@ async def delete_knowledge_note(
     button. Before kb_gardening G2 this removed only the index row, and the
     next sweep resurrected the note from the file it never touched.
     """
-    await dependencies.require_project_member(
+    user, _project = await dependencies.require_project_member(
         request, dependencies.store, project_id, min_role="editor"
     )
     return await knowledge_operations.delete_knowledge_note(
-        project_id, note_id, dependencies=dependencies.operations
+        project_id, note_id, actor=Actor.of(user), dependencies=dependencies.operations
     )
 
 

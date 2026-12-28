@@ -995,6 +995,11 @@ def _authored_body(content: Optional[str], titles: Sequence[Optional[str]]) -> s
     return body
 
 
+def _writing_job(context: ToolContext) -> Optional[str]:
+    """A session also carries its thread id in the legacy job slot."""
+    return None if context.thread_id else context.job_id
+
+
 def _note_provenance(context: ToolContext) -> Dict[str, Optional[str]]:
     """Resolve in-note provenance (author role, job, git branch) from context."""
     author: Optional[str] = None
@@ -1011,7 +1016,7 @@ def _note_provenance(context: ToolContext) -> Dict[str, Optional[str]]:
         branch = context.workspace_manager.git_manager.current_branch()
     except Exception:
         branch = None
-    return {"author": author, "job": context.job_id, "branch": branch}
+    return {"author": author, "job": _writing_job(context), "branch": branch}
 
 
 # =============================================================================
@@ -1135,6 +1140,8 @@ def _post_vault_file(
     retrieval_messages: Optional[List[str]] = None,
     expected_blob_sha: Optional[str] = None,
     mode: Optional[str] = None,
+    *,
+    session_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """POST one rendered note to the orchestrator's materialisation endpoint.
 
@@ -1155,8 +1162,6 @@ def _post_vault_file(
     sentinel). Sending ``[]`` would instead blank an earlier write's messages.
     """
     payload: Dict[str, Any] = {"slug": slug, "content": content}
-    if job_id:
-        payload["job_id"] = str(job_id)
     if retrieval_messages:
         payload["retrieval_messages"] = list(retrieval_messages)
     if expected_blob_sha:
@@ -1167,7 +1172,7 @@ def _post_vault_file(
         # "create" makes the endpoint refuse an existing note instead of
         # overwriting it.
         payload["mode"] = mode
-    return _post_materialize(project_id, payload)
+    return _post_materialize(project_id, payload, job_id, session_id)
 
 
 def _post_vault_change(
@@ -1176,6 +1181,8 @@ def _post_vault_change(
     change: NoteChange,
     job_id: Optional[str],
     expected_blob_sha: Optional[str] = None,
+    *,
+    session_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """POST what is to change in an existing note; answers like ``_post_vault_file``.
 
@@ -1183,15 +1190,22 @@ def _post_vault_change(
     ``expected_blob_sha`` is the version the author of a new text has read.
     """
     payload: Dict[str, Any] = {"slug": slug, "change": change.to_json()}
-    if job_id:
-        payload["job_id"] = str(job_id)
     if expected_blob_sha:
         payload["expected_blob_sha"] = str(expected_blob_sha)
-    return _post_materialize(project_id, payload)
+    return _post_materialize(project_id, payload, job_id, session_id)
 
 
-def _post_materialize(project_id: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+def _post_materialize(
+    project_id: str,
+    payload: Dict[str, Any],
+    job_id: Optional[str],
+    session_id: Optional[str],
+) -> Dict[str, Any]:
     """The request behind the two functions above. Never raises."""
+    if session_id:
+        payload["session_id"] = str(session_id)
+    elif job_id:
+        payload["job_id"] = str(job_id)
     base_url = os.getenv("ORCHESTRATOR_URL", "http://localhost:8085").rstrip("/")
     url = f"{base_url}/api/projects/{project_id}/knowledge/materialize"
     headers: Dict[str, str] = {}
@@ -1275,7 +1289,7 @@ def _materialize_note(
             if value:
                 enriched[key] = value
         content = _render_note_md(enriched)
-        job_id = context.job_id
+        job_id = _writing_job(context)
     except Exception as e:  # noqa: BLE001 — a serializer bug must not fail kb_write
         logger.error(
             "%s could not render note '%s' for project %s: %r — NOT "
@@ -1293,6 +1307,7 @@ def _materialize_note(
         slug,
         content,
         job_id,
+        session_id=context.thread_id,
         retrieval_messages=retrieval_messages,
         expected_blob_sha=expected_blob_sha,
         mode=mode,
@@ -2042,7 +2057,8 @@ def create_kb_tools(
                     tags_remove=tuple(tags_remove),
                     release_again=tag_change.ready is True,
                 ),
-                context.job_id,
+                _writing_job(context),
+                session_id=context.thread_id,
                 expected_blob_sha=(
                     only_version or (version if content is not None else None)
                 ),
@@ -2531,7 +2547,7 @@ def create_kb_tools(
                         tags=tags,
                         keywords=keywords,
                         confidence=confidence,
-                        job_id=context.job_id,
+                        job_id=_writing_job(context),
                         phase=context.config.get("current_phase"),
                         retrieval_messages=retrieval_messages,
                         links=links,

@@ -432,6 +432,7 @@ async def advance_planner_campaign(
                 str(loop.get("project_id")),
                 str(ticket_id),
                 ticket_status,
+                job_id=str(completed_job["id"]),
                 postgres_db=dependencies.store,
             )
             if closed:
@@ -1004,6 +1005,7 @@ async def handoff_atomic_project_loop_advance(
             str(loop.get("project_id")),
             str(close_ticket["note_id"]),
             str(close_ticket["status"]),
+            job_id=str(job["id"]),
             postgres_db=dependencies.store,
             authority_check=authority_check,
         ):

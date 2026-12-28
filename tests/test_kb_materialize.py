@@ -43,6 +43,8 @@ from orchestrator.services.kb_reindex import KbRepoRef
 
 PROJECT = "1a387b4d-0000-0000-0000-000000000000"
 JOB = "abcdef12-3456-7890-abcd-ef1234567890"
+USER = "1654fd8a-6c8f-4451-bff3-bb1380b78c7a"
+DOORS = [(None, "cockpit"), ("pat", "api"), ("mcp", "mcp")]
 REPO = "project-1a387b4d-knowledge"
 SLUG = "chose-jwt-over-oauth"
 PATH = "knowledge/chose-jwt-over-oauth.md"
@@ -306,19 +308,42 @@ class TestMaterializeCreate:
         await _run(g)
 
         message = g.change_files.await_args.kwargs["message"]
-        assert message.startswith(f"kb: {SLUG} (job {JOB[:8]})")
-        # Full UUID in the body keeps attribution machine-recoverable.
-        assert f"SRW-Job: {JOB}" in message
+        assert (
+            message == f"kb: {SLUG} (job {JOB[:8]})\n\nSRW-Via: agent\nSRW-Job: {JOB}"
+        )
 
     @pytest.mark.asyncio
     async def test_commit_message_without_a_job(self):
-        """Persistent sessions have no job — the note still materialises."""
+        """An unattributed write still has a known source."""
         g = _make_gitea()
 
         result, _, _ = await _run(g, job_id=None)
 
         assert result["status"] == "committed"
-        assert g.change_files.await_args.kwargs["message"] == f"kb: {SLUG}"
+        assert (
+            g.change_files.await_args.kwargs["message"]
+            == f"kb: {SLUG}\n\nSRW-Via: system"
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("field", ["job_id", "session_id"])
+    async def test_invalid_run_ids_are_omitted_from_git_and_the_ledger(self, field):
+        g = _make_gitea()
+        db = _ledger_db()
+        with _patch_resolve(_ref()):
+            await materialize_knowledge_note(
+                postgres_db=db,
+                gitea_client=g,
+                project_id=PROJECT,
+                slug=SLUG,
+                content=BODY,
+                **{field: f"{JOB}\nSRW-User: {USER}"},
+            )
+        assert (
+            g.change_files.await_args.kwargs["message"]
+            == f"kb: {SLUG}\n\nSRW-Via: agent"
+        )
+        assert db.begin_knowledge_materialization.await_args.kwargs["job_id"] is None
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("unreadable", [{"tree_ok": False}, {"tree_raises": True}])
@@ -386,6 +411,9 @@ class TestMaterializeUpdate:
         gitea.list_tree.assert_not_awaited()
         gitea.change_files.assert_not_awaited()
         github.change_files.assert_awaited_once()
+        assert github.change_files.await_args.kwargs["message"] == (
+            f"kb: {SLUG} (job {JOB[:8]})\n\nSRW-Via: agent\nSRW-Job: {JOB}"
+        )
 
     @pytest.mark.asyncio
     async def test_identical_bytes_are_not_recommitted(self):
@@ -817,7 +845,51 @@ class TestMaterializeDelete:
             )
         assert result["status"] == "committed"
         assert result["operation"] == "delete"
-        assert "stale" in g.delete_path.await_args.args[3]
+        assert g.delete_path.await_args.args[3] == (
+            f"kb: delete {SLUG} (job {JOB[:8]})\n\nreason: stale\n\nSRW-Via: agent\nSRW-Job: {JOB}"
+        )
+
+
+@pytest.mark.asyncio
+async def test_gardening_and_purge_are_system_commits():
+    from datetime import timedelta
+
+    from orchestrator.services.kb_prefilter import prefilter_kb_tick
+    from orchestrator.services.kb_purge import purge_kb_tick
+
+    slug = "shopping"
+    path = f"knowledge/{slug}.md"
+    g = _make_gitea(files={path: "---\nid: shopping\nstatus: active\n---\nApples\n"})
+    store = AsyncMock()
+    store.list_unreachable_nursery.return_value = [{"note_id": slug}]
+    db = _ledger_db()
+    with _patch_resolve(_ref()):
+        await prefilter_kb_tick(
+            postgres_db=db, store=store, gitea_client=g, kb_id=PROJECT
+        )
+        assert (
+            g.change_files.await_args.kwargs["message"]
+            == "kb: shopping\n\nSRW-Via: system"
+        )
+        archived = base64.b64decode(
+            g.change_files.await_args.args[2][0]["content_b64"]
+        ).decode()
+        g = _make_gitea(files={path: archived})
+        g.delete_path = AsyncMock(return_value="deleted")
+        store.list_purge_candidates.return_value = [
+            {"note_id": slug, "status": "archived", "blob_sha": _blob_sha(archived)}
+        ]
+        await purge_kb_tick(
+            postgres_db=db,
+            store=store,
+            gitea_client=g,
+            kb_id=PROJECT,
+            grace=timedelta(days=14),
+        )
+        assert g.delete_path.await_args.args[3] == (
+            "kb: delete shopping\n\nreason: purge: status=archived for >= 14d, "
+            "no active note links to it\n\nSRW-Via: system"
+        )
 
 
 class TestFailures:
@@ -1257,7 +1329,12 @@ class TestDeleteEndpoints:
         assert exc.value.status_code == 401
 
     @pytest.mark.asyncio
-    async def test_internal_delete_forwards_token_and_reason(self, fake_request):
+    @pytest.mark.parametrize(
+        "session_id", [None, "48f41704-89ae-4a46-9e20-304232332162"]
+    )
+    async def test_internal_delete_forwards_token_and_reason(
+        self, fake_request, session_id
+    ):
         from orchestrator.routers.knowledge import delete_knowledge_note_internal
         from orchestrator.schemas.knowledge import KnowledgeDeleteRequest
 
@@ -1266,7 +1343,11 @@ class TestDeleteEndpoints:
         g.delete_path = AsyncMock(return_value="deleted")
         fake_request.headers = {"X-Internal-Key": "secret"}
         body = KnowledgeDeleteRequest(
-            slug=SLUG, job_id=JOB, reason="purge test", expected_blob_sha=sha
+            slug=SLUG,
+            job_id=None if session_id else JOB,
+            session_id=session_id,
+            reason=f"purge test\r\n  SrW-User: {USER}\nSRW-Via: api\u2028SRW-Request: forged\nconfirmed",
+            expected_blob_sha=sha,
         )
         store_cls = MagicMock()
         store = MagicMock()
@@ -1285,11 +1366,18 @@ class TestDeleteEndpoints:
         assert result["status"] == "committed"
         assert result["operation"] == "delete"
         assert result["row_deleted"] is True
-        assert "purge test" in g.delete_path.await_args.args[3]
+        subject = f"kb: delete {SLUG}" + ("" if session_id else f" (job {JOB[:8]})")
+        run = f"SRW-Session: {session_id}" if session_id else f"SRW-Job: {JOB}"
+        assert g.delete_path.await_args.args[3] == (
+            f"{subject}\n\nreason: purge test confirmed\n\nSRW-Via: agent\n{run}"
+        )
         assert g.delete_path.await_args.kwargs["expected_sha"] == sha
 
     @pytest.mark.asyncio
-    async def test_member_delete_removes_the_file_unconditionally(self, fake_request):
+    @pytest.mark.parametrize(("method", "via"), DOORS)
+    async def test_member_delete_removes_the_file_unconditionally(
+        self, fake_request, method, via
+    ):
         """A human's delete carries no CAS token: the cockpit button is the
         authority. It used to remove only the row, which the next sweep
         resurrected from the untouched file."""
@@ -1303,7 +1391,9 @@ class TestDeleteEndpoints:
         store.delete_note = AsyncMock(return_value=False)
         store_cls.return_value = store
         deps = _knowledge_deps(
-            member_gate=AsyncMock(return_value=_ADMIN_CALLER),
+            member_gate=AsyncMock(
+                return_value=({"id": USER, "auth_method": method}, {})
+            ),
             store=_ledger_db(),
             gitea=g,
             vector=MagicMock(),
@@ -1323,7 +1413,9 @@ class TestDeleteEndpoints:
             "path": PATH,
         }
         assert g.delete_path.await_args.kwargs["expected_sha"] == _blob_sha(BODY)
-        assert "cockpit" in g.delete_path.await_args.args[3]
+        assert g.delete_path.await_args.args[3] == (
+            f"kb: delete {SLUG}\n\nreason: deleted from the cockpit\n\nSRW-User: {USER}\nSRW-Via: {via}"
+        )
 
     @pytest.mark.asyncio
     async def test_member_delete_of_a_note_that_exists_nowhere_is_404(
@@ -1395,6 +1487,40 @@ class TestKnowledgeMutationEndpoint:
         vector.acquire.return_value.__aenter__ = AsyncMock(return_value=conn)
         vector.acquire.return_value.__aexit__ = AsyncMock(return_value=False)
         return vector, conn
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("method", "user", "trailers"),
+        [(method, USER, f"SRW-User: {USER}\nSRW-Via: {via}") for method, via in DOORS]
+        + [("mcp", f"{USER}\nSRW-Job: {JOB}", "SRW-Via: mcp")],
+    )
+    async def test_patch_names_the_member_and_door(
+        self, fake_request, method, user, trailers
+    ):
+        from orchestrator.routers.knowledge import update_knowledge_note
+        from orchestrator.schemas.knowledge import KnowledgeNoteUpdate
+
+        g = _make_gitea(files={PATH: BODY})
+        vector, _ = self._vector()
+        deps = _knowledge_deps(
+            member_gate=AsyncMock(
+                return_value=({"id": user, "auth_method": method}, {})
+            ),
+            store=_ledger_db(),
+            gitea=g,
+            vector=vector,
+        )
+        with _patch_resolve(_ref()):
+            await update_knowledge_note(
+                fake_request,
+                PROJECT,
+                SLUG,
+                KnowledgeNoteUpdate(status="resolved"),
+                dependencies=deps,
+            )
+        assert g.change_files.await_args.kwargs["message"] == (
+            f"kb: {SLUG}\n\n{trailers}"
+        )
 
     @pytest.mark.asyncio
     async def test_authorization_precedes_any_materialization(self, fake_request):

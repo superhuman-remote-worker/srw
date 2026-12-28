@@ -20,7 +20,6 @@ work because of it — it only sorts what the agent is shown.
 
 from __future__ import annotations
 
-import base64
 import json
 import logging
 from collections.abc import Awaitable, Callable
@@ -429,47 +428,6 @@ async def _read_note_file(
     return current, blob_sha
 
 
-async def _write_note_file(
-    repo_client: Any,
-    repo_ref: Any,
-    file_path: str,
-    content: str,
-    message: str,
-    blob_sha: str | None,
-) -> bool:
-    """Write one backlog note while preserving Gitea's established call."""
-    if repo_ref.forge == "gitea":
-        return bool(
-            await repo_client.create_or_update_file(
-                repo_ref.repo,
-                file_path,
-                content,
-                message,
-            )
-        )
-    if not blob_sha:
-        # The GitHub contents API requires this for an update. Refuse rather
-        # than add a second, hidden location/content lookup rule.
-        return False
-    return bool(
-        await repo_client.change_files(
-            repo_ref.repo,
-            repo_ref.branch,
-            [
-                {
-                    "path": file_path,
-                    "content_b64": base64.b64encode(content.encode("utf-8")).decode(
-                        "ascii"
-                    ),
-                    "operation": "update",
-                    "sha": blob_sha,
-                }
-            ],
-            message=message,
-        )
-    )
-
-
 async def close_backlog_ticket(
     vector_db: Any,
     gitea: Any,
@@ -478,6 +436,7 @@ async def close_backlog_ticket(
     new_status: str,
     *,
     postgres_db: Any = None,
+    job_id: str | None = None,
     authority_check: Callable[[], Awaitable[None]] | None = None,
 ) -> bool:
     """Mirror a ticket's closed status to the note file AND the index row.
@@ -510,6 +469,7 @@ async def close_backlog_ticket(
             gitea_client=gitea,
             project_id=project_id,
             slug=note_id,
+            job_id=job_id,
             status=new_status,
         )
         await _permit()
