@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -123,13 +124,15 @@ func (a *App) knowledgeCommand() *cobra.Command {
 	command := &cobra.Command{
 		Use:     "kb",
 		Aliases: []string{"knowledge"},
-		Short:   "Read, search and change the notes of knowledge bases",
-		Long: "A project keeps its notes in a knowledge base; others can be connected to read\n" +
-			"from. Name one by its name or its id.\n\n" +
-			"The token needs knowledge:read, and knowledge:write to change notes; or\n" +
-			"knowledge:read:ID or knowledge:write:ID for one knowledge base.",
+		Short:   "Work with notes and files in knowledge bases",
+		Long: "Name a knowledge base by its name or id. A project stores notes and other\n" +
+			"files in Git. You can also read notes from a connected knowledge base.\n\n" +
+			"The token needs knowledge:read to read and knowledge:write to make changes.\n" +
+			"For one knowledge base use knowledge:read:ID or knowledge:write:ID.",
 	}
+	command.PersistentFlags().BoolVar(&a.flags.json, "json", false, "Print the result as JSON")
 	command.AddCommand(
+		a.knowledgeFiles(), a.knowledgeDownload(), a.knowledgeUpload(),
 		a.knowledgeList(), a.knowledgeGet(), a.knowledgeSearch(),
 		a.knowledgeCreate(), a.knowledgeEdit(), a.knowledgeMove(), a.knowledgeRemove(), a.knowledgeBatch(),
 		a.knowledgeHistory(), a.knowledgeRestore(), a.knowledgeDeleted(),
@@ -419,9 +422,28 @@ func (a *App) resolveBase(ctx context.Context, client *api.Client, wanted string
 		WithHint("use the id instead of the name")
 }
 
+func (a *App) requireKnowledgeFiles(ctx context.Context, client *api.Client) error {
+	info, err := a.serverVersion(ctx, client)
+	if err != nil {
+		return err
+	}
+	if info == nil || !slices.Contains(info.KnowledgeAPI, "files") {
+		return exit.New(exit.Failed, "this server does not support knowledge base files").
+			WithHint("use a server that lists files in knowledge_api at /api/version")
+	}
+	return nil
+}
+
 // The client escapes the whole path. A note id must stay one path segment.
 func (a *App) knowledgeRequest(ctx context.Context, route routes.Route, kb, note string) (*api.Client, api.Request, error) {
-	note = strings.TrimPrefix(note, "note/")
+	byPath := strings.Contains(route.Path, "{path:path}")
+	if byPath {
+		if err := checkKnowledgePath(note); err != nil {
+			return nil, api.Request{}, err
+		}
+	} else {
+		note = strings.TrimPrefix(note, "note/")
+	}
 	if strings.Contains(route.Path, "{note_id}") && (note == "" || note == "." || note == ".." || strings.Contains(note, "/")) {
 		return nil, api.Request{}, exit.Usagef("give the note's id, not a path")
 	}
@@ -429,11 +451,16 @@ func (a *App) knowledgeRequest(ctx context.Context, route routes.Route, kb, note
 	if err != nil {
 		return nil, api.Request{}, err
 	}
+	if byPath || route == routes.KnowledgeFiles {
+		if err := a.requireKnowledgeFiles(ctx, client); err != nil {
+			return nil, api.Request{}, err
+		}
+	}
 	base, err := a.resolveBase(ctx, client, kb)
 	if err != nil {
 		return nil, api.Request{}, err
 	}
-	path := strings.NewReplacer("{kb_id}", base, "{note_id}", note).Replace(route.Path)
+	path := strings.NewReplacer("{kb_id}", base, "{note_id}", note, "{path:path}", note).Replace(route.Path)
 	return client, api.Request{Method: route.Method, Path: path, Known: true}, nil
 }
 

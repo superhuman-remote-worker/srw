@@ -372,7 +372,7 @@ for `VERSION`. With `--overwrite` you replace whatever is there.
 
 `srw kb mv` keeps the note's ID. End a folder with `/` to keep the file
 name too. Use `knowledge/` to move a note back to the top folder.
-`srw` adds `.md` if it is missing, so `lists/groceries` becomes
+When moving by note ID, `srw` adds `.md` if missing. So `lists/groceries` becomes
 `knowledge/lists/groceries.md` and `test.v2` becomes `knowledge/test.v2.md`.
 Leave `[`, `]`, `#`, `^` and `|` out of the whole path and avoid `.md.md`
 at the end. Use `--message` for the commit and `--version` to move only
@@ -403,7 +403,9 @@ commit. `--dry-run` checks them without writing anything. Flags override
 links by default. If you move a menu with `update_links: false`, that
 move leaves links alone. If you also move a recipe with `update_links: true`,
 links to the recipe change even in the menu.
-See the [limits on moves](api.md#several-changes-at-once).
+Use `put_file` for text, `delete_file` to delete by path and `move_file`
+to move a file in the same commit as its note. Upload pictures first with
+`kb upload`. See the [limits on moves](api.md#several-changes-at-once).
 
 You get one line per operation, or the whole answer with `-o json` or
 `-o yaml`. With `-o name` you get `note/ID`, or `file/PATH` for a file
@@ -447,6 +449,53 @@ model did not answer. A token can be limited to one knowledge base
 (`knowledge:read:<id>`); see
 [A token for one knowledge base](api.md#a-token-for-one-knowledge-base).
 
+### Files and pictures
+
+Use `srw kb files` to see paths, sizes in bytes and versions. Give a prefix
+to narrow the list. With `--json`, the entries are in `items`. With `-o name`
+you get one path per line.
+
+```bash
+srw kb upload Garden bowl.png knowledge/pics/
+srw kb files Garden knowledge/pics/ --json
+srw kb download Garden knowledge/pics/bowl.png -o copy.png
+srw kb mv Garden knowledge/pics/bowl.png knowledge/menu/
+srw kb rm Garden knowledge/menu/bowl.png --yes --json
+```
+
+`upload` creates `knowledge/<file name>` by default. Give the full path to
+name the file or end a folder with `/` to keep its name. For a note, upload
+the whole `.md` file, including its header. Use `--version VERSION` to replace
+only the version you saw in `kb files`. Use `--replace` to replace whatever
+is there. The server gives its limit if your file is too large.
+
+If the upload reply is lost, `srw` exits with code 6. You can repeat a
+guarded upload with the same bytes. A file that already has those bytes
+needs no new commit. Check the current version before repeating `--replace`
+so you do not overwrite another edit.
+
+`download` saves the file under its name in the current folder. Use `-o FILE`
+for another name, `-o DIR` for an existing folder or `-o -` for a pipe.
+`srw` refuses to print the bytes on a terminal. It replaces a local file
+only with `--force` and only after the download finishes. With a file on
+disk, `--json` prints the local destination, remote path, version and size.
+
+`mv` and `rm` take either a note ID or a path starting with `knowledge/`.
+When moving by path, give the complete new file name including any extension.
+A final `/` keeps the name. Use `--version` to guard either command.
+`rm` asks first on a terminal and needs `--yes` elsewhere.
+
+To [undo a file deletion](api.md#move-delete-and-undo), copy `previous_commit`
+from the `rm --json` answer above and use it for `COMMIT`.
+
+```bash
+srw kb download Garden knowledge/menu/bowl.png --commit COMMIT -o saved.png
+srw kb upload Garden saved.png knowledge/menu/bowl.png
+```
+
+These file commands need a project knowledge base and a server that lists
+`files` in `knowledge_api` at `GET /api/version`.
+
 ## Everything else
 
 `srw api PATH` sends a request with your token to any path of the API and
@@ -472,6 +521,8 @@ Tables are for people. For a script, add `-o json`, `-o yaml` or `-o name`
 (`kind/id`), or set `SRW_OUTPUT`. The
 format never depends on whether the output goes to a terminal.
 `validate`, `preview`, `apply` and `api` print JSON by default.
+All `kb` commands accept `--json`. On `kb download`, `-o` names the
+destination.
 
 | Code | Meaning |
 |---|---|
@@ -503,8 +554,8 @@ Errors go to standard error, one line per issue for a person, or
 | `get`, `describe`, `logs`, `wait`, `files`, `cp`, `record`, `validate`, `preview`, `export`, `cache list` | `jobs:read` |
 | `get sessions`, `record session/ID` | `chat:read` |
 | `record --project … --kind session` | `jobs:read` and `chat:read` |
-| `kb list`, `kb get`, `kb search`, `kb history`, `kb deleted` | `knowledge:read`, or `knowledge:read:ID` for one knowledge base |
-| `kb create`, `kb edit`, `kb mv`, `kb batch`, `kb rm`, `kb restore` | `knowledge:write` and also `knowledge:read` to look up a name, or `knowledge:write:ID` for one knowledge base, which includes reading |
+| `kb list`, `kb get`, `kb search`, `kb history`, `kb deleted`, `kb files`, `kb download` | `knowledge:read`, or `knowledge:read:ID` for one knowledge base |
+| `kb create`, `kb edit`, `kb mv`, `kb batch`, `kb rm`, `kb restore`, `kb upload` | `knowledge:write` and also `knowledge:read` to look up a name, or `knowledge:write:ID` for one knowledge base, which includes reading |
 | `memory` | `memory:read`, or `memory:write` to change something; also `jobs:read` to name a project by its name |
 | `legion` | `jobs:read`; your sessions show only with `chat:read` as well |
 | `run`, `cancel`, `pause`, `resume`, `approve`, `delete job` | `jobs:write`; also `jobs:read` for names, id prefixes and `delete job` |

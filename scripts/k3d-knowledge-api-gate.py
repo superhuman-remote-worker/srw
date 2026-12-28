@@ -28,6 +28,10 @@ Phases:
             and keep private files out of history
   structure rename a recipe with 20 links, move a folder of 30 notes, refuse,
             preview and repeat batches, time 200 creates and move during a push
+  files     time a PNG and 12 and 25 MB through the ingress, check limits,
+            headers and versions, move a picture with five links, batch a move
+            with its note, check pushes, a symlink and recovery after deletion,
+            then run 12 transfers at once and check for orchestrator restarts
   cleanup   delete the project; revoke the tokens
 
   .venv/bin/python scripts/k3d-knowledge-api-gate.py             # the plan
@@ -40,6 +44,7 @@ import argparse
 import asyncio
 import base64
 import hashlib
+import json
 import re
 import secrets
 import shlex
@@ -56,6 +61,11 @@ NAMESPACE = "srw"
 LOCAL_CONFIRMATION = "LOCAL-K3D-DISPOSABLE"
 #: A write must answer within this, also without an embedding server.
 QUICK_SECONDS = 1.5
+MB = 1024 * 1024
+PNG = base64.b64decode(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk"
+    "+A8AAQUBAScY42YAAAAASUVORK5CYII="
+)
 _EMAIL = re.compile(r"^[A-Za-z0-9._+-]+@[A-Za-z0-9.-]+$")
 
 
@@ -165,6 +175,39 @@ def psql(sql: str) -> str:
     return done.stdout.strip()
 
 
+def orchestrator_restarts() -> dict[str, int]:
+    """A replaced pod must not hide a restart."""
+    command = f"kubectl --context={CONTEXT} -n {NAMESPACE} get pods"
+    pods = subprocess.run(
+        [
+            *command.split(),
+            "-l",
+            "app.kubernetes.io/component=orchestrator",
+            "-o",
+            "json",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=30,
+    )
+    counts = {}
+    for pod in json.loads(pods.stdout)["items"]:
+        [container] = [
+            c for c in pod["status"]["containerStatuses"] if c["name"] == "orchestrator"
+        ]
+        counts[pod["metadata"]["uid"]] = container["restartCount"]
+    if not counts:
+        raise RuntimeError("no orchestrator pods found")
+    return counts
+
+
+def blob_id(data: bytes) -> str:
+    digest = hashlib.sha1(f"blob {len(data)}\0".encode())
+    digest.update(data)
+    return digest.hexdigest()
+
+
 class Gate:
     def __init__(self, args: argparse.Namespace):
         self.args = args
@@ -212,7 +255,7 @@ class Gate:
         self.project = made.json()["id"]
         self.base = f"/api/knowledge/bases/{self.project}"
         self.app = self.mint("app", f"knowledge:write:{self.project}")
-        reader = self.mint("reader", f"knowledge:read:{self.project}")
+        self.reader = self.mint("reader", f"knowledge:read:{self.project}")
 
         answer = await self.ask("GET", "/api/knowledge/bases", 200, "its bases")
         names = [b["name"] for b in answer["bases"]]
@@ -233,7 +276,7 @@ class Gate:
             f"{self.base}/notes",
             403,
             "a reading token cannot write",
-            headers=reader,
+            headers=self.reader,
             json={"title": "x"},
         )
 
@@ -1150,6 +1193,409 @@ class Gate:
             (card, history),
         )
 
+    async def files(self) -> None:
+        version = await self.ask("GET", "/api/version", 200, "server capabilities")
+        self.check(
+            "the server offers files", "files" in version.get("knowledge_api", [])
+        )
+        base = await self.ask("GET", self.base, 200, "the installation's limits")
+        self.check(
+            "the gate uses the default limits",
+            base.get("limits") == {"note_bytes": 1_000_000, "file_bytes": 25 * MB},
+            base.get("limits"),
+        )
+        picture = "knowledge/pictures/red bowl.png"
+        url = f"{self.base}/files/{picture}"
+        raw = await self.round_trip(picture, PNG)
+        self.check(
+            "the PNG can be shown inline",
+            raw.headers.get("content-type") == "image/png"
+            and raw.headers.get("content-disposition", "").startswith("inline;")
+            and "filename*=UTF-8''red%20bowl.png" in raw.headers["content-disposition"],
+            raw.headers,
+        )
+        cached = await self.http.get(
+            url, headers={**self.app, "If-None-Match": raw.headers["etag"]}
+        )
+        self.check(
+            "an unchanged picture has no body",
+            cached.status_code == 304 and not cached.content,
+            cached,
+        )
+        stale = await self.ask(
+            "PUT",
+            url,
+            412,
+            "a stale version cannot replace the picture",
+            content=b"other",
+            headers={**self.app, "If-Match": '"' + "0" * 40 + '"'},
+        )
+        self.check(
+            "the refusal names the current file",
+            stale["detail"]["code"] == "version_changed"
+            and stale["detail"]["file"]
+            == {"path": picture, "version": blob_id(PNG), "size": len(PNG)},
+            stale,
+        )
+        for method, options in (
+            ("PUT", {"content": b"other", "headers": {**self.reader, "If-Match": "*"}}),
+            ("PATCH", {"json": {"to": "knowledge/other.png"}, "headers": self.reader}),
+            ("DELETE", {"headers": self.reader}),
+        ):
+            await self.ask(
+                method, url, 403, f"a reading token cannot {method} a file", **options
+            )
+        await self.check_attachments()
+        await self.picture_moves(picture)
+        await self.pushed_pictures()
+        await self.round_trip("knowledge/small.bin", secrets.token_bytes(12 * MB))
+        data = secrets.token_bytes(25 * MB)
+        await self.round_trip("knowledge/large.bin", data)
+        too_big = await self.http.put(
+            f"{self.base}/files/knowledge/oversize.bin",
+            content=data + b"x",
+            headers={**self.app, "If-None-Match": "*"},
+        )
+        detail = (
+            too_big.json().get("detail", {})
+            if "json" in too_big.headers.get("content-type", "")
+            else {}
+        )
+        self.check(
+            "25 MB plus one byte gets SRW's 413 through the ingress",
+            too_big.status_code == 413
+            and isinstance(detail, dict)
+            and detail.get("code") == "file_too_large"
+            and re.search(r"\b25\s*MB\b", detail.get("message", ""), re.I),
+            (too_big.status_code, too_big.text[:300]),
+        )
+        await self.concurrent_transfers(data)
+
+    async def round_trip(self, path: str, data: bytes) -> httpx.Response:
+        url = f"{self.base}/files/{path}"
+        start = time.monotonic()
+        stored = await self.http.put(
+            url, headers={**self.app, "If-None-Match": "*"}, content=data
+        )
+        written = time.monotonic()
+        raw = await self.http.get(url, headers=self.reader)
+        read = time.monotonic()
+        version = blob_id(data)
+        result = stored.json() if stored.status_code == 200 else {}
+        self.check(
+            f"{path} ({len(data)} bytes) stored in {written - start:.2f} s",
+            stored.status_code == 200
+            and result.get("kind") == "file"
+            and result.get("path") == path
+            and result.get("version") == version
+            and result.get("size") == len(data),
+            stored.text[:300],
+        )
+        self.check(
+            f"the same bytes and version back in {read - written:.2f} s",
+            raw.status_code == 200
+            and raw.headers.get("etag") == f'"{version}"'
+            and raw.content == data,
+            (raw.status_code, raw.headers.get("etag"), len(raw.content)),
+        )
+        return raw
+
+    async def check_attachments(self) -> None:
+        for ext, data in (
+            (
+                "svg",
+                b'<svg xmlns="http://www.w3.org/2000/svg"><script>0</script></svg>',
+            ),
+            ("html", b"<!doctype html><script>0</script>"),
+        ):
+            raw = await self.round_trip(f"knowledge/soup.{ext}", data)
+            headers = raw.headers
+            disposition = headers.get("content-disposition", "")
+            self.check(
+                f"{ext} is a safe attachment",
+                headers.get("content-type") == "application/octet-stream"
+                and disposition.startswith("attachment;")
+                and f"filename*=UTF-8''soup.{ext}" in disposition
+                and headers.get("x-content-type-options") == "nosniff"
+                and headers.get("content-security-policy")
+                == "default-src 'none'; sandbox"
+                and headers.get("referrer-policy") == "no-referrer"
+                and headers.get("cache-control") == "private, no-cache",
+                headers,
+            )
+
+    async def picture_moves(self, old: str) -> None:
+        notes, feed = f"{self.base}/notes", f"{self.base}/changes"
+        new = "knowledge/pictures/blue bowl.png"
+        styles = (
+            "![Bowl](../pictures/red%20bowl.png)",
+            "![[red bowl.png]]",
+            "![[red bowl.png|300]]",
+            '![Bowl](<../pictures/red bowl.png> "Soup")',
+            "![Bowl|300](../pictures/red%20bowl.png#top)",
+        )
+        bodies = {f"dish-{i}": text + "\n" for i, text in enumerate(styles)}
+        made = await self.ask(
+            "POST",
+            feed,
+            200,
+            "five notes that show the picture",
+            json={
+                "operations": [
+                    {
+                        "op": "create",
+                        "id": name,
+                        "title": name,
+                        "folder": "knowledge/dishes",
+                        "body": body,
+                    }
+                    for name, body in bodies.items()
+                ]
+            },
+        )
+
+        async def target(name: str, path: str) -> dict:
+            note = await self.ask(
+                "GET",
+                f"{notes}/{name}",
+                200,
+                f"resolve {name}'s picture",
+                params={"include": "targets"},
+            )
+            targets = note["targets"]
+            self.check(
+                f"{name} embeds the right file",
+                len(targets) == 1
+                and targets[0]["embed"] is True
+                and targets[0]["markdown"] == note["body"].startswith("![Bowl")
+                and targets[0]["ref"] in note["body"]
+                and targets[0]["kind"] == "file"
+                and targets[0]["id"] is None
+                and targets[0]["path"] == path
+                and targets[0]["version"] == blob_id(PNG)
+                and targets[0]["size"] == len(PNG),
+                targets,
+            )
+            return note
+
+        await target("dish-0", old)
+        before = await self.ask(
+            "GET", feed, 200, "before the move", params={"since": "now"}
+        )
+        move = await self.ask(
+            "PATCH",
+            f"{self.base}/files/{old}",
+            200,
+            "rename the picture",
+            json={"to": new},
+        )
+        links = {item["id"]: item["version"] for item in move["links_updated"]}
+        self.check(
+            "all five links changed and the picture kept its version",
+            move["commit"]
+            and move["moved_from"] == old
+            and move["path"] == new
+            and move["version"] == move["previous_version"] == blob_id(PNG)
+            and len(move["links_updated"]) == 5
+            and links.keys() == bodies.keys(),
+            move,
+        )
+        after = await self.ask(
+            "GET", feed, 200, "after the move", params={"since": before["cursor"]}
+        )
+        changes = [c for c in after["changes"] if c["kind"] == "file"]
+        self.check(
+            "the feed shows one move and no deletion",
+            not after["more"]
+            and len(changes) == 1
+            and changes[0]["change"] == "changed"
+            and changes[0]["path"] == new
+            and changes[0]["moved_from"] == old
+            and changes[0]["version"] == blob_id(PNG),
+            changes,
+        )
+        for name, body in bodies.items():
+            note = await target(name, new)
+            page = await self.ask(
+                "GET", f"{notes}/{name}/versions", 200, f"{name}'s history"
+            )
+            self.check(
+                f"{name} kept its style and changed in the picture's commit",
+                note["body"] == body.replace("red", "blue")
+                and note["version"] == links.get(name)
+                and [v["commit"] for v in page["versions"]]
+                == [move["commit"], made["commit"]],
+                (note["body"], page),
+            )
+
+        final = "knowledge/menus/plate.png"
+        batch = await self.ask(
+            "POST",
+            feed,
+            200,
+            "move a note with its picture",
+            json={
+                "operations": [
+                    {"op": "move_file", "path": new, "to": final},
+                    {"op": "update", "id": "dish-0", "folder": "knowledge/menus"},
+                ]
+            },
+        )
+        file, note = batch["results"]
+        moved = await target("dish-0", final)
+        self.check(
+            "the note and its picture are together and the link works",
+            batch["commit"]
+            and file["id"] is None
+            and file["moved_from"] == new
+            and file["path"] == final
+            and file["size"] == len(PNG)
+            and file["version"] == blob_id(PNG)
+            and moved["path"] == note["path"] == "knowledge/menus/dish-0.md"
+            and moved["version"] == note["version"]
+            and "plate.png" in moved["body"],
+            batch,
+        )
+        url = f"{self.base}/files/{final}"
+        gone = await self.ask(
+            "DELETE",
+            url,
+            200,
+            "delete the picture",
+            headers={**self.app, "If-Match": f'"{blob_id(PNG)}"'},
+        )
+        await self.ask("GET", url, 404, "the picture is gone")
+        back = await self.http.get(
+            url, params={"commit": gone["previous_commit"]}, headers=self.reader
+        )
+        self.check(
+            "previous_commit brings back the original bytes",
+            gone["deleted"]
+            and gone["previous_commit"]
+            and gone["previous_version"] == blob_id(PNG)
+            and back.status_code == 200
+            and back.content == PNG,
+            (gone, back.status_code),
+        )
+
+    async def pushed_pictures(self) -> None:
+        feed = f"{self.base}/changes"
+        before = await self.ask(
+            "GET", feed, 200, "before the pushes", params={"since": "now"}
+        )
+        path = "knowledge/peas.png"
+        for action, data in (
+            ("add", PNG),
+            (
+                "replace",
+                base64.b64decode(
+                    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNg"
+                    "WNUBAAHgATPetbznAAAAAElFTkSuQmCC"
+                ),
+            ),
+        ):
+            encoded = base64.b64encode(data).decode()
+            await asyncio.to_thread(
+                push, self.repo, f"echo {encoded} | base64 -d > {path}"
+            )
+            after = await self.ask(
+                "GET",
+                feed,
+                200,
+                f"{action} a picture in Git",
+                params={"since": before["cursor"], "wait": 15},
+            )
+            self.check(
+                "the feed carries the pushed version",
+                not after["more"]
+                and [
+                    (c["change"], c["kind"], c["path"], c["version"])
+                    for c in after["changes"]
+                ]
+                == [("changed", "file", path, blob_id(data))],
+                after,
+            )
+            before = after
+
+        marker = secrets.token_hex(16)
+        [commit] = await asyncio.to_thread(
+            push,
+            self.repo,
+            f"mkdir -p memory\necho {marker} > memory/peas.png\n"
+            "ln -s ../memory/peas.png knowledge/private.png",
+        )
+        for params in ({}, {"commit": commit}):
+            link = await self.http.get(
+                f"{self.base}/files/knowledge/private.png",
+                params=params,
+                headers=self.reader,
+            )
+            self.check(
+                "a symlink cannot show a private file"
+                + (" at a commit" if params else ""),
+                link.status_code == 422
+                and marker not in link.text
+                and "memory/" not in link.text
+                and link.json()["detail"]["code"] == "invalid_path",
+                link.status_code,
+            )
+
+    async def concurrent_transfers(self, data: bytes) -> None:
+        files = f"{self.base}/files/knowledge"
+
+        async def transfer(method: str, name: str, body: bytes | None = None) -> int:
+            headers = (
+                self.reader if body is None else {**self.app, "If-None-Match": "*"}
+            )
+            async with self.http.stream(
+                method, f"{files}/{name}", headers=headers, content=body
+            ) as response:
+                if response.status_code == 503:
+                    self.check(
+                        f"{method} {name} has a retry time",
+                        bool(response.headers.get("retry-after"))
+                        and json.loads(await response.aread())["detail"]["code"]
+                        == "storage_unavailable",
+                        response.headers.get("retry-after"),
+                    )
+                elif response.status_code == 200 and body is None:
+                    offset = 0
+                    expected = memoryview(data)
+                    async for chunk in response.aiter_bytes():
+                        if chunk != expected[offset : offset + len(chunk)]:
+                            raise ValueError(f"{name} differs at offset {offset}")
+                        offset += len(chunk)
+                    self.check("all 25 MB arrived", offset == len(data), offset)
+                elif response.status_code == 200:
+                    stored = json.loads(await response.aread())
+                    self.check(
+                        f"stored all of {name}",
+                        stored["version"] == blob_id(body)
+                        and stored["size"] == len(body),
+                        stored,
+                    )
+                return response.status_code
+
+        uploads = [secrets.token_bytes(len(data)) for _ in range(4)]
+        before = orchestrator_restarts()
+        began = time.monotonic()
+        results = await asyncio.gather(
+            *(transfer("GET", "large.bin") for _ in range(8)),
+            *(
+                transfer("PUT", f"upload-{i}.bin", body)
+                for i, body in enumerate(uploads)
+            ),
+            return_exceptions=True,
+        )
+        seconds = time.monotonic() - began
+        after = orchestrator_restarts()
+        self.check(
+            f"8 downloads and 4 uploads of 25 MB in {seconds:.2f} s, {results.count(503)} busy",
+            all(status in (200, 503) for status in results),
+            results,
+        )
+        self.check("no orchestrator restart", before == after, (before, after))
+
     async def cleanup(self) -> None:
         if self.project:
             response = await self.http.delete(
@@ -1172,6 +1618,7 @@ async def run(args: argparse.Namespace) -> int:
             gate.changes,
             gate.history,
             gate.structure,
+            gate.files,
         ):
             print(f"-- {phase.__name__}")
             await phase()
