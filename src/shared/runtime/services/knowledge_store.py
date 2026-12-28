@@ -1378,7 +1378,7 @@ class KnowledgeStore:
         :meth:`upsert_note` takes: a file replay is not an authorization
         event, it is a replay of one that already happened, so the value
         comes off the frontmatter rather than the clock. ``None`` means the
-        file carried no ``ready_at:`` line — leave the stored value alone.
+        file had no stamp. Keep a grant only while the ready tag remains.
         Stamping ``now()`` here instead would re-arm every ready ticket in
         the vault on the next reindex and re-dispatch work already done.
 
@@ -1488,7 +1488,8 @@ class KnowledgeStore:
                 indexed_at = NOW(),
                 search_doc = EXCLUDED.search_doc,
                 priority = COALESCE($21, knowledge_index.priority),
-                ready_at = COALESCE($22, knowledge_index.ready_at),
+                ready_at = CASE WHEN 'ready' = ANY(EXCLUDED.tags)
+                                THEN COALESCE($22, knowledge_index.ready_at) END,
                 description = $23,
                 derived_type = $24,
                 properties = EXCLUDED.properties,

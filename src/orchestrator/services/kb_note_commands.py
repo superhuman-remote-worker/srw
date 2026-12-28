@@ -16,7 +16,7 @@ from datetime import datetime, timezone
 from typing import Any, Optional
 
 from orchestrator.security.knowledge_access import KnowledgeApiError, KnowledgeBase
-from orchestrator.services import kb_materialize, kb_write_requests
+from orchestrator.services import kb_graph, kb_materialize, kb_write_requests
 from orchestrator.services import knowledge_bases as reads
 from orchestrator.services.kb_changes import FeedMemory
 from orchestrator.services.kb_history import History
@@ -230,14 +230,23 @@ async def _commit(
         if attempt:
             await kb_materialize.pause_before_attempt(attempt)
             history = History(desk.kb, ref, client, desk.dependencies, FeedMemory())
-        head = await history.head()
-        files = await history.files(head)
-        if (sent or request.planned) and (
-            landed := await _find_commit(history, request, since, outcomes, sent)
-        ):
-            return landed
-        branch = Branch(history, head, files)
-        plan = await make_plan(command, desk, branch)
+        try:
+            head = await history.head()
+            files = await history.files(head)
+            if (sent or request.planned) and (
+                landed := await _find_commit(history, request, since, outcomes, sent)
+            ):
+                return landed
+            branch = Branch(history, head, files)
+            plan = await make_plan(command, desk, branch)
+        except KnowledgeApiError as error:
+            if error.status_code != 503:
+                raise
+            if unanswered or request.planned:
+                raise _Unsure from error
+            raise reads.storage_unavailable(
+                "The repository did not answer. Nothing was written."
+            ) from error
         outcome = plan.outcome(desk.batch)
         if not plan.changes or (isinstance(command, Batch) and command.dry_run):
             return plan, outcome
@@ -316,6 +325,13 @@ async def _catch_up(desk: Desk) -> bool:
 
 
 async def _store(plan: Plan, desk: Desk) -> bool:
+    try:
+        return await _store_index(plan, desk)
+    finally:
+        kb_graph.schedule(desk.dependencies, desk.kb.id, plan.changes)
+
+
+async def _store_index(plan: Plan, desk: Desk) -> bool:
     """Release old paths before storing the notes that take their place."""
     if len(plan.changes) > 25:
         return await _catch_up(desk)

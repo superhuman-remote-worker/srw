@@ -835,6 +835,12 @@ spec:
       - "If-None-Match"
       # X-Canvas-Presentation-Revision: sent with every Canvas save.
       - "X-Canvas-Presentation-Revision"
+    accessControlExposeHeaders:
+      - "ETag"
+      - "Retry-After"
+      - "Content-Disposition"
+      - "X-Canvas-Content-ETag"
+      - "X-Canvas-Mutation-Changed"
     accessControlAllowOriginList:
       - {{ include "srw.cockpitUrl" . | quote }}
       {{- range .Values.ingress.cors.additionalOrigins | default list }}

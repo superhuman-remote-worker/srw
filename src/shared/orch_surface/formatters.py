@@ -3106,184 +3106,157 @@ def format_todo_archive_detail(
 
 
 def _fmt_note_type(note: dict[str, Any]) -> str:
-    """A note's type, marked when its file names none (``issue, derived``)."""
-    ntype = note.get("note_type", "")
-    return f"{ntype}, derived" if note.get("note_type_derived") else ntype
+    name = note.get("type", "")
+    return f"{name}, derived" if note.get("type_derived") else name
+
+
+def _note_location(note: dict[str, Any]) -> str:
+    parts = [f"ID: {note['id']}"]
+    if note.get("path"):
+        parts.append(f"Path: {note['path']}")
+    if note.get("version"):
+        parts.append(f"Version: {note['version']}")
+    if index := note.get("index"):
+        parts.append(f"Index: text {index['text']}, embedding {index['embedding']}")
+        if index.get("error"):
+            parts.append(index["error"])
+    return " | ".join(parts)
 
 
 def format_knowledge_summary(project_id: str, data: dict[str, Any]) -> str:
-    """Format knowledge base summary statistics."""
-    total = data.get("total", 0)
-    lines = [f"Knowledge base for project {project_id}: {total} notes\n"]
-
-    by_type = data.get("by_type", {})
-    if by_type:
-        lines.append("By type:")
-        for t, count in sorted(by_type.items(), key=lambda x: -x[1]):
-            lines.append(f"  {t}: {count}")
-        lines.append("")
-
-    by_status = data.get("by_status", {})
-    if by_status:
-        lines.append("By status:")
-        for s, count in sorted(by_status.items(), key=lambda x: -x[1]):
-            lines.append(f"  {s}: {count}")
-        lines.append("")
-
-    recent = data.get("recent", [])
-    if recent:
-        lines.append("Recent notes:")
-        for note in recent:
-            title = note.get("title", "Untitled")
-            ntype = _fmt_note_type(note)
-            status = note.get("status", "")
-            modified = str(note.get("modified_at", ""))[:19]
-            lines.append(f"  [{ntype}] {title} ({status}) — {modified}")
-
-    if total == 0:
+    lines = [f"Knowledge base for project {project_id}: {data['notes']} notes"]
+    index = data["index"]
+    lines.append(
+        f"Index: {index['state']}, embedding {index['embedding']}, "
+        f"{index['embedded']} embedded, {index['pending']} pending, "
+        f"{index['failed']} failed, {len(index['skipped'])} skipped files"
+    )
+    if index.get("indexed_commit"):
+        lines.append(f"Indexed commit: {index['indexed_commit']}")
+    if index.get("last_error"):
+        lines.append(index["last_error"])
+    for item in index["skipped"][:10]:
+        lines.append(f"  Skipped {item['path']}: {item['reason']}")
+    for kind, label in (("types", "By type"), ("statuses", "By status")):
+        if counts := data.get(kind):
+            lines.append(f"\n{label}:")
+            lines.extend(f"  {key}: {value}" for key, value in counts.items())
+    if data["recent"]:
+        lines.append("\nRecent notes:")
+        for note in data["recent"]:
+            lines.append(
+                f"  [{_fmt_note_type(note)}] {note['title']} ({note['status']}) "
+                f"{(note.get('modified_at') or '')[:19]}\n    {_note_location(note)}"
+            )
+    else:
         lines.append("No knowledge notes found.")
-
     return "\n".join(lines)
 
 
 def format_knowledge_notes(data: dict[str, Any]) -> str:
-    """Format paginated list of knowledge notes."""
-    notes = data.get("notes", [])
-    total = data.get("total", 0)
-    offset = data.get("offset", 0)
-    limit = data.get("limit", 50)
-
+    notes = data["notes"]
     if not notes:
         return "No knowledge notes found matching filters."
-
-    lines = [f"Knowledge notes ({offset + 1}-{offset + len(notes)} of {total}):\n"]
+    start = data.get("offset", 0)
+    end = start + len(notes)
+    lines = [f"Knowledge notes ({start + 1}-{end} of {data['total']}):\n"]
     for note in notes:
-        note_id = note.get("note_id", "?")
-        title = note.get("title", "Untitled")
-        ntype = _fmt_note_type(note)
-        status = note.get("status", "")
-        confidence = note.get("confidence")
-        preview = note.get("content_preview", "")
-
-        header = f"  [{ntype}] {title}"
+        heading = f"  [{_fmt_note_type(note)}] {note['title']}"
+        confidence = (note.get("properties") or {}).get("confidence")
         if confidence is not None:
-            header += f" (confidence: {_fmt_confidence(confidence)})"
-        header += f" — {status}"
-        lines.append(header)
-        lines.append(f"    ID: {note_id}")
-
-        tags = note.get("tags") or []
-        if tags:
-            lines.append(f"    Tags: {', '.join(tags)}")
-
-        if preview:
-            preview_text = preview.replace("\n", " ")[:120]
-            if len(preview) > 120:
-                preview_text += "..."
-            lines.append(f"    {preview_text}")
+            heading += f" (confidence: {_fmt_confidence(confidence)})"
+        lines.extend([f"{heading} — {note['status']}", f"    {_note_location(note)}"])
+        if note.get("tags"):
+            lines.append(f"    Tags: {', '.join(note['tags'])}")
+        if preview := note.get("preview"):
+            lines.append("    " + preview.replace("\n", " "))
         lines.append("")
-
-    if total > offset + len(notes):
-        lines.append(f"Use offset={offset + limit} to see more.")
-
+    if data.get("cursor"):
+        lines.append(f"Use offset={end} to see more.")
     return "\n".join(lines)
 
 
-def format_knowledge_note_detail(data: dict[str, Any]) -> str:
-    """Format a single knowledge note with full content."""
-    note_id = data.get("note_id", "?")
-    title = data.get("title", "Untitled")
-    ntype = _fmt_note_type(data)
-    status = data.get("status", "")
-
-    lines = [f"Knowledge Note: {title}\n"]
-    lines.append(f"ID: {note_id}")
-    lines.append(f"Type: {ntype}")
-    lines.append(f"Status: {status}")
-
-    confidence = data.get("confidence")
-    if confidence is not None:
+def format_knowledge_note_detail(
+    data: dict[str, Any], *, include_body: bool = True
+) -> str:
+    lines = [
+        f"Knowledge Note: {data['title']}\n",
+        _note_location(data),
+        f"Type: {_fmt_note_type(data)}",
+        f"Status: {data['status']}",
+    ]
+    if data.get("description"):
+        lines.append(data["description"])
+    properties = data.get("properties") or {}
+    if (confidence := properties.get("confidence")) is not None:
         lines.append(f"Confidence: {_fmt_confidence(confidence)}")
-
-    phase = data.get("phase")
-    if phase:
-        lines.append(f"Phase: {phase}")
-
-    job_id = data.get("job_id")
-    if job_id:
-        lines.append(f"Source job: {job_id}")
-
-    tags = data.get("tags") or []
-    if tags:
-        lines.append(f"Tags: {', '.join(tags)}")
-
-    keywords = data.get("keywords") or []
-    if keywords:
-        lines.append(f"Keywords: {', '.join(keywords)}")
-
-    created = str(data.get("created_at", ""))[:19]
-    modified = str(data.get("modified_at", ""))[:19]
-    if created:
-        lines.append(f"Created: {created}")
-    if modified and modified != created:
-        lines.append(f"Modified: {modified}")
-
-    content = data.get("content", "")
-    if content:
-        lines.append(f"\n--- Content ---\n{content}")
-
-    relationships = data.get("relationships") or []
-    if relationships:
-        total = data.get("relationships_total")
-        if not isinstance(total, int) or isinstance(total, bool):
-            total = len(relationships)
-        arrows = {"outgoing": "→", "incoming": "←", "both": "↔"}
-        lines.append(f"\n--- Linked notes ({total}) ---")
-        for rel in relationships[:20]:
-            arrow = arrows.get(rel.get("direction"), "→")
-            target = rel.get("target")
-            target = target if isinstance(target, str) else str(target)
-            title = rel.get("target_title") or target
-            lines.append(f"  {arrow} {title} ({target})")
-        if total > 20:
-            lines.append(f"  ... and {total - 20} more")
-
+    for key, label in (
+        ("phase", "Phase"),
+        ("job", "Source job"),
+        ("keywords", "Keywords"),
+    ):
+        if value := properties.get(key):
+            lines.append(
+                f"{label}: "
+                + (
+                    ", ".join(map(str, value))
+                    if isinstance(value, list)
+                    else str(value)
+                )
+            )
+    if data.get("tags"):
+        lines.append(f"Tags: {', '.join(data['tags'])}")
+    for key, label in (("created_at", "Created"), ("modified_at", "Modified")):
+        if date := data.get(key):
+            lines.append(f"{label}: {date[:19]}")
+    if include_body and data.get("body"):
+        lines.append(f"\n--- Content ---\n{data['body']}")
+    links = data.get("links") or {}
+    outgoing = {n["id"]: n["title"] for n in links.get("outgoing", [])}
+    incoming = {n["id"]: n["title"] for n in links.get("incoming", [])}
+    related = outgoing | incoming
+    if related:
+        lines.append(f"\n--- Linked notes ({len(related)}) ---")
+        for target, title in list(related.items())[:20]:
+            arrow = (
+                "↔"
+                if target in outgoing and target in incoming
+                else "←"
+                if target in incoming
+                else "→"
+            )
+            lines.append(f"  {arrow} {title or target} ({target})")
+        if len(related) > 20:
+            lines.append(f"  ... and {len(related) - 20} more")
+    if links.get("unresolved"):
+        lines.append("Unresolved links: " + ", ".join(links["unresolved"]))
     return "\n".join(lines)
 
 
 def format_knowledge_search(data: dict[str, Any]) -> str:
-    """Format knowledge base search results."""
-    notes = data.get("notes", [])
-    query = data.get("query", "")
-    total = data.get("total", len(notes))
-
-    if not notes:
-        return f"No knowledge notes found matching '{query}'."
-
-    lines = [f"Knowledge search results for '{query}' ({total} matches):\n"]
+    hits, query = data["hits"], data["query"]
+    lines = [
+        f"Knowledge search results for '{query}' ({len(hits)} matches):"
+        if hits
+        else f"No knowledge notes found matching '{query}'."
+    ]
     if data.get("mode") == "words":
-        lines.append("  Searched by words only: no embedding model answered.\n")
-    for i, note in enumerate(notes, 1):
-        note_id = note.get("note_id", "?")
-        title = note.get("title", "Untitled")
-        ntype = _fmt_note_type(note)
-        status = note.get("status", "")
-        score = note.get("score") or note.get("rank")
-
-        header = f"  {i}. [{ntype}] {title} ({status})"
-        if score is not None:
-            header += f" — score: {score:.3f}"
-        lines.append(header)
-        lines.append(f"     ID: {note_id}")
-
-        content = note.get("content", "")
-        if content:
-            preview = content.replace("\n", " ")[:150]
-            if len(content) > 150:
-                preview += "..."
-            lines.append(f"     {preview}")
-        lines.append("")
-
+        lines.append("Searched by words only.")
+    if data.get("notice"):
+        lines.append(data["notice"])
+    if data.get("pending"):
+        lines.append(f"Notes pending embedding: {data['pending']}")
+    for i, hit in enumerate(hits, 1):
+        note = hit["note"]
+        lines.append(
+            f"\n  {i}. [{_fmt_note_type(note)}] {note['title']} "
+            f"({note['status']}) — score: {hit['score']:.3f}"
+        )
+        lines.append(f"     {_note_location(note)}")
+        if section := hit.get("section"):
+            lines.append(f"     Section: {section}")
+        if hit.get("snippet"):
+            lines.append(f"     {hit['snippet']}")
     return "\n".join(lines)
 
 

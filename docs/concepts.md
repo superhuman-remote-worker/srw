@@ -309,6 +309,17 @@ that on. With a main cloud installed, a project also gets a cloud folder.
 A project can run [project loops](project-loops.md), bounded sequences of
 autonomous jobs against one goal.
 
+### Notes
+
+A note is a Markdown file in the project's knowledge repository. People
+and agents use notes to share decisions, instructions and open questions.
+Project members can read them. In the Cockpit, open **Knowledge** and
+choose **New note**, or open a note, choose **Edit** and save your changes.
+You need the editor or owner role to write. To bring back a deleted note,
+open **Deleted notes**, find it and choose **Restore**.
+
+See [Work with project notes](notes.md) for links, history and undo.
+
 ### Memories
 
 An expert is a role: how somebody works. A memory is an identity: who it is

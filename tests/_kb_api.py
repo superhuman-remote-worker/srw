@@ -220,7 +220,7 @@ class Api:
             tasks=KbDatasourceTaskRegistry(),
             inject_system_kb_embedding_profile=AsyncMock(),
         )
-        app = FastAPI()
+        self.app = app = FastAPI()
         app.include_router(routes.router)
         dependencies = routes.KnowledgeBasesDependencies(
             store=self.people,

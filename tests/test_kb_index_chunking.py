@@ -515,7 +515,8 @@ class TestUpsertKbNote:
         # semantics themselves; this test only pins the position.
         assert "priority = COALESCE($21, knowledge_index.priority)" in query
         assert params[20] == 0
-        assert "ready_at = COALESCE($22, knowledge_index.ready_at)" in query
+        assert "ready_at = CASE WHEN 'ready' = ANY(EXCLUDED.tags)" in query
+        assert "THEN COALESCE($22, knowledge_index.ready_at) END" in query
         assert params[21] is None
 
 

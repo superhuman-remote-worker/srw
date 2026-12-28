@@ -121,7 +121,7 @@ def _owner_matters(header: Mapping[str, Any]) -> tuple[bool, frozenset[str]]:
     return charter, frozenset(tags) & OFFICER_ONLY_TAGS
 
 
-def check_result(kb: KnowledgeBase, step: Step) -> None:
+def check_result(kb: KnowledgeBase, step: Step, command: Command) -> None:
     """Compare the note across paths so a move cannot bypass owner checks."""
     if step.text is not None:
         check_size(step.text)
@@ -140,20 +140,34 @@ def check_result(kb: KnowledgeBase, step: Step) -> None:
         raise _refuse(
             422, "id_fixed", f"This note is '{step.note_id}', and an id stays"
         )
+    requested = (
+        (*command.tags_add, *command.tags_remove) if isinstance(command, Change) else ()
+    )
+    check_owner(kb, before, after, requested)
+
+
+def check_owner(
+    kb: KnowledgeBase,
+    before: Mapping[str, Any],
+    after: Mapping[str, Any],
+    requested: tuple[str, ...] = (),
+) -> None:
+    """An explicit request to change a dispatch tag needs the owner even on a repeat."""
+    if kb.may("owner"):
+        return
     was, is_now = _owner_matters(before), _owner_matters(after)
-    if (
-        "ready" in was[1]
-        and before.get("ready_at") != after.get("ready_at")
-        and not kb.may("owner")
-    ):
+    protected = (was[1] ^ is_now[1]) | (
+        OFFICER_ONLY_TAGS & set(normalize_tags(requested))
+    )
+    if "ready" in was[1] and before.get("ready_at") != after.get("ready_at"):
         raise _refuse(
             403, "owner_only", "Only the owner may change ready_at on a ready note"
         )
-    if (was[0] or is_now[0] or was[1] != is_now[1]) and not kb.may("owner"):
+    if was[0] or is_now[0] or protected:
         what = (
             "change the charter"
             if was[0] or is_now[0]
-            else f"add or remove the tag {', '.join(sorted(was[1] ^ is_now[1]))}"
+            else f"add or remove the tag {', '.join(sorted(protected))}"
         )
         raise _refuse(
             403, "owner_only", f"Only the owner of this knowledge base may {what}"
@@ -346,9 +360,9 @@ class Change:
             if self.tags is not None:
                 # As single changes, so the others keep their place and spelling.
                 had = as_list(load_header(parts.header).get("tags"))
-                now, was = normalize_tags(self.tags), normalize_tags(map(str, had))
-                add = tuple(tag for tag in now if tag not in was)
-                remove = tuple(tag for tag in was if tag not in now)
+                wanted, was = normalize_tags(self.tags), normalize_tags(map(str, had))
+                add = tuple(tag for tag in wanted if tag not in was)
+                remove = tuple(tag for tag in was if tag not in wanted)
             return apply_note_change(
                 text,
                 NoteChange(fields=self.fields, tags_add=add, tags_remove=remove),
@@ -648,7 +662,7 @@ async def make_plan(command: Command | Batch, desk: Desk, branch: Branch) -> Pla
                 desk.generated_ids[str(index)] = step.note_id
             if step.note_id in failed_ids or step.path in failed_paths:
                 continue
-            check_result(desk.kb, step)
+            check_result(desk.kb, step, item)
         except KnowledgeApiError as error:
             if not desk.batch or error.status_code >= 500:
                 raise

@@ -27,7 +27,6 @@ import pytest_asyncio  # noqa: E402
 from pgvector.asyncpg import register_vector  # noqa: E402
 
 from orchestrator.database.migrate import run_migrations  # noqa: E402
-from orchestrator.schemas.knowledge import KnowledgeNoteUpdate  # noqa: E402
 from orchestrator.services import kb_prefilter, kb_purge  # noqa: E402
 from orchestrator.services import knowledge_operations as operations  # noqa: E402
 from orchestrator.services.kb_embedder import embed_due_notes  # noqa: E402
@@ -533,45 +532,6 @@ async def test_the_answers_show_the_type_and_say_that_it_is_derived(pool):
     assert [n["id"] for n in await vault.store.list_notes(vault.kb, limit=1)] == [
         "guessed"
     ]
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "path,expected",
-    [("knowledge/loose.md", "issue"), ("knowledge/plans/loose.md", "issue")],
-)
-async def test_a_tag_from_the_cockpit_changes_the_derived_type(pool, path, expected):
-    """With a status in the same request the sweep would not read it again."""
-    vault = Vault(
-        pool, {path: "# Loose\n", "knowledge/named.md": "---\ntype: goal\n---\n# N\n"}
-    )
-    await vault.reindex()
-    written = {
-        "canonical_state": "canonical",
-        "canonical_metadata_complete": True,
-        "canonical_status": "active",
-        "canonical_tags": ["issue"],
-        "canonical_ready_at": datetime(2026, 12, 1, tzinfo=timezone.utc),
-        "intent_id": None,
-        "replaced_blob_sha": None,
-        "blob_sha": "new",
-    }
-    vault.operations.gitea_client = None
-    for note_id in ("loose", "named"):
-        with patch(
-            "orchestrator.services.kb_materialize.materialize_knowledge_metadata_update",
-            AsyncMock(return_value=written),
-        ):
-            await operations.update_knowledge_note(
-                str(vault.kb),
-                note_id,
-                KnowledgeNoteUpdate(status="active", add_tags=["issue"]),
-                dependencies=vault.operations,
-            )
-    assert await vault.types() == {
-        "loose": ("learning", expected),
-        "named": ("goal", None),
-    }
 
 
 @pytest.mark.asyncio

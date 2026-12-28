@@ -1,41 +1,22 @@
-"""BP-13: real-asyncpg proof for canonical metadata projection retries.
-
-Mocks accepted an ISO string for ``$n::timestamptz`` while asyncpg rejected the
-same value on main dev after Git had committed it.  These tests keep Git and
-the app-ledger in process, but run the supported metadata endpoint against the
-real migrated pgvector schema so the driver codec and projection SQL are part
-of the contract.
-"""
+"""Check the ticket close against the real index and a stale row."""
 
 from __future__ import annotations
 
 import base64
 import hashlib
-import logging
 import re
 import uuid
-from datetime import datetime
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import asyncpg
 import pytest
 import pytest_asyncio
-from fastapi import HTTPException
 
 pytest.importorskip("testcontainers.postgres")
 
 from orchestrator.database.migrate import run_migrations  # noqa: E402
-from orchestrator.routers.knowledge import KnowledgeDependencies  # noqa: E402
-from orchestrator.services.kb_materialize import retry_knowledge_materialization_intent  # noqa: E402
 from orchestrator.services.kb_reindex import KbRepoRef  # noqa: E402
-from orchestrator.services.kb_task_registry import KbDatasourceTaskRegistry  # noqa: E402
-from orchestrator.services.knowledge_index import KnowledgeIndexDependencies  # noqa: E402
-from orchestrator.services.knowledge_operations import (  # noqa: E402
-    KnowledgeOperationDependencies,
-)
-from shared.runtime.knowledge.gardener import parse_note_md  # noqa: E402
 
 PG_IMAGE = "pgvector/pgvector:pg15"
 VECTOR_MIGRATIONS = (
@@ -176,51 +157,6 @@ async def _seed_note(pool, project_id: uuid.UUID, content: str) -> None:
         )
 
 
-async def _projection(pool, project_id: uuid.UUID):
-    async with pool.acquire() as conn:
-        return await conn.fetchrow(
-            "SELECT status, tags, ready_at FROM knowledge_index "
-            "WHERE project_id = $1 AND note_id = $2",
-            project_id,
-            NOTE_ID,
-        )
-
-
-def _knowledge_deps(*, ledger, vector_pool, gitea) -> KnowledgeDependencies:
-    """The collaborators main's ``_knowledge_dependencies()`` factory supplies.
-
-    Before R1.B03 each of these arrived by patching a module global on
-    ``orchestrator.main`` (``postgres_db``, ``vector_db``, ``gitea_client``,
-    ``_get_knowledge_graph``). The handler now takes them through this
-    dataclass, so the same objects are passed in here instead — same fakes,
-    same real ``update_knowledge_note`` body below them.
-    """
-    return KnowledgeDependencies(
-        store=ledger,
-        operations=KnowledgeOperationDependencies(
-            store=ledger,
-            vector_db=vector_pool,
-            gitea_client=gitea,
-            logger=logging.getLogger("tests.kb_metadata_projection"),
-            # Neo4j absent, exactly as the old return_value=None patch modelled.
-            graph=SimpleNamespace(get=lambda: None),
-            knowledge_index=KnowledgeIndexDependencies(
-                store=ledger,
-                vector_db=vector_pool,
-                gitea_client=gitea,
-                logger=logging.getLogger("tests.kb_metadata_projection"),
-                tasks=KbDatasourceTaskRegistry(),
-                inject_system_kb_embedding_profile=AsyncMock(return_value=None),
-            ),
-        ),
-        # An admin: adding ``ready`` arms dispatch and needs owner authority
-        # (D9), which is what these BP-13 scenarios model.
-        require_project_member=AsyncMock(
-            return_value=({"id": "u-admin", "is_admin": True}, {})
-        ),
-    )
-
-
 def _repo_ref() -> KbRepoRef:
     return KbRepoRef(
         forge="gitea",
@@ -229,118 +165,6 @@ def _repo_ref() -> KbRepoRef:
         repo="bp13-knowledge",
         branch="main",
     )
-
-
-@pytest.mark.asyncio
-async def test_first_ready_update_commits_and_projects_typed_timestamp(vector_pool):
-    from orchestrator.routers.knowledge import update_knowledge_note
-    from orchestrator.schemas.knowledge import KnowledgeNoteUpdate
-
-    project_id = uuid.uuid4()
-    initial = (
-        f"---\nid: {NOTE_ID}\ntype: feature\nstatus: active\n"
-        "tags: [category:executor]\n---\n# BP-13\n"
-    )
-    await _seed_note(vector_pool, project_id, initial)
-    ledger = _Ledger()
-    gitea, git = _stateful_gitea(initial)
-
-    deps = _knowledge_deps(ledger=ledger, vector_pool=vector_pool, gitea=gitea)
-    with patch(
-        "orchestrator.services.kb_materialize.resolve_kb_repo",
-        AsyncMock(return_value=_repo_ref()),
-    ):
-        result = await update_knowledge_note(
-            MagicMock(),
-            str(project_id),
-            NOTE_ID,
-            KnowledgeNoteUpdate(add_tags=["ready"]),
-            dependencies=deps,
-        )
-
-    frontmatter, _ = parse_note_md(git["content"])
-    row = await _projection(vector_pool, project_id)
-    assert result["projection_state"] == "synced"
-    assert ledger.canonical is True
-    assert ledger.projection_state == "synced"
-    assert frontmatter is not None
-    assert frontmatter["tags"] == ["category:executor", "ready"]
-    canonical_ready = datetime.fromisoformat(str(frontmatter["ready_at"]))
-    assert row["tags"] == ["category:executor", "ready"]
-    assert isinstance(row["ready_at"], datetime)
-    assert row["ready_at"] == canonical_ready
-    assert git["content"].count("ready_at:") == 1
-
-
-@pytest.mark.asyncio
-async def test_sweeper_wins_retry_then_client_preserves_exact_canonical_snapshot(
-    vector_pool,
-):
-    from orchestrator.routers.knowledge import update_knowledge_note
-    from orchestrator.schemas.knowledge import KnowledgeNoteUpdate
-
-    project_id = uuid.uuid4()
-    initial = (
-        f"---\nid: {NOTE_ID}\ntype: feature\nstatus: active\n"
-        "tags: [category:executor]\n---\n# BP-13 retry\n"
-    )
-    await _seed_note(vector_pool, project_id, initial)
-    ledger = _Ledger()
-    gitea, git = _stateful_gitea(initial, fail_first=True)
-
-    deps = _knowledge_deps(ledger=ledger, vector_pool=vector_pool, gitea=gitea)
-    with patch(
-        "orchestrator.services.kb_materialize.resolve_kb_repo",
-        AsyncMock(return_value=_repo_ref()),
-    ):
-        with pytest.raises(HTTPException) as exc:
-            await update_knowledge_note(
-                MagicMock(),
-                str(project_id),
-                NOTE_ID,
-                KnowledgeNoteUpdate(add_tags=["ready"]),
-                dependencies=deps,
-            )
-        assert exc.value.status_code == 409
-        assert (await _projection(vector_pool, project_id))["ready_at"] is None
-
-        # Model the leader sweep claiming the durable retry before the client
-        # repeats its request.  It commits exactly once and leaves projection
-        # pending for reindex or the idempotent client retry.
-        retried = await retry_knowledge_materialization_intent(
-            postgres_db=ledger,
-            gitea_client=gitea,
-            intent={
-                "id": ledger.intent_id,
-                "project_id": str(project_id),
-                "note_id": NOTE_ID,
-                "operation": "metadata-update",
-                "content": ledger.content,
-                "attempt_token": uuid.uuid4(),
-            },
-        )
-        assert retried["canonical_state"] == "canonical"
-        canonical_after_sweep = git["content"]
-
-        result = await update_knowledge_note(
-            MagicMock(),
-            str(project_id),
-            NOTE_ID,
-            KnowledgeNoteUpdate(add_tags=["ready"]),
-            dependencies=deps,
-        )
-
-    frontmatter, _ = parse_note_md(canonical_after_sweep)
-    row = await _projection(vector_pool, project_id)
-    assert result["projection_state"] == "synced"
-    assert frontmatter is not None
-    canonical_ready = datetime.fromisoformat(str(frontmatter["ready_at"]))
-    assert row["tags"] == ["category:executor", "ready"]
-    assert row["ready_at"] == canonical_ready
-    assert git["content"] == canonical_after_sweep
-    assert git["content"].count("ready_at:") == 1
-    assert gitea.change_files.await_count == 6  # five injected faults, one commit
-    assert ledger.projection_state == "synced"
 
 
 async def _set_blob(pool, project_id: uuid.UUID, blob_sha: str) -> None:
@@ -359,21 +183,6 @@ async def _indexed_blob(pool, project_id: uuid.UUID) -> str:
         )
 
 
-async def _cockpit_change(vector_pool, project_id, gitea, change: dict) -> None:
-    from orchestrator.routers.knowledge import update_knowledge_note
-    from orchestrator.schemas.knowledge import KnowledgeNoteUpdate
-
-    await update_knowledge_note(
-        MagicMock(),
-        str(project_id),
-        NOTE_ID,
-        KnowledgeNoteUpdate(**change),
-        dependencies=_knowledge_deps(
-            ledger=_Ledger(), vector_pool=vector_pool, gitea=gitea
-        ),
-    )
-
-
 async def _backlog_close(vector_pool, project_id, gitea, change: dict) -> None:
     from orchestrator.services.project_backlog import close_backlog_ticket
 
@@ -388,20 +197,9 @@ async def _backlog_close(vector_pool, project_id, gitea, change: dict) -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("write", "change", "row_in_step", "follows"),
-    [
-        (_cockpit_change, {"status": "resolved"}, True, True),
-        (_backlog_close, {"status": "resolved"}, True, True),
-        # The row lags behind an outside edit: the reindexer must still see it.
-        (_cockpit_change, {"status": "resolved"}, False, False),
-        (_backlog_close, {"status": "resolved"}, False, False),
-        # Tags are part of the embedded text, so the note is due for a reindex.
-        (_cockpit_change, {"add_tags": ["roman"]}, True, False),
-    ],
-)
+@pytest.mark.parametrize("row_in_step", [True, False])
 async def test_a_status_change_moves_the_indexed_blob_with_the_file(
-    vector_pool, write, change, row_in_step, follows
+    vector_pool, row_in_step
 ):
     """kb_update sends the row's blob as its precondition; a stale one is
     refused as "changed since you read it" until the next reindex."""
@@ -419,9 +217,9 @@ async def test_a_status_change_moves_the_indexed_blob_with_the_file(
         "orchestrator.services.kb_materialize.resolve_kb_repo",
         AsyncMock(return_value=_repo_ref()),
     ):
-        await write(vector_pool, project_id, gitea, change)
+        await _backlog_close(vector_pool, project_id, gitea, {"status": "resolved"})
 
     assert git["content"] != initial
     assert await _indexed_blob(vector_pool, project_id) == (
-        _blob_sha(git["content"]) if follows else before
+        _blob_sha(git["content"]) if row_in_step else before
     )

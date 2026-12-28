@@ -627,3 +627,59 @@ async def test_run_record_errors_reach_the_caller() -> None:
         await client.close()
 
     assert raised.value.response.status_code == 503
+
+
+@pytest.mark.asyncio
+async def test_knowledge_offset_follows_filtered_cursors():
+    calls = []
+
+    async def handler(request):
+        assert request.url.path == "/api/knowledge/bases/garden/notes"
+        params = dict(request.url.params)
+        assert params.pop("tag") == "herbs"
+        assert params.pop("status") == "resolved"
+        calls.append(params)
+        return httpx.Response(
+            200,
+            json={
+                "notes": [{"id": "soup"}] * int(params["limit"]),
+                "cursor": f"page-{len(calls)}",
+                "total": 600,
+            },
+        )
+
+    async with AsyncCockpitClient(
+        "http://srw", transport=httpx.MockTransport(handler)
+    ) as client:
+        result = await client.list_knowledge_notes(
+            "garden", tag="herbs", status="resolved", limit=3, offset=550
+        )
+    assert calls == [
+        {"limit": "500"},
+        {"cursor": "page-1", "limit": "50"},
+        {"cursor": "page-2", "limit": "3"},
+    ]
+    assert len(result["notes"]) == 3 and result["offset"] == 550
+
+
+@pytest.mark.asyncio
+async def test_knowledge_delete_stops_at_a_changed_version():
+    calls = []
+
+    async def handler(request):
+        assert request.url.path == "/api/knowledge/bases/garden/notes/soup"
+        calls.append(request.method)
+        if request.method == "GET":
+            return httpx.Response(200, json={"version": "first"})
+        assert request.headers["If-Match"] == '"first"'
+        return httpx.Response(412, json={"detail": {"code": "version_changed"}})
+
+    async with AsyncCockpitClient(
+        "http://srw", transport=httpx.MockTransport(handler)
+    ) as client:
+        with pytest.raises(httpx.HTTPStatusError) as raised:
+            await client.delete_knowledge_note("garden", "soup")
+        assert raised.value.response.status_code == 412
+        with pytest.raises(ValueError):
+            await client.delete_knowledge_note("garden", "../soup")
+    assert calls == ["GET", "DELETE"]

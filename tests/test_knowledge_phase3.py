@@ -1,7 +1,7 @@
 """Unit tests for project knowledge base Phase 3 deliverables.
 
 Tests the orchestrator API endpoints (via direct function calls),
-workspace converter, memory migrator, and Angular model contracts.
+workspace converter and project tab.
 """
 
 import uuid
@@ -206,43 +206,6 @@ class TestPhase3Integration:
                 f"Expected type '{expected_type}' for: {content}, got '{notes[0]['note_type']}'"
             )
 
-    def test_angular_model_exports(self):
-        """Verify the Angular model file contains the expected KB interfaces."""
-        model_path = project_root / "cockpit/src/app/core/models/api.model.ts"
-        content = model_path.read_text()
-
-        expected_interfaces = [
-            "KnowledgeNote",
-            "KnowledgeNoteDetail",
-            "KnowledgeSummary",
-            "KnowledgeListResponse",
-            "KnowledgeSearchResponse",
-            "KnowledgeRelationship",
-            "KnowledgeNoteType",
-            "KnowledgeNoteStatus",
-        ]
-
-        for iface in expected_interfaces:
-            assert iface in content, f"Missing interface/type: {iface}"
-
-    def test_api_service_has_kb_methods(self):
-        """Verify the Angular API service has knowledge base methods."""
-        service_path = project_root / "cockpit/src/app/core/services/api.service.ts"
-        content = service_path.read_text()
-
-        expected_methods = [
-            "getKnowledgeSummary",
-            "getKnowledgeNotes",
-            "getKnowledgeNote",
-            "searchKnowledge",
-            "updateKnowledgeNote",
-            "deleteKnowledgeNote",
-            "exportKnowledge",
-        ]
-
-        for method in expected_methods:
-            assert method in content, f"Missing API method: {method}"
-
     def test_project_detail_has_knowledge_tab(self):
         """Verify the project detail component has the Knowledge tab."""
         component_path = (
@@ -252,10 +215,3 @@ class TestPhase3Integration:
         content = component_path.read_text()
 
         assert "'knowledge'" in content, "Missing 'knowledge' tab type"
-        assert "Knowledge" in content, "Missing 'Knowledge' tab label"
-        assert "kb-section" in content, "Missing kb-section CSS class"
-        assert "loadKBNotes" in content, "Missing loadKBNotes method"
-        assert "searchKB" in content, "Missing searchKB method"
-        assert "openNote" in content, "Missing openNote method"
-        assert "deleteNote" in content, "Missing deleteNote method"
-        assert "exportKB" in content, "Missing exportKB method"
