@@ -486,6 +486,8 @@ async def test_git_keeps_the_words_and_the_delete_keeps_the_location(store):
     )
     await store.upsert_kb_note(**common, blob_sha="a" * 40, content="Soup")
     await store.upsert_kb_note(**common, blob_sha="b" * 40, content="Salad")
+    # A new reader can extract different words from the same Git blob.
+    await store.upsert_kb_note(**common, blob_sha="b" * 40, content="Salad\n")
     assert not await _revisions(store, base, "menu")
     await store.delete_kb_note(base, path)
     (row,) = await _revisions(store, base, "menu")
@@ -513,3 +515,18 @@ async def test_an_older_writer_cannot_leave_its_own_text_marked_as_a_git_blob(st
         "Pudding",
         None,
     )
+
+
+@pytest.mark.asyncio
+async def test_the_recovery_registry_recognizes_the_live_deletion_index(store):
+    from orchestrator.database.migrate import (
+        _concurrent_index_state,
+        _is_expected_concurrent_index,
+    )
+    from orchestrator.database.migration_recovery import NOTX_RECOVERIES
+
+    recovery = NOTX_RECOVERIES["0036_knowledge_deleted_notes_index.notx.sql"]
+    assert not recovery.required
+    async with store.db.acquire() as connection:
+        state = await _concurrent_index_state(connection, recovery)
+    assert _is_expected_concurrent_index(state, recovery)

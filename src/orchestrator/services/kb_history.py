@@ -2,7 +2,7 @@
 
 A path log tells us when to look. Two consecutive states tell us whose
 change it was. Only at the start of a run do we need the trees to follow a
-move. A cursor names the next such change, so later pushes cannot shift it.
+move. A cursor stays in the same path log, including both sides of a merge.
 
 Design: knowledge-base/knowledge/features/knowledge_base_api.md §5.9.
 """
@@ -196,6 +196,16 @@ class Version:
         }
 
 
+@dataclass(frozen=True)
+class Log:
+    """A path log pinned to its original tip, including across merge siblings."""
+
+    start: str
+    path: str
+    offset: int = 0
+    ours: bool = True
+
+
 class History(Git):
     async def _gone_or_silent(self, commit: str) -> KnowledgeApiError:
         if await self.client.commit_exists(self.ref.repo, commit) is False:
@@ -261,23 +271,33 @@ class History(Git):
                     broken.add(path)
         if report_invalid and broken:
             # A broken header may predate a move or hide an explicit id.
-            for path in sorted(broken):
-                last = await anext(self._states(commit, path, 1), None)
-                if last and last.note_id == note_id:
-                    last.readable()
-                if not last and path.endswith(f"/{note_id}.md"):
+            for path in sorted(broken, key=lambda p: not p.endswith(f"/{note_id}.md"))[
+                :READERS
+            ]:
+                owner = await self._previous_id(commit, path)
+                if owner == note_id or (not owner and path.endswith(f"/{note_id}.md")):
                     return path
         return None
 
-    async def unindexed_ids(self, commit: str) -> list[str]:
-        """A rebuild can drop a row without moving the branch or its watermark."""
-        _, unknown, _ = await self._locations((await self.files(commit)).versions)
-        texts = await self.texts(commit, unknown)
-        return [note[0] for p, text in texts.items() if (note := identify(p, text)[0])]
+    async def live_notes(
+        self, commit: str
+    ) -> tuple[list[str], list[str], dict[str, str]]:
+        """Keep the live set even if a rebuild clears the index during paging."""
+        files = await self.files(commit)
+        known, unknown, broken = await self._locations(files.versions)
+        for path, text in (await self.texts(commit, unknown)).items():
+            note, _ = identify(path, text)
+            if note:
+                known[note[0]] = path
+            else:
+                broken.add(path)
+        return list(known), list(broken), dict(files.versions)
 
     async def _state(self, path: str, commit: dict) -> State:
         file = await self.file(commit["sha"], path)
         if file.status == "missing":
+            if path in (await self.files(commit["sha"])).notes:
+                raise reads.storage_unavailable()
             return State(commit, path, None, None, None, None, None)
         text = file.text if file.status == "found" else None
         note, error = identify(path, text)
@@ -291,59 +311,80 @@ class History(Git):
             commit, path, version, text if note else None, note_id, title, error
         )
 
-    async def _log(self, start: str, path: str, count: int) -> AsyncIterator[State]:
-        """Read a little ahead, never a whole log for a short page."""
-        page = 1
+    async def _log(self, log: Log, count: int) -> AsyncIterator[State]:
+        """Skip whole pages without reading their files."""
+        page, skip = divmod(log.offset, _PAGE)
+        previous = None
         while True:
+            page += 1
             batch = await self.client.get_commits(
-                self.ref.repo, sha=start, path=path, page=page, limit=_PAGE
+                self.ref.repo, sha=log.start, path=log.path, page=page, limit=_PAGE
             )
-            if batch is None:
+            if batch is None or (batch and batch[0]["sha"] == previous):
                 raise reads.storage_unavailable()
             width = min(count, READERS)
-            for i in range(0, len(batch), width):
+            for i in range(skip, len(batch), width):
                 for state in await asyncio.gather(
-                    *(self._state(path, c) for c in batch[i : i + width])
+                    *(self._state(log.path, c) for c in batch[i : i + width])
                 ):
                     yield state
             if len(batch) < _PAGE:
                 return
-            page += 1
+            previous, skip = batch[0]["sha"], 0
 
-    async def _states(self, start: str, path: str, count: int) -> AsyncIterator[State]:
-        """Carry the last readable id forward through a run of broken headers."""
+    async def _previous_id(self, start: str, path: str) -> str | None:
+        """A broken header can hide the id of a file moved or repaired later."""
+        log = self._log(Log(start, path), 1)
+        for _ in range(READERS):
+            state = await anext(log, None)
+            if not state or not state.version:
+                break
+            if state.note_id:
+                return state.note_id
+        return None
+
+    async def _states(self, log: Log, note_id: str, count: int) -> AsyncIterator[State]:
+        """Look back at most one batch for the owner of a broken header."""
+        newer = note_id if log.ours else None
         broken = []
-        async for state in self._log(start, path, count):
+        async for state in self._log(log, count):
             if state.error:
                 broken.append(state)
+                if len(broken) > READERS:
+                    yield replace(broken.pop(0), note_id=newer)
                 continue
             for unreadable in broken:
-                yield replace(unreadable, note_id=state.note_id)
+                yield replace(unreadable, note_id=state.note_id or newer)
             broken.clear()
             yield state
+            newer = state.note_id
+        for unreadable in broken:
+            yield replace(unreadable, note_id=newer)
+
+    async def _held(self, start: str, path: str, note_id: str) -> bool:
+        """A restored note may have lent its path to someone else meanwhile."""
+        log = self._log(Log(start, path), READERS)
+        for _ in range(_PAGE):
+            state = await anext(log, None)
+            if not state:
+                break
+            if state.note_id == note_id:
+                return True
+        return False
 
     async def _origin(self, state: State, message: Message) -> tuple[str, str] | None:
         """Follow one move across this commit, even in a wholesale reshuffle."""
-        for parent in state.commit["parents"]:
+        for parent in state.commit["parents"][:READERS]:
             before = await self.files(parent)
-            for old, new in message.moves:
-                if new != state.path or old == new:
-                    continue
-                if old in before.notes:
-                    return parent, old
-                # A restore elsewhere follows a deletion. Its parent has no
-                # file there, so verify the id just before that deletion.
+            candidates = [
+                old for old, new in message.moves if new == state.path and old != new
+            ]
+            for old in candidates[:READERS]:
                 if message.restored:
-                    log = self._states(parent, old, 2)
-                    gone = await anext(log, None)
-                    last = await anext(log, None)
-                    if (
-                        gone
-                        and not gone.version
-                        and last
-                        and last.note_id == state.note_id
-                    ):
+                    if await self._held(parent, old, state.note_id):
                         return parent, old
+                elif old in before.notes:
+                    return parent, old
             after = await self.files(state.sha)
             changed = {
                 p
@@ -353,9 +394,12 @@ class History(Git):
                 and _note_path(p)
             }
             replaced = []
+            broken = []
             identical = None
             for path, text in (await self.texts(parent, sorted(changed))).items():
                 note, _ = identify(path, text)
+                if not note and path not in after.notes:
+                    broken.append(path)
                 if note and note[0] == state.note_id:
                     if path not in after.notes:
                         return parent, path
@@ -366,24 +410,48 @@ class History(Git):
                 now, _ = identify(path, text)
                 if now and now[0] != state.note_id:
                     return parent, path
+            for path in broken[:READERS]:
+                if await self._previous_id(parent, path) == state.note_id:
+                    return parent, path
             if identical:
                 return parent, identical
         return None
 
-    async def walk(
-        self, note_id: str, start: str, path: str, count: int
-    ) -> AsyncIterator[Version | State]:
-        """Yield versions and, between them, the states we had to skip.
+    async def last_path(
+        self, note_id: str, head: str, fallback: str | None = None
+    ) -> str:
+        """A move and a deletion may both have happened since the last sweep."""
+        path = await self.trace(note_id) or fallback or f"{reads.ROOT}/{note_id}.md"
+        if _note_path(path) and path not in (await self.files(head)).notes:
+            gone = await anext(self._log(Log(head, path), 1), None)
+            if gone and not gone.version:
+                files = await self.files(gone.sha)
+                found = await self.find(note_id, gone.sha, files.versions)
+                if found:
+                    return found
+                # A recorded move can carry the broken file itself.
+                for old, new in Message.read(gone.commit["message"]).moves:
+                    if old == path and new in files.notes:
+                        return new
+        return path
 
-        A path can spend years with another id. The reader needs a place
-        to resume even in the middle of that stretch.
-        """
-        while _note_path(path):
-            log = self._states(start, path, count + 1)
-            state = await anext(log, None)
+    async def walk(
+        self, note_id: str, log: Log, count: int
+    ) -> AsyncIterator[tuple[Log, Version | State]]:
+        """Count every path change, including the ones that belong to another id."""
+        while _note_path(log.path):
+            states = self._states(log, note_id, count + 1)
+            state = await anext(states, None)
             while state:
-                older = await anext(log, None)
-                was = older and older.note_id == note_id
+                older = await anext(states, None)
+                parents = state.commit["parents"]
+                # A sibling branch can come next in the path log.
+                if not parents:
+                    was = False
+                elif older and older.sha in parents:
+                    was = older.note_id == note_id
+                else:
+                    was = await self._previous_id(parents[0], log.path) == note_id
                 if state.note_id == note_id:
                     message = Message.read(state.commit["message"])
                     origin = None if was else await self._origin(state, message)
@@ -392,16 +460,22 @@ class History(Git):
                         change = "restored"
                     elif origin:
                         change = "moved"
-                    yield Version(state, message, change, origin[1] if origin else None)
+                    yield (
+                        log,
+                        Version(state, message, change, origin[1] if origin else None),
+                    )
                     if origin:
-                        start, path = origin
+                        log = Log(*origin)
                         break
                 elif was:
-                    message = Message.read(state.commit["message"])
-                    gone = State(state.commit, path, None, None, None, None, None)
-                    yield Version(gone, message, "deleted")
+                    gone = State(state.commit, log.path, None, None, None, None, None)
+                    yield (
+                        log,
+                        Version(gone, Message.read(state.commit["message"]), "deleted"),
+                    )
                 else:
-                    yield state
+                    yield log, state
+                log = replace(log, offset=log.offset + 1, ours=state.note_id == note_id)
                 state = older
             else:
                 return
@@ -410,19 +484,22 @@ class History(Git):
         skipping = False
         if cursor is None:
             start = await self.head()
-            path = await self.find(
-                note_id, start, (await self.files(start)).versions
-            ) or await self.trace(note_id)
-            known = path is not None
-            path = path or f"{reads.ROOT}/{note_id}.md"
+            path = await self.find(note_id, start, (await self.files(start)).versions)
+            log = Log(start, path or await self.last_path(note_id, start))
         else:
             try:
-                base, wanted, start, path, skipping = decode_cursor(cursor)
+                base, wanted, start, path, offset, ours, expected, skipping = (
+                    decode_cursor(cursor)
+                )
                 if (
                     base != str(self.kb.id)
                     or wanted != note_id
+                    or type(offset) is not int
+                    or not 0 <= offset < 2**31
+                    or not isinstance(ours, bool)
                     or not isinstance(skipping, bool)
                     or not COMMIT.fullmatch(start)
+                    or not COMMIT.fullmatch(expected)
                     or not isinstance(path, str)
                     or not _note_path(path)
                 ):
@@ -434,29 +511,38 @@ class History(Git):
                 raise _bad_cursor()
             if exists is None:
                 raise reads.storage_unavailable()
-            known = True
+            log = Log(start, path, offset, ours)
         versions = []
         following = None
         scanned = 0
-        async for step in self.walk(note_id, start, path, limit + 1):
+        async for position, step in self.walk(note_id, log, limit + 1):
             skipped = isinstance(step, State)
             state = step if skipped else step.state
             if cursor is not None and not scanned:
-                if state.sha != start or skipped != skipping:
+                if state.sha != expected or skipped != skipping:
                     raise _bad_cursor()
-            # With no trace at all, establish whether this is a 404 first.
-            if (not skipped and len(versions) == limit) or (
-                scanned >= 4 * limit + READERS and (known or versions)
-            ):
+            if (
+                not skipped and len(versions) == limit
+            ) or scanned >= 4 * limit + READERS:
                 following = encode_cursor(
-                    str(self.kb.id), note_id, state.sha, state.path, skipped
+                    str(self.kb.id),
+                    note_id,
+                    position.start,
+                    position.path,
+                    position.offset,
+                    position.ours,
+                    state.sha,
+                    skipped,
                 )
                 break
             scanned += 1
             if not skipped:
                 versions.append(step.answer())
-        if cursor is not None and not scanned:
-            raise _bad_cursor()
+        if not scanned:
+            if cursor is not None:
+                raise _bad_cursor()
+            if path:
+                raise reads.storage_unavailable()
         if not versions and not following and not skipping:
             raise KnowledgeApiError(404, "not_found", f"No history of '{note_id}'")
         names = {}
@@ -476,9 +562,9 @@ class History(Git):
         path = await self.find(note_id, commit, files.versions, report_invalid=True)
         if path is None:
             raise _missing()
-        state = await anext(self._log(commit, path, 1), None)
+        state = await anext(self._log(Log(commit, path), 1), None)
         if not state or not state.version:
-            raise _missing()
+            raise reads.storage_unavailable()
         state.readable()
         if state.note_id != note_id:
             raise _missing()
@@ -490,10 +576,16 @@ class History(Git):
             raise KnowledgeApiError(
                 422, "invalid_parameter", "Name a commit to restore an existing note"
             )
-        path = await self.trace(note_id) or f"{reads.ROOT}/{note_id}.md"
-        async for version in self.walk(note_id, head, path, 2):
+        path = await self.last_path(note_id, head)
+        async for position, version in self.walk(note_id, Log(head, path), 2):
             if isinstance(version, Version) and version.state.version:
                 return version.state
+            if position.offset >= _PAGE:
+                raise KnowledgeApiError(
+                    422,
+                    "invalid_parameter",
+                    "Name a commit from the note's versions to restore it",
+                )
         raise _missing()
 
     async def note(self, note_id: str, commit: str) -> dict:
@@ -559,9 +651,7 @@ async def deleted(
                     reads.look_at_git(kb, dependencies=dependencies)
                 )
                 if result["status"] in ("up-to-date", "completed"):
-                    live = await git.unindexed_ids(
-                        result["indexed_commit"] or await git.head()
-                    )
+                    live, broken, files = await git.live_notes(await git.head())
                     break
                 if result["status"] != "already-indexing":
                     raise reads.storage_unavailable()
@@ -584,8 +674,8 @@ async def deleted(
            AND d.note_id <> ALL($5::text[])
            AND NOT EXISTS (SELECT FROM knowledge_index
                            WHERE project_id = $1 AND note_id = d.note_id)
-           AND NOT EXISTS (SELECT FROM knowledge_skipped_files
-                           WHERE kb_id = $1 AND path = d.path)
+           AND d.path <> ALL($6::text[])
+           AND (d.blob_sha IS NULL OR ($7::jsonb ->> d.path) IS DISTINCT FROM d.blob_sha)
          ORDER BY changed_at DESC, id DESC LIMIT $4
         """,
         kb.id,
@@ -593,6 +683,8 @@ async def deleted(
         key,
         limit + 1,
         live,
+        broken,
+        json.dumps(files),
     )
     notes = [
         {

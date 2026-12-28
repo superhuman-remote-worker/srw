@@ -16,6 +16,7 @@ import httpx
 import pytest
 
 from orchestrator.services import gitea as gitea_mod
+from shared.runtime.services.forge import git_blob_sha
 
 REPO = "project-0a1b2c3d-knowledge"
 
@@ -34,7 +35,7 @@ def _content(text: bytes, **extra) -> dict:
         "type": "file",
         "encoding": "base64",
         "content": base64.b64encode(text).decode(),
-        "sha": "blob1",
+        "sha": git_blob_sha(text),
         "last_commit_sha": "commit1",
         **extra,
     }
@@ -53,7 +54,9 @@ class TestRead:
             REPO, "memory/MEMORY.md", ref="main"
         )
 
-        assert state == gitea_mod.FileRead("found", "- Uses pnpm\n", "blob1", "commit1")
+        assert state == gitea_mod.FileRead(
+            "found", "- Uses pnpm\n", git_blob_sha(b"- Uses pnpm\n"), "commit1"
+        )
         assert (
             seen[0].url.path
             == f"/api/v1/repos/srw-admin/{REPO}/contents/memory/MEMORY.md"

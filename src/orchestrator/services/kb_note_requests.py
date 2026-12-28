@@ -149,6 +149,8 @@ def change(note_id: str, body: NoteChangeRequest, if_match: Optional[str]) -> Ch
 def restore(
     note_id: str, body: NoteRestore, if_match: str | None, memory: FeedMemory
 ) -> Restore:
+    if body.id == note_id:
+        raise _invalid("A copy needs a different id")
     named = guard(if_match, body.version)
     if body.id is not None and named.version is not None:
         raise _invalid("A copy takes no version")

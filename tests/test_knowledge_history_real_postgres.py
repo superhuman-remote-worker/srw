@@ -5,12 +5,14 @@ from __future__ import annotations
 import asyncio
 import json
 from datetime import datetime
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 from uuid import uuid4
 
 import pytest
 
+from orchestrator.services import kb_history, kb_materialize, kb_note_commands
 from orchestrator.services.kb_changes import encode_cursor
+from shared.runtime.services.knowledge_store import KnowledgeStore
 from shared.runtime.services.forge import FileRead
 from tests._forge_fake import blob_id
 from tests._kb_api import (  # noqa: F401 - postgres and stage are fixtures
@@ -274,7 +276,9 @@ async def test_invalid_cursors_and_a_forge_failure_mid_page(api):
         "knowledge/../memory/anna.md",
         "knowledge/%2e%2e/memory/anna.md",
     ):
-        cursor = encode_cursor(str(HOME), "shopping", head(api), path, False)
+        cursor = encode_cursor(
+            str(HOME), "shopping", head(api), path, 0, True, head(api), False
+        )
         assert (await api.get(url, status=422, cursor=cursor))["detail"][
             "code"
         ] == "invalid_cursor"
@@ -371,6 +375,7 @@ async def test_restore_refusals_and_no_change(api):
         ({"id": "other", "version": "*"}, 422, "invalid_parameter"),
         ({"id": "../x"}, 422, "invalid_id"),
         ({"id": ""}, 422, "invalid_id"),
+        ({"id": "shopping"}, 422, "invalid_parameter"),
         ({"id": "party"}, 409, "id_exists"),
         ({"id": "y", "path": PARTY}, 409, "path_exists"),
         ({"id": "y", "path": "memory/y.md"}, 422, "invalid_path"),
@@ -622,3 +627,274 @@ async def test_restoring_a_version_from_before_a_move_joins_the_last_deletion(ap
     result = await versions(api, "shopping")
     assert [v["change"] for v in result] == ["restored", "deleted", "moved", "created"]
     assert result[0]["path"] == SHOPPING and result[0]["moved_from"] == moved
+
+
+async def test_ready_date_needs_an_owner_even_when_the_tag_stays(api):
+    api.people.roles[HOME, BEN] = "editor"
+    early = "---\ntags: [ready]\nready_at: 2026-01-01\n---\n# Menu\n"
+    commit = api.forge.write_outside(REPO, SHOPPING, early)
+    api.forge.write_outside(REPO, SHOPPING, early.replace("01-01", "02-02"))
+    refused = await restore(
+        api, "shopping", who=BEN, status=403, commit=commit, version="*"
+    )
+    assert refused["detail"]["code"] == "owner_only"
+    result = await api.ask(
+        "PUT",
+        f"{BASE}/files/{SHOPPING}",
+        BEN,
+        403,
+        content=early,
+        headers={"If-Match": "*"},
+    )
+    assert result["detail"]["code"] == "owner_only"
+
+
+async def test_nul_in_route_query_or_body(api):
+    assert await api.refused("GET", f"{NOTES}/pie%00", ANNA, 404) == "not_found"
+    assert (
+        await api.refused("GET", f"{NOTES}?tag=x%00&tag=y", ANNA, 422)
+        == "invalid_parameter"
+    )
+    for field in ("idempotency_key", "message", "id", "path"):
+        result = await restore(
+            api, "shopping", status=422, commit=head(api), **{field: "pie\x00"}
+        )
+        assert result["detail"]["code"] == "invalid_parameter"
+
+
+@pytest.mark.parametrize("skew", [False, True])
+async def test_a_merge_walk_stays_in_the_same_log(api, skew):
+    # Both branches descend from base. Git can list their common ancestor
+    # before the right side when the committer clocks disagree.
+    path = "knowledge/menu.md"
+    base, right, left, merge = [
+        api.forge.write_outside(REPO, path, text)
+        for text in ("# Menu", note("pie"), "# Starter", "# Dinner")
+    ]
+    get = api.forge.get_commits
+
+    async def history(*args, **kwargs):
+        commits = await get(*args, **kwargs)
+        for c in commits:
+            if c["sha"] == merge:
+                c["parents"] = [left, right]
+            if c["sha"] == left:
+                c["parents"] = [base]
+        if kwargs["sha"] == left:
+            return [c for c in commits if c["sha"] != right]
+        if skew and kwargs["sha"] == merge:
+            commits[-2:] = reversed(commits[-2:])
+        return commits
+
+    expected = [
+        (merge, "changed"),
+        (left, "changed"),
+        (right, "deleted"),
+        (base, "created"),
+    ]
+    if skew:
+        expected[-2:] = reversed(expected[-2:])
+    with patch.object(api.forge, "get_commits", history):
+        for limit in (1, 3, 20):
+            query, seen = {}, []
+            for _ in range(5):
+                page = await api.get(f"{NOTES}/menu/versions", limit=limit, **query)
+                seen.extend((v["commit"], v["change"]) for v in page["versions"])
+                if not page["cursor"]:
+                    break
+                query = {"cursor": page["cursor"]}
+            assert seen == expected
+
+
+@pytest.mark.parametrize("damaged", [False, True])
+async def test_even_an_unknown_or_unreadable_log_has_a_read_budget(api, damaged):
+    for i in range(100):
+        text = BROKEN + str(i) if damaged else note("cake", str(i))
+        api.forge.write_outside(REPO, "knowledge/pie.md", text)
+    before = api.forge.reads
+    page = await api.get(f"{NOTES}/pie/versions", limit=1)
+    assert api.forge.reads - before < 30 and page["cursor"]
+    assert bool(page["versions"]) == damaged
+    if damaged:
+        assert page["versions"][0]["error"]
+
+
+@pytest.mark.parametrize("broken_before", [True, False])
+async def test_a_broken_header_on_either_side_of_a_move(api, broken_before):
+    path = "knowledge/dinner.md"
+    if broken_before:
+        api.forge.write_outside(REPO, PARTY, BROKEN)
+        api.forge.push(REPO, {PARTY: None, path: note("party")})
+    else:
+        api.forge.push(
+            REPO,
+            {PARTY: None, path: BROKEN},
+            message=f'Move\n\nSRW-Moved: ["{PARTY}", "{path}"]',
+        )
+        at_move = await versions(api, "party")
+        assert at_move[0]["change"] == "moved" and at_move[0]["error"]
+        api.forge.write_outside(REPO, path, note("party"))
+    result = await versions(api, "party")
+    assert [v["change"] for v in result] == (
+        ["moved", "changed", "created"]
+        if broken_before
+        else ["changed", "moved", "created"]
+    )
+    assert result[1]["error"]
+
+
+async def test_move_then_delete_before_the_sweep(api):
+    path = "knowledge/supper.md"
+    api.forge.push(REPO, {PARTY: None, path: note("party", "Dinner")})
+    api.forge.write_outside(REPO, path, None)
+    assert [v["change"] for v in await versions(api, "party")] == [
+        "deleted",
+        "moved",
+        "created",
+    ]
+    done = await restore(api, "party")
+    assert (done["path"], done["body"]) == (path, "# Dinner\n")
+
+
+async def test_a_write_adopts_the_pushed_path_before_a_sweep(api):
+    old = head(api)
+    path = "knowledge/trolley.md"
+    api.forge.push(REPO, {SHOPPING: None, path: note("shopping", "Apples")})
+    done = await restore(api, "shopping", commit=old, version="*")
+    current = await api.get(f"{NOTES}/shopping")
+    assert (current["path"], current["version"]) == (path, done["version"])
+
+
+@pytest.mark.parametrize("busy", [False, True])
+async def test_a_lost_commit_survives_a_busy_retry_and_a_long_log(api, busy):
+    args = dict(commit=head(api), version="*", idempotency_key="again")
+    await api.ask("PATCH", f"{NOTES}/party", json={"append": "Tea"})
+    api.forge.script("lose_answer")
+    get = api.forge.get_commits
+
+    async def lost(*a, **kw):
+        return await get(*a, **kw) if kw.get("path") else None
+
+    with patch.object(api.forge, "get_commits", lost):
+        await restore(api, "party", status=503, **args)
+    landed = head(api)
+    api.forge.write_outside(REPO, PARTY, "# More tea")
+    if busy:
+        deps = api.http._transport.app.state.knowledge_bases_dependencies_factory()
+        with patch.object(kb_note_commands, "TURN_SECONDS", 0.01):
+            async with deps.service.turns.take(f"{REPO}@main", patience=1):
+                await restore(api, "party", status=503, **args)
+        assert (
+            await api.pool.fetchval("SELECT count(*) FROM knowledge_write_requests")
+            == 1
+        )
+    else:
+        for i in range(50):
+            api.forge.write_outside(REPO, SHOPPING, str(i))
+    result = await restore(api, "party", **args)
+    assert (result["commit"], result["repeated"], result["body"]) == (
+        landed,
+        True,
+        "# More tea",
+    )
+    assert api.forge.text(REPO, PARTY) == "# More tea"
+
+
+async def test_finished_key_before_indexing_and_repeated_noop(api):
+    args = dict(commit=head(api), id="menu", idempotency_key="copy")
+    with patch.object(kb_note_commands, "_store", AsyncMock(side_effect=TimeoutError)):
+        await restore(api, "shopping", status=503, **args)
+    again = await restore(api, "shopping", **args)
+    assert (
+        again["repeated"] and (await api.get(f"{NOTES}/menu"))["body"] == again["body"]
+    )
+    args = dict(commit=head(api), version="*", idempotency_key="same")
+    for _ in range(2):
+        assert (await restore(api, "shopping", **args))["already_applied"]
+
+
+@pytest.mark.parametrize("removed", [False, True])
+async def test_a_replacement_can_displace_a_note_or_be_a_duplicate(api, removed):
+    changes = {SHOPPING: note("party", "Dinner")}
+    if removed:
+        changes[PARTY] = None
+    api.forge.push(REPO, changes)
+    assert [item["id"] for item in (await api.get(DELETED))["notes"]] == ["shopping"]
+    assert (await api.get(f"{NOTES}/party"))["path"] == (SHOPPING if removed else PARTY)
+
+
+async def test_a_rebuild_and_lost_skip_records_do_not_invent_deletions(api):
+    api.forge.write_outside(REPO, PARTY, BROKEN)
+    live = kb_history.History._locations
+
+    async def rebuild(self, files):
+        result = await live(self, files)
+        await api.store.delete_kb_index(HOME)
+        return result
+
+    with (
+        patch.object(
+            KnowledgeStore, "replace_skipped_files", AsyncMock(side_effect=TimeoutError)
+        ),
+        patch.object(kb_history.History, "_locations", rebuild),
+    ):
+        assert not (await api.get(DELETED))["notes"]
+
+
+async def test_a_missing_read_of_a_listed_file_is_not_a_deletion(api):
+    with patch.object(
+        api.forge, "read_text_file", AsyncMock(return_value=FileRead("missing"))
+    ):
+        assert (
+            await api.refused("GET", f"{NOTES}/party/versions", ANNA, 503)
+            == "storage_unavailable"
+        )
+
+
+async def test_a_purge_also_records_the_latest_pushed_version(api):
+    text = "# Dinner"
+    api.forge.write_outside(REPO, PARTY, text)
+    result = await kb_materialize.materialize_knowledge_note_delete(
+        postgres_db=api.ledger,
+        gitea_client=api.forge,
+        project_id=str(HOME),
+        slug="party",
+        store=api.store,
+        path_hint=PARTY,
+    )
+    assert result["row_deleted"]
+    (removed,) = (await api.get(DELETED))["notes"]
+    assert (removed["title"], removed["version"]) == ("Dinner", blob_id(text))
+
+
+async def test_an_existing_file_cannot_have_an_empty_log(api):
+    with patch.object(api.forge, "get_commits", AsyncMock(return_value=[])):
+        assert (
+            await api.refused("GET", f"{NOTES}/party/versions", ANNA, 503)
+            == "storage_unavailable"
+        )
+
+
+async def test_a_failed_pre_delete_store_leaves_the_pushed_file_in_place(api):
+    api.forge.write_outside(REPO, PARTY, "# More tea")
+    with patch.object(
+        KnowledgeStore, "store_note_text", AsyncMock(side_effect=RuntimeError)
+    ):
+        assert (
+            await api.refused("DELETE", f"{NOTES}/party", ANNA, 503)
+            == "storage_unavailable"
+        )
+    assert api.forge.text(REPO, PARTY) == "# More tea"
+
+
+async def test_implicit_restore_needs_a_commit_when_the_old_id_is_too_far_back(api):
+    original = head(api)
+    await api.ask("DELETE", f"{NOTES}/party")
+    for i in range(100):
+        api.forge.write_outside(REPO, PARTY, note("tea", str(i)))
+    before = api.forge.reads
+    result = await restore(api, "party", status=422)
+    assert result["detail"]["code"] == "invalid_parameter"
+    assert api.forge.reads - before < 70
+    restored = await restore(api, "party", commit=original, path="knowledge/new.md")
+    assert restored["body"].startswith("# Summer party")

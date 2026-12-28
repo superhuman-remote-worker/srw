@@ -50,8 +50,32 @@ class KnowledgeBasesDependencies:
     feeds: kb_changes.FeedMemory
 
 
-def get_knowledge_bases_dependencies(request: Request) -> KnowledgeBasesDependencies:
-    """Resolve collaborators only from the application handling this request."""
+def _has_nul(value: Any) -> bool:
+    if isinstance(value, dict):
+        return any(_has_nul(k) or _has_nul(v) for k, v in value.items())
+    if isinstance(value, (list, tuple)):
+        return any(map(_has_nul, value))
+    return isinstance(value, str) and "\x00" in value
+
+
+async def get_knowledge_bases_dependencies(
+    request: Request,
+) -> KnowledgeBasesDependencies:
+    """Reject NUL before a parameter can reach PostgreSQL or Git."""
+    if _has_nul(request.path_params.get("note_id")):
+        raise KnowledgeApiError(404, "not_found", "There is no such note")
+    body = None
+    if request.scope["route"].body_field is not None and await request.body():
+        try:
+            body = await request.json()
+        except ValueError:
+            raise KnowledgeApiError(
+                422, "invalid_parameter", "Send a JSON body"
+            ) from None
+    if _has_nul((request.path_params, request.query_params.multi_items(), body)):
+        raise KnowledgeApiError(
+            422, "invalid_parameter", "Parameters cannot contain NUL"
+        )
     return request.app.state.knowledge_bases_dependencies_factory()
 
 

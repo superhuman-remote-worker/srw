@@ -446,11 +446,6 @@ DECLARE
     replaced_by UUID;
 BEGIN
     IF TG_OP = 'UPDATE' THEN
-        -- A writer without a file can overwrite a row the index adopted.
-        -- Its new words do not belong to the blob left on the row.
-        IF NEW.content IS DISTINCT FROM OLD.content AND NEW.blob_sha = OLD.blob_sha THEN
-            NEW.blob_sha := NULL;
-        END IF;
         -- Giving a file another id removes the old note even if the body stayed.
         IF NEW.note_id = OLD.note_id THEN
             IF in_git THEN

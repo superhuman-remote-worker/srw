@@ -38,6 +38,7 @@ from orchestrator.services import knowledge_bases as reads
 from orchestrator.services.kb_changes import FeedMemory
 from orchestrator.services.kb_history import History, State
 from orchestrator.services.kb_reindex import (
+    NoteIndexError,
     note_fields,
     parse_note_md,
 )
@@ -77,8 +78,7 @@ TURN_SECONDS = 10.0
 #: How long a write may take in all.
 DEADLINE_SECONDS = 20.0
 _ATTEMPTS = 5
-#: How far back a lost commit is looked for.
-_LOOK_BACK = 50
+_COMMIT_PAGE = 50
 
 _ROOT = f"{reads.ROOT}/"
 #: Generated navigation; the index never reads it as notes.
@@ -278,6 +278,14 @@ def check_result(kb: KnowledgeBase, plan: Plan) -> None:
     before = _header(plan.before.text) if plan.before and _readable(plan.before) else {}
     after = _header(plan.text) if plan.text is not None else {}
     was, is_now = _owner_matters(before), _owner_matters(after)
+    if (
+        "ready" in was[1]
+        and before.get("ready_at") != after.get("ready_at")
+        and not kb.may("owner")
+    ):
+        raise _refuse(
+            403, "owner_only", "Only the owner may change ready_at on a ready note"
+        )
     if (was[0] or is_now[0] or was[1] != is_now[1]) and not kb.may("owner"):
         what = (
             "change the charter"
@@ -529,7 +537,11 @@ class Restore:
         else:
             _check_guard(self.guard, None)
             path = self.path if self.path is not None else source.path
-            last_path = await history.trace(target) or source.path
+            last_path = source.path
+            if self.commit:
+                last_path = await history.last_path(
+                    target, await history.head(), source.path
+                )
             if path != last_path:
                 moved_from = last_path
         check_note_path(path)
@@ -687,16 +699,17 @@ class Desk:
             return None
 
     async def find(self, branch: Branch, note_id: str) -> File:
-        """The file of a note: where the index says, else by its name."""
-        row = await read_note(self.db, self.kb.id, note_id)
-        paths = [row["path"]] if row and row["path"] in branch.files else []
-        if not paths and row is not None:
-            # Moved by a push the index has not seen: the same file elsewhere.
-            paths = [p for p, v in branch.files.items() if v == row["blob_sha"]]
-        for path in paths or branch.named(note_id):
-            file = await branch.file(path)
-            if file and _note_id(path, _header(file.text)) == note_id:
-                return file
+        """Find the id even when a push changed both its filename and text."""
+        history = History(
+            self.kb, branch.ref, branch.client, self.dependencies, FeedMemory()
+        )
+        path = await history.find(
+            note_id, branch.ref.branch, branch.files, report_invalid=True
+        )
+        if path and (file := await branch.file(path)):
+            if _note_id(path, _header(file.text)) != note_id:
+                raise _Moved
+            return file
         raise _refuse(
             404, "not_found", f"There is no note '{note_id}' in this knowledge base"
         )
@@ -731,16 +744,29 @@ class _Unsure(Exception):
     """The forge stopped answering after it was sent a commit."""
 
 
-async def _find_commit(client: Any, ref: Any, request: WriteRequest) -> Optional[str]:
-    """The commit of this request, if it landed."""
-    commits = await client.get_commits(ref.repo, sha=ref.branch, limit=_LOOK_BACK)
-    if commits is None:
-        raise _Unsure
+async def _find_commit(
+    client: Any, ref: Any, request: WriteRequest, since: str | None
+) -> Optional[str]:
+    """Look back to the branch tip from before the first send, despite clock skew."""
     line = f"SRW-Request: {request.id}"
-    for commit in commits:
-        if line in commit["message"].splitlines():
-            return commit["sha"]
-    return None
+    head = await client.get_branch_head_sha(ref.repo, ref.branch)
+    if not head:
+        raise _Unsure
+    page = 1
+    while True:
+        commits = await client.get_commits(
+            ref.repo, sha=head, page=page, limit=_COMMIT_PAGE
+        )
+        if commits is None:
+            raise _Unsure
+        for commit in commits:
+            if commit["sha"] == since:
+                return None
+            if line in commit["message"].splitlines():
+                return commit["sha"]
+        if len(commits) < _COMMIT_PAGE:
+            return None
+        page += 1
 
 
 async def _commit(
@@ -768,6 +794,7 @@ async def _commit(
 
     store = desk.dependencies.store
     sent: list[Plan] = []
+    since = (request.planned or {}).get("since")
     answered = True
     for attempt in range(_ATTEMPTS):
         if attempt:
@@ -776,7 +803,7 @@ async def _commit(
         if tree is None:
             break
         branch = Branch(tree, client, ref)
-        if sent and (landed := await _find_commit(client, ref, request)):
+        if sent and (landed := await _find_commit(client, ref, request, since)):
             return landed_plan(branch.files), landed
         try:
             plan = await command.plan(branch, desk)
@@ -785,6 +812,20 @@ async def _commit(
         check_result(desk.kb, plan)
         if plan.changes_nothing:
             return plan, None
+        if plan.text is None and plan.before and _readable(plan.before):
+            if not await kb_materialize.index_before_delete(
+                KnowledgeStore(db=desk.db, embedding_service=None),
+                desk.kb.id,
+                plan.note_id,
+                client,
+                ref,
+                plan.path,
+                plan.before.version,
+                plan.before.text,
+            ):
+                raise reads.storage_unavailable(
+                    "Cannot record the note before deletion"
+                )
         outcome = Outcome(
             plan.operation,
             plan.note_id,
@@ -792,7 +833,13 @@ async def _commit(
             plan.version,
             plan.before.version if plan.before else None,
         )
-        await kb_write_requests.note_plan(store, request, outcome.to_json())
+        if since is None:
+            since = await client.get_branch_head_sha(ref.repo, ref.branch)
+            if not since:
+                raise reads.storage_unavailable()
+        await kb_write_requests.note_plan(
+            store, request, {**outcome.to_json(), "since": since}
+        )
         file: dict[str, Any] = {"path": plan.path, "operation": plan.operation}
         if plan.text is not None:
             encoded = base64.b64encode(plan.text.encode("utf-8"))
@@ -809,7 +856,7 @@ async def _commit(
         if done.status == "committed":
             return plan, done.commit_sha
         answered = done.status != "unanswered"
-        if landed := await _find_commit(client, ref, request):
+        if landed := await _find_commit(client, ref, request, since):
             return plan, landed
         logger.info(
             "kb-write: commit of %s in %s not taken (%s), attempt %d",
@@ -922,6 +969,11 @@ async def run(
                 else "read the note before you send it again"
             )
         ) from None
+    except NoteIndexError as error:
+        await kb_write_requests.give_back(dependencies.store, request)
+        raise reads.storage_unavailable(
+            "Cannot record the note before deletion"
+        ) from error
     except _VersionChanged:
         await kb_write_requests.give_back(dependencies.store, request)
         raise await _version_changed(command, desk) from None
@@ -946,14 +998,12 @@ async def _run(
                 "Too many changes are waiting here. Try again soon"
             )
         if request.planned is not None:
-            landed = await _find_commit(client, ref, request)
+            landed = await _find_commit(
+                client, ref, request, request.planned.get("since")
+            )
             if landed is not None:
                 outcome = {**request.planned, "commit": landed}
                 await kb_write_requests.finish(dependencies.store, request, outcome)
-                # The request died after its commit, maybe before the index.
-                text = await kb_materialize.read_file(client, ref, outcome["path"])
-                if text is not None:
-                    await _store_text(desk, outcome["path"], text)
                 return await _answer_again(desk, outcome)
         plan, commit = await _commit(
             command,
@@ -998,48 +1048,58 @@ async def _answer_again(desk: Desk, outcome: Mapping[str, Any]) -> dict[str, Any
         "commit": outcome.get("commit"),
         "previous_version": outcome.get("previous_version"),
         "repeated": True,
-        "already_applied": False,
+        "already_applied": outcome.get("commit") is None,
     }
     gone = {"id": outcome["note_id"], "path": outcome["path"], "deleted": True}
     if outcome["operation"] == "delete":
         return {**gone, **written}
-    return {**(await desk.note_or_none(outcome["note_id"]) or gone), **written}
+    note = await _current_note(desk, note_id=outcome["note_id"])
+    return {**(note or gone), **written}
+
+
+async def _current_note(
+    desk: Desk,
+    *,
+    note_id: str | None = None,
+    path: str | None = None,
+) -> dict[str, Any] | None:
+    """A repeat or a conflict can arrive before the newest text was stored."""
+    ref, client = await reads.repository(desk.kb, desk.dependencies)
+    history = History(desk.kb, ref, client, desk.dependencies, FeedMemory())
+    head = await history.head()
+    files = await history.files(head)
+    if note_id is not None:
+        path = await history.find(note_id, head, files.versions, report_invalid=True)
+    if not path or path not in files.notes:
+        return None
+    version = files.versions[path]
+    if note_id is not None:
+        note = await desk.note_or_none(note_id)
+        if note and note["path"] == path and note["version"] == version:
+            return note
+    text = (await history.texts(head, [path]))[path]
+    if text is None:
+        raise reads.storage_unavailable()
+    actual = _note_id(path, _header(text))
+    if note_id is not None and actual != note_id:
+        raise reads.storage_unavailable()
+    note_id = actual
+    await _store_text(desk, path, text)
+    note = await desk.note_or_none(note_id)
+    if note and note["path"] == path and note["version"] == version:
+        return note
+    return _note_from_file(desk.kb, Plan(note_id, path, note_id, text))
 
 
 async def _version_changed(command: Command, desk: Desk) -> KnowledgeApiError:
-    """412 with the note as it is, so the caller can go on with it at once.
-
-    Somebody else's change may not be in the index yet; then it is stored
-    first, or asking again would bring the old text once more."""
-    note = None
-    ref, client = await reads.repository(desk.kb, desk.dependencies)
-    path = getattr(command, "path", None)
-    tree = await client.list_tree(ref.repo, ref.branch)
-    if tree is not None:
-        branch = Branch(tree, client, ref)
-        try:
-            if isinstance(command, Restore):
-                history = History(
-                    desk.kb, ref, client, desk.dependencies, command.memory
-                )
-                current = await history.find(command.note_id, ref.branch, branch.files)
-                file = await branch.file(current) if current else None
-            else:
-                file = await (
-                    branch.file(path) if path else desk.find(branch, command.note_id)
-                )
-        except (_Moved, KnowledgeApiError):
-            file = None
-        if file is not None and _readable(file):
-            note_id = _note_id(file.path, _header(file.text))
-            row = await read_note(desk.db, desk.kb.id, note_id)
-            if row is None or row["blob_sha"] != file.version:
-                await _store_text(desk, file.path, file.text)
-            note = await desk.note_or_none(note_id)
-            if not note or note["version"] != file.version or note["path"] != file.path:
-                note = _note_from_file(
-                    desk.kb, Plan(note_id, file.path, note_id, file.text)
-                )
+    """A conflict brings the current note when it can be read."""
+    try:
+        if isinstance(command, (Change, Restore, Delete)):
+            note = await _current_note(desk, note_id=command.note_id)
+        else:
+            note = await _current_note(desk, path=command.path)
+    except KnowledgeApiError:
+        note = None
     return _refuse(
         412,
         "version_changed",

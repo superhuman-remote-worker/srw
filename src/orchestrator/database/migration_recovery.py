@@ -207,6 +207,15 @@ class ConcurrentIndexRecovery:
 # it from the migration file again.  Every new migration that builds an index
 # concurrently must be registered here; a test enforces it.
 NOTX_RECOVERIES: dict[str, ConcurrentIndexRecovery] = {
+    "0036_knowledge_deleted_notes_index.notx.sql": ConcurrentIndexRecovery(
+        index_name="idx_knowledge_deleted_notes",
+        table_name="knowledge_note_revisions",
+        access_method="btree",
+        key_definitions=("kb_id", "note_id", "changed_at", "id"),
+        predicate="(((action)::text = 'delete'::text) AND (path IS NOT NULL))",
+        unique=False,
+        required=False,
+    ),
     "0132_jobs_verification_uniq.notx.sql": ConcurrentIndexRecovery(
         cleanup_filename="0131_drop_jobs_verification_uniq.notx.sql",
         replay_filename="0130_jobs_verification_dedupe.sql",

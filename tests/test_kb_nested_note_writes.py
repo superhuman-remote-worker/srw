@@ -121,6 +121,11 @@ class FakeIndex:
         self.rows[path] = {"note_id": note_id, "path": path, "content": body}
         return StoredNote(True, blob_sha)
 
+    async def find_note_id_owner(self, kb_id, note_id):
+        return next(
+            (row for row in self.rows.values() if row["note_id"] == note_id), None
+        )
+
     async def delete_kb_note(self, kb_id, path):
         return self.rows.pop(path, None) is not None
 
@@ -281,7 +286,7 @@ def _run_tool(
     return out, forge, index
 
 
-NESTED_INDEX = [{"note_id": "foo", "path": NESTED}]
+NESTED_INDEX = [{"note_id": "foo", "path": NESTED, "blob_sha": NESTED_SHA}]
 AGE_GUARD = "agent.tools.knowledge.knowledge_tools._retire_denied"
 
 

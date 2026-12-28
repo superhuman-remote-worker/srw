@@ -1755,7 +1755,11 @@ class GiteaClient:
                 },
             )
             if resp.status_code == 404:
-                return [] if path else None
+                # This endpoint also answers 404 for an inaccessible repository.
+                # The unfiltered log resolves branch names as well as commits.
+                if path and await self.get_commits(repo_name, sha=sha, limit=1):
+                    return []
+                return None
             if resp.status_code != 200:
                 logger.warning(
                     f"Failed to list commits for {repo_name} "

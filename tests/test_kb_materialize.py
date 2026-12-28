@@ -637,6 +637,10 @@ class TestMaterializeDelete:
     @staticmethod
     def _store() -> AsyncMock:
         store = AsyncMock()
+        store.find_note_id_owner.return_value = {
+            "path": PATH,
+            "blob_sha": _blob_sha(BODY),
+        }
         store.delete_kb_note.return_value = True
         store.delete_note.return_value = False
         return store
@@ -876,6 +880,10 @@ async def test_gardening_and_purge_are_system_commits():
         ).decode()
         g = _make_gitea(files={path: archived})
         g.delete_path = AsyncMock(return_value="deleted")
+        store.find_note_id_owner.return_value = {
+            "path": path,
+            "blob_sha": _blob_sha(archived),
+        }
         store.list_purge_candidates.return_value = [
             {"note_id": slug, "status": "archived", "blob_sha": _blob_sha(archived)}
         ]
@@ -1270,11 +1278,18 @@ class TestMaterializeEndpoint:
         from orchestrator.routers.knowledge import materialize_knowledge_note
         from orchestrator.schemas.knowledge import KnowledgeMaterializeRequest
 
+        from shared.runtime.services.knowledge_store import KnowledgeStore, StoredNote
+
         g = _make_gitea()
         fake_request.headers = {"X-Internal-Key": "secret"}
         body = KnowledgeMaterializeRequest(slug=SLUG, content=BODY, job_id=JOB)
         deps = _knowledge_deps(store=_ledger_db(), gitea=g)
         with (
+            patch.object(
+                KnowledgeStore,
+                "store_note_text",
+                return_value=StoredNote(True, _blob_sha(BODY)),
+            ),
             patch.object(access_module, "_INTERNAL_KEY", "secret"),
             _patch_resolve(_ref()),
         ):
@@ -1283,6 +1298,7 @@ class TestMaterializeEndpoint:
             )
 
         assert result["status"] == "committed"
+        assert result["indexed"]
         assert result["path"] == PATH
         assert g.change_files.await_count == 1
 
@@ -1351,6 +1367,9 @@ class TestDeleteEndpoints:
         )
         store_cls = MagicMock()
         store = MagicMock()
+        store.find_note_id_owner = AsyncMock(
+            return_value={"path": PATH, "blob_sha": _blob_sha(BODY)}
+        )
         store.delete_kb_note = AsyncMock(return_value=True)
         store.delete_note = AsyncMock(return_value=False)
         store_cls.return_value = store
@@ -1387,6 +1406,9 @@ class TestDeleteEndpoints:
         g.delete_path = AsyncMock(return_value="deleted")
         store_cls = MagicMock()
         store = MagicMock()
+        store.find_note_id_owner = AsyncMock(
+            return_value={"path": PATH, "blob_sha": _blob_sha(BODY)}
+        )
         store.delete_kb_note = AsyncMock(return_value=True)
         store.delete_note = AsyncMock(return_value=False)
         store_cls.return_value = store
@@ -1457,6 +1479,9 @@ class TestDeleteEndpoints:
         g.delete_path = AsyncMock(return_value="error")
         store_cls = MagicMock()
         store = MagicMock()
+        store.find_note_id_owner = AsyncMock(
+            return_value={"path": PATH, "blob_sha": _blob_sha(BODY)}
+        )
         store.delete_kb_note = AsyncMock(return_value=True)
         store_cls.return_value = store
         deps = _knowledge_deps(

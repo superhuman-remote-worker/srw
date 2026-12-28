@@ -37,22 +37,25 @@ from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, Callable, Mapping, Optional, Tuple
 
 from orchestrator.services.kb_forge import kb_client_for_repo
-from shared.backlog_tags import normalize_tags
-from shared.runtime.knowledge.gardener import parse_note_md
-from shared.runtime.knowledge.note_changes import NoteChange, apply_note_change
-from shared.runtime.knowledge.note_header import HeaderError, as_list, header_json
 
 # The vault prefix and the repo resolution are both owned by the reindexer:
 # the writer and the sweep MUST agree on repo and path or they silently
 # diverge (that is the shape of kb_reindex_watermark_never_advances).
 from orchestrator.services.kb_reindex import (
     KNOWLEDGE_PREFIX,
+    NoteIndexError,
+    _is_duplicate_note_id,
     index_single_note,
     note_fields,
     resolve_kb_repo,
 )
-from shared.runtime.services.knowledge_store import ANY_VERSION
+from shared.backlog_tags import normalize_tags
 from shared.runtime.knowledge.chunker import embedding_version_for_service
+from shared.runtime.knowledge.gardener import parse_note_md
+from shared.runtime.knowledge.note_changes import NoteChange, apply_note_change
+from shared.runtime.knowledge.note_header import HeaderError, as_list, header_json
+from shared.runtime.services.forge import git_blob_sha
+from shared.runtime.services.knowledge_store import ANY_VERSION
 
 if TYPE_CHECKING:
     from orchestrator.services.kb_note_commands import Actor
@@ -110,16 +113,6 @@ def slug_error(slug: str) -> Optional[str]:
             f"{candidate}.md is generated OKF navigation and is never indexed"
         )
     return None
-
-
-def git_blob_sha(data: bytes) -> str:
-    """The git object id this content would have as a blob.
-
-    Lets an unchanged rewrite be recognised from the tree listing we already
-    fetched, with no extra API call. A wrong answer here can only ever produce
-    a redundant commit (it degrades to "always write"), never a skipped one.
-    """
-    return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()  # noqa: S324
 
 
 #: Ledger operations that hold a change (JSON) instead of a whole file.
@@ -1023,19 +1016,42 @@ async def store_committed_note(
             if embedding_service is not None
             else None
         )
+        movable = []
         for _attempt in range(_STORE_ATTEMPTS):
-            outcome = await index_single_note(
-                store=store,
-                kb_id=kb_id,
-                path=path,
-                text=text,
-                blob_sha=blob_sha,
-                embedding_stamp=stamp,
-                expected=expected,
-                retrieval_messages=retrieval_messages,
-                job_id=writing_job,
-                changed_at=datetime.now(timezone.utc),
-            )
+            try:
+                outcome = await index_single_note(
+                    store=store,
+                    kb_id=kb_id,
+                    path=path,
+                    text=text,
+                    blob_sha=blob_sha,
+                    embedding_stamp=stamp,
+                    expected=expected,
+                    movable_paths=movable,
+                    retrieval_messages=retrieval_messages,
+                    job_id=writing_job,
+                    changed_at=datetime.now(timezone.utc),
+                )
+            except NoteIndexError as error:
+                # A push may have moved this note before the sweep noticed.
+                # A live duplicate must never take over the other file's row.
+                if (
+                    movable
+                    or _attempt + 1 == _STORE_ATTEMPTS
+                    or not _is_duplicate_note_id(error.cause)
+                ):
+                    raise
+                owner = await store.find_note_id_owner(kb_id, error.note_id)
+                old = owner and owner["path"]
+                ref = await resolve_kb_repo(postgres_db, project_id)
+                if not old or not ref or old == path:
+                    raise
+                client = await kb_client_for_repo(postgres_db, gitea_client, ref)
+                exists, _ = await _path_exists(client, ref.repo, ref.branch, old)
+                if exists is not False:
+                    raise
+                movable = [old]
+                continue
             if outcome.status != "moved":
                 break
             newest = await _read_newest(
@@ -1664,6 +1680,43 @@ async def materialize_knowledge_metadata_update(
 # =============================================================================
 
 
+async def index_before_delete(
+    store: Any,
+    kb_id: uuid.UUID,
+    slug: str,
+    client: Any,
+    ref: Any,
+    path: str,
+    version: str,
+    text: str | None = None,
+) -> bool:
+    """The delete trigger must see the file about to go, even after a push."""
+    owner = await store.find_note_id_owner(kb_id, slug)
+    old = owner and owner["path"]
+    if old == path and owner["blob_sha"] == version:
+        return True
+    if old and old != path:
+        exists, _ = await _path_exists(client, ref.repo, ref.branch, old)
+        if exists is not False:
+            # Removing a duplicate by path leaves its live namesake alone.
+            return exists is True
+    if text is None:
+        text = await _read_version(client, ref, path, version)
+    if text is None:
+        return False
+    result = await index_single_note(
+        store=store,
+        kb_id=kb_id,
+        path=path,
+        text=text,
+        blob_sha=version,
+        embedding_stamp=None,
+        movable_paths=[old] if old else [],
+        expected=owner["blob_sha"] if old == path else ANY_VERSION,
+    )
+    return result.status != "moved"
+
+
 async def _delete_note_once(
     *,
     postgres_db: Any,
@@ -1675,6 +1728,7 @@ async def _delete_note_once(
     expected_blob_sha: Optional[str],
     path_hint: Optional[str] = None,
     repeat: bool = False,
+    store: Any = None,
 ) -> dict[str, Any]:
     """Remove the note's file from the project's KB repo — once.
 
@@ -1789,6 +1843,16 @@ async def _delete_note_once(
             )
             return _result(_STATUS_FAILED, reason="precondition-failed", **common)
         base = {"base_blob_sha": tree_sha}
+        if store is not None and not await index_before_delete(
+            store,
+            uuid.UUID(str(project_id)),
+            slug,
+            repo_client,
+            resolved,
+            path,
+            tree_sha,
+        ):
+            return {**_result(_STATUS_FAILED, reason="index-error", **common), **base}
 
         try:
             verdict = await repo_client.delete_path(
@@ -1832,9 +1896,11 @@ async def _attempt_delete_intent(
     writer: CommitAttribution,
     mutation: dict[str, Any],
     repeat: bool = False,
+    store: Any = None,
 ) -> dict[str, Any]:
     try:
         outcome = await _delete_note_once(
+            store=store,
             postgres_db=postgres_db,
             gitea_client=gitea_client,
             project_id=project_id,
@@ -1996,6 +2062,7 @@ async def materialize_knowledge_note_delete(
         }
     else:
         result = await _attempt_delete_intent(
+            store=store,
             postgres_db=postgres_db,
             gitea_client=gitea_client,
             intent=intent,
@@ -2017,7 +2084,7 @@ async def materialize_knowledge_note_delete(
 
 
 async def retry_knowledge_materialization_intent(
-    *, postgres_db: Any, gitea_client: Any, intent: dict[str, Any]
+    *, postgres_db: Any, gitea_client: Any, intent: dict[str, Any], store: Any = None
 ) -> dict[str, Any]:
     """Repeat one write that could not be done earlier.
 
@@ -2036,6 +2103,7 @@ async def retry_knowledge_materialization_intent(
         except (TypeError, ValueError):
             mutation = {}
         return await _attempt_delete_intent(
+            store=store,
             postgres_db=postgres_db,
             gitea_client=gitea_client,
             intent=intent,

@@ -10,6 +10,7 @@ supports one, unlike GitHub Apps which are GitHub-only.
 
 import base64
 import binascii
+import hashlib
 import json
 import logging
 import os
@@ -163,6 +164,13 @@ class ForgeRepo:
         validate_forge_name(self.repo)
 
 
+def git_blob_sha(data: bytes) -> str:
+    """The object id Git gives these bytes as a blob."""
+    return hashlib.sha1(
+        b"blob %d\0" % len(data) + data, usedforsecurity=False
+    ).hexdigest()
+
+
 @dataclass(frozen=True)
 class FileRead:
     """Distinguish a missing file from a silent forge or unreadable text."""
@@ -195,7 +203,11 @@ class FileRead:
         ):
             return cls("unreadable", blob_sha=blob_sha, last_commit_sha=last_commit)
         try:
-            text = base64.b64decode(encoded).decode("utf-8")
+            data = base64.b64decode(encoded)
+            # Contents can follow a symlink while reporting the link's id.
+            if git_blob_sha(data) != blob_sha:
+                return cls("unreadable", blob_sha=blob_sha, last_commit_sha=last_commit)
+            text = data.decode("utf-8")
         except (binascii.Error, UnicodeDecodeError):
             return cls("unreadable", blob_sha=blob_sha, last_commit_sha=last_commit)
         return cls("found", text=text, blob_sha=blob_sha, last_commit_sha=last_commit)
