@@ -921,18 +921,22 @@ class NamedMemoryGate(base.SessionGate):
         return (
             "Use schedule_job once to plan that you yourself go on with this in one "
             "minute (start_in 1m), with your memory. The task of that run is exactly: "
-            f'"Save the line \"Later {self.marker(name)}\" to your memory with '
+            f'"Save the line "Later {self.marker(name)}" to your memory with '
             "memory_add. Then call job_complete with the check number from your memory "
             'in the summary. Use no other tools or files."'
         )
 
     def later(self) -> None:
-        tool = {"tools": {"job_control": ["schedule_job", "cancel_job"]}}
+        # Nobody is there to allow the call, so these sessions may make it.
+        may_plan = {
+            "config_override": {
+                "tools": {"job_control": ["schedule_job", "cancel_job"]}
+            },
+            "permission_mode": "autonomous",
+        }
 
         def as_anna():
-            thread = self.start(
-                "later as Anna", "owner", "one", "Anna", config_override=tool
-            )
+            thread = self.start("later as Anna", "owner", "one", "Anna", **may_plan)
             self.ran(
                 "the session that plans as Anna",
                 thread,
@@ -956,7 +960,7 @@ class NamedMemoryGate(base.SessionGate):
                 "job_complete. Use no other tools.",
                 memory="Ben",
             )
-            body["config_override"].update(tool)
+            body["config_override"].update(may_plan["config_override"])
             job = self.job(body)
             self.ran(
                 "the job that plans as Ben", job, "ben", may=("later ben", "stock")
@@ -967,9 +971,7 @@ class NamedMemoryGate(base.SessionGate):
             )
 
         def as_nobody():
-            thread = self.start(
-                "later as nobody", "owner", "one", None, config_override=tool
-            )
+            thread = self.start("later as nobody", "owner", "one", None, **may_plan)
             self.ran("the session that is nobody and plans", thread, "owner")
             seq = self.say(
                 thread,
@@ -1045,11 +1047,26 @@ class NamedMemoryGate(base.SessionGate):
         thread = str((talk["body"] or {}).get("thread_id") or "")
         self.threads.append(("owner", thread))
         self.ran("the talk that plans", thread, "east", "owner", may=marks)
+        allowed = self.api(
+            "owner",
+            "POST",
+            f"/api/persistent/threads/{thread}/controls",
+            {
+                "client_request_id": str(uuid.uuid4()),
+                "method": "mode.set",
+                "mode": "autonomous",
+            },
+        )
+        self.check(
+            "later: the talk may start work by itself",
+            allowed["status"] in (200, 201, 202),
+            f"{allowed['status']} {str(allowed['body'])[:160]}",
+        )
         self.say(
             thread,
             "Plan a run of your own in one minute with schedule_job, as yourself. Its "
             'task: "Finish at once with job_complete. Summary: '
-            f"talk {self.markers['talk east']}\". Then say done.",
+            f'talk {self.markers["talk east"]}". Then say done.',
             "owner",
         )
         by_talk = f"automation_id = {lit(worker)} AND origin = 'session'"
@@ -1095,9 +1112,7 @@ class NamedMemoryGate(base.SessionGate):
             "FROM scheduled_jobs s JOIN jobs j ON j.id = s.job_id "
             f"WHERE s.automation_id = {lit(worker)};"
         ).strip()
-        self.check(
-            "later: whichever waited longest started first", order == "t", order
-        )
+        self.check("later: whichever waited longest started first", order == "t", order)
         self.check(
             "later: the officer's planned run writes its memory",
             f"Later {self.markers['later east']}" in self.text("one", "east"),
