@@ -331,7 +331,7 @@ func (a *App) projectMemoryCommands() []*cobra.Command {
 					users = append(users, "automation "+automation)
 				}
 				changed, _, _ := strings.Cut(memory.UpdatedAt, "T")
-				fmt.Fprintf(table, "%s\t%d\t%s\t%s\n", memory.Name, memory.Used.Lines, changed, strings.Join(users, ", "))
+				fmt.Fprintf(table, "%s\t%d\t%s\t%s\n", clean(memory.Name), memory.Used.Lines, changed, clean(strings.Join(users, ", ")))
 			}
 			return table.Flush()
 		},
@@ -646,7 +646,7 @@ func (a *App) memoryShow(command *cobra.Command, route routes.Route, body any) e
 		return exit.New(exit.Failed, "the server's answer is not a note: %v", err)
 	}
 	if note.Result != "" {
-		fmt.Fprintln(a.Out, note.Result)
+		fmt.Fprintln(a.Out, cleanLines(note.Result))
 		fmt.Fprintln(a.Out)
 	}
 	if !note.Available {
@@ -663,12 +663,23 @@ func (a *App) memoryShow(command *cobra.Command, route routes.Route, body any) e
 		fmt.Fprintln(a.Out, empty)
 		return nil
 	}
-	fmt.Fprint(a.Out, note.Content)
+	// Other people write a project's memory, and agents put mail into it: no
+	// character of theirs may steer the terminal.
+	fmt.Fprint(a.Out, cleanLines(note.Content))
 	if !strings.HasSuffix(note.Content, "\n") {
 		fmt.Fprintln(a.Out)
 	}
 	fmt.Fprintf(a.Out, "\n%d of %d lines\n", note.Used.Lines, note.Limits.Lines)
 	return nil
+}
+
+// cleanLines is clean for a text of several lines.
+func cleanLines(text string) string {
+	lines := strings.Split(text, "\n")
+	for i, line := range lines {
+		lines[i] = strings.TrimRight(clean(line), " ")
+	}
+	return strings.Join(lines, "\n")
 }
 
 // upToArgs allows at most count arguments.

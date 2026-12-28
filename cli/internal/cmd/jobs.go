@@ -1269,7 +1269,7 @@ func (a *App) describeJob(ctx context.Context, typed string) error {
 		fmt.Fprintf(table, "Plans in phases:\t%s\n", map[bool]string{true: "yes", false: "no"}[phases])
 	}
 	if memory, ok := job["memory"].(map[string]any); ok {
-		name := text(memory, "name")
+		name := clean(text(memory, "name"))
 		if deleted, _ := memory["deleted"].(bool); deleted {
 			name += " (deleted)"
 		}

@@ -358,6 +358,22 @@ func TestAProjectsMemoryIsSelectedByName(t *testing.T) {
 	}
 }
 
+func TestAMemoryCannotSteerTheTerminal(t *testing.T) {
+	h := newHarness(t)
+	h.login()
+	memoryServer(h)
+	h.routes["GET /api/projects/22222222-2222-2222-2222-222222222222/memories/Anna"] = func(w http.ResponseWriter, r *http.Request) {
+		json.NewEncoder(w).Encode(map[string]any{
+			"available": true, "content": "## Handled work\n- A \x1b]52;c;ZXZpbA==\x07 line\n- Next\n",
+			"used": map[string]any{"lines": 2}, "limits": map[string]any{"lines": 200},
+		})
+	}
+	out, errOut, code := h.run("", "memory", "list", "--of", "thesis/Anna")
+	if code != exit.OK || strings.ContainsAny(out, "\x1b\x07") || !strings.Contains(out, "\n- Next\n") {
+		t.Fatalf("%q %q", out, errOut)
+	}
+}
+
 func TestProjectMemoriesAreMadeRenamedAndDeleted(t *testing.T) {
 	h := newHarness(t)
 	h.login()
