@@ -16,7 +16,8 @@ any other; what differs is who may use them, which :class:`Access` says and
   file; a collision with another commit to the repository (the forge answers
   500, and the file is unchanged) is retried after a short random pause. Four
   attempts or 20 seconds, then "not saved". Of several saves to one memory
-  each waits for its turn before it reads.
+  each waits for its turn before it reads. The turns are per orchestrator, so
+  another one can still save in between; that costs time, not an attempt.
 * **Every mirror write is conditional on the blob id it replaces.** A write
   that finds another one does nothing: the newer writer, or the next repair,
   has it right.
@@ -663,7 +664,9 @@ async def _write_in_turn(
                 # (the forge answers it 500). Pause briefly and try again.
                 await deps.sleep(0.2 + 0.8 * deps.jitter())
                 continue
-            # Another writer got there first: start from what is there.
+            # Another writer got there first: start from what is there. No
+            # failed attempt: a save landed, only not this one.
+            attempts -= 1
             await _mirror(
                 deps,
                 access,

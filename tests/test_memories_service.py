@@ -8,6 +8,7 @@ memory it is, and what differs for work without a person.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -15,6 +16,7 @@ import pytest
 
 import shared.personal_memory as lines
 from orchestrator.services import memories
+from shared.commit_turns import CommitTurns
 from shared.personal_memory import Operation
 from tests._forge_fake import blob_id
 from tests.test_personal_memory_service import (
@@ -180,6 +182,37 @@ async def test_many_saves_at_once_into_one_memory_all_land(world, monkeypatch):
     text = world.forge.text(VAULT, world.path)
     assert [n for n in range(30) if f"Item {n:02}" not in text] == []
     assert calls == 30, "and none of them twice"
+
+
+async def test_a_save_that_another_orchestrator_keeps_overtaking_still_lands(
+    world, monkeypatch
+):
+    """The turns are per orchestrator. A lost race is no failed attempt: more of
+    them than a save has attempts do not refuse it."""
+    commit = world.forge.commit_text_file
+    other = dataclasses.replace(world.deps, turns=CommitTurns())
+    ahead = memories.ATTEMPTS + 2
+
+    async def overtaken(*args, **kwargs):
+        nonlocal ahead
+        if ahead:
+            ahead -= 1
+            mine, ahead_then = ahead, ahead
+            ahead = 0
+            await memories.edit(
+                await memories.access_to(world.memory, other, writable=True),
+                [add(f"Faster {mine}")],
+                writer="agent",
+                deps=other,
+            )
+            ahead = ahead_then
+        return await commit(*args, **kwargs)
+
+    monkeypatch.setattr(world.forge, "commit_text_file", overtaken)
+    await save(world, add("Slow one"))
+    text = world.forge.text(VAULT, world.path)
+    assert "Slow one" in text
+    assert text.count("Faster") == memories.ATTEMPTS + 2
 
 
 async def test_a_deleted_memory_leaves_no_text_and_keeps_its_name(world):
