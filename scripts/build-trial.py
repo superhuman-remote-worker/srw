@@ -146,16 +146,21 @@ def prepare(chart, context):
         ["helm", "template", "srw", chart, "-n", "srw", "-f", profile_path],
     )
     # These are launched by the orchestrator after Helm has finished.
-    dynamic = [values["image"]["agent"], values["image"]["workspaceMinimal"]]
     connectors = values["connectors"]
-    dynamic += [
-        connectors["drivers"][k]["image"] for k in ("shim", "gitSwap", "mcpFront")
+    workspace_images = [
+        values["image"]["workspaceMinimal"],
+        connectors["drivers"]["shim"]["image"],
     ]
+    dynamic = [values["image"]["agent"], *workspace_images]
+    dynamic += [connectors["drivers"][k]["image"] for k in ("gitSwap", "mcpFront")]
     dynamic += [connectors["inPodPlane"][k]["image"] for k in ("opener", "rclone")]
     images = inventory(yaml.safe_load_all(rendered), map(image_ref, dynamic))
     (context / "images.txt").write_text("\n".join(images) + "\n")
     shutil.copyfile(chart, context / "chart.tgz")
     shutil.copytree(ROOT / "docker/trial", context / "trial")
+    (context / "trial/workspace-images.txt").write_text(
+        "".join(normalize(image_ref(image)) + "\n" for image in workspace_images)
+    )
     return images
 
 

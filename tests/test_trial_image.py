@@ -141,6 +141,10 @@ def test_stamped_package_contains_the_seed_and_dynamic_workloads(tmp_path):
     assert any("srw-fuse-opener@sha256:" in img for img in images)
     assert any("srw-agent:sha-1234567" in img for img in images)
     assert not any("srw-workspace:" in img for img in images)
+    assert (assets / "trial/workspace-images.txt").read_text().splitlines() == [
+        next(img for img in images if "srw-workspace-minimal:" in img),
+        next(img for img in images if "srw-driver-shim@" in img),
+    ]
 
     data = tmp_path / "data"
     stage = ["sh", str(TRIAL / "stage.sh"), str(assets), str(data)]
@@ -171,6 +175,42 @@ def test_stamped_package_contains_the_seed_and_dynamic_workloads(tmp_path):
     )
     assert key["valueFrom"]["secretKeyRef"]["optional"] is False
     assert set(builder().inventory(yaml.safe_load_all(rendered), [])) <= set(images)
+
+
+def test_prefetch_skips_offline_and_cached_images_and_tolerates_failure(
+    tmp_path, monkeypatch
+):
+    import os
+
+    calls = tmp_path / "calls"
+    monkeypatch.setenv("PATH", str(tmp_path) + ":" + os.environ["PATH"])
+    monkeypatch.setenv("CALLS", str(calls))
+    crictl = tmp_path / "crictl"
+    crictl.write_text("""#!/bin/sh
+echo "$*" >>"$CALLS"
+case "$1" in
+    info) exit 0 ;;
+    inspecti) test "$2" = cached ;;
+    pull) exit 1 ;;
+esac
+""")
+    crictl.chmod(0o755)
+    (tmp_path / "trial").mkdir()
+    (tmp_path / "trial/workspace-images.txt").write_text("missing\ncached\n")
+    bundle = tmp_path / "images" / builder().AIRGAP
+    bundle.parent.mkdir()
+    bundle.touch()
+    command = ["sh", TRIAL / "prefetch.sh", tmp_path]
+    subprocess.run(command, check=True, timeout=5)
+    assert not calls.exists()
+    bundle.unlink()
+    subprocess.run(command, check=True, timeout=5)
+    assert calls.read_text().splitlines() == [
+        "info",
+        "inspecti missing",
+        "pull --pull-timeout=5m missing",
+        "inspecti cached",
+    ]
 
 
 def test_packaging_uses_matching_k3s_release():

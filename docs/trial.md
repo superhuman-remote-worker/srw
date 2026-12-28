@@ -22,7 +22,10 @@ docker run -d --name srw --privileged --stop-timeout 60 \
 ```
 
 The first start downloads several gigabytes and initializes the databases,
-identity service, Git and object storage. Leave room for both compressed
+identity service, Git and object storage. The connected image fetches the
+minimal workspace and its network check in the background during setup.
+If a download fails, Kubernetes retries when the workspace starts.
+Leave room for both compressed
 images and their unpacked files, plus workspaces and data. A preloaded
 build additionally stores the archives in Docker. The trial uses an
 absolute 3 GiB disk eviction threshold inside K3s. Keep substantially more

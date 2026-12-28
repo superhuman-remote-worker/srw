@@ -45,6 +45,7 @@ fi
 # Keep K3s as PID 1 so it receives stop signals and reaps its children.
 announce() {
     until kubectl get --raw=/readyz >/dev/null 2>&1; do sleep 3; done
+    "$assets/trial/prefetch.sh" "$assets" &
     if [ -f "$key" ]; then
         until kubectl get ns srw >/dev/null 2>&1; do sleep 2; done
         if ! kubectl -n srw get secret srw-trial-openrouter >/dev/null 2>&1; then
