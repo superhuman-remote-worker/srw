@@ -198,10 +198,11 @@ class Folder:
 
             return min(candidates, key=rank), "name"
         if not link.picture:
+            stem = path.basename(target).removesuffix(".md")
             for name, p in self.paths.items():
-                if fold(name) == target.removesuffix(".md"):
+                if fold(name) == stem:
                     return p, "id"
-            aliases = self.aliases[target]
+            aliases = self.aliases[stem]
             if len(aliases) == 1:
                 return next(iter(aliases)), "alias"
         return None, "open"
@@ -232,7 +233,9 @@ class Folder:
             )
         if rule == "relative":
             new = path.relpath(target, path.dirname(source))
-            if link.raw.startswith("./") and not new.startswith("../"):
+            if (
+                link.raw.startswith("./") or (not link.markdown and "/" not in new)
+            ) and not new.startswith("../"):
                 new = "./" + new
         elif rule == "root":
             new = ("/" if link.raw.startswith("/") else "") + target
@@ -249,6 +252,9 @@ class Folder:
         return new
 
 
+STRENGTH = {"alias": 1, "id": 2, "name": 3}
+
+
 def rewrite(before, after, moves):
     """Only substitute the target spans whose meaning would change."""
     changed = {}
@@ -261,7 +267,7 @@ def rewrite(before, after, moves):
                 continue
             want = moves.get(old, old)
             now, by = after.resolve(dest, link)
-            if now == want and not (rule == "name" and by == "id"):
+            if now == want and STRENGTH.get(by, 4) >= STRENGTH.get(rule, 4):
                 continue
             new = after.spelling(link, rule, dest, want)
             result = result[: link.start] + new + result[link.end :]
@@ -342,6 +348,8 @@ class Plan:
                 if "append" in op:
                     assert text.endswith("\n")
                     line = "\r\n" if text.endswith("\r\n") else "\n"
+                    if re.fullmatch(r"# [^\r\n]+\r?\n", HEADER.sub("", text, count=1)):
+                        text += line
                     text += op["append"] + line
                 for edit in op.get("edits", []):
                     assert text.count(edit["old"]) == 1
@@ -723,8 +731,10 @@ async def test_moves_and_batches(api, seed):
         dict.fromkeys(p for p in repo.files if p.startswith("knowledge/"))
         | walk.tree.files
     )
-    first = api.forge.push(REPO, start, message="Open the kitchen")
-    walk.record(first, Folder(repo.files))
+    api.forge.push(REPO, start, message="Open the kitchen")
+    # A note can already have a history in the fixture's repository.
+    for commit in repo.commits:
+        walk.record(commit.sha, Folder(commit.files))
     assert (await api.sweep())["errors"] == 0
     await check_index(api, token, walk.tree)
     cursor = (await api.get(FEED, token, since="now"))["cursor"]
@@ -746,6 +756,45 @@ async def test_moves_and_batches(api, seed):
         await check_history(api, token, walk, {c.sha for c in repo.commits[checked:]})
         before = walk.tree
         checked = len(repo.commits)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("prefix", ["./", "/knowledge/"])
+async def test_rename_keeps_a_markdown_path_found_by_name(api, prefix):
+    api.forge.push(REPO, {SOUP: "# Soup\n", MENU: f"[pot]({prefix}soup.md)\n"})
+    await api.sweep()
+    await api.ask("PATCH", f"{NOTES}/soup", json={"path": "knowledge/recipes/broth.md"})
+    assert api.forge.text(REPO, MENU) == f"[pot]({prefix}recipes/broth.md)\n"
+
+
+@pytest.mark.asyncio
+async def test_a_file_name_must_not_fall_back_to_an_alias(api):
+    soup = "---\nid: lunch\naliases: [soup]\n---\n# Soup\n"
+    api.forge.push(REPO, {SOUP: soup, MENU: "[[soup]]\n"})
+    await api.sweep()
+    await api.ask(
+        "PATCH", f"{NOTES}/lunch", json={"path": "knowledge/recipes/broth.md"}
+    )
+    assert api.forge.text(REPO, MENU) == "[[broth]]\n"
+
+
+@pytest.mark.asyncio
+async def test_a_shorter_path_wins_after_case_folding(api):
+    api.forge.push(
+        REPO,
+        {
+            "knowledge/soup.md": "# Soup\n",
+            "knowledge/recipes/Soup.md": "---\nid: stew\n---\n# Stew\n",
+            MENU: "[[Soup]]\n",
+        },
+    )
+    await api.sweep()
+    note = await api.get(f"{NOTES}/menu", include="links")
+    await api.ask("PATCH", f"{NOTES}/soup", json={"path": "knowledge/broth.md"})
+    assert (
+        [n["id"] for n in note["links"]["outgoing"]],
+        api.forge.text(REPO, MENU),
+    ) == (["soup"], "[[broth]]\n")
 
 
 def test_model_resolves_paths_names_ids_and_aliases():
@@ -775,6 +824,8 @@ def test_model_resolves_paths_names_ids_and_aliases():
         ("[[fruit/pear]]", "suffix", "knowledge/recipes/fruit/pear.md"),
         ("[pot](../recipes/soup.md)", "relative", SOUP),
         ("[pot](gone/soup.md)", "name", SOUP),
+        ("[drink](gone/brew.md)", "id", "knowledge/drinks/iced tea.md"),
+        ("[drink](gone/Caf%C3%A9.md)", "alias", "knowledge/drinks/iced tea.md"),
         ("[[/knowledge/recipes/soup]]", "root", SOUP),
         ("[[BREW]]", "id", "knowledge/drinks/iced tea.md"),
         ("[[Cafe\u0301]]", "alias", "knowledge/drinks/iced tea.md"),
@@ -811,13 +862,13 @@ def test_model_checks_meaning_and_untouched_bytes_separately():
             plan.verify(Folder(files | {WINTER: damaged}))
 
 
-def test_model_keeps_relative_paths_after_a_name_fallback():
+def test_model_rewrites_a_path_even_if_the_name_alone_would_work():
     tree = Folder(kitchen())
     moved = Plan.make(tree, [update("winter", folder="knowledge/sets/new")], {})
     winter = moved.final.paths["winter"]
     text = moved.final.files[winter]
     assert "![plate](../../cards/plate.png) ![[cards/plate.png]]" in text
-    assert "[drink](../drinks/iced%20tea.md)" in text
+    assert "[drink](../../drinks/iced%20tea.md)" in text
     renamed = Plan.make(
         moved.final, [update("brew", path="knowledge/drinks/cold tea.md")], {}
     )
