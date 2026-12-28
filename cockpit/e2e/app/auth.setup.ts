@@ -21,6 +21,7 @@ import {
 } from './environment';
 
 const CSRF_HEADERS = { 'X-CSRF': '1' };
+const JOURNEY_TIMEZONE = 'UTC';
 
 interface UserIdentity {
   id: string;
@@ -259,8 +260,13 @@ async function bootstrapCatalogAndReadiness(
   );
   // Underscore keys are computed by the server, not stored: _resolved holds
   // the defaults, _unavailable the stored models that can no longer run.
+  // Cockpit saves the browser zone on first login. The asynchronous PATCH
+  // can land on either side of the GET above. Check its value if present.
+  if ('timezone' in preferences) {
+    expect(preferences['timezone']).toBe(JOURNEY_TIMEZONE);
+  }
   const explicitPreferenceKeys = Object.keys(preferences)
-    .filter((key) => !key.startsWith('_'))
+    .filter((key) => key !== 'timezone' && !key.startsWith('_'))
     .sort();
   expect(preferences['_unavailable']).toEqual({});
   // An owned browser rerun can retain the empty object written by the old
@@ -331,6 +337,7 @@ setup(
     });
     const journey = await browser.newContext({
       baseURL: BASE_URL,
+      timezoneId: JOURNEY_TIMEZONE,
       ignoreHTTPSErrors: true,
       serviceWorkers: 'block',
     });
