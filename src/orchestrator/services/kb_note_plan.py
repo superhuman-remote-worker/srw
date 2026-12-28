@@ -413,6 +413,7 @@ class Branch:
         self.later_moves: set[str] = set()
         self.displaced: dict[str, Asset] = {}
         self.result_keys: list[Origin | None] = []
+        self.last_paths: dict[Origin | str | None, str] = {}
         self.originals: dict[str, Blob] = {}
         self.edited: dict[str, File | Asset | None] = {}
         self.files = set(self.versions) | snapshot.blocked
@@ -661,10 +662,11 @@ class Branch:
 
     def apply(self, op: str, step: Step, previous: str | None) -> None:
         path, note_id = step.path, step.note_id
-        key = None
-        if isinstance(step.after, Asset):
-            key = step.after.origin
+        now = step.after or step.before
+        key = now.origin if isinstance(now, Asset) else None
         self.result_keys.append(key)
+        # Where a file was last, for the results of one that is gone in the end.
+        self.last_paths[key or note_id] = path
         self.results.append(
             {
                 "op": op,
@@ -982,16 +984,15 @@ class Branch:
             if not is_note_path(result["path"]):
                 path = assets.get(key)
                 file = self.edited.get(path, self.originals.get(path)) if path else None
-                if path:
-                    result["path"] = path
+                result["path"] = path or self.last_paths[key]
                 result["version"] = file.version if file else None
                 result["size"] = file.size if file else None
                 continue
             if result["op"] not in ("delete", "delete_file"):
                 path = self.paths.get(result["id"])
                 if path:
-                    result["path"] = path
                     note = self.edited.get(path, self.originals.get(path))
+                result["path"] = path or self.last_paths[result["id"]]
             result["version"] = note.version if note else None
         restores = {self.paths[n]: sha for n, sha in self.restored.items()}
         obsolete = [
