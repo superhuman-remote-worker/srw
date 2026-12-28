@@ -10,7 +10,7 @@ async def lock_creator(conn, grant_id, project_id, user_id):
     workers. A stateless delivery additionally needs its exact live lease.
     """
     return await conn.fetchrow(
-        """SELECT j.id, j.officer_role
+        """SELECT j.id, j.officer_role, j.automation_id
              FROM officer_job_grants b
              JOIN runtime_actor_grants g ON g.id=b.grant_id
              JOIN jobs j ON j.id=b.job_id

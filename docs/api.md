@@ -209,6 +209,7 @@ curl -sS -X POST "https://api.example.com/api/scheduled-jobs" \
 | `start_at` | The date and clock time, such as `2027-01-15T15:00`, in `timezone`. |
 | `start_in` | A delay instead of `start_at`: `45m`, `3h`, `2d` or `1h30m`. Days keep the clock time when the clocks change. |
 | `timezone` | The name of the time zone, such as `Europe/Berlin`. Leave it out to use the one in your user settings; if there is none, a `start_at` is refused. |
+| `as_me` | For a running agent only (its tool `schedule_job` sends it): `true` plans the agent's own next run. The job starts with the memory, the expert, the settings and the connectors that the agent has, so `request` holds only what the run is for. Refused for an agent that was started without a memory, and for a person, who names `memory` in `request` instead. |
 | `idempotency_key` | As for a job: the same request with the same key gets the same planned job, as it is now. `state` and `message` say when it has started, was cancelled or could not start. |
 
 Fields the endpoint does not know are refused. The job is checked as if it
@@ -233,6 +234,13 @@ model defaults and rights of that moment.
 | `started` | The job exists. `job_id` is its id. |
 | `failed` | The job was refused when its time came, for example because its project is archived. `status_text` is the reason, and the person it belongs to gets a notification. |
 | `cancelled` | Somebody cancelled it. |
+
+A row with `automation_id` is a run of an [officer](#project-officers): one it
+planned itself with `as_me`, or one asked for with `run-now` while it was busy.
+`officer` is its name. The officer does one run at a time, so such a run can wait
+after its time has come: `delayed` is then `true`, `status_text` says why, and
+`waits_for` is `in_line` (another run is at work or before it), `on_hold` or
+`daily_limit`. It waits as long as it takes and does not fail for it.
 
 If SRW was not running at the time, the job starts when SRW is back, however late, and
 its agent is told so. Once a job has started, `PATCH` and `DELETE` answer `409`
@@ -530,7 +538,7 @@ is useful for setting automations up from a script or keeping a copy of them.
 | `GET /api/automations/{id}` | Returns one automation. |
 | `PATCH /api/automations/{id}` | Changes the fields you send. |
 | `DELETE /api/automations/{id}` | Deletes the automation. Jobs it already started are kept. Returns `204`. |
-| `POST /api/automations/{id}/run-now` | Starts a job now. The schedule is not changed. An optional body `{"prompt": "..."}` replaces the stored prompt for this one job. The run counts toward `max_fires_per_day`; once that limit is reached the answer is `409` and nothing is started. |
+| `POST /api/automations/{id}/run-now` | Starts a job now. The schedule is not changed. An optional body `{"prompt": "..."}` replaces the stored prompt for this one job. The run counts toward `max_fires_per_day`; once that limit is reached the answer is `409` and nothing is started. For the worker of an officer that is busy the answer is `202` with `queued: true`: the run waits [in line](#start-a-job-later). |
 | `POST /api/automations/{id}/live-sessions` | Starts a talk on an automation that answers live sessions, from a page instead of a phone. See [Talk to an automation from a page](#talk-to-an-automation-from-a-page). |
 | `POST /api/automations/{id}/pause` | Stops the schedule. |
 | `POST /api/automations/{id}/resume` | Starts the schedule again from now. |
@@ -1136,9 +1144,13 @@ conflict before setting up the officer.
 Replies to messages from an ended worker job queue a new worker run. The
 server identifies these jobs by `jobs.automation_id` and `jobs.officer_role`;
 client context cannot identify an officer. `waiting_run` is true for queued
-answers as well as an outside trigger. Answers wait through a hold or daily
-limit. An outside trigger and answers receive separate runs; neither replaces
-the other. The worker's saved prompt stays intact, followed by delimited
+answers as well as for a run that is due and has not started. An officer does one
+run at a time: its answers, the runs asked for from outside while it was busy and
+the runs it planned itself each get a run of their own, whichever waited longest
+first. All of them wait through a hold or daily limit. The runs are listed under
+[`/api/scheduled-jobs`](#start-a-job-later), where they can be changed or
+cancelled; up to 100 of them can wait at once. A second request without a prompt
+while one waits is not kept twice. For answers, the worker's saved prompt stays intact, followed by delimited
 questions and answers. Each run takes up to four answers, with 200 characters
 of subject, 2,000 of each of the thread's last three messages before the
 answer, and 5,000 of each answer. Remaining
@@ -1187,7 +1199,9 @@ changes nothing. A session or job keeps its memory for life, and its answer
 shows it as `memory` with `id`, `name` and `deleted`. An unknown name is
 refused with `422` and the code `memory_not_found`: starting work never makes
 a memory. Only people hand one over. A job that an agent starts has none, and
-neither have a job's critic, its subagents and its sub-jobs.
+neither have a job's critic, its subagents and its sub-jobs. The one exception:
+an agent can plan a later run of itself, with its own memory
+([`as_me`](#start-a-job-later)).
 
 Use `/api/projects/{project_id}/memories` as the base. `{memory}` is a name or
 an ID.

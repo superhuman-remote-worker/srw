@@ -13,6 +13,10 @@ claim therefore give one job, and the next look finds it.
 **No open transaction during a start.** A row is claimed, committed, and only
 then started.
 
+**As itself.** An agent can plan its own next run (``services.own_runs``). For an
+officer that is a row of its line, which ``services.officer_loop`` starts; the
+loop here leaves those alone.
+
 Design: knowledge-base/knowledge/features/one_time_runs.md.
 """
 
@@ -23,7 +27,7 @@ import hashlib
 import json
 import logging
 from collections.abc import Awaitable, Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from typing import Any
 from uuid import UUID
@@ -39,6 +43,7 @@ from orchestrator.database.repositories import scheduled_jobs as rows
 from orchestrator.database.repositories.job_creators import lock_creator
 from orchestrator.schemas.job_create import JobCreate
 from orchestrator.security.config_redaction import redact_public_config_override
+from orchestrator.services import officer_line
 from orchestrator.services.datasource_policy_errors import (
     DatasourcePolicyConflictError,
 )
@@ -50,6 +55,7 @@ from orchestrator.services.job_admission import (
 from orchestrator.services.job_admission_creation import PlannedWork
 from orchestrator.services.job_admission_scope import _INTERNAL_JOB_SCOPE_DENIED
 from orchestrator.services.job_create_keys import request_body
+from orchestrator.services.own_runs import OwnRun
 from orchestrator.services.person_timezone import person_timezone
 from orchestrator.services.workspace_defaults_resolution import network_http_error
 from shared.network_tiers import (
@@ -94,6 +100,22 @@ CHAIN_REFUSED_AT_START = (
     "It was planned by work that a planned job had started, and the permission for "
     "unattended work that this needs is gone. An administrator can give it."
 )
+OWN_NEXT_RUN = (
+    "It is your own next run, with your memory and your settings. It does one "
+    "thing at a time: if a run is still at work then, this one starts after it."
+)
+OFFICERS_NEXT_RUN = (
+    "It is a run of the officer itself, after any run that is still at work then. "
+    "It tells the project's people what they need to know and does not report back "
+    "to this session."
+)
+AS_YOU = "It starts as you: with your memory, your expert and your connectors."
+#: Told to a job that an agent planned as itself.
+TOLD_ITSELF = (
+    "You planned this job yourself, in an earlier {work}, and it has the memory you "
+    "had there. The task above is your own note from then. Look first whether it "
+    "has been dealt with since."
+)
 SCOPE_GONE = (
     "The project or the session it was planned in is no longer open to the person "
     "who planned it."
@@ -112,8 +134,9 @@ class ScheduledJobsDependencies:
     store: Any
     admit: Callable[..., Awaitable[Any]]
     notices: Any
-    #: Needs a request, so the loop has none.
+    #: These two need a request, so the loop has none.
     check: Callable[..., Awaitable[JobAdmissionCheck]] | None = None
+    own_run: Callable[..., Awaitable[OwnRun]] | None = None
 
 
 def _now() -> datetime:
@@ -276,28 +299,48 @@ async def plan(
     origin: JobAdmissionOrigin,
     idempotency_key: str | None,
     dependencies: ScheduledJobsDependencies,
+    as_me: bool = False,
 ) -> dict[str, Any]:
     """Check a job request as if it started now, and store it with its time.
 
     ``command`` comes from an authenticated caller and is cleaned
-    (``routers.job_lifecycle.clean_job_request``). Returns the stored row with
-    ``message``, the sentence that says when it will run.
+    (``routers.job_lifecycle.clean_job_request``). ``as_me``: the agent that asks
+    plans its own next run, and ``command`` says only what that run is for.
+    Returns the stored row with ``message``, the sentence that says when it will
+    run.
     """
     assert dependencies.check is not None
     _refuse_what_cannot_wait(command)
     store = dependencies.store
     # As sent: the check below fills the command in.
     body = request_body(command)
-    digest = _digest(body, start)
+    digest = _digest({**body, "as_me": True} if as_me else body, start)
     caller = (actor.principal or {}).get("id") or actor.forwarded_user_id
     if idempotency_key and caller:
         earlier = await rows.by_key(store, caller, idempotency_key)
         if earlier is not None:
             return _with_message(_same_request(earlier, digest), _now())
 
-    check = await dependencies.check(
-        command=command.model_copy(deep=True), actor=actor, origin=origin
-    )
+    own = None
+    if as_me:
+        assert dependencies.own_run is not None
+        own = await dependencies.own_run(command, actor=actor, origin=origin)
+        command = own.command
+        body = request_body(command)
+        actor = replace(actor, own_memory=own.memory_id)
+    if own is not None and own.automation_id is not None:
+        # The officer's settings are its automation's; there is no job request
+        # to check, and who asks has been.
+        check = JobAdmissionCheck(
+            user_id=own.scope.user_id,
+            principal=own.scope.principal,
+            project_id=own.scope.project_id,
+            workspace_backend=None,
+        )
+    else:
+        check = await dependencies.check(
+            command=command.model_copy(deep=True), actor=actor, origin=origin
+        )
     if check.user_id is None:
         raise HTTPException(422, f"{REFUSAL_PREFIX}the job needs an owner.")
     if check.memory_id is not None:
@@ -327,12 +370,23 @@ async def plan(
         "idempotency_key": idempotency_key,
         "request_digest": digest,
     }
+    if own is not None and own.automation_id is not None:
+        values["automation_id"] = own.automation_id
     row = await rows.insert(store, values)
     if row is None:
         # The same request, sent twice at the same time.
         earlier = await rows.by_key(store, check.user_id, str(idempotency_key))
         return _with_message(_same_request(earlier or {}, digest), now)
-    return {**row, "message": say_planned(planned, now)}
+    message = say_planned(planned, now)
+    if own is not None:
+        message = f"{message} {_who_starts(row)}"
+    return {**row, "message": message}
+
+
+def _who_starts(row: Mapping[str, Any]) -> str:
+    if row["automation_id"] is None:
+        return AS_YOU
+    return OFFICERS_NEXT_RUN if row["origin"] == "session" else OWN_NEXT_RUN
 
 
 def _planned_start(row: Mapping[str, Any]) -> PlannedStart:
@@ -417,14 +471,21 @@ async def change(
         raise await _why_not(row["id"], dependencies)
     if planned is not None:
         await _settle_notices(row, dependencies)
-        return {**changed, "message": say_planned(planned, now)}
-    return _with_message(changed, now)
+        return {**row, **changed, "message": say_planned(planned, now)}
+    return _with_message({**row, **changed}, now)
 
 
 async def _check_again(
     row: Mapping[str, Any], dependencies: ScheduledJobsDependencies
 ) -> None:
     """Refuse to plan a refused one again while its start would still be refused."""
+    if row["automation_id"] is not None:
+        store = dependencies.store
+        worker = await store.get_automation(str(row["automation_id"]))
+        why = await officer_line.why_not(store, row, (worker or {}).get("owner_id"))
+        if why is not None:
+            raise HTTPException(409, f"{REFUSAL_PREFIX}{why}")
+        return
     try:
         await _start(row, dependencies, check_only=True)
     except (HTTPException, ValidationError) as exc:
@@ -445,7 +506,7 @@ async def cancel(
     if cancelled is None:
         raise await _why_not(row["id"], dependencies)
     await _settle_notices(row, dependencies)
-    return cancelled
+    return {**row, **cancelled}
 
 
 # -- Showing -----------------------------------------------------------------
@@ -471,6 +532,7 @@ def present(row: Mapping[str, Any], *, full: bool = False) -> dict[str, Any]:
             "project_id",
             "planned_by_thread_id",
             "planned_by_job_id",
+            "automation_id",
             "job_id",
         )
     }
@@ -488,10 +550,18 @@ def present(row: Mapping[str, Any], *, full: bool = False) -> dict[str, Any]:
         "starting": _is_claimed(row),
         "delayed": row["state"] == rows.PLANNED
         and row["next_try_at"] > row["start_at"],
+        "waits_for": None,
     }
+    if (
+        row["automation_id"] is not None
+        and row["state"] == rows.PLANNED
+        and row["start_at"] <= _now()
+    ):
+        shown["waits_for"], shown["status_text"] = officer_line.why_it_waits(row)
+        shown["delayed"] = True
     shown |= {
         key: row[key]
-        for key in ("user_name", "project_name", "message")
+        for key in ("user_name", "project_name", "officer", "memory_name", "message")
         if row.get(key) is not None
     }
     if full:
@@ -514,6 +584,9 @@ def _stored_command(row: Mapping[str, Any], now: datetime) -> JobCreate:
     """The request again, with what the row knows and what the job is told."""
     request = dict(row["request"])
     told = tell_job(row["start_at"], row["timezone"], now)
+    if request.get("memory") and row["origin"] != "user":
+        work = "session" if row["origin"] == "session" else "job"
+        told = f"{told} {TOLD_ITSELF.format(work=work)}"
     kickoff = request.get("kickoff_message")
     return JobCreate.model_validate(
         {

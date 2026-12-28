@@ -154,6 +154,10 @@ tool is off by default; an expert gets it by name in `tools.job_control`. A
 planned job that plans the next one needs the unattended work grant. `srw run`
 takes `--at` and `--in`; the API is `/api/scheduled-jobs`.
 
+A run of an officer under **Upcoming** can wait after its time has come: the
+officer does one run at a time, may be on hold or at its daily limit. The row says
+which. It starts when the officer is free.
+
 ## Choose the review cadence
 
 Autonomy controls normal phase-boundary check-ins. It does not bypass tool

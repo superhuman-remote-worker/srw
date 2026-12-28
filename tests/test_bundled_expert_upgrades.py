@@ -397,7 +397,13 @@ async def test_the_second_update_gives_the_updated_centurion_read_file():
     assert not await upgrade_bundled_expert(db, store, CONFIG, shipped(), version=1)
     assert await upgrade_bundled_expert(db, store, CONFIG, shipped(), version=2)
     saved = srw_private_config(store.save.call_args.args[0])["config"]["tools"]
-    assert saved == {**tools, "workspace": ["read_file"]}
+    # It writes today's content, so what later updates bring comes along.
+    now = srw_private_config(shipped())["config"]["tools"]
+    assert saved == {
+        **tools,
+        "workspace": ["read_file"],
+        "job_control": now["job_control"],
+    }
     assert db.execute.call_args.args[1] == "experts.centurion.seed.2"
 
 
@@ -420,3 +426,27 @@ async def test_the_second_update_leaves_an_edited_and_a_current_centurion_alone(
         # No standing session is touched either.
         db.fetch.assert_not_called()
         assert db.execute.call_args.args[1] == "experts.centurion.seed.2"
+
+
+@pytest.mark.asyncio
+async def test_the_third_update_lets_centurion_plan_a_run_of_its_own():
+    row = old_row(3)
+    before = srw_private_config(row["document"])["config"]["tools"]
+    assert "schedule_job" not in before["job_control"]
+    db, store = mocks(row)
+    for version in (1, 2):
+        assert not await upgrade_bundled_expert(
+            db, store, CONFIG, shipped(), version=version
+        )
+    assert await upgrade_bundled_expert(db, store, CONFIG, shipped(), version=3)
+    after = srw_private_config(store.save.call_args.args[0])["config"]["tools"]
+    assert set(after["job_control"]) - set(before["job_control"]) == {"schedule_job"}
+    assert {**after, "job_control": 0} == {**before, "job_control": 0}
+    assert db.execute.call_args.args[1] == "experts.centurion.seed.3"
+
+
+def test_every_update_has_the_content_it_replaces():
+    from orchestrator.services.bundled_expert_upgrades import CENTURION_UPGRADES
+
+    folder = CONFIG / "experts" / "centurion" / "upgrades"
+    assert {int(path.stem) for path in folder.glob("*.json")} == set(CENTURION_UPGRADES)

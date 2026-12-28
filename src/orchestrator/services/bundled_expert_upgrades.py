@@ -18,7 +18,8 @@ from shared.runtime.core.workspace_selection import migrate_expert_workspace_pre
 #:
 #: 1. The standing officer becomes the worker of an officer pair.
 #: 2. It can read the files a mail tool saves (``read_file``).
-CENTURION_UPGRADES = (1, 2)
+#: 3. It can plan a run of its own for a set time (``schedule_job``).
+CENTURION_UPGRADES = (1, 2, 3)
 
 
 def _comparison(document, persona_digests=()):

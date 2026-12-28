@@ -125,11 +125,14 @@ func TestGetScheduledJobs(t *testing.T) {
 	h.login()
 	listsOf(h)
 	failed := "0b5c2f6e-5555-4000-8000-000000000005"
+	theOfficers := "0b5c2f6e-6666-4000-8000-000000000006"
 	asked := h.record("GET /api/scheduled-jobs", 200, map[string]any{"has_more": true, "scheduled_jobs": []any{
 		plannedRow(plannedID, "planned", nil),
 		plannedRow(failed, "failed", map[string]any{"status_text": "The project is archived.", "expert": nil, "project_name": nil}),
 		plannedRow(otherJob, "planned", map[string]any{"starting": true}),
 		plannedRow(jobID, "planned", map[string]any{"delayed": true}),
+		plannedRow(theOfficers, "planned", map[string]any{"delayed": true, "description": nil,
+			"officer": "jarvis", "waits_for": "on_hold", "status_text": "It waits: the officer is on hold."}),
 	}})
 	out, errOut, code := h.run("", "get", "scheduledjobs", "-p", "website", "--status", "planned", "--status", "failed")
 	if code != 0 {
@@ -137,7 +140,9 @@ func TestGetScheduledJobs(t *testing.T) {
 	}
 	want(t, out, "ID", "STATE", "STARTS", plannedID+"  planned", "2027-01-15T14:00:00Z  scholar  website  Write the report\n",
 		failed+"  failed", otherJob+"  starting", jobID+"  delayed")
-	want(t, errOut, "scheduledjob/"+failed+" failed: The project is archived.", "There are more planned jobs")
+	want(t, out, "(what is due for jarvis)")
+	want(t, errOut, "scheduledjob/"+failed+" failed: The project is archived.", "There are more planned jobs",
+		"scheduledjob/"+theOfficers+" delayed: It waits: the officer is on hold.")
 	query := (*asked)[0]["_query"].(string)
 	want(t, query, "state=planned", "state=failed", "project_id=bbbbbbbb", "limit=50")
 

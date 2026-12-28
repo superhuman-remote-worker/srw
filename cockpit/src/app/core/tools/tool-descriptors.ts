@@ -271,6 +271,7 @@ export const TOOL_DESCRIPTORS: Record<string, ToolDescriptor> = {
             {key: 'start_at', label: 'Start', kind: 'text'},
             {key: 'start_in', label: 'Starts in', kind: 'text'},
             {key: 'timezone', label: 'Time zone', kind: 'text'},
+            {key: 'as_me', label: 'As itself', kind: 'text'},
             {key: 'instructions', label: 'Instructions', kind: 'text'},
         ],
         result: {kind: 'text'},

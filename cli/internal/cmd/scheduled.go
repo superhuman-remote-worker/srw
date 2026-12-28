@@ -169,6 +169,9 @@ func (a *App) listScheduledJobs(ctx context.Context, client *api.Client, query u
 func (a *App) presentScheduledJobs(rows []row) {
 	for _, job := range rows {
 		task, _, _ := strings.Cut(strings.TrimSpace(job.text("description")), "\n")
+		if officer := job.text("officer"); task == "" && officer != "" {
+			task = "(what is due for " + officer + ")"
+		}
 		if a.StdoutIsTerminal && len([]rune(task)) > 60 {
 			task = string([]rune(task)[:59]) + "…"
 		}

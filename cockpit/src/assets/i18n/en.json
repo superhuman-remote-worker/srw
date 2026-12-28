@@ -968,6 +968,14 @@
       "byYou": "Planned by you",
       "inSession": "in a session",
       "inJob": "in a job",
+      "ofOfficer": "Run of the officer {{name}}",
+      "withMemory": "With the memory {{name}}",
+      "whatIsDue": "What is due then",
+      "waits": {
+        "in_line": "Waits for its turn: the officer does one run at a time.",
+        "on_hold": "Waits: the officer is on hold.",
+        "daily_limit": "Waits: the officer has reached its daily limit."
+      },
       "change": "Change",
       "changeTitle": "Change planned job",
       "planAgain": "Plan again",
@@ -2585,7 +2593,7 @@
     "release": "Release",
     "wake": "Wake check",
     "worker": "Worker",
-    "queued": "One run queued",
+    "queued": "A run is waiting",
     "woken": "Wake requested",
     "noWake": "No wake needed",
     "next": "Next check or run",

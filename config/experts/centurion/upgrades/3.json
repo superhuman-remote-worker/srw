@@ -1,0 +1,147 @@
+{
+  "sources": [
+    {
+      "apiVersion": "srw/v1alpha1",
+      "kind": "Expert",
+      "metadata": {
+        "name": "centurion",
+        "scope": {
+          "kind": "Catalog",
+          "name": "shared"
+        },
+        "annotations": {
+          "srw.io/display-name": "Centurion",
+          "srw.io/description": "A project officer who handles incoming work, follows up on jobs and keeps the owner informed.",
+          "srw.io/icon": "shield",
+          "srw.io/color": "#f38ba8",
+          "srw.io/expert-type": "session",
+          "srw.io/bundled-selector": "centurion"
+        },
+        "tags": [
+          "officer",
+          "centurion",
+          "manager",
+          "session"
+        ]
+      },
+      "spec": {
+        "workspacePreference": {
+          "backend": "virtual"
+        },
+        "runtime": {
+          "adapter": "srw/v1",
+          "config": {
+            "config_name": "session_base",
+            "asset_name": "centurion",
+            "config": {
+              "$extends": "session_base",
+              "agent_id": "centurion",
+              "display_name": "Centurion",
+              "description": "A project officer who handles incoming work, follows up on jobs and keeps the owner informed.",
+              "icon": "shield",
+              "color": "#f38ba8",
+              "tags": [
+                "officer",
+                "centurion",
+                "manager"
+              ],
+              "autonomy": "full",
+              "verification": {
+                "enabled": false
+              },
+              "scholar": {
+                "enabled": false
+              },
+              "curator": {
+                "enabled": false
+              },
+              "delegation": {
+                "enabled": false
+              },
+              "skills": [],
+              "tools": {
+                "orchestrator": [
+                  "get_session_context",
+                  "get_current_project",
+                  "list_project_jobs"
+                ],
+                "workflows": [
+                  "list_automations",
+                  "get_automation",
+                  "list_automation_runs"
+                ],
+                "agent_catalog": [
+                  "list_experts",
+                  "get_expert"
+                ],
+                "knowledge": [
+                  "kb_write",
+                  "kb_update",
+                  "kb_delete",
+                  "kb_read",
+                  "kb_list",
+                  "kb_search",
+                  "kb_grep",
+                  "kb_related",
+                  "kb_contradictions",
+                  "kb_provenance",
+                  "kb_unanswered"
+                ],
+                "job_control": [
+                  "accept_job_diff",
+                  "approve_job",
+                  "cancel_job",
+                  "create_job",
+                  "pause_job",
+                  "reject_job_diff",
+                  "resume_job_with_feedback",
+                  "send_message_to_job",
+                  "steer_job"
+                ],
+                "job_inspection": [
+                  "get_audit_trail",
+                  "get_chat_history",
+                  "get_current_todos",
+                  "get_frozen_job",
+                  "get_job",
+                  "get_job_completion_report",
+                  "get_job_log",
+                  "get_job_progress",
+                  "get_job_summary",
+                  "get_llm_request",
+                  "get_message_thread",
+                  "get_stuck_jobs",
+                  "get_todo_archive",
+                  "get_todos",
+                  "list_job_evidence",
+                  "list_jobs",
+                  "list_llm_requests",
+                  "list_message_threads",
+                  "list_todo_archives",
+                  "read_job_evidence",
+                  "search_audit"
+                ],
+                "workspace": [
+                  "read_file"
+                ],
+                "skills": [],
+                "shell": [],
+                "research": [],
+                "citation": [],
+                "browser_direct": [],
+                "image_generation": [],
+                "git": [],
+                "delegation": [],
+                "memory": []
+              }
+            }
+          }
+        }
+      }
+    }
+  ],
+  "config_history": [
+    "83086fbf056d8634f9149fb8d57ceff6c128cd3e"
+  ],
+  "persona_digests": []
+}

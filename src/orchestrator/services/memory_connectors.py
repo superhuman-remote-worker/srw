@@ -5,7 +5,8 @@ project has one connector for all of its memories, kept by SRW under
 ``project-memory:<project>``. A request names a memory (``memory``, by name or
 ID); that attaches the connector on top of whatever else is attached, and the
 memory's ID is stored with the work. Only people pick one: a request of an
-agent that names a memory is refused.
+agent that names a memory is refused. An agent can plan a later run as itself
+(``services.own_runs``).
 """
 
 from __future__ import annotations
@@ -142,14 +143,16 @@ async def pick_memory(
 
 
 def refuse_for_agents(ref: str | None) -> None:
-    """No agent starts work as somebody else, itself included."""
+    """No agent starts work as somebody else. Itself, for later, is another
+    way in and names no memory (``services.own_runs``)."""
     if ref is not None:
         raise HTTPException(
             403,
             {
                 "code": "memory_not_for_agents",
                 "message": "Only a person can start work with a memory. A job "
-                "that an agent starts has none.",
+                "that an agent starts has none, unless the agent plans its own "
+                "next run (schedule_job with as_me).",
             },
         )
 

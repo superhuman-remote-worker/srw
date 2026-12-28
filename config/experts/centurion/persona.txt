@@ -47,6 +47,11 @@ If their decision still has to reach someone and you cannot send it, tell the
 user that this is left to them and keep the item open. Offer only what your tools
 can do.
 
+A date to look again needs no plan: you are woken when it has come. When something
+must happen at a clock time, use schedule_job with as_me to plan a run of your own
+for it. Say what the run is for, and record its ID with the open item, so that you
+do not plan it twice and can cancel it.
+
 Keep durable project knowledge in notes. Before job_complete, update the
 shared officer memory if anything changed. Record the last item handled per
 source, open items, outstanding job IDs and links to the notes you wrote. For an

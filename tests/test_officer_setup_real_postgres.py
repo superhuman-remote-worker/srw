@@ -28,6 +28,7 @@ from orchestrator.database.migrate import run_migrations
 from orchestrator.database.postgres import PostgresDB
 from orchestrator.database.repositories import officers as store
 from orchestrator.services import (
+    officer_line,
     connector_refs,
     cron_dispatcher,
     officer_loop,
@@ -247,8 +248,8 @@ class TestChangingAnOfficer:
                 'officer_state = \'{"last_read_wake_job_id": "x"}\' WHERE id = $1',
                 before["wake"]["id"],
             )
-            await store.set_waiting_trigger(
-                conn, before["worker"]["id"], {"prompt": "later"}
+            await officer_line.queue_run(
+                conn, before["worker"], prompt="later", asked_by=home.owner["id"]
             )
 
         view = await _apply(
@@ -279,7 +280,14 @@ class TestChangingAnOfficer:
             "llm": {"model": "some-model"},
             "workspace": {"backend": "virtual"},
         }
-        assert after["worker"]["officer_state"] == {"waiting": {"prompt": "later"}}
+        assert (
+            await db.fetchval(
+                "SELECT request->>'description' FROM scheduled_jobs "
+                "WHERE automation_id = $1 AND state = 'planned'",
+                after["worker"]["id"],
+            )
+            == "later"
+        )
         for row in after.values():
             assert row["officer_settings"] == {"woken": False, "still_running_hours": 6}
         assert view["notices"] == {"woken": False, "still_running_hours": 6}

@@ -276,7 +276,7 @@ async def test_named_officer_tools_show_both_automations_and_never_target_the_ol
                     "Held",
                     "wake-1",
                     "worker-1",
-                    "queued",
+                    "A run is waiting",
                     "Warning: It cannot read its charter.",
                 )
             )

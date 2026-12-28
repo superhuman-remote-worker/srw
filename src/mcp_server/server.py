@@ -278,7 +278,9 @@ def _format_action_error(
 # recording and file.
 # "24": schedule_job plans a job for a later time; list_jobs shows planned jobs
 # first (status "planned": only them) and cancel_job takes their ID.
-MCP_TOOL_SCHEMA_REVISION = "24"
+# "25": schedule_job takes as_me, for a running agent that plans its own next
+# run; a person's token is refused.
+MCP_TOOL_SCHEMA_REVISION = "25"
 _tool_schema_cache: tuple[list[dict[str, Any]], str] | None = None
 
 

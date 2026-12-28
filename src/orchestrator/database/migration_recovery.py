@@ -338,4 +338,14 @@ NOTX_RECOVERIES: dict[str, ConcurrentIndexRecovery] = {
         unique=False,
         required=False,
     ),
+    # The runs an officer still has to do, the earliest first.
+    "0644_scheduled_jobs_officer_line_idx.notx.sql": ConcurrentIndexRecovery(
+        index_name="idx_scheduled_jobs_officer_line",
+        table_name="scheduled_jobs",
+        access_method="btree",
+        key_definitions=("automation_id", "start_at"),
+        predicate="((state = 'planned'::text) AND (automation_id IS NOT NULL))",
+        unique=False,
+        required=False,
+    ),
 }

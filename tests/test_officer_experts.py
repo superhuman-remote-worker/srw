@@ -126,7 +126,7 @@ def test_stored_centurion_resolves_on_both_roles_with_its_current_assets(role):
     )
     config = load_config_from_resolved(blob)
     tools = set(get_all_tool_names(config))
-    assert {"create_job", "read_file"} <= tools
+    assert {"create_job", "schedule_job", "read_file"} <= tools
     assert not tools & {
         "write_file",
         "edit_file",

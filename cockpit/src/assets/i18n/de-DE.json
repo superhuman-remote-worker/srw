@@ -968,6 +968,14 @@
       "byYou": "Von Ihnen geplant",
       "inSession": "in einer Sitzung",
       "inJob": "in einem Auftrag",
+      "ofOfficer": "Lauf des Officers {{name}}",
+      "withMemory": "Mit dem Gedächtnis {{name}}",
+      "whatIsDue": "Was dann ansteht",
+      "waits": {
+        "in_line": "Wartet, bis er an der Reihe ist: Der Officer erledigt einen Lauf nach dem anderen.",
+        "on_hold": "Wartet: Der Officer ist angehalten.",
+        "daily_limit": "Wartet: Der Officer hat sein Tageslimit erreicht."
+      },
       "change": "Ändern",
       "changeTitle": "Geplanten Auftrag ändern",
       "planAgain": "Neu planen",

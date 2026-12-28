@@ -64,9 +64,11 @@ const LOOK_AGAIN_SOON_MS = 5_000;
                     <span class="soft">{{ row.timezone }}</span>
                   }
                 </p>
-                <p class="task" [title]="row.description ?? ''">{{ row.description }}</p>
+                <p class="task" [title]="row.description ?? ''">{{ row.description || ('jobs.upcoming.whatIsDue' | transloco) }}</p>
                 @if (row.state === 'failed') {
                   <p class="reason">{{ 'jobs.upcoming.failed' | transloco }} {{ row.status_text }}</p>
+                } @else if (row.waits_for) {
+                  <p [class]="row.waits_for === 'in_line' ? 'soft' : 'reason waiting'">{{ 'jobs.upcoming.waits.' + row.waits_for | transloco }}</p>
                 } @else if (row.delayed) {
                   <p class="reason waiting">{{ 'jobs.upcoming.delayed' | transloco }} {{ row.status_text }}</p>
                 }
@@ -80,6 +82,11 @@ const LOOK_AGAIN_SOON_MS = 5_000;
                     }
                   } @else if (row.planned_by_job_id; as job) {
                     <a [routerLink]="['/jobs']" [queryParams]="{job}">{{ 'jobs.upcoming.inJob' | transloco }}</a>
+                  }
+                  @if (row.officer) {
+                    <span class="project">{{ 'jobs.upcoming.ofOfficer' | transloco: {name: row.officer} }}</span>
+                  } @else if (row.memory_name) {
+                    <span class="project">{{ 'jobs.upcoming.withMemory' | transloco: {name: row.memory_name} }}</span>
                   }
                   @if (row.project_name) {
                     <span class="project">{{ row.project_name }}</span>
@@ -137,7 +144,7 @@ const LOOK_AGAIN_SOON_MS = 5_000;
       }
       <div appDialogActions>
         <app-button variant="secondary" (clicked)="editing.set(null)">{{ 'common.cancel' | transloco }}</app-button>
-        <app-button variant="primary" [loading]="saving()" [disabled]="!task().trim()" (clicked)="save()">
+        <app-button variant="primary" [loading]="saving()" [disabled]="!task().trim() && !!editing()?.description" (clicked)="save()">
           {{ 'common.save' | transloco }}
         </app-button>
       </div>
@@ -150,7 +157,7 @@ const LOOK_AGAIN_SOON_MS = 5_000;
       size="sm"
       (closed)="cancelling.set(null)"
     >
-      <p class="task">{{ cancelling()?.description }}</p>
+      <p class="task">{{ cancelling()?.description || ('jobs.upcoming.whatIsDue' | transloco) }}</p>
       <p class="soft">{{ 'jobs.upcoming.cancelHint' | transloco }}</p>
       <div appDialogActions>
         <app-button variant="secondary" (clicked)="cancelling.set(null)">{{ 'jobs.upcoming.keep' | transloco }}</app-button>

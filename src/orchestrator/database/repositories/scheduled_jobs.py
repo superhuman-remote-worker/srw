@@ -8,6 +8,12 @@ started while one of them is open.
 key ``scheduled:<id>`` is written by the transaction that inserts the job, so
 it is there exactly when the job is, also when the process died before it could
 write ``started`` here.
+
+**An officer's line.** A row with an ``automation_id`` is a run of that
+officer's worker: one it planned itself, or one asked for from outside while it
+was busy. Those that are due form a line, the earliest first. The officer's pass
+(``services.officer_loop``) starts them one after another on the worker row's
+lock; the loop of ``services.scheduled_jobs`` leaves them alone.
 """
 
 from __future__ import annotations
@@ -35,6 +41,18 @@ _NOT_STARTED = f"""NOT EXISTS (
      WHERE k.caller_id = s.user_id
        AND k.idempotency_key = '{KEY_PREFIX}' || s.id::text)"""
 _FREE = "(s.claimed_until IS NULL OR s.claimed_until < now())"
+#: What a view of a row says beside the row itself.
+_SHOWN = """SELECT s.*, u.display_name AS user_name, p.name AS project_name,
+       a.officer, a.enabled AS officer_on, a.max_fires_per_day AS officer_limit,
+       (a.fires_today_date = CURRENT_DATE
+        AND a.fires_today_count >= a.max_fires_per_day) AS officer_at_limit,
+       m.name AS memory_name
+  FROM scheduled_jobs s
+  JOIN users u ON u.id = s.user_id
+  LEFT JOIN projects p ON p.id = s.project_id
+  LEFT JOIN automations a ON a.id = s.automation_id
+  LEFT JOIN agent_memories m ON m.deleted_at IS NULL
+   AND m.id::text = COALESCE(a.memory_id::text, s.request->>'memory')"""
 
 
 def create_key(scheduled_id: Any) -> str:
@@ -66,11 +84,7 @@ async def insert(db: Any, values: Mapping[str, Any]) -> dict[str, Any] | None:
 
 
 async def get(db: Any, scheduled_id: Any) -> dict[str, Any] | None:
-    return _row(
-        await db.fetchrow(
-            "SELECT * FROM scheduled_jobs WHERE id = $1", UUID(str(scheduled_id))
-        )
-    )
+    return _row(await db.fetchrow(f"{_SHOWN} WHERE s.id = $1", UUID(str(scheduled_id))))
 
 
 async def by_key(db: Any, user_id: Any, key: str) -> dict[str, Any] | None:
@@ -95,10 +109,7 @@ async def list_visible(
     """Rows of ``user_id`` or in ``project_ids``, the next one first. With
     neither (``None``) every row: an administrator's view."""
     rows = await db.fetch(
-        """SELECT s.*, u.display_name AS user_name, p.name AS project_name
-             FROM scheduled_jobs s
-             JOIN users u ON u.id = s.user_id
-             LEFT JOIN projects p ON p.id = s.project_id
+        f"""{_SHOWN}
             WHERE s.state = ANY($1::text[])
               AND (($2::uuid IS NULL AND $3::uuid[] IS NULL)
                    OR s.user_id = $2 OR s.project_id = ANY($3::uuid[]))
@@ -115,7 +126,8 @@ async def list_visible(
 
 
 async def claim_due(db: Any, limit: int) -> list[dict[str, Any]]:
-    """Take up to ``limit`` due rows. ``attempts`` is the token of the claim."""
+    """Take up to ``limit`` due rows, an officer's left out. ``attempts`` is the
+    token of the claim."""
     rows = await db.fetch(
         """UPDATE scheduled_jobs s
               SET claimed_until = now() + $2::interval,
@@ -125,6 +137,7 @@ async def claim_due(db: Any, limit: int) -> list[dict[str, Any]]:
             WHERE s.id IN (
                 SELECT d.id FROM scheduled_jobs d
                  WHERE d.state = 'planned' AND d.next_try_at <= now()
+                   AND d.automation_id IS NULL
                    AND (d.claimed_until IS NULL OR d.claimed_until < now())
                  ORDER BY d.next_try_at, d.id
                  LIMIT $1 FOR UPDATE SKIP LOCKED)
@@ -295,6 +308,40 @@ async def move_start(db: Any, scheduled_id: Any, old: datetime, new: datetime) -
         scheduled_id,
         old,
         new,
+    )
+
+
+async def next_in_line(conn: Any, automation_id: Any) -> dict[str, Any] | None:
+    """The due run of this officer whose turn it is, locked. The caller holds the
+    worker row, so a change or a cancel is what it may wait for."""
+    return _row(
+        await conn.fetchrow(
+            """SELECT * FROM scheduled_jobs
+                WHERE automation_id = $1 AND state = 'planned' AND start_at <= now()
+                ORDER BY start_at, created_at, id
+                LIMIT 1 FOR UPDATE""",
+            UUID(str(automation_id)),
+        )
+    )
+
+
+async def waiting_in_line(conn: Any, automation_id: Any) -> int:
+    """How many runs of this officer are due and have not started."""
+    return await conn.fetchval(
+        "SELECT count(*) FROM scheduled_jobs "
+        "WHERE automation_id = $1 AND state = 'planned' AND start_at <= now()",
+        UUID(str(automation_id)),
+    )
+
+
+async def bare_run_waits(conn: Any, automation_id: Any) -> bool:
+    """Whether a run without a text of its own is due already. One of those does
+    what a second one would do."""
+    return await conn.fetchval(
+        "SELECT EXISTS (SELECT 1 FROM scheduled_jobs WHERE automation_id = $1 "
+        "AND state = 'planned' AND start_at <= now() "
+        "AND request->>'description' IS NULL)",
+        UUID(str(automation_id)),
     )
 
 

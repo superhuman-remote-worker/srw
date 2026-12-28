@@ -1459,11 +1459,13 @@ class AsyncCockpitClient:
         thread_id: str | None = None,
         network_tier: str | None = None,
         report_back: bool = True,
+        as_me: bool = False,
     ) -> dict[str, Any]:
         """Plan a job that starts once at a set time.
 
         Returns the planned job; ``message`` says in words when it will run.
         ``report_back=False`` sends no message to the session when it ends.
+        ``as_me``: the calling agent's own next run, with its memory.
         """
         request: dict[str, Any] = {
             "description": description,
@@ -1476,7 +1478,12 @@ class AsyncCockpitClient:
             "network_tier": network_tier,
             "wake_on_complete": None if report_back else False,
         }
-        body = {"start_at": start_at, "start_in": start_in, "timezone": timezone}
+        body = {
+            "start_at": start_at,
+            "start_in": start_in,
+            "timezone": timezone,
+            "as_me": as_me,
+        }
         resp = await self._job_creation_request(
             "/api/scheduled-jobs",
             {

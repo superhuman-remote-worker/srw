@@ -106,6 +106,12 @@ person. When the job ends, this session gets a message, also if it slept;
 `cancel_job` takes their ID. Without this tool, point to **Start later** in New
 Job.
 
+With `as_me=True` you plan your own next run instead of a worker's: it has your
+memory, expert, settings and connectors. That works only if you were started with
+a memory, and it never starts anybody else. Leave `expert`, `project_id` and
+`network_tier` out. For an officer it is the officer's next run, which waits until
+the officer is free.
+
 Some workspace tiers also expose a project-repository checkout or a workspace
 upgrade request. Treat those as current-session capabilities, not universal
 Fleet features.

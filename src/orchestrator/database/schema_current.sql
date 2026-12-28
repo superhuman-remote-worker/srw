@@ -33820,6 +33820,7 @@ CREATE TABLE public.scheduled_jobs (
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
     settled_at timestamp with time zone,
+    automation_id uuid,
     CONSTRAINT scheduled_jobs_origin_check CHECK ((origin = ANY (ARRAY['user'::text, 'session'::text, 'job'::text, 'officer'::text]))),
     CONSTRAINT scheduled_jobs_state_check CHECK ((state = ANY (ARRAY['planned'::text, 'started'::text, 'failed'::text, 'cancelled'::text])))
 );
@@ -33879,6 +33880,13 @@ COMMENT ON COLUMN public.scheduled_jobs.claimed_until IS 'A replica is starting 
 --
 
 COMMENT ON COLUMN public.scheduled_jobs.attempts IS 'Tries so far. Also the token of the current claim.';
+
+
+--
+-- Name: COLUMN scheduled_jobs.automation_id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.scheduled_jobs.automation_id IS 'The officer''s worker automation this is a run of. NULL: an ordinary job.';
 
 
 --
@@ -42012,6 +42020,13 @@ CREATE INDEX idx_scheduled_jobs_job ON public.scheduled_jobs USING btree (job_id
 
 
 --
+-- Name: idx_scheduled_jobs_officer_line; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_scheduled_jobs_officer_line ON public.scheduled_jobs USING btree (automation_id, start_at) WHERE ((state = 'planned'::text) AND (automation_id IS NOT NULL));
+
+
+--
 -- Name: idx_scheduled_jobs_project; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -47571,6 +47586,14 @@ ALTER TABLE ONLY public.runtime_actor_grants
 
 ALTER TABLE ONLY public.runtime_actor_grants
     ADD CONSTRAINT runtime_actor_grants_user_id_fkey FOREIGN KEY (user_id) REFERENCES public.users(id) ON DELETE SET NULL;
+
+
+--
+-- Name: scheduled_jobs scheduled_jobs_automation_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.scheduled_jobs
+    ADD CONSTRAINT scheduled_jobs_automation_id_fkey FOREIGN KEY (automation_id) REFERENCES public.automations(id) ON DELETE CASCADE;
 
 
 --

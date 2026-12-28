@@ -294,7 +294,7 @@ export class AutomationsService {
     return this.http.post<{thread_id: string}>(`${path}/talk`, {});
   }
 
-  /** A busy officer keeps one waiting run. Its response has queued and no job. */
+  /** Runs of a busy officer wait in line. The response then has queued and no job. */
   runNow(id: string): Observable<{automation_id: string; job?: {id: string}; queued?: boolean}> {
     return this.http.post<{automation_id: string; job?: {id: string}; queued?: boolean}>(
       `${this.baseUrl}/automations/${id}/run-now`,

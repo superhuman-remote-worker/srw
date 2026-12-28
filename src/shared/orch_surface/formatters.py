@@ -208,9 +208,15 @@ def format_scheduled_jobs(rows: list[dict[str, Any]]) -> str:
         task = " ".join((row.get("description") or "").split())
         if len(task) > 120:
             task = f"{task[:119].rstrip()}…"
-        line = f"- {row['id']} | {when} | {task}"
+        line = f"- {row['id']} | {when} | {task or 'what is due then'}"
+        if row.get("officer"):
+            line += f" | run of the officer {row['officer']}"
+        elif row.get("memory_name"):
+            line += f" | with the memory {row['memory_name']}"
         if row["state"] == "failed":
             line += f" | DID NOT START: {row.get('status_text') or 'refused'}"
+        elif row.get("waits_for"):
+            line += f" | {row['status_text']}"
         elif row.get("delayed"):
             line += f" | delayed: {row.get('status_text') or 'it is tried again'}"
         lines.append(line)
@@ -3856,7 +3862,7 @@ def format_named_officer(officer: dict[str, Any]) -> str:
             if value := half.get(key):
                 lines.append(f"  {title}  {value}")
     if officer.get("waiting_run"):
-        lines.append("One worker run is queued.")
+        lines.append("A run is waiting and starts when the officer is free.")
     for warning in officer.get("warnings") or []:
         lines.append(f"Warning: {warning['message']}")
     return "\n".join(lines)

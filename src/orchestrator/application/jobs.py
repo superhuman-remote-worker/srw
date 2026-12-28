@@ -66,6 +66,7 @@ from orchestrator.services import (
     job_workspace_runtime,
     manifest_experts,
     notification_service as notification_service_module,
+    own_runs,
     project_loop_spawn as project_loop_spawn_service,
     run_record,
     scheduled_jobs,
@@ -100,6 +101,7 @@ from orchestrator.services.job_admission_scope import (
     _INTERNAL_JOB_SCOPE_DENIED,
     JobAdmissionActor,
     JobAdmissionScopeDependencies,
+    prepare_job_admission_scope,
 )
 from orchestrator.services.job_admission_workspace import (
     JobAdmissionWorkspaceDependencies,
@@ -791,7 +793,13 @@ async def admit_planned_job(
     admit = job_admission.check_job if check_only else job_admission.admit_job
     return await admit(
         command=command,
-        actor=JobAdmissionActor(forwarded_user_id=user_id, project_settled=True),
+        actor=JobAdmissionActor(
+            forwarded_user_id=user_id,
+            project_settled=True,
+            # Settled when it was planned: a request that an agent stored holds a
+            # memory only where it planned itself (services.own_runs).
+            own_memory=command.memory,
+        ),
         origin="internal_rest",
         dependencies=replace(
             job_admission_dependencies(resources, scope_factory),
@@ -807,7 +815,7 @@ def scheduled_jobs_dependencies(
     resources: ApplicationResources, request: Request | None = None
 ) -> scheduled_jobs.ScheduledJobsDependencies:
     """For the loop, and with ``request`` for the routes."""
-    check = None
+    check = own_run = None
     if request is not None:
         check = functools.partial(
             job_admission.check_job,
@@ -815,11 +823,25 @@ def scheduled_jobs_dependencies(
                 resources, lambda: job_admission_scope_dependencies(resources, request)
             ),
         )
+        connectors = job_admission_datasources_dependencies(resources)
+        own_run = functools.partial(
+            own_runs.own_run,
+            dependencies=own_runs.OwnRunDependencies(
+                store=resources.postgres_db,
+                scope=functools.partial(
+                    prepare_job_admission_scope,
+                    dependencies=job_admission_scope_dependencies(resources, request),
+                ),
+                connectors_of=connectors.inherit_parent_ids,
+                for_jobs=connectors.filter_execution_kind_ids,
+            ),
+        )
     return scheduled_jobs.ScheduledJobsDependencies(
         store=resources.postgres_db,
         admit=functools.partial(admit_planned_job, resources),
         notices=notification_service_module.notification_service,
         check=check,
+        own_run=own_run,
     )
 
 
