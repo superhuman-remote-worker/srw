@@ -555,24 +555,19 @@ def repoint(
             return None
         wanted = moved.get(old, old)
         new, via = after._lookup(ref, now_at, markdown)
-        # Markdown readers have just one starting point and no fallback.
-        # Repair a broken relative path when either end moves.
+        # Markdown readers have just one starting point, no fallback, and tell
+        # upper from lower case. Repair a relative path when either end moves.
         decoded = unquote(ref) if markdown else ref
         base = _base(decoded, before.root) if markdown else style
-        if markdown and style == "relative" and (old != wanted or at != now_at):
-            original = posixpath.normpath(
-                posixpath.join(posixpath.dirname(at), decoded)
-            )
-            current = posixpath.normpath(
-                posixpath.join(posixpath.dirname(now_at), decoded)
-            )
-            if original == old and current != wanted:
-                return after._spelling(
-                    Link(ref, True, angle=angle), now_at, wanted, "relative"
-                )
-        if new == wanted and _STRENGTH[via] >= _STRENGTH[style]:
-            if not markdown or via == base or (old == wanted and at == now_at):
-                return None
+        touched = old != wanted or at != now_at
+        if markdown and base == "relative" and touched:
+            exact = posixpath.join(posixpath.dirname(now_at), decoded)
+            right = posixpath.normpath(exact) == wanted == new
+        else:
+            right = new == wanted and _STRENGTH[via] >= _STRENGTH[style]
+            right = right and (not markdown or via == base or not touched)
+        if right:
+            return None
         return after._spelling(Link(ref, markdown, angle=angle), now_at, wanted, base)
 
     def replacement(link: Link) -> str | None:

@@ -374,12 +374,12 @@ def test_case_only_rename_keeps_relative_markdown_exact_and_wiki_unchanged():
     )
 
 
-def test_case_change_in_the_source_folder_leaves_wrong_case_links_alone():
+def test_a_moved_note_has_its_wrong_case_links_repaired():
     photo = "knowledge/party/bowl.png"
     text = "![Bowl](bowl.png) [Other](BOWL.PNG) ![[bowl.png]]"
     assert move(
         text, {HERE: "knowledge/Party/menu.md"}, extra=[Named(photo, "bowl")]
-    ) == ("![Bowl](../party/bowl.png) [Other](BOWL.PNG) ![[bowl.png]]")
+    ) == ("![Bowl](../party/bowl.png) [Other](../party/bowl.png) ![[bowl.png]]")
 
 
 def test_a_relative_markdown_link_keeps_its_label_title_and_heading():
