@@ -89,6 +89,12 @@ import {KnowledgeDatePipe} from './knowledge-date.pipe';
           }
         </details>
       }
+      @if (shifted()) {
+        <div class="row quiet">
+          {{ 'knowledge.listChanged' | transloco }}
+          <app-button size="sm" variant="secondary" (clicked)="load()">{{ 'knowledge.reload' | transloco }}</app-button>
+        </div>
+      }
       <div aria-live="polite">
         @if (notice() || pending()) {
           <p class="quiet">{{ (notice() ? 'knowledge.words' : 'knowledge.pending') | transloco:{count: pending()} }}</p>
@@ -154,6 +160,7 @@ export class KnowledgeListComponent implements OnChanges {
   });
   readonly total = signal(0);
   readonly cursor = signal<string | null>(null);
+  readonly shifted = signal(false);
   readonly notice = signal(false);
   readonly pending = signal(0);
   readonly busy = signal(false);
@@ -200,6 +207,7 @@ export class KnowledgeListComponent implements OnChanges {
     this.notice.set(false);
     this.pending.set(0);
     if (!more) {
+      this.shifted.set(false);
       this.results.set([]);
       this.cursor.set(null);
     }
@@ -220,7 +228,15 @@ export class KnowledgeListComponent implements OnChanges {
     })));
     this.request = request.subscribe({
       next: result => {
-        this.results.update(previous => [...previous, ...result.notes]);
+        const previous = this.results();
+        const seen = new Set(previous.map(note => note.id));
+        const fresh = result.notes.filter(note => {
+          if (seen.has(note.id)) return false;
+          seen.add(note.id);
+          return true;
+        });
+        if (more && (result.total !== this.total() || fresh.length !== result.notes.length)) this.shifted.set(true);
+        this.results.set([...previous, ...fresh]);
         this.cursor.set(result.cursor);
         this.total.set(result.total);
         this.busy.set(false);

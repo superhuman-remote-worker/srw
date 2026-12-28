@@ -7,6 +7,7 @@ import {sanitizeMarkdownHtml} from '../../core/markdown/markdown-sanitizer';
 export type KnowledgeReference = Pick<KnowledgeTarget, 'ref' | 'markdown' | 'embed'> & {
   label: string;
   width?: number;
+  fragment?: string;
 };
 
 function localRef(address: string): string {
@@ -42,9 +43,10 @@ function knowledgeExtension(references: KnowledgeReference[]): MarkedExtension {
       },
       link({href, text, tokens}) {
         const ref = localRef(href);
-        if (!ref) return false;
-        return marker({ref, markdown: true, embed: false, label: text},
-          this.parser.parseInline(tokens) || escapeText(ref));
+        if (!ref && !href.startsWith('#')) return false;
+        const fragment = href.split('#').slice(1).join('#');
+        return marker({ref, fragment, markdown: true, embed: false, label: text},
+          this.parser.parseInline(tokens) || escapeText(href));
       },
     },
     extensions: [{
@@ -58,15 +60,16 @@ function knowledgeExtension(references: KnowledgeReference[]): MarkedExtension {
         const match = /^(!?)\[\[([^\[\]\n|]+?)(?:\\?\|([^\[\]\n]*))?\]\](?!\()/.exec(src);
         if (!match) return;
         const ref = localRef(match[2]);
-        if (!ref) return;
+        if (!ref && !match[2].trim().startsWith('#')) return;
+        const fragment = match[2].split('#').slice(1).join('#');
         return {
           type: 'knowledgeWikiLink', raw: match[0],
-          ref, embed: !!match[1], label: match[3] ?? '',
+          ref, fragment, embed: !!match[1], label: match[3] ?? '',
         };
       },
       renderer(token) {
-        const {ref, embed, label} = token;
-        return marker({ref, embed, label, markdown: false}, escapeText(token.raw));
+        const {ref, fragment, embed, label} = token;
+        return marker({ref, fragment, embed, label, markdown: false}, escapeText(token.raw));
       },
     }],
   };
@@ -75,7 +78,7 @@ function knowledgeExtension(references: KnowledgeReference[]): MarkedExtension {
 export function localReferences(text: string, extensions: MarkedExtension[] = []): Set<string> {
   const references: KnowledgeReference[] = [];
   new Marked(...extensions, knowledgeExtension(references)).parse(text, {async: false, gfm: true, breaks: true});
-  return new Set(references.map(link => link.ref));
+  return new Set(references.map(link => link.ref).filter(Boolean));
 }
 
 /** Mark each occurrence in a copy. Only a parsed destination can select a source offset. */

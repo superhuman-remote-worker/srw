@@ -1,13 +1,16 @@
 <div class="stack panel">
   <div class="row editor-head">
-    <h2>{{ (note() ? 'knowledge.editNote' : 'knowledge.new') | transloco }}</h2>
+    <h2>{{ (draft.original() ? 'knowledge.editNote' : 'knowledge.new') | transloco }}</h2>
     <div class="row end">
       <app-button variant="secondary" [disabled]="busy()" (clicked)="cancel.emit()">{{ 'knowledge.cancel' | transloco }}</app-button>
       <app-button class="save" [loading]="busy()" [disabled]="!canSave() || !!draft.conflict() || !!draft.retry()"
-        (clicked)="save()">{{ 'knowledge.save' | transloco }}</app-button>
+        (clicked)="save()">{{ (recovering() ? 'knowledge.saveNew' : 'knowledge.save') | transloco }}</app-button>
     </div>
   </div>
   <div class="feedback" aria-live="polite" tabindex="-1">
+    @if (recovering()) {
+      <p class="warning">{{ 'knowledge.savedThenDeleted' | transloco }}</p>
+    }
     @if (filesFailed()) {
       <div class="row warning">
         {{ 'knowledge.filesFailed' | transloco }}
@@ -96,7 +99,7 @@
       @if (field() === 'body') { <p class="error" role="alert">{{ error() }}</p> }
       <div [hidden]="preview()">
         <app-textarea inputId="kb-body" [value]="v.body" [rows]="14" [invalid]="field() === 'body'"
-          (valueChange)="draft.update({body:$event})" (keydown)="indent($event)" />
+          (valueChange)="draft.update({body:$event})" (keydown)="bodyKey($event)" />
       </div>
       @if (base().limits?.file_bytes && !preview()) {
         <div>
@@ -115,7 +118,7 @@
           <label for="kb-description">{{ 'knowledge.description' | transloco }}</label>
           <app-input inputId="kb-description" [value]="v.description" [maxLength]="1000" (valueChange)="draft.update({description:$event})" />
         </div>
-        @if (!note()) {
+        @if (!draft.original()) {
           <div>
             <label for="kb-folder">{{ 'knowledge.folder' | transloco }}</label>
             <app-input inputId="kb-folder" listId="kb-folders" [value]="v.folder" [invalid]="field() === 'folder'"
@@ -128,6 +131,6 @@
         }
       </div>
     </details>
-    @if (note()) { <p class="quiet">{{ 'knowledge.preserve' | transloco }}</p> }
+    @if (draft.original()) { <p class="quiet">{{ 'knowledge.preserve' | transloco }}</p> }
   </fieldset>
 </div>

@@ -43,7 +43,7 @@ import {message} from './knowledge-error';
               <p class="quiet">{{ 'knowledge.broken' | transloco:{path:row.path} }}</p>
             } @else if (row.version) {
               <div class="row end actions">
-                @let current = first && row.version === note().version;
+                @let current = first && row.version === note().version && row.path === note().path;
                 @if (current) { <span class="quiet">{{ 'knowledge.current' | transloco }}</span> }
                 <app-button size="sm" variant="secondary" [disabled]="busy()" (clicked)="view(row, false)">{{ 'knowledge.view' | transloco }}</app-button>
                 @if (!current) {
@@ -90,8 +90,6 @@ export class KnowledgeHistoryComponent implements OnChanges {
   private readonly injector = inject(Injector);
   private read?: Subscription;
   private returnFocus?: HTMLElement;
-  private restoreScroll?: () => void;
-  private stopWatching?: () => void;
   readonly note = input.required<Note>();
   readonly writing = input(false);
   readonly restoring = output<boolean>();
@@ -106,13 +104,13 @@ export class KnowledgeHistoryComponent implements OnChanges {
   readonly selected = signal('');
 
   constructor() {
-    this.destroyRef.onDestroy(() => this.stopWatching?.());
     afterNextRender(() => this.host.querySelector('h2')?.focus());
   }
 
   ngOnChanges(changes: SimpleChanges) {
     const note = changes['note'];
-    if (!note || note.previousValue?.version === note.currentValue.version) return;
+    if (!note || (note.previousValue?.version === note.currentValue.version &&
+        note.previousValue?.path === note.currentValue.path)) return;
     this.refresh();
   }
 
@@ -153,7 +151,6 @@ export class KnowledgeHistoryComponent implements OnChanges {
   restore(row: Version) {
     const n = this.note();
     if (!window.confirm(this.i18n.translate('knowledge.restoreConfirm', {title: n.title}))) return;
-    this.rememberScroll();
     this.returnFocus = this.host.querySelector<HTMLElement>('button:focus') ?? undefined;
     this.restoring.emit(true);
     this.start(row.commit);
@@ -165,7 +162,7 @@ export class KnowledgeHistoryComponent implements OnChanges {
       next: saved => {
         this.toast.success(this.i18n.translate('knowledge.restored'));
         this.changed.emit(saved);
-        if (n.version === saved.version) this.refresh();
+        if (n.version === saved.version && n.path === saved.path) this.refresh();
       },
       error: err => {
         if (err.status === 412) {
@@ -179,44 +176,14 @@ export class KnowledgeHistoryComponent implements OnChanges {
     });
   }
 
-  // Collapsing a comparison can clamp scrollTop before restored pictures have a size.
-  private rememberScroll() {
-    this.stopWatching?.();
-    const page = this.host.closest('app-project-detail-page');
-    const note = this.host.closest('app-knowledge-note');
-    if (!page || !note) return;
-    const top = page.scrollTop;
-    const events = new AbortController();
-    const observer = new ResizeObserver(() => keep());
-    const stop = () => {
-      observer.disconnect();
-      events.abort();
-      this.restoreScroll = undefined;
-      this.stopWatching = undefined;
-    };
-    const keep = () => {
-      page.scrollTop = top;
-      if (page.scrollTop === top) stop();
-    };
-    for (const event of ['pointerdown', 'wheel', 'touchstart', 'keydown']) {
-      page.addEventListener(event, stop, {capture: true, signal: events.signal});
-    }
-    this.restoreScroll = () => {
-      observer.observe(note);
-      keep();
-    };
-    this.stopWatching = stop;
-  }
-
   private focusAfterRestore() {
     const button = this.returnFocus;
     this.returnFocus = undefined;
-    if ((!button && !this.restoreScroll) || this.destroyRef.destroyed) return;
+    if (!button || this.destroyRef.destroyed) return;
     afterNextRender(() => {
-      if (button && document.activeElement === document.body) {
+      if (document.activeElement === document.body) {
         (button.isConnected ? button : this.host.querySelector('h2'))?.focus({preventScroll: true});
       }
-      this.restoreScroll?.();
     }, {injector: this.injector});
   }
 

@@ -33,6 +33,12 @@ describe('Note comparison', () => {
     fixture.detectChanges();
     expect(host.querySelector('pre, .diff')).toBeNull();
     expect(host.textContent).toContain(en.knowledge.sameText);
+    before.set('Broth\n');
+    fixture.detectChanges();
+    expect(host.textContent).toContain('Only the final line break differs.');
+    before.set('Broth\r\n');
+    fixture.detectChanges();
+    expect(host.textContent).toContain('Only the final line break differs.');
   });
 
   it('keeps three lines on both sides, expands one fold and resets on a new comparison', () => {

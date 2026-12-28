@@ -4,10 +4,14 @@ import {Note, NoteWrite} from '../../core/models/knowledge.model';
 import {newRequestId} from '../../core/util/request-id';
 import {detail} from './knowledge-error';
 
+export function visibleText(body: string) {
+  return body.replace(/\r\n?/g, '\n');
+}
+
 function fields(n: Note | null) {
   return {
     title: n?.title ?? '', type: n?.type ?? 'learning', status: n?.status ?? 'active',
-    tags: n?.tags.join(', ') ?? '', body: n?.body ?? '', description: n?.description ?? '',
+    tags: n?.tags.join(', ') ?? '', body: visibleText(n?.body ?? ''), description: n?.description ?? '',
     folder: n ? n.path.slice(0, n.path.lastIndexOf('/')) : 'knowledge',
   };
 }
@@ -30,10 +34,19 @@ export class NoteDraft {
     if (v.type !== before.type) patch.type = v.type;
     if (v.tags !== before.tags) {
       const tags = v.tags.split(',').map(t => t.trim()).filter(Boolean);
-      if (JSON.stringify(tags) !== JSON.stringify(n?.tags ?? [])) patch.tags = tags;
+      if (n) {
+        const original = new Set(n.tags.map(tag => tag.trim().toLowerCase()));
+        const wanted = new Set(tags.map(tag => tag.toLowerCase()));
+        const add = [...wanted].filter(tag => !original.has(tag));
+        const remove = [...original].filter(tag => !wanted.has(tag));
+        if (add.length) patch.tags_add = add;
+        if (remove.length) patch.tags_remove = remove;
+      } else if (tags.length) patch.tags = tags;
     }
-    if (v.body !== before.body) {
-      patch.body = v.body;
+    const body = visibleText(v.body);
+    if (body !== before.body) {
+      const ending = n?.body.match(/\r\n?|\n/)?.[0] ?? '\n';
+      patch.body = body.replaceAll('\n', ending);
       if (n) patch.version = n.version;
     }
     if (!n && v.folder !== before.folder) patch.folder = v.folder;

@@ -6,6 +6,7 @@ import {MarkdownComponent, MarkdownService} from 'ngx-markdown';
 import {EMPTY, Subject, Subscription, catchError, map, mergeMap, of, tap} from 'rxjs';
 import {KnowledgeMarkdownService, indexKnowledgeTargets} from './knowledge-markdown';
 import {Note} from '../../core/models/knowledge.model';
+import {newRequestId} from '../../core/util/request-id';
 import {KnowledgeService} from '../../core/services/knowledge.service';
 import {Preview, previewLookup} from './draft-files';
 import {KnowledgeFile} from './knowledge-file';
@@ -22,7 +23,7 @@ import {KnowledgeFileComponent} from './knowledge-file.component';
 export class KnowledgeFilesDirective implements OnChanges, OnDestroy {
   @Input('appKnowledgeFiles') projectId!: string;
   @Input() filesSupported = true;
-  @Input() knowledgeNote!: Pick<Note, 'id' | 'body'> & {path?: string; draftPreview?: Preview};
+  @Input() knowledgeNote!: Pick<Note, 'id' | 'body'> & Partial<Pick<Note, 'path' | 'version' | 'index'>> & {draftPreview?: Preview};
   readonly unavailable = signal(false);
 
   private readonly api = inject(KnowledgeService);
@@ -34,6 +35,7 @@ export class KnowledgeFilesDirective implements OnChanges, OnDestroy {
   private readonly files = new Map<string, KnowledgeFile>();
   private readonly queue = new Subject<KnowledgeFile>();
   private readonly pictures = new Map<Element, KnowledgeFile>();
+  private readonly headings = new Map<string, HTMLElement>();
   private observer?: IntersectionObserver;
   private requests = new Subscription();
 
@@ -56,6 +58,7 @@ export class KnowledgeFilesDirective implements OnChanges, OnDestroy {
     this.requests.unsubscribe();
     this.observer?.disconnect();
     this.pictures.clear();
+    this.headings.clear();
     this.views.clear();
     for (const file of this.files.values()) file.dispose();
     this.files.clear();
@@ -75,6 +78,13 @@ export class KnowledgeFilesDirective implements OnChanges, OnDestroy {
       ), 3),
     ).subscribe());
 
+    for (const heading of this.host.querySelectorAll<HTMLElement>('h1, h2, h3, h4, h5, h6')) {
+      heading.id = 'kb-heading-' + newRequestId();
+      heading.tabIndex = -1;
+      const title = headingKey(heading.textContent ?? '');
+      if (!this.headings.has(title)) this.headings.set(title, heading);
+    }
+
     const cards: ComponentRef<KnowledgeFileComponent>[] = [];
     for (const marker of this.host.querySelectorAll<HTMLElement>('span[data-kb-ref]')) {
       const ref = this.parser.references[Number(marker.dataset['kbRef'])];
@@ -86,28 +96,49 @@ export class KnowledgeFilesDirective implements OnChanges, OnDestroy {
       card.setInput('reference', {...ref, label});
       card.setInput('file', new KnowledgeFile('', () => this.resolve(cards)));
       marker.replaceWith(card.location.nativeElement);
-      cards.push(card);
+      if (!ref.ref || (ref.fragment && ref.ref === this.knowledgeNote.id)) this.anchor(card);
+      else cards.push(card);
     }
     if (cards.length) this.resolve(cards);
+  }
+
+  private anchor(card: ComponentRef<KnowledgeFileComponent>) {
+    const ref = card.instance.reference;
+    let text = ref.fragment ?? '';
+    try { text = decodeURIComponent(text); } catch { /* Literal percent sign. */ }
+    const element = this.headings.get(headingKey(text));
+    if (element) {
+      const url = new URL(this.host.ownerDocument.location.href);
+      url.hash = element.id;
+      card.setInput('heading', {element, href: url.href});
+    } else {
+      card.setInput('reference', {...ref, label: ref.label || text || '#'});
+      card.instance.file.state.set('unavailable');
+    }
   }
 
   private resolve(cards: ComponentRef<KnowledgeFileComponent>[]): void {
     for (const card of cards) card.instance.file.state.set('loading');
     const {id, draftPreview: preview} = this.knowledgeNote;
     const resolve = preview ? previewLookup(preview) : null;
-    const targets = id ? this.api.targets(this.projectId, id) : of([]);
+    const targets = id ? this.api.targets(this.projectId, id, this.knowledgeNote) : of([]);
     this.requests.add(targets
-      .pipe(map(indexKnowledgeTargets))
+      .pipe(map(rows => rows && indexKnowledgeTargets(rows)))
       .subscribe({
         next: lookup => {
           for (const card of cards) {
             const ref = card.instance.reference;
             const candidate = resolve?.(ref.ref);
             const local = candidate?.local;
-            const saved = lookup(ref);
+            if (!lookup && !candidate) {
+              card.instance.file.state.set('unavailable');
+              continue;
+            }
+            const saved = lookup?.(ref);
             const target = local || !saved?.kind ? candidate : saved;
             if (target?.kind === 'note' && target.id) {
-              card.setInput('link', {project: this.projectId, id: target.id});
+              if (ref.fragment && target.id === id) this.anchor(card);
+              else card.setInput('link', {project: this.projectId, id: target.id});
               continue;
             }
             if (target?.kind !== 'file' || !target.path) {
@@ -125,7 +156,8 @@ export class KnowledgeFilesDirective implements OnChanges, OnDestroy {
         },
         error: () => {
           this.unavailable.set(!this.filesSupported);
-          for (const card of cards) card.instance.file.state.set(this.filesSupported ? 'failed' : 'unavailable');
+          const retry = this.filesSupported && this.knowledgeNote.index?.text !== 'pending';
+          for (const card of cards) card.instance.file.state.set(retry ? 'failed' : 'unavailable');
         },
       }));
   }
@@ -147,4 +179,8 @@ export class KnowledgeFilesDirective implements OnChanges, OnDestroy {
     this.pictures.set(element, file);
     this.observer.observe(element);
   }
+}
+
+function headingKey(text: string) {
+  return text.normalize('NFC').trim().toLowerCase().replace(/\s+/g, '-');
 }

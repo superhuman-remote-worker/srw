@@ -3,7 +3,7 @@ import {Injectable, inject} from '@angular/core';
 import {map, throwError} from 'rxjs';
 import {environment} from '../environment';
 import {
-  Base, DeletedNote, FileEntry, KnowledgeTarget, Note, NoteCard, NoteWrite, STATUSES, Version, WrittenNote,
+  Base, DeletedNote, DeletedWrite, FileEntry, KnowledgeTarget, Note, NoteCard, NoteWrite, STATUSES, Version, WrittenNote,
 } from '../models/knowledge.model';
 
 export interface Filters {
@@ -54,9 +54,10 @@ export class KnowledgeService {
     return this.http.get<Note>(noteUrl(base, id), {params: commit ? {commit} : {include: 'links'}});
   }
 
-  targets(base: string, id: string) {
-    return this.http.get<{targets: KnowledgeTarget[]}>(noteUrl(base, id), {params: {include: 'targets'}})
-      .pipe(map(({targets}) => {
+  targets(base: string, id: string, expected?: Partial<Pick<Note, 'path' | 'version'>>) {
+    return this.http.get<Note & {targets: KnowledgeTarget[]}>(noteUrl(base, id), {params: {include: 'targets'}})
+      .pipe(map(({targets, version, path}) => {
+        if (expected?.version && (expected.version !== version || expected.path !== path)) return null;
         if (!Array.isArray(targets)) throw new Error('Missing knowledge targets');
         return targets;
       }));
@@ -64,8 +65,8 @@ export class KnowledgeService {
 
   save(base: string, id: string | null, fields: NoteWrite) {
     return id === null
-      ? this.http.post<WrittenNote>(baseUrl(base) + '/notes', fields)
-      : this.http.patch<WrittenNote>(noteUrl(base, id), fields);
+      ? this.http.post<WrittenNote | DeletedWrite>(baseUrl(base) + '/notes', fields)
+      : this.http.patch<WrittenNote | DeletedWrite>(noteUrl(base, id), fields);
   }
 
   delete(base: string, note: Note) {
@@ -90,13 +91,20 @@ export class KnowledgeService {
   }
 
   file(base: string, path: string) {
+    return this.fileWithVersion(base, path).pipe(map(file => file.body));
+  }
+
+  fileWithVersion(base: string, path: string) {
     const url = fileUrl(base, path);
-    return url ? this.http.get(url, {responseType: 'blob'}) : throwError(() => new Error('Invalid path'));
+    if (!url) return throwError(() => new Error('Invalid path'));
+    return this.http.get(url, {responseType: 'blob', observe: 'response'}).pipe(
+      map(response => ({body: response.body!, version: response.headers.get('ETag')?.replace(/^"|"$/g, '')})),
+    );
   }
 
   upload(base: string, path: string, file: File) {
     const url = fileUrl(base, path);
-    return url ? this.http.put(url, file, {headers: {'If-None-Match': '*'}})
+    return url ? this.http.put<{path: string; version: string}>(url, file, {headers: {'If-None-Match': '*'}})
       : throwError(() => new Error('Invalid path'));
   }
 }

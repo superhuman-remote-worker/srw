@@ -1,6 +1,7 @@
-import {ChangeDetectionStrategy, Component, input, linkedSignal} from '@angular/core';
+import {ChangeDetectionStrategy, Component, computed, input, linkedSignal} from '@angular/core';
 import {TranslocoPipe} from '@jsverse/transloco';
 import {DiffLine, lineDiff} from '../../core/util/line-diff';
+import {visibleText} from './note-draft';
 import {AppButtonComponent} from '../../ui/button';
 
 export function boundedDiff(before: string, after: string) {
@@ -67,7 +68,7 @@ function fold(lines: DiffLine[]): Row[] {
             }
           }
         </div>
-      } @else { <p class="quiet">{{ 'knowledge.sameText' | transloco }}</p> }
+      } @else { <p class="quiet">{{ (finalBreak() ? 'knowledge.finalBreak' : 'knowledge.sameText') | transloco }}</p> }
     } @else {
       <p class="quiet">{{ 'knowledge.diffLimit' | transloco }}</p>
       <div class="pair">
@@ -81,8 +82,14 @@ export class KnowledgeCompareComponent {
   readonly before = input.required<string>();
   readonly after = input.required<string>();
   readonly draft = input(false);
+  readonly finalBreak = computed(() => {
+    const before = visibleText(this.before());
+    const after = visibleText(this.after());
+    return before + '\n' === after || after + '\n' === before;
+  });
   readonly diff = linkedSignal(() => {
-    const lines = boundedDiff(this.before(), this.after());
+    if (this.finalBreak()) return [];
+    const lines = boundedDiff(visibleText(this.before()), visibleText(this.after()));
     return lines && fold(lines);
   });
 

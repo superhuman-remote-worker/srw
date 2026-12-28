@@ -20,7 +20,10 @@ function refuse(status: number, code: string, note?: Note) {
 }
 
 function editor(note: Note | null = soup, limit: number | undefined = 10) {
-  const api = {files: vi.fn(() => of([])), save: vi.fn().mockReturnValue(of(soup)), upload: vi.fn().mockReturnValue(of({}))};
+  const api = {
+    files: vi.fn().mockReturnValue(of([])), note: vi.fn().mockReturnValue(of(note)),
+    save: vi.fn().mockReturnValue(of(soup)), upload: vi.fn().mockReturnValue(of({version: 'f1'})),
+  };
   const text = document.createElement('textarea');
   const host = document.createElement('div');
   host.append(text);
@@ -49,8 +52,164 @@ describe('Knowledge editor', () => {
     draft.update({tags: 'peas, ', description: '', status: 'resolved', title: 'Green soup'});
     expect(draft.changes()).toEqual({description: null, status: 'resolved', title: 'Green soup'});
     draft.update({tags: '', body: ''});
-    expect(draft.changes()).toEqual({description: null, status: 'resolved', title: 'Green soup', tags: [],
+    expect(draft.changes()).toEqual({description: null, status: 'resolved', title: 'Green soup', tags_remove: ['peas'],
       body: '', version: 'v1'});
+  });
+
+  it('sends only tag changes against the tags at open, including after a conflict', async () => {
+    const {api, form, draft} = editor({...soup, tags: ['ready', 'peas']});
+    draft.update({tags: ' Ready, mint, MINT'});
+    expect(draft.changes()).toEqual({tags_add: ['mint'], tags_remove: ['peas']});
+    draft.update({body: 'Hot'});
+    api.save.mockReturnValueOnce(refuse(412, 'version_changed', {...soup, version: 'v2', tags: ['peas', 'salt']}));
+    await form.save();
+    await form.save(true);
+    expect(api.save.mock.calls[1][2]).toEqual({body: 'Hot', version: 'v2', tags_add: ['mint'],
+      tags_remove: ['peas'], idempotency_key: expect.any(String)});
+  });
+
+  it('ignores a textarea line ending conversion and sends edited text with CRLF', () => {
+    const draft = new NoteDraft();
+    draft.reset({...soup, body: 'Peas\r\nMint\r\n\r\n'});
+    draft.update({body: 'Peas\nMint\n\n'});
+    expect(draft.dirty()).toBe(false);
+    draft.update({tags: 'peas, mint'});
+    expect(draft.changes()).toEqual({tags_add: ['mint']});
+    draft.update({body: 'Peas\nSalt\n\n'});
+    expect(draft.changes().body).toBe('Peas\r\nSalt\r\n\r\n');
+  });
+
+  it.each([null, soup])('keeps the draft after a deleted replay and offers a fresh create for %s', async initial => {
+    const {api, form, draft} = editor(initial);
+    const saved = vi.fn();
+    form.saved.subscribe(saved);
+    draft.update({title: 'Bowl', body: 'Keep this', tags: 'mint'});
+    api.save.mockReturnValueOnce(refuse(503, 'storage_unavailable'))
+      .mockReturnValueOnce(of({id: 'bowl', path: 'knowledge/bowl.md', repeated: true, deleted: true}));
+    await form.save();
+    await form.save();
+    expect(saved).not.toHaveBeenCalled();
+    expect(form.locked()).toBe(false);
+    expect(draft.value().body).toBe('Keep this');
+    expect(draft.dirty()).toBe(true);
+    expect(form.recovering()).toBe(true);
+    expect(draft.original()).toBeNull();
+    await form.save();
+    expect(api.save.mock.calls[2][1]).toBeNull();
+    expect(api.save.mock.calls[2][2]).toMatchObject({title: 'Bowl', body: 'Keep this', tags: ['mint']});
+    expect(api.save.mock.calls[2][2].idempotency_key).not.toBe(api.save.mock.calls[0][2].idempotency_key);
+  });
+
+  it('checks the current path before upload and adjusts only staged links after a move', async () => {
+    const {form, api, draft, text} = editor();
+    text.value = 'Keep [old](old.pdf) ';
+    text.setSelectionRange(text.value.length, text.value.length);
+    form.add([new File([], 'plan.pdf')] as unknown as FileList);
+    api.note.mockReturnValue(of({...soup, path: 'knowledge/other/soup.md'}));
+    api.upload.mockReturnValueOnce(refuse(409, 'path_exists'));
+    await form.save();
+    expect(api.note).toHaveBeenCalledWith('garden', 'soup');
+    expect(api.note.mock.invocationCallOrder[0]).toBeLessThan(api.upload.mock.invocationCallOrder[0]);
+    expect(api.upload.mock.calls.map(c => c[1])).toEqual(['knowledge/other/plan.pdf', 'knowledge/other/plan-2.pdf']);
+    expect(api.save.mock.calls[0][2].body).toBe('Keep [old](old.pdf) [plan.pdf](plan-2.pdf)');
+    expect(api.save.mock.calls[0][2].folder).toBeUndefined();
+    expect(draft.dirty()).toBe(false);
+  });
+
+  it('checks names again in the new folder before any upload', async () => {
+    const {api, form} = editor();
+    form.add([new File([], 'plan.pdf')] as unknown as FileList);
+    api.note.mockReturnValue(of({...soup, path: 'knowledge/hot/soup.md'}));
+    api.files.mockReturnValue(of([
+      {path: 'knowledge/hot/PLAN.pdf', kind: 'file'},
+      {path: 'knowledge/hot/Plan-2.pdf/menu.md', kind: 'note'},
+    ]));
+    await form.save();
+    expect(api.upload.mock.calls.map(call => call[1])).toEqual(['knowledge/hot/plan-3.pdf']);
+    expect(api.save.mock.calls[0][2].body).toContain('[plan.pdf](plan-3.pdf)');
+  });
+
+  it('updates a staged relative link after a move between a refusal and a retry', async () => {
+    const {api, form} = editor();
+    form.add([new File([], 'plan.pdf')] as unknown as FileList);
+    api.save.mockReturnValueOnce(refuse(422, 'invalid_header'));
+    await form.save();
+    api.note.mockReturnValue(of({...soup, path: 'knowledge/hot/soup.md'}));
+    api.files.mockReturnValue(of([{path: 'knowledge/recipes/plan.pdf', version: 'f1'}]));
+    await form.save();
+    expect(api.upload).toHaveBeenCalledOnce();
+    expect(api.save.mock.calls[1][2].body).toContain('[plan.pdf](../recipes/plan.pdf)');
+  });
+
+  it('stops before uploading if the current note path cannot be read', async () => {
+    const {form, api, draft} = editor();
+    form.add([new File([], 'plan.pdf')] as unknown as FileList);
+    api.note.mockReturnValue(refuse(404, 'not_found'));
+    await form.save();
+    expect(api.upload).not.toHaveBeenCalled();
+    expect(api.save).not.toHaveBeenCalled();
+    expect(draft.dirty()).toBe(true);
+  });
+
+  it('reports a failed file list separately from an upload with no answer', async () => {
+    const {api, form} = editor();
+    form.add([new File([], 'plan.pdf')] as unknown as FileList);
+    api.files.mockReturnValueOnce(refuse(503, 'storage_unavailable'));
+    await form.save();
+    expect(api.upload).not.toHaveBeenCalled();
+    expect(form.uploadUnknown()).toBe(false);
+    expect(form.error()).toBe('Refused');
+    api.upload.mockReturnValueOnce(refuse(503, 'storage_unavailable'));
+    await form.save();
+    expect(form.uploadUnknown()).toBe(true);
+    expect(api.save).not.toHaveBeenCalled();
+  });
+
+  it('uses the undoable editing operation when dropping a file over selected words', () => {
+    const {form, text} = editor();
+    text.setSelectionRange(0, 5);
+    const insert = vi.fn((_command: string, _ui: boolean, value: string) => {
+      text.setRangeText(value);
+      return true;
+    });
+    Object.defineProperty(document, 'execCommand', {value: insert, configurable: true});
+    try {
+      form.add([new File([], 'list.pdf')] as unknown as FileList);
+      expect(insert).toHaveBeenCalledWith('insertText', false, '[list.pdf](list.pdf)');
+      expect(text.value).toBe('[list.pdf](list.pdf) warm.');
+    } finally {
+      Reflect.deleteProperty(document, 'execCommand');
+    }
+  });
+
+  it('can undo a replacement when the browser lacks insertText', async () => {
+    const {api, form, text, draft} = editor();
+    text.setSelectionRange(0, 5);
+    form.add([new File([], 'list.pdf')] as unknown as FileList);
+    const undo = new KeyboardEvent('keydown', {key: 'z', ctrlKey: true, cancelable: true});
+    text.onkeydown = event => form.bodyKey(event);
+    text.dispatchEvent(undo);
+    expect(undo.defaultPrevented).toBe(true);
+    expect(text.value).toBe(soup.body);
+    expect(draft.dirty()).toBe(false);
+    draft.update({tags: 'peas, mint'});
+    await form.save();
+    expect(api.upload).not.toHaveBeenCalled();
+  });
+
+  it('restores selected text when collision numbering clears native undo before a refusal', async () => {
+    const {api, form, text, draft} = editor();
+    text.setSelectionRange(0, 5);
+    form.add([new File([], 'list.pdf')] as unknown as FileList);
+    api.upload.mockReturnValueOnce(refuse(409, 'path_exists'));
+    api.save.mockReturnValueOnce(refuse(422, 'invalid_header'));
+    await form.save();
+    text.value = draft.value().body;
+    expect(text.value).toBe('[list.pdf](list-2.pdf) warm.');
+    text.onkeydown = event => form.bodyKey(event);
+    text.dispatchEvent(new KeyboardEvent('keydown', {key: 'z', ctrlKey: true, cancelable: true}));
+    expect(text.value).toBe(soup.body);
+    expect(draft.dirty()).toBe(false);
   });
 
   it('creates a note without a version and trims comma-separated tags', async () => {
@@ -140,7 +299,7 @@ describe('Knowledge editor', () => {
 
   it('indents only lists and lets Escape then Tab or Shift+Tab move focus', () => {
     const {form, text} = editor();
-    text.onkeydown = e => form.indent(e);
+    text.onkeydown = e => form.bodyKey(e);
     const press = (key: string, shiftKey = false) => text.dispatchEvent(new KeyboardEvent('keydown', {key, shiftKey, cancelable: true}));
     expect(press('Tab')).toBe(true);
     text.value = '- Peas';
@@ -161,6 +320,7 @@ describe('Knowledge editor', () => {
     await form.save();
     expect(api.upload.mock.invocationCallOrder[0]).toBeLessThan(api.save.mock.invocationCallOrder[0]);
     expect(api.upload.mock.calls[0][1]).toMatch(/^knowledge\/recipes\/Soup-/);
+    api.files.mockReturnValue(of([{path: api.upload.mock.calls[0][1], version: 'f1', kind: 'file'}]));
     draft.update({title: 'Lunch'});
     await form.save();
     expect(api.upload).toHaveBeenCalledOnce();

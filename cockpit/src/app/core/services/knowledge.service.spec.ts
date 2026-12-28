@@ -69,6 +69,14 @@ describe('KnowledgeService', () => {
     expect(http.expectOne({method: 'POST', url: url + '/restore'}).request.body).toEqual({});
   });
 
+  it('keeps the file version with the bytes of an uncertain upload', () => {
+    const found = vi.fn();
+    const body = new Blob(['peas']);
+    api.fileWithVersion('garden', 'knowledge/peas.txt').subscribe(found);
+    http.expectOne(base + '/files/knowledge/peas.txt').flush(body, {headers: {ETag: '"file-version"'}});
+    expect(found).toHaveBeenCalledWith({body, version: 'file-version'});
+  });
+
   it('sends raw bytes, signed in, create-only, and rejects unsafe paths before HTTP', () => {
     const file = new File(['peas'], 'peas.txt');
     api.upload('garden', 'knowledge/Fresh peas.txt', file).subscribe();

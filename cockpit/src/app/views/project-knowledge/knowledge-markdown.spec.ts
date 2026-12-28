@@ -69,10 +69,11 @@ describe('Knowledge Markdown', () => {
     expect(html).toContain('href="https://example.test/"');
     expect(notes.references).toEqual([
       {ref: '../Bö wl &amp; salt.png', markdown: true, embed: true, label: 'Bowl', width: 300},
-      {ref: 'bowl.png', markdown: false, embed: true, label: '', width: 230},
-      {ref: 'recipe.pdf', markdown: false, embed: false, label: 'Recipe'},
-      {ref: '../a%20b.pdf', markdown: true, embed: false, label: 'Report'},
-      {ref: '<img src=x>', markdown: false, embed: true, label: '<b>'},
+      {ref: 'bowl.png', fragment: '', markdown: false, embed: true, label: '', width: 230},
+      {ref: 'recipe.pdf', fragment: 'page=3', markdown: false, embed: false, label: 'Recipe'},
+      {ref: '../a%20b.pdf', fragment: 'page=3', markdown: true, embed: false, label: 'Report'},
+      {ref: '<img src=x>', fragment: '', markdown: false, embed: true, label: '<b>'},
+      {ref: '', fragment: 'heading', markdown: true, embed: false, label: 'Section'},
     ]);
   });
 

@@ -69,12 +69,13 @@ export class KnowledgeEditorComponent implements OnInit {
   readonly existing = signal<Note | null>(null);
   readonly preview = signal(false);
   readonly previewNote = computed(() => ({
-    id: this.note()?.id ?? '', body: this.draft.value().body,
+    id: this.draft.original()?.id ?? '', body: this.draft.value().body,
     draftPreview: {
       folder: this.attachments.folder(), files: this.files(),
       local: new Map(this.attachments.items().map(item => [item.ref, item.file])),
     },
   }));
+  readonly recovering = signal(false);
   readonly busy = signal(false);
   readonly locked = computed(() => this.busy() || !!this.draft.retry());
   readonly canSave = computed(() => !this.busy() && !!this.draft.value().title.trim() && this.draft.dirty());
@@ -145,11 +146,16 @@ export class KnowledgeEditorComponent implements OnInit {
     }
   }
 
-  indent(event: KeyboardEvent) {
+  bodyKey(event: KeyboardEvent) {
+    const field = event.target as HTMLTextAreaElement;
+    if ((event.ctrlKey || event.metaKey) && !event.shiftKey && event.key.toLowerCase() === 'z' &&
+        !this.locked() && this.attachments.undoInsertion(field)) {
+      event.preventDefault();
+      return;
+    }
     const escape = this.escapeTab;
     this.escapeTab = event.key === 'Escape';
     if (event.key !== 'Tab' || escape || event.shiftKey || event.ctrlKey || event.metaKey) return;
-    const field = event.target as HTMLTextAreaElement;
     const pos = field.selectionStart;
     const start = field.value.lastIndexOf('\n', pos - 1) + 1;
     if (!/^\s*(?:[-*+]|\d+[.)])\s/.test(field.value.slice(start).split('\n', 1)[0])) return;
@@ -163,7 +169,7 @@ export class KnowledgeEditorComponent implements OnInit {
     if (!current || !window.confirm(this.i18n.translate('knowledge.replace'))) return;
     this.draft.reset(current);
     this.current.emit(current);
-    this.attachments.items.set([]);
+    this.attachments.clear();
     this.error.set('');
     this.field.set('');
     this.preview.set(false);
@@ -182,7 +188,8 @@ export class KnowledgeEditorComponent implements OnInit {
       } catch (error) {
         if (this.destroyRef.destroyed) return;
         this.busy.set(false);
-        if (error instanceof HttpErrorResponse && (!error.status || error.status === 503)) {
+        if (error instanceof HttpErrorResponse && (!error.status || error.status === 503) &&
+            this.attachments.items().some(item => item.uncertain)) {
           this.uploadUnknown.set(true);
         } else this.report(error);
         this.focus(this.field() ? '#kb-' + this.field() : '.feedback');
@@ -192,8 +199,16 @@ export class KnowledgeEditorComponent implements OnInit {
     if (this.destroyRef.destroyed) return;
     const sent = this.draft.retry() ?? this.draft.request();
     try {
-      const saved = await firstValueFrom(this.api.save(this.base().id, this.note()?.id ?? null, sent));
+      const saved = await firstValueFrom(this.api.save(this.base().id, this.draft.original()?.id ?? null, sent));
       if (this.destroyRef.destroyed) return;
+      if (saved.deleted) {
+        const value = this.draft.value();
+        this.draft.reset(null);
+        this.draft.update(value);
+        this.recovering.set(true);
+        this.focus('.feedback');
+        return;
+      }
       this.draft.reset(saved);
       this.saved.emit(saved);
     } catch (err) {
@@ -227,6 +242,8 @@ export class KnowledgeEditorComponent implements OnInit {
     if (!area || !files || !limit || this.locked() || this.preview()) return;
     this.error.set('');
     this.field.set('');
+    const selection = {before: area.value, start: area.selectionStart, end: area.selectionEnd};
+    let native = true;
     for (const file of Array.from(files)) {
       if (file.size > limit) {
         this.error.set(this.i18n.translate('knowledge.tooLarge', {name: file.name, size: limit}));
@@ -234,9 +251,14 @@ export class KnowledgeEditorComponent implements OnInit {
         continue;
       }
       const text = this.attachments.add(file, pasted, this.files());
-      area.setRangeText(text, area.selectionStart, area.selectionEnd, 'end');
+      area.focus();
+      if (!document.execCommand?.('insertText', false, text)) {
+        native = false;
+        area.setRangeText(text, area.selectionStart, area.selectionEnd, 'end');
+      }
       this.draft.update({body: area.value});
     }
+    this.attachments.rememberInsertion(selection, area.value, native);
     area.focus();
   }
 
@@ -246,7 +268,7 @@ export class KnowledgeEditorComponent implements OnInit {
     if (code === 'id_exists') {
       this.field.set('title');
       this.existing.set(note ?? null);
-    } else if ((code === 'path_exists' || code === 'invalid_path') && !this.note()) {
+    } else if ((code === 'path_exists' || code === 'invalid_path') && !this.draft.original()) {
       this.field.set('folder');
     } else if (code === 'invalid_header' || code === 'note_too_large') {
       this.field.set('body');
