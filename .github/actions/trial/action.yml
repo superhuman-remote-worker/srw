@@ -37,13 +37,15 @@ runs:
       run: |
         sudo apt-get update
         sudo apt-get install -y --no-install-recommends skopeo
-    - name: Install build tools and the pinned Chromium client
+    - name: Install build tools and the pinned Playwright client
       working-directory: cockpit
       shell: bash
       run: |
         python -m pip install PyYAML==6.0.3
         npm ci --ignore-scripts
-        npx --no-install playwright install --with-deps chromium
+        # The hosted image includes Chrome. Playwright 1.59 has no Chromium
+        # download for Ubuntu 26.04, so use the installed Chrome channel.
+        google-chrome --version
     - name: Build from the verified chart
       shell: bash
       env:
@@ -60,6 +62,7 @@ runs:
     - name: Test login, chat, concurrent jobs, restart and replacement
       shell: bash
       env:
+        TRIAL_BROWSER_CHANNEL: chrome
         VARIANT: ${{ inputs.variant }}
         TRIAL_IMAGE: ${{ inputs.image }}
         CHART: ${{ inputs.chart }}

@@ -240,6 +240,17 @@ def test_the_tested_chart_is_the_published_chart():
     assert trial.index(build) < trial.index(smoke)
 
 
+def test_trial_uses_the_hosted_browser_with_the_locked_playwright_client():
+    # Playwright 1.59 cannot install its browser on the Ubuntu 26.04 runner.
+    commands = "\n".join(step.get("run", "") for step in TRIAL_STEPS)
+    assert "npm ci" in commands
+    assert "playwright install" not in commands
+    smoke = next(s for s in TRIAL_STEPS if "trial.sh test" in s.get("run", ""))
+    assert smoke["env"]["TRIAL_BROWSER_CHANNEL"] == "chrome"
+    verify = (ROOT / "tests/e2e/trial/verify.cjs").read_text()
+    assert "channel: process.env.TRIAL_BROWSER_CHANNEL" in verify
+
+
 @pytest.mark.parametrize(
     ("variant", "flag"),
     [

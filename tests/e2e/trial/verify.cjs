@@ -148,7 +148,7 @@ async function main() {
   const args = node
     ? ['--host-resolver-rules=MAP localhost:8443 ' + node + ':30443', '--no-proxy-server']
     : [];
-  const browser = await chromium.launch({args});
+  const browser = await chromium.launch({args, channel: process.env.TRIAL_BROWSER_CHANNEL});
   try {
     await verify(await browser.newPage({ignoreHTTPSErrors: true, baseURL: origin}));
   } finally {

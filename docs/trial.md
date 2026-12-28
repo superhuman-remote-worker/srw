@@ -260,6 +260,10 @@ Run from the root of a trusted checkout. The connected test needs a free
 port 8443. The offline test uses an internal Docker bridge without an
 external route. Chromium reaches the node directly on the bridge.
 
+CI uses the hosted runner's Google Chrome with the same Playwright client.
+To use an existing Chrome installation locally, set
+`TRIAL_BROWSER_CHANNEL=chrome` and skip `npx playwright install chromium`.
+
 ```bash
 (cd cockpit && npm ci && npx playwright install chromium)
 tests/e2e/trial/smoke.sh "srw-trial:v$version"
