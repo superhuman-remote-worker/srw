@@ -6,9 +6,8 @@ import {environment} from '../environment';
 /**
  * Cockpit-side mirror of the orchestrator's readiness payload. Drives the
  * onboarding gate: provider configured → models added → model defaults pinned
- * → application experts selected. Required capabilities are ``chat``, ``embedding``,
- * ``auxiliary``; the optional ones are surfaced separately so the UI can
- * show "vision falls back to chat" hints without blocking.
+ * → application experts selected. Chat and auxiliary may share one row.
+ * Strict deployments also require embedding and rerank.
  */
 export interface SystemReadiness {
   ready: boolean;
@@ -17,6 +16,7 @@ export interface SystemReadiness {
   missing_defaults: string[];
   /** Absent only during a rolling upgrade against a pre-feature backend. */
   missing_expert_defaults?: string[];
+  /** Missing vector roles report "disabled", never a chat fallback. */
   optional_capability_fallbacks: Record<string, string | null>;
 }
 

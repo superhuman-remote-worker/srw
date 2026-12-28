@@ -913,8 +913,10 @@ async def inject_blob_credentials(
     agent["llm"] = deep_merge(agent.get("llm") or {}, co.get("llm") or {})
     if co.get("auxiliary"):
         agent["auxiliary"] = deep_merge(agent.get("auxiliary") or {}, co["auxiliary"])
-    if co.get("env_keys"):
-        agent.setdefault("env_keys", {}).update(co["env_keys"])
+    if isinstance(co.get("env_keys"), dict):
+        # The injector started with the complete block and may have removed
+        # stale KB profile or helper credentials. Do not merge them back.
+        agent["env_keys"] = co["env_keys"]
     # Search/fetch resolution is authoritative for this dispatch. Replace the
     # section rather than deep-merging it so an injector can remove a stale
     # capability or same-row fallback by omitting it from the resolved block.

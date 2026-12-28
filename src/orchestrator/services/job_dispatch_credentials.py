@@ -35,6 +35,7 @@ from orchestrator.services.dispatch_credentials import (
     clear_section_route,
     endpoint_tls_pin_wire,
     refused_endpoint_pin,
+    set_vector_availability,
     settle_embedding_transport,
 )
 from orchestrator.services.live.dispatch import live_session_config
@@ -627,16 +628,9 @@ async def inject_dispatch_credentials(
             ("vision", "VISION", "default_vision_model", "vision"),
             ("whisper", "WHISPER", "default_whisper_model", "whisper"),
             ("tts", "TTS", "default_tts_model", "tts"),
-            # Memory reranker: RERANK_MODEL/_BASE_URL/_API_KEY from the `rerank`
-            # catalog pin. The agent rides the embedding transport when these
-            # are absent (single-router deployments), so this is additive.
-            # Rerank and citation have no account setting: the admin default
-            # applies whatever an account may still have stored.
-            ("rerank", "RERANK", None, "rerank"),
             ("citation", "CITATION_LLM", None, "chat"),
         ):
-            # Layer 2 for the flat-env helpers (rerank is exempt, decision
-            # 4): a pin the override brought, or the user's pick, that the
+            # Layer 2 for the flat-env helpers: a pin or user pick that the
             # user may not use is dropped for the next allowed default.
             _checked = grants is not None and _kind not in EXEMPT_CAPABILITIES
             _block = config_override.get("env_keys") or {}
@@ -793,7 +787,22 @@ async def inject_dispatch_credentials(
                     f"usable API key for job {job_id} — memory/KB will be "
                     f"unavailable. Check the embedding endpoint (Settings → Models)."
                 )
-    settle_embedding_transport(_emb_env, resolved_keys)
+    settle_embedding_transport(_emb_env)
+
+    # Like embedding, the reranker must be resolved for ownerless jobs and
+    # re-credentialed for persisted overrides, even when the name survived.
+    rerank_model = _emb_env.get(
+        "RERANK_MODEL"
+    ) or await postgres_db.resolve_default_for_capability("rerank")
+    if rerank_model:
+        await dependencies.inject_env_key_credentials(
+            env_keys=_emb_env,
+            prefix="RERANK",
+            model_id=rerank_model,
+            user_id=user_id_str,
+            resolved_keys=resolved_keys,
+            capability="rerank",
+        )
 
     if include_kb_profile:
         _kb_emb_model = await dependencies.inject_system_kb_embedding_profile(_emb_env)
@@ -814,6 +823,7 @@ async def inject_dispatch_credentials(
     else:
         for key in [key for key in _emb_env if key.startswith("KB_EMBEDDING_")]:
             del _emb_env[key]
+    set_vector_availability(_emb_env)
 
     # The grants travel only when they were resolved, so a test double bound
     # without them keeps its call shape.

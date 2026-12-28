@@ -72,6 +72,10 @@ from shared.runtime.core.loader import (
     normalize_delegation_block,
     normalize_llm_tiers,
 )
+from shared.runtime.core.model_availability import (
+    MEMORY_EMBEDDING_ENV_KEYS,
+    VECTOR_AVAILABILITY_ENV_KEYS,
+)
 from shared.runtime.core.tool_policy import normalize_tool_policy
 from shared.runtime_actor import RuntimeActorContext
 from shared.session_attach_cleanup_identity import PreSetupWorkspaceIdentity
@@ -218,21 +222,6 @@ def apply_datasource_enrichment_to_resolved(
         agent_dict["tools"] = agent_tools
 
 
-MEMORY_EMBEDDING_ENV_KEYS = (
-    "EMBEDDING_PROVIDER",
-    "EMBEDDING_MODEL",
-    "EMBEDDING_SERVED_MODEL",
-    "EMBEDDING_BASE_URL",
-    "EMBEDDING_API_KEY",
-    "EMBEDDING_TLS_PINNED_CERT",
-    "RERANK_MODEL",
-    "RERANK_SERVED_MODEL",
-    "RERANK_BASE_URL",
-    "RERANK_API_KEY",
-    "RERANK_TLS_PINNED_CERT",
-)
-
-
 def apply_session_embedding_env(env_keys: Optional[Dict[str, Any]]) -> None:
     """Replace the process embedding profile with this attach's snapshot.
 
@@ -252,7 +241,8 @@ def apply_session_embedding_env(env_keys: Optional[Dict[str, Any]]) -> None:
     """
     from shared.runtime.core.transport_resolution import clear_served_model_env
 
-    for k in MEMORY_EMBEDDING_ENV_KEYS:
+    keys = MEMORY_EMBEDDING_ENV_KEYS + VECTOR_AVAILABILITY_ENV_KEYS
+    for k in keys:
         os.environ.pop(k, None)
     # Every served model string, not only the memory ones: each belongs to
     # the dispatch block that named it, and this pod may have run another.
@@ -263,7 +253,7 @@ def apply_session_embedding_env(env_keys: Optional[Dict[str, Any]]) -> None:
     # KB path: already a complete pop-first attach-time snapshot.
     _embedding_module.apply_kb_embedding_env(env_keys)
     if env_keys:
-        for k in MEMORY_EMBEDDING_ENV_KEYS:
+        for k in keys:
             value = env_keys.get(k)
             if value is not None:
                 os.environ[k] = str(value)

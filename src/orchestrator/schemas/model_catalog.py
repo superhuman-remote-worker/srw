@@ -33,9 +33,8 @@ LLM_MODEL_CAPABILITIES = (
 # touching every consumer (resolver, dispatcher, default-model fallback),
 # so the schema-level CHECK constraint and this Literal are kept in sync.
 # ``rerank`` is the memory reranker's slot (a Cohere-shaped ``/rerank`` route;
-# migration 0240). It is wired like ``embedding`` — required by the readiness
-# gate, one default pin, flat ``RERANK_*`` env at dispatch — until embedding
-# and rerank become optional together.
+# migration 0240). Like embedding it is auto-pinned when available, with
+# flat ``RERANK_*`` env at dispatch. Memory recall needs both roles.
 # ``live_voice`` is a full-duplex voice model (GPT-Live; migration 0536). A
 # phone-line connector names it; it is never bound as a chat model, never
 # required by readiness and never injected at dispatch. It is the row's only

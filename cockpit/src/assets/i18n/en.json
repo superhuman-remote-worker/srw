@@ -1747,7 +1747,7 @@
       },
       "defaults": {
         "title": "Default Models",
-        "desc": "Which model to use when a job or tool doesn't specify one. Each kind applies to a different workload.",
+        "desc": "Chat and auxiliary can share one model. Memory recall needs both an embedding model and a reranker.",
         "unset": "— not set —",
         "none": "None",
         "sameSearchWarning": "This matches the primary search provider, so runtime failover is suppressed.",
@@ -1761,7 +1761,7 @@
         },
         "autoPinned": "Picked automatically because no default was set. Choose another model to change it.",
         "saveFailed": "The default could not be saved.",
-        "emptyCatalog": "No models in the catalog yet. Add a provider key or endpoint above, then pick a default.",
+        "emptyCatalog": "Add a model in Catalog from a connected subscription, provider key or endpoint. SRW picks the first available default automatically.",
         "auxiliaryGroup": "Auxiliary (helper)",
         "voices": {
           "failed": "The voices couldn't be loaded.",
@@ -1936,7 +1936,7 @@
   "emptyCatalog": {
     "bannerUser": "No models are available yet — ask an administrator to add one under Settings → Models.",
     "bannerNoneAllowed": "No models are available to you — ask an administrator.",
-    "bannerAdmin": "No LLMs configured yet — configure a provider in Settings → Models → Providers to use the app.",
+    "bannerAdmin": "Connect an AI subscription or add a provider key or endpoint, then choose a model in Catalog.",
     "pickerCta": "Configure a provider to enable this picker.",
     "dismiss": "Dismiss"
   },

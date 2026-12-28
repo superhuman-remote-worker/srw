@@ -473,6 +473,10 @@ class TestRetiredAccountSettings:
         out = await _deliver(path, _RetiredSettingsStore(), own)
         assert out["env_keys"]["EMBEDDING_PROVIDER"] == "openrouter"
         assert out["env_keys"]["OPENROUTER_API_KEY"] == "sk-or-own"
+        # A dispatched embedding client only reads its own slot. A selected
+        # model must not introduce another provider's credentials beside it.
+        assert out["env_keys"]["EMBEDDING_API_KEY"] == "sk-or-own"
+        assert same_endpoint(out["env_keys"]["EMBEDDING_BASE_URL"], OPENROUTER_URL)
 
     def _client(self, env_keys, monkeypatch):
         """The agent's client, in a process an earlier run left on OpenRouter."""

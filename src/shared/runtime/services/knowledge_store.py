@@ -2900,7 +2900,9 @@ class KnowledgeStore:
         """
         # Normalize: project_ids takes priority, fall back to project_id
         effective_ids = project_ids or ([project_id] if project_id else [])
-        if not effective_ids:
+        # The legacy memory retriever needs a vector. Explicit KB searches
+        # use search_chunks(), which also serves text-only profiles.
+        if not effective_ids or self.embedding_service is None:
             return []
 
         query_embedding = await self.embedding_service.embed(query)

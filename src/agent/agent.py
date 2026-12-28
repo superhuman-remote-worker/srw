@@ -48,6 +48,11 @@ from shared.runtime.core.loader import (
     resolve_model_settings,
     supports_parallel_tool_calls,
 )
+from shared.runtime.core.model_availability import (
+    MEMORY_EMBEDDING_ENV_KEYS,
+    VECTOR_AVAILABILITY_ENV_KEYS,
+    runtime_model_config,
+)
 from shared.runtime.core.loader import get_project_root
 from agent.core.phase import LIVE_SESSION_FAILED, live_job_resumed_after_failure
 from agent.core.phase_snapshot import PhaseSnapshotManager
@@ -421,8 +426,8 @@ def export_job_env_keys(env_keys: Optional[Dict[str, Any]]) -> None:
 
     The pod is reused (pool, loop and dual pods serve job after job, and a
     dual pod may have served a Session before), so each block is applied
-    against whatever the previous one left. KB embedding transport is
-    authoritative per dispatch and replaced as a whole; every other name in
+    against whatever the previous one left. KB and role-aware embedding
+    transports are replaced as a whole. Every other name in
     the dispatch allow-list is set from the block, and anything else (an
     arbitrary SDK variable) is dropped.
     """
@@ -431,12 +436,22 @@ def export_job_env_keys(env_keys: Optional[Dict[str, Any]]) -> None:
         clear_served_model_env,
         exportable_env_keys,
     )
+    from shared.runtime.services import embedding_service
     from shared.runtime.services.embedding_service import (
         KB_EMBEDDING_ENV_KEYS,
         apply_kb_embedding_env,
     )
 
     exportable, dropped = exportable_env_keys(env_keys)
+    # A dispatch with explicit roles owns the whole vector profile, even
+    # when it has no vector models. Clear its residue on legacy claims too.
+    # Legacy-to-legacy partial overrides keep their pod endpoint and pin.
+    if any(
+        key in exportable or key in os.environ for key in VECTOR_AVAILABILITY_ENV_KEYS
+    ):
+        for key in MEMORY_EMBEDDING_ENV_KEYS + VECTOR_AVAILABILITY_ENV_KEYS:
+            os.environ.pop(key, None)
+    embedding_service._embedding_service = None
     # A served model string belongs to the block that named it: a later job
     # that pins its own {PREFIX}_MODEL must not inherit the previous job's
     # upstream name.
@@ -1092,8 +1107,9 @@ class UniversalAgent:
 
         self._current_job_id = job_id
         self._job_metadata = metadata or {}
-        if stateless_worker:
-            self._capture_worker_environment(self._job_metadata)
+        # A pinned pool pod can also serve a different tenant immediately
+        # afterwards, including a Session that builds its LLM before attach.
+        self._capture_worker_environment(self._job_metadata)
         self._datasource_connections = {}
         self._datasource_clients = {}
         logger.info(f"Processing job {job_id}")
@@ -1197,13 +1213,15 @@ class UniversalAgent:
                     self._cleanup_shell_manager()
                     self._close_datasource_connections()
                     await self._cleanup_checkpointer()
+                    self._restore_worker_environment()
                     self._current_job_id = None
                 freeze_state = {
                     "job_id": job_id,
                     "should_stop": True,
                     "freeze_data": {
                         "freeze_type": "memory_unavailable",
-                        "reason": (
+                        "reason": getattr(self, "_memory_role_error", None)
+                        or (
                             "Embedding service unavailable at startup — memory "
                             "(RecallStore)/KB failed to initialize and this job "
                             "requires memory (memory.required=true). Check the "
@@ -1573,6 +1591,7 @@ class UniversalAgent:
                         self._cleanup_shell_manager()
                         self._close_datasource_connections()
                         await self._cleanup_checkpointer()
+                        self._restore_worker_environment()
 
         except SubagentLifecycleError:
             # Never turn an unsettled child generation into a reportable parent
@@ -1602,6 +1621,7 @@ class UniversalAgent:
                 self._cleanup_shell_manager()
                 self._close_datasource_connections()
                 await self._cleanup_checkpointer()
+                self._restore_worker_environment()
                 self._current_job_id = None
             error_state = {
                 "job_id": job_id,
@@ -2524,7 +2544,7 @@ class UniversalAgent:
     def _capture_worker_environment(self, metadata: Dict[str, Any]) -> None:
         """Snapshot every per-job env key before this worker can overwrite it.
 
-        A stateless process serves unrelated jobs sequentially, and config
+        A reusable process serves unrelated jobs sequentially, and config
         ``env_keys`` are intentionally open-ended.  Recording the pre-claim
         values lets teardown restore the pod baseline instead of leaking one
         tenant's credentials into the next claim.  Managed connectors hold a
@@ -2539,6 +2559,16 @@ class UniversalAgent:
                 "env_keys"
             )
         keys = set(env_keys) if isinstance(env_keys, dict) else set()
+        from shared.runtime.services.embedding_service import KB_EMBEDDING_ENV_KEYS
+
+        # The export replaces entire profiles, including keys omitted by
+        # this job. Teardown must restore those baseline values too.
+        if any(
+            key in keys or key in os.environ for key in VECTOR_AVAILABILITY_ENV_KEYS
+        ):
+            keys.update(MEMORY_EMBEDDING_ENV_KEYS)
+            keys.update(KB_EMBEDDING_ENV_KEYS)
+            keys.update(VECTOR_AVAILABILITY_ENV_KEYS)
         if keys:
             from shared.runtime.core.transport_resolution import (
                 endpoint_pins_replaced_by,
@@ -3193,6 +3223,7 @@ class UniversalAgent:
                 self._cleanup_shell_manager()
                 self._close_datasource_connections()
                 await self._cleanup_checkpointer()
+                self._restore_worker_environment()
 
     async def _settle_source_embeddings(self, *, timeout: float) -> None:
         """Let the running source embeddings finish, for a bounded time."""
@@ -4800,6 +4831,12 @@ class UniversalAgent:
         Also creates datasource connections from job metadata (sent by orchestrator)
         and injects them into the ToolContext.
         """
+        # Work on a per-dispatch copy, after freezing the requested config.
+        # The next claim or resume can have different models available.
+        self.config, self._memory_role_error = runtime_model_config(
+            self.config, os.environ
+        )
+
         # Deliver the connectors in the job's payload (sent by the
         # orchestrator), in the worker order: environment, managed
         # connections, MCP discovery, repository checkouts and credential
@@ -5029,7 +5066,7 @@ class UniversalAgent:
         # the process_job guard fail-closed (pause for re-dispatch) when a
         # memory-required job loses its embedding-backed stores. See
         # knowledge-history/done/embedding_key_missing_silently_disables_memory_and_kb.md.
-        self._memory_degraded = False
+        self._memory_degraded = self._memory_role_error is not None
         self._kb_degraded = False
         if self.config.memory.enabled:
             try:

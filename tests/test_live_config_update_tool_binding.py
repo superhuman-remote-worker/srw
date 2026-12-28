@@ -230,6 +230,24 @@ def _handler_patches(monkeypatch, session):
 class TestLiveConfigUpdateBoundSet:
     """Through ``_handle_config_update``: what actually binds after the frame."""
 
+    async def test_memory_settings_cannot_bind_a_missing_model(self, monkeypatch):
+        monkeypatch.setenv("SRW_RERANK_AVAILABLE", "0")
+        monkeypatch.setenv("SRW_KB_EMBEDDING_AVAILABLE", "0")
+        session = _boot(_config(override={"memory": {"enabled": False}}))
+        mod, _, send = _handler_patches(monkeypatch, session)
+        with _binding_patches():
+            await mod._handle_config_update(
+                MagicMock(),
+                {
+                    "memory": {"enabled": True, "manager": {"enabled": True}},
+                    "knowledge_injection": {"enabled": True},
+                },
+            )
+        send.assert_not_awaited()
+        assert not session.config.memory.enabled
+        assert not session.config.memory.manager_enabled
+        assert not session.config.knowledge_injection.enabled
+
     @pytest.mark.parametrize(
         ("boot_mode", "executor"),
         [("persistent", "shell_execute"), (None, "run_command")],

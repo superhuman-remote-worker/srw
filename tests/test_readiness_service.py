@@ -98,12 +98,7 @@ async def test_empty_state_is_not_ready() -> None:
     result = await readiness.compute_readiness(_FakeDb())
     assert result["ready"] is False
     assert result["missing_providers"] == ["any"]
-    assert set(result["missing_capabilities"]) == {
-        "chat",
-        "embedding",
-        "auxiliary",
-        "rerank",
-    }
+    assert set(result["missing_capabilities"]) == {"chat", "auxiliary"}
     # No pins required when there are no rows to pin against — nothing in
     # missing_defaults.
     assert result["missing_defaults"] == []
@@ -116,12 +111,7 @@ async def test_provider_only_still_misses_models() -> None:
     result = await readiness.compute_readiness(db)
     assert result["ready"] is False
     assert result["missing_providers"] == []
-    assert set(result["missing_capabilities"]) == {
-        "chat",
-        "embedding",
-        "auxiliary",
-        "rerank",
-    }
+    assert set(result["missing_capabilities"]) == {"chat", "auxiliary"}
 
 
 @pytest.mark.asyncio
@@ -136,12 +126,7 @@ async def test_models_present_but_no_default_pins() -> None:
     result = await readiness.compute_readiness(db)
     assert result["ready"] is False
     assert result["missing_capabilities"] == []
-    assert set(result["missing_defaults"]) == {
-        "chat",
-        "embedding",
-        "auxiliary",
-        "rerank",
-    }
+    assert set(result["missing_defaults"]) == {"chat", "auxiliary"}
 
 
 @pytest.mark.asyncio
@@ -159,7 +144,7 @@ async def test_partially_pinned_defaults() -> None:
 
 @pytest.mark.asyncio
 async def test_fully_ready_state() -> None:
-    """All four required caps have rows and pinned defaults → ready."""
+    """All four auto-pinned caps have rows and pinned defaults → ready."""
     db = _FakeDb(
         api_keys=[{"provider": "openai"}],
         capability_counts={"chat": 2, "embedding": 1, "auxiliary": 1, "rerank": 1},
@@ -415,7 +400,7 @@ class _AutoPinDb:
 async def test_auto_pin_pins_each_unpinned_required_capability() -> None:
     """A fresh install that added its models is ready without a Defaults
     step: every required capability gets the row dispatch already falls
-    back to. Optional capabilities are not pinned."""
+    back to. Vision and audio are not pinned."""
     from shared.helm_provenance import AUTO_PIN_BREADCRUMB, SOURCE_DEFAULT
 
     db = _AutoPinDb(
@@ -457,7 +442,7 @@ async def test_auto_pin_is_one_read_once_everything_is_pinned() -> None:
     """Runs after every catalog write, so the steady state must stay cheap."""
     db = _AutoPinDb(
         rows={"chat": ["a-chat"]},
-        pins={cap: "x" for cap in readiness.REQUIRED_CAPABILITIES},
+        pins={cap: "x" for cap in ("chat", "embedding", "auxiliary", "rerank")},
     )
     assert await readiness.auto_pin_required_defaults(db) == []
     assert db.listed == []
@@ -473,7 +458,7 @@ async def test_auto_pin_reports_only_writes_that_landed() -> None:
 
 @pytest.mark.asyncio
 async def test_auto_pinned_install_passes_the_gate() -> None:
-    """End to end over the gate's own inputs: rows for all four required
+    """End to end over the gate's own inputs: rows for all four auto-pinned
     capabilities and no pins is not ready; after the auto-pin it is."""
     rows = {
         "chat": ["a-chat"],
@@ -496,7 +481,7 @@ async def test_auto_pinned_install_passes_the_gate() -> None:
         )
     )
 
-    assert before["missing_defaults"] == ["chat", "embedding", "auxiliary", "rerank"]
+    assert before["missing_defaults"] == ["chat", "auxiliary"]
     assert after["ready"] is True
 
 
@@ -511,3 +496,58 @@ async def test_try_auto_pin_never_raises(caplog: pytest.LogCaptureFixture) -> No
     with caplog.at_level("WARNING", logger="orchestrator.services.readiness"):
         assert await readiness.try_auto_pin_required_defaults(_Broken()) == []
     assert "auto-pinning required default models failed" in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("vectors", "disabled"),
+    [
+        ([], ["embedding", "rerank"]),
+        (["embedding"], ["rerank"]),
+        (["rerank"], ["embedding"]),
+        (["embedding", "rerank"], []),
+    ],
+)
+async def test_one_chat_model_is_ready_and_reports_absent_vector_roles(
+    vectors, disabled
+):
+    state = await readiness.compute_readiness(
+        _FakeDb(
+            endpoints=[{"id": "proxy"}],
+            capability_counts={"chat": 1, "auxiliary": 1, **dict.fromkeys(vectors, 1)},
+            pinned_capabilities=["chat", "auxiliary"],
+        )
+    )
+    assert state["ready"]
+    assert state["missing_capabilities"] == state["missing_defaults"] == []
+    fallbacks = state["optional_capability_fallbacks"]
+    assert [k for k, v in fallbacks.items() if v == "disabled"] == disabled
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("setting", [False, {"enabled": False}])
+async def test_strict_deployments_still_require_both_vector_roles_and_pins(setting):
+    state = await readiness.compute_readiness(
+        _FakeDb(
+            endpoints=[{"id": "proxy"}],
+            capability_counts={"chat": 1, "auxiliary": 1, "rerank": 1},
+            pinned_capabilities=["chat", "auxiliary"],
+            fallback_setting={"value": setting},
+        )
+    )
+    assert not state["ready"]
+    assert state["missing_capabilities"] == ["embedding"]
+    assert state["missing_defaults"] == ["rerank"]
+
+
+@pytest.mark.asyncio
+async def test_chat_alone_does_not_replace_auxiliary():
+    state = await readiness.compute_readiness(
+        _FakeDb(
+            endpoints=[{"id": "proxy"}],
+            capability_counts={"chat": 1},
+            pinned_capabilities=["chat"],
+        )
+    )
+    assert not state["ready"]
+    assert state["missing_capabilities"] == ["auxiliary"]

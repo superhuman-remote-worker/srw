@@ -11640,6 +11640,13 @@ async def _handle_config_update(
         new_config = load_agent_config_from_dict(
             merged, deployment_dir=_session.config._deployment_dir
         )
+        # The stores and reranker are bound on attach. A live settings merge
+        # cannot expose their tools until a new dispatch supplies those roles.
+        from shared.runtime.core.model_availability import runtime_model_config
+
+        new_config, memory_error = runtime_model_config(new_config, os.environ)
+        if memory_error:
+            raise MemoryUnavailableError(memory_error)
 
         llm_changed = bool(effective_override.get("llm"))
         tools_changed = bool(effective_override.get("tools"))

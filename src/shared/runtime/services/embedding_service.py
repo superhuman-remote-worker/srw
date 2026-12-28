@@ -455,6 +455,36 @@ class EmbeddingService:
         }
 
 
+def validate_dispatched_profile(
+    prefix: str, env: Optional[Mapping[str, str]] = None
+) -> None:
+    """Prevent a broken dispatch from using SDK defaults or another slot's key.
+
+    The dispatcher gives even a keyless endpoint an explicit sentinel. Only
+    the OpenRouter provider knows its public URL without a dispatched one.
+    """
+    if env is None:
+        env = os.environ
+    if env.get(f"SRW_{prefix}_AVAILABLE") != "1":
+        return
+    fields = ["MODEL", "API_KEY"]
+    if (env.get(f"{prefix}_PROVIDER") or "").lower() != "openrouter":
+        fields.append("BASE_URL")
+    elif prefix == "EMBEDDING" and (url := env.get("EMBEDDING_BASE_URL")):
+        # The legacy openrouter provider ignores the env URL and calls the
+        # public endpoint. A key paired with another host must stay there.
+        from shared.runtime.core.transport_resolution import same_endpoint
+
+        if not same_endpoint(url, EmbeddingService.OPENROUTER_API_URL):
+            raise ValueError(
+                "EMBEDDING_BASE_URL does not match the OpenRouter provider"
+            )
+    for field in fields:
+        key = f"{prefix}_{field}"
+        if not (env.get(key) or "").strip():
+            raise ValueError(f"Configured embedding profile is missing {key}")
+
+
 def get_embedding_service() -> EmbeddingService:
     """Get or create the singleton EmbeddingService instance.
 
@@ -462,12 +492,21 @@ def get_embedding_service() -> EmbeddingService:
         EmbeddingService singleton
     """
     global _embedding_service
+    available = os.getenv("SRW_EMBEDDING_AVAILABLE")
+    if available == "0":
+        raise RuntimeError("Embedding model is not configured for this workload")
     if _embedding_service is None:
-        _embedding_service = EmbeddingService()
+        if available == "1":
+            validate_dispatched_profile("EMBEDDING")
+            _embedding_service = EmbeddingService(
+                api_key=os.environ["EMBEDDING_API_KEY"]
+            )
+        else:
+            _embedding_service = EmbeddingService()
     return _embedding_service
 
 
-def get_kb_embedding_service() -> EmbeddingService:
+def get_kb_embedding_service() -> Optional[EmbeddingService]:
     """Return the embedding service used for all knowledge-base vectors.
 
     External OKF repositories are indexed centrally by the orchestrator.  A
@@ -477,6 +516,7 @@ def get_kb_embedding_service() -> EmbeddingService:
     out).  Dispatch therefore supplies the orchestrator-owned profile under
     ``KB_EMBEDDING_*`` and this function keeps it on a separate singleton.
 
+    A deliberately absent system model returns None for text-only search.
     Older/local deployments that do not yet dispatch a dedicated profile keep
     the historical behaviour by falling back to ``get_embedding_service()``.
     A *partial* dedicated profile does not fall back: once a KB model is
@@ -485,6 +525,9 @@ def get_kb_embedding_service() -> EmbeddingService:
     the embedding call in the normal, visible way.
     """
     global _kb_embedding_profile, _kb_embedding_service
+    if os.getenv("SRW_KB_EMBEDDING_AVAILABLE") == "0":
+        return None
+    validate_dispatched_profile("KB_EMBEDDING")
 
     model = os.getenv("KB_EMBEDDING_MODEL")
     if not model:

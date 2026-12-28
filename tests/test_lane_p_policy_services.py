@@ -2200,3 +2200,26 @@ def test_looks_like_uuid_matches_main(value, expected):
     assert config_overrides.looks_like_uuid(
         value
     ) == config_overrides_module.looks_like_uuid(value)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("required", [True, False])
+async def test_session_preflight_only_refuses_absent_roles_for_required_memory(
+    monkeypatch, required
+):
+    deps, _ = _session_deps()
+    delivered = {
+        "agent": {
+            "memory": {"enabled": True, "required": required},
+            "env_keys": {"SRW_EMBEDDING_AVAILABLE": "0", "SRW_RERANK_AVAILABLE": "0"},
+        }
+    }
+    monkeypatch.setattr(
+        sessioncfg, "resolve_session_config", AsyncMock(return_value=delivered)
+    )
+    violations = await sessioncfg.session_endpoint_violations({}, dependencies=deps)
+    if required:
+        assert len(violations) == 1
+        assert "memory.required" in violations[0] and "rerank" in violations[0]
+    else:
+        assert not violations

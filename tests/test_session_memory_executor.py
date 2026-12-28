@@ -799,3 +799,55 @@ def test_both_auxiliary_models_carry_the_pin_from_the_session_config(
     for llm in (aux.llm, aux.fallback_llm):
         assert llm._reasoning_client._transport._pin == pin
         assert llm._async_reasoning_client._transport._pin == pin
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("embedding", "rerank"), [("0", "0"), ("1", "0"), ("0", "1")])
+async def test_absent_vector_role_settles_without_constructing_clients(
+    embedding, rerank
+):
+    agent = {
+        "agent_id": "session",
+        "display_name": "Session",
+        "memory": {"enabled": True, "manager": {"enabled": True}},
+        "env_keys": {
+            "SRW_EMBEDDING_AVAILABLE": embedding,
+            "SRW_RERANK_AVAILABLE": rerank,
+        },
+    }
+    resolver = AsyncMock(return_value={"agent": agent})
+    vector = _VectorDB()
+    result = await SessionMemoryEffectExecutor(
+        _AppDB(_ExecutorConnection()), vector, resolver
+    )(_effect())
+    assert result == {
+        "disposition": "memory_disabled",
+        "turn_number": 7,
+        "extracted_count": 0,
+        "stored_count": 0,
+    }
+    assert vector.conn.ledger is None
+
+
+@pytest.mark.parametrize(
+    ("transport", "reason"),
+    [
+        ({"EMBEDDING_API_KEY": "key"}, "EMBEDDING_BASE_URL"),
+        (
+            {
+                "EMBEDDING_PROVIDER": "openrouter",
+                "OPENROUTER_API_KEY": "provider-key",
+                "EMBEDDING_BASE_URL": "https://other.invalid",
+            },
+            "EMBEDDING_BASE_URL",
+        ),
+    ],
+)
+def test_deferred_memory_rejects_broken_dispatched_embedding_profiles(
+    monkeypatch, transport, reason
+):
+    monkeypatch.setenv("EMBEDDING_BASE_URL", "https://ambient.invalid")
+    env = {"SRW_EMBEDDING_AVAILABLE": "1", "EMBEDDING_MODEL": "specified", **transport}
+    config = SimpleNamespace(extra={"env_keys": env})
+    with pytest.raises(ValueError, match=reason):
+        _build_embedding_service(config)

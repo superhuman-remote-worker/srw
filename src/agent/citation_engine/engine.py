@@ -1695,6 +1695,8 @@ class CitationEngine:
         matching the host ``source_embeddings.embedding vector(4096)`` column)
         instead of carrying its own ``CITATION_EMBEDDING_*`` stack.
         """
+        if os.getenv("SRW_EMBEDDING_AVAILABLE") == "0":
+            return None
         if self._embedding_service is None:
             try:
                 from shared.runtime.services.embedding_service import (

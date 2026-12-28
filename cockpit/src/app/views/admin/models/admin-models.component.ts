@@ -1,5 +1,6 @@
 import {ChangeDetectionStrategy, Component, OnInit, inject, signal} from '@angular/core';
-import {ActivatedRoute} from '@angular/router';
+import {ActivatedRoute, RouterLink} from '@angular/router';
+import {ReadinessService} from '../../../core/services/readiness.service';
 import {SidebarToggleComponent} from '../../../shell/sidebar-toggle/sidebar-toggle.component';
 import {AppTabNavComponent, AppTabNavItemComponent} from '../../../ui/tab-nav';
 import {AdminProvidersComponent} from '../providers/admin-providers.component';
@@ -30,6 +31,7 @@ function resolveTab(raw: string | null): AdminModelsTab | null {
   standalone: true,
   changeDetection: ChangeDetectionStrategy.OnPush,
   imports: [
+    RouterLink,
     SidebarToggleComponent,
     AppTabNavComponent,
     AppTabNavItemComponent,
@@ -45,10 +47,20 @@ function resolveTab(raw: string | null): AdminModelsTab | null {
           <h1 class="page-title">Models</h1>
         </div>
         <p class="page-desc">
-          Provider keys, system endpoints, the model catalog, and default-model
-          assignments — managed in one place. Covers every model the system
-          calls, not just chat: vision, speech and embeddings live here too.
+          <a routerLink="/admin/subscriptions">Connect an AI subscription</a> or add a provider key
+          or endpoint. In Catalog, choose a model with tool calling for both chat and auxiliary.
+          SRW uses the first model you add for each of those roles as the default.
         </p>
+        @if (readiness().ready) {
+          @if (readiness().optional_capability_fallbacks['embedding'] === 'disabled') {
+            <p class="page-desc" role="status">
+              Semantic search and memory recall are off. Add an embedding model for semantic search.
+              Memory recall needs both embedding and rerank models.
+            </p>
+          } @else if (readiness().optional_capability_fallbacks['rerank'] === 'disabled') {
+            <p class="page-desc" role="status">Memory recall is off. Add a rerank model to enable it.</p>
+          }
+        }
 
         <app-tab-nav
           class="admin-models-tabs"
@@ -67,9 +79,10 @@ function resolveTab(raw: string | null): AdminModelsTab | null {
           <div class="tab-panel" [class.tab-hidden]="tab() !== 'catalog'">
             <app-admin-catalog />
           </div>
-          <div class="tab-panel" [class.tab-hidden]="tab() !== 'defaults'">
+          <!-- Read the current auto-pins after catalog additions and imports. -->
+          @if (tab() === 'defaults') {
             <app-admin-defaults />
-          </div>
+          }
         </div>
       </div>
     </div>
@@ -121,6 +134,7 @@ export class AdminModelsComponent implements OnInit {
   private readonly route = inject(ActivatedRoute);
 
   readonly tab = signal<AdminModelsTab>('providers');
+  readonly readiness = inject(ReadinessService).readiness;
 
   ngOnInit(): void {
     const initial = resolveTab(this.route.snapshot.queryParamMap.get('tab'));

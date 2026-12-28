@@ -26,19 +26,17 @@ a message that starts with `System not ready —`.
 **Cause.** SRW refuses new jobs and sessions until the model setup is
 complete. It needs:
 
-- at least one provider API key or system endpoint;
-- an enabled model for each of the four required capabilities: **chat**,
-  **embedding**, **auxiliary** and **rerank**;
-- a default model pinned for each of them; and
-- an application default expert for jobs and for sessions (seeded on install).
+- A provider API key or system endpoint, including a connected subscription
+- An enabled model for **chat** and **auxiliary**, which can be the same model
+- A default model pinned for each of those two capabilities
+- An application default expert for jobs and for sessions (seeded on install)
 
 **Fix.** The banner lists the missing steps, and so does
 `GET /api/system/readiness` for any signed-in user (`missing_providers`,
 `missing_capabilities`, `missing_defaults`, `missing_expert_defaults`). Add
 what is missing under **Settings → Administration → Models**, as described in
-[Get started](getting-started.md#1-add-models). One OpenRouter key can supply
-all four capabilities, and so can your own model server; see
-[Models](models.md).
+[Get started](getting-started.md#1-add-models). Memory recall requires both
+embedding and rerank. See [Models](models.md) for optional capabilities.
 
 **Also check the embedding size.** SRW stores embeddings as 4096-dimensional
 vectors, and the readiness check does not test the size. An embedding model

@@ -592,6 +592,13 @@ class PersistentSession:
                 (e.g. {"backend": "remote", "remote": {"host": ..., "port": 22, ...}})
             git_remote_url: Gitea repo URL for workspace versioning
         """
+        from shared.runtime.core.model_availability import runtime_model_config
+
+        # Restrict the per-attach copy before tools and the prompt are built.
+        self.config, memory_error = runtime_model_config(self.config, os.environ)
+        if memory_error:
+            raise MemoryUnavailableError(memory_error)
+
         workspace_override = dict(workspace_override or {})
         managed_repository_credentials = workspace_override.pop(
             "managed_repository_credentials", None

@@ -1747,7 +1747,7 @@
       },
       "defaults": {
         "title": "Standardmodelle",
-        "desc": "Welches Modell verwendet wird, wenn ein Job oder Tool keines vorgibt. Jeder Typ trifft andere Workloads.",
+        "desc": "Chat und Hilfsmodell können dasselbe Modell verwenden. Für den Abruf von Erinnerungen benötigen Sie ein Embedding-Modell und einen Reranker.",
         "unset": "— nicht gesetzt —",
         "none": "Keine",
         "sameSearchWarning": "Dies entspricht dem primären Suchanbieter; deshalb wird der Laufzeit-Fallback unterdrückt.",
@@ -1761,7 +1761,7 @@
         },
         "autoPinned": "Automatisch gewählt, weil kein Standard gesetzt war. Wählen Sie ein anderes Modell, um ihn zu ändern.",
         "saveFailed": "Der Standard konnte nicht gespeichert werden.",
-        "emptyCatalog": "Der Modellkatalog ist leer. Fügen Sie oben einen Anbieter-Key oder Endpunkt hinzu, danach einen Standard auswählen.",
+        "emptyCatalog": "Fügen Sie im Katalog ein Modell aus einem verbundenen Abo, über einen Anbieter-Key oder einen Endpunkt hinzu. SRW wählt automatisch das erste verfügbare Modell als Standard.",
         "auxiliaryGroup": "Hilfsmodelle",
         "voices": {
           "failed": "Die Stimmen konnten nicht geladen werden.",
@@ -1936,7 +1936,7 @@
   "emptyCatalog": {
     "bannerUser": "Noch keine Modelle verfügbar — bitten Sie eine Administratorin oder einen Administrator, unter Einstellungen → Modelle eines hinzuzufügen.",
     "bannerNoneAllowed": "Für Sie sind keine Modelle verfügbar — wenden Sie sich an eine Administratorin oder einen Administrator.",
-    "bannerAdmin": "Noch keine LLMs konfiguriert — konfigurieren Sie unter Einstellungen → Modelle → Anbieter einen Anbieter, um die App zu nutzen.",
+    "bannerAdmin": "Verbinden Sie ein KI-Abo oder fügen Sie einen Anbieter-Key oder Endpunkt hinzu. Wählen Sie anschließend ein Modell im Katalog.",
     "pickerCta": "Konfigurieren Sie einen Anbieter, um diese Auswahl zu aktivieren.",
     "dismiss": "Schließen"
   },

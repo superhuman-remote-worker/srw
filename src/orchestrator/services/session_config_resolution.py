@@ -99,7 +99,8 @@ from orchestrator.services.manifest_execution_snapshot import (
 )
 from orchestrator.services.transient_errors import is_outage
 from orchestrator.services.workspace_tier_policy import thread_workspace_backend
-from shared.runtime.core.loader import canonical_config_name
+from shared.runtime.core.loader import MemoryConfig, canonical_config_name
+from shared.runtime.core.model_availability import apply_memory_availability
 from shared.runtime.core.model_access import model_allowed
 
 logger = logging.getLogger(__name__)
@@ -978,9 +979,8 @@ async def session_endpoint_violations(
     refuses). Runs the SAME resolve+inject as attach (``resolve_session_config``,
     which credential-injects the delivery blob) and then checks each configured
     role (primary llm, auxiliary, embedding, rerank) against the loader's raise
-    conditions (``shared.runtime.core.transport_resolution``). The reranker
-    binds RERANK_BASE_URL when the ``rerank`` catalog slot delivered one and
-    otherwise rides the embedding endpoint, so both transports are checked.
+    conditions (``shared.runtime.core.transport_resolution``). A configured
+    rerank role needs its own transport even with a working embedding role.
 
     Lets ``provision_or_assign`` / ``routers/sessions._do_prepare`` reject a
     never-startable session up front — emitting ``session.lifecycle: failed``
@@ -1025,6 +1025,12 @@ async def session_endpoint_violations(
     combined_env.update({k: v for k, v in env_keys.items() if v is not None})
 
     violations: list[str] = []
+    if (agent_blob.get("memory") or {}).get("required"):
+        # Refuse before provisioning instead of waiting for a failed attach.
+        try:
+            apply_memory_availability(MemoryConfig(required=True), env_keys)
+        except ValueError as exc:
+            violations.append(str(exc))
     for role in ("llm", "auxiliary"):
         section = agent_blob.get(role)
         if isinstance(section, dict):
@@ -1034,7 +1040,10 @@ async def session_endpoint_violations(
     emb_reason = embedding_role_violation(env_keys)
     if emb_reason:
         violations.append(emb_reason)
-    rerank_reason = rerank_role_violation(env_keys)
+    reranker = (agent_blob.get("memory") or {}).get("reranker") or {}
+    rerank_reason = rerank_role_violation(
+        env_keys, base_url=reranker.get("base_url"), api_key=reranker.get("api_key")
+    )
     if rerank_reason:
         violations.append(rerank_reason)
     return violations

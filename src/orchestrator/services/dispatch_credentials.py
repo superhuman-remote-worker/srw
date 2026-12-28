@@ -671,6 +671,21 @@ async def inject_env_key_credentials(
     env_keys.pop(pin_name, None)
     env_keys.setdefault(f"{prefix}_MODEL", model_id)
 
+    # A project can explicitly choose OpenRouter with its own provider key.
+    # Materialize the pair before the catalog can add a different endpoint
+    # or secret. Never copy a provider key to a caller-supplied foreign URL.
+    if (
+        prefix == "EMBEDDING"
+        and str(env_keys.get("EMBEDDING_PROVIDER") or "").lower() == "openrouter"
+        and env_keys.get("OPENROUTER_API_KEY")
+        and not env_keys.get("EMBEDDING_API_KEY")
+    ):
+        url = env_keys.get("EMBEDDING_BASE_URL")
+        canonical = provider_base_url("openrouter")
+        if not url or same_endpoint(url, canonical):
+            env_keys["EMBEDDING_BASE_URL"] = url or canonical
+            env_keys["EMBEDDING_API_KEY"] = env_keys["OPENROUTER_API_KEY"]
+
     # A complete caller-supplied pair (an endpoint name AND its key, e.g. a
     # project owner's BYO EMBEDDING_BASE_URL + EMBEDDING_API_KEY) involves no
     # stored credential: leave it intact rather than overwrite half of it with
@@ -842,9 +857,20 @@ async def inject_env_key_credentials(
             env_keys.setdefault(f"{prefix}_API_KEY", resolved_keys[provider])
 
 
-def settle_embedding_transport(
-    env_keys: dict[str, Any], resolved_keys: Mapping[str, str] | None
-) -> None:
+def set_vector_availability(env_keys: dict[str, Any]) -> None:
+    """Describe the selected roles on every delivery, including a resume.
+
+    A missing model disables a feature. A selected model whose credentials
+    or endpoint failed to resolve remains selected so normal transport checks
+    still report it. KBs always use the system indexer's own model.
+    """
+    for prefix in ("EMBEDDING", "RERANK", "KB_EMBEDDING"):
+        env_keys[f"SRW_{prefix}_AVAILABLE"] = (
+            "1" if env_keys.get(f"{prefix}_MODEL") else "0"
+        )
+
+
+def settle_embedding_transport(env_keys: dict[str, Any]) -> None:
     """Let the selected embedding model's endpoint decide where requests go.
 
     With ``EMBEDDING_PROVIDER=openrouter`` the agent calls OpenRouter and
@@ -853,9 +879,10 @@ def settle_embedding_transport(
     so it is overwritten as soon as an endpoint is known. A model served by
     OpenRouter brings OpenRouter's URL as its endpoint.
 
-    The name stays where it is the only transport there is: next to an
-    OpenRouter key of the block's own (a project that brings its key), or when
-    the model resolved no endpoint.
+    Keep a project's own explicit OpenRouter route. An unresolved embedding
+    endpoint must never borrow a general chat key via an old provider name.
+    Provider-key catalog models already received their canonical URL and key
+    in inject_env_key_credentials.
     """
     provider = str(env_keys.get("EMBEDDING_PROVIDER") or "").lower()
     if provider not in ("", "openrouter"):
@@ -864,8 +891,6 @@ def settle_embedding_transport(
         return
     if env_keys.get("EMBEDDING_BASE_URL"):
         env_keys["EMBEDDING_PROVIDER"] = "local"
-    elif provider and resolved_keys and "openrouter" in resolved_keys:
-        env_keys["OPENROUTER_API_KEY"] = resolved_keys["openrouter"]
 
 
 async def inject_search_credentials(
@@ -1169,6 +1194,9 @@ async def inject_system_kb_embedding_profile(
         # Materialize that *effective* profile into KB_* too; otherwise the
         # indexer would use this env model while an agent fell back to its
         # per-user model and filtered every indexed chunk out.
+        # A general chat key alone must never opt into paid embedding calls.
+        if not (os.getenv("EMBEDDING_MODEL") or "").strip():
+            return None
         from shared.runtime.services.embedding_service import EmbeddingService
 
         provider = os.getenv("EMBEDDING_PROVIDER", "local").lower()
@@ -1486,12 +1514,10 @@ async def inject_thread_dispatch_credentials(
             capability="embedding",
             dependencies=dependencies,
         )
-    settle_embedding_transport(env_keys_block, resolved_keys)
+    settle_embedding_transport(env_keys_block)
     # The memory reranker travels the same way (RERANK_MODEL / _BASE_URL /
     # _API_KEY): the persisted block first so re-injection on resume is
-    # stable, then the admin default for the ``rerank`` capability. The agent
-    # rides the embedding transport when no RERANK_* keys arrive
-    # (single-router deployments), so this block is additive.
+    # stable, then the admin default for the ``rerank`` capability.
     rerank_model = env_keys_block.get("RERANK_MODEL")
     if not rerank_model:
         rerank_model = await dependencies.store.resolve_default_for_capability("rerank")
@@ -1546,8 +1572,7 @@ async def inject_thread_dispatch_credentials(
     else:
         for key in [key for key in env_keys_block if key.startswith("KB_EMBEDDING_")]:
             del env_keys_block[key]
-    if not env_keys_block:
-        config_override.pop("env_keys", None)
+    set_vector_availability(env_keys_block)
 
     await inject_search_credentials(
         config_override,
@@ -1590,5 +1615,6 @@ __all__ = [
     "nested_model_slots",
     "provider_of_model",
     "seed_registry_model_overrides",
+    "set_vector_availability",
     "settle_embedding_transport",
 ]

@@ -33,6 +33,7 @@ from typing import Iterable, Mapping, Optional
 from urllib.parse import urlsplit
 
 from shared.request_fields import REQUEST_FIELDS_ENV_SUFFIX
+from shared.runtime.core.model_availability import VECTOR_AVAILABILITY_ENV_KEYS
 from shared.tls_pinning import TLS_PINNED_CERT_SUFFIX, TlsPin
 
 # Providers whose create_llm factory RAISES when no api_key resolves.
@@ -119,21 +120,31 @@ def embedding_role_violation(
 
 def rerank_role_violation(
     env_keys: Optional[Mapping],
+    *,
+    base_url: Optional[str] = None,
+    api_key: Optional[str] = None,
 ) -> Optional[str]:
-    """Reason string if the *configured* rerank transport is unusable, else
-    ``None``.
+    """Check a rerank transport after explicit memory.reranker overrides.
 
-    Mirrors :func:`embedding_role_violation` for the ``rerank`` catalog slot.
-    The memory reranker binds ``RERANK_BASE_URL`` when dispatch resolved one
-    and otherwise rides the embedding endpoint (``EMBEDDING_BASE_URL``), so
-    the unambiguous failure is: a rerank *model* was delivered but neither
-    endpoint was — the scorer's ``ValueError`` at bind, one pod-spawn later.
-    A delivery with no ``RERANK_MODEL`` is the cluster default and is not
-    second-guessed here.
+    A selected catalog role has its own endpoint and key (a sentinel for
+    keyless servers). Dispatch withholds them if a stored secret or TLS pin
+    cannot be read. Only legacy deliveries can implicitly share the embedding
+    router. An explicit scorer URL continues to select its own transport.
     """
-    if not env_keys:
+    if not env_keys or base_url:
         return None
     model = env_keys.get("RERANK_MODEL")
+    if env_keys.get("SRW_RERANK_AVAILABLE") == "1":
+        if not model:
+            return "Configured rerank role is missing RERANK_MODEL"
+        if not env_keys.get("RERANK_BASE_URL"):
+            return (
+                f"rerank model '{model}' is missing RERANK_BASE_URL. "
+                "Check the configured endpoint, key and TLS certificate."
+            )
+        if not (api_key or env_keys.get("RERANK_API_KEY")):
+            return f"rerank model '{model}' is missing RERANK_API_KEY"
+        return None
     if not model:
         return None
     if env_keys.get("RERANK_BASE_URL") or env_keys.get("EMBEDDING_BASE_URL"):
@@ -360,6 +371,7 @@ DISPATCH_ENV_KEY_NAMES = frozenset(
     {f"{p}_{s}" for p in _DISPATCH_ENV_PREFIXES for s in _DISPATCH_ENV_SUFFIXES}
     | {name for names in ENV_ENDPOINT_ALIASES.values() for name in names}
     | {"OPENROUTER_API_KEY"}
+    | set(VECTOR_AVAILABILITY_ENV_KEYS)
     | _TUNING_ENV_KEY_NAMES
 )
 

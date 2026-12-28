@@ -1,25 +1,42 @@
 ---
 title: Models
-description: The four model roles SRW needs before jobs and sessions can start, why embeddings must be 4096-dimensional, the one-key OpenRouter setup and a fully self-hosted one.
+description: Start SRW with a subscription or one provider key, choose chat and auxiliary defaults, and add embedding and rerank models for memory recall.
 ---
 
 # Models
 
-SRW keeps its models in a catalog in its database. Each catalog row names a
-model, the provider or endpoint that serves it, and the roles (capabilities) it
-fills. Until four roles each have an enabled model and a default, SRW refuses
-to create jobs and sessions: `POST /api/jobs` and `POST /api/persistent/threads`
-answer `503` with `system_not_ready`, and the Cockpit shows what is missing.
+**One model with tool calling can run jobs and sessions.** Give it both the
+`chat` and `auxiliary` roles. SRW stores models in a catalog and chooses a
+default for each of those roles when you add the first eligible model.
 
-No particular provider is required. Every role can be served by your own
-OpenAI-compatible server, so SRW can run without any cloud model provider (see
-[Fully self-hosted models](#fully-self-hosted-models)).
+## Start with one model
 
-The shortest way to satisfy all four is one [OpenRouter](https://openrouter.ai)
-API key. The local development overlay ships with that setup. You only paste the
-key.
+Choose a source in the Cockpit as an administrator.
 
-## The four required roles
+- **AI subscription.** In **Settings → AI Subscriptions**, connect an account.
+  Open **Settings → Models → Catalog**, choose **Subscription proxy** and
+  select **Discover available models**. Check one supported chat model and
+  select **Add selected**. Importing it assigns both roles and keeps the
+  protocol the account needs.
+- **Provider key.** In **Settings → Models → Providers**, save a provider key,
+  for example [OpenRouter](#one-openrouter-key). Choose a model with tool
+  calling from the list or add it in **Catalog**. Select both `chat` and
+  `auxiliary`. A key by itself does not select a model.
+- **Your own server.** Add an OpenAI-compatible endpoint in **Providers**,
+  then add its model in **Catalog** with the same two roles. See
+  [Fully self-hosted models](#fully-self-hosted-models).
+
+Check **Models → Defaults** for **Chat** and **Auxiliary**. Start a session,
+send a message, then send a follow-up. Conversation history works without
+vector models.
+
+SRW checks for a provider, enabled models and default pins for the required
+roles, plus application default experts for jobs and sessions. SRW seeds
+both experts at startup. When setup is incomplete, the Cockpit lists the
+missing steps and `POST /api/jobs` and `POST /api/persistent/threads` return
+`503` with `system_not_ready`.
+
+## Model roles
 
 | Role | What SRW uses it for | What the model must do |
 | --- | --- | --- |
@@ -28,13 +45,25 @@ key.
 | `embedding` | Vectors for memory recall, knowledge-base search and citations. | Return exactly 4096-dimensional vectors (see below). |
 | `rerank` | Reorders recalled memories by relevance before they reach the model. | Serve a Cohere-shaped `POST <base_url>/rerank` that takes `{model, query, documents}` and returns `results[].index` and `results[].relevance_score`. |
 
-Rerank is required for the same reason embedding is. The memory pipeline always
-runs the reranker, and a reranker that cannot reach its endpoint fails every
-turn. SRW therefore refuses to start work without one. The same check also
-wants an application default expert for jobs and one for sessions. SRW seeds
-both at startup.
+### What changes when you add vector models
 
-Other roles are optional:
+| Available models beyond chat and auxiliary | What to expect |
+| --- | --- |
+| Neither vector model, or only rerank | Memory recall and semantic search are off. Text search remains available where supported, including in indexed knowledge bases. |
+| Embedding only | Knowledge bases and citations can use vectors. Memory recall and extraction stay off. |
+| Embedding and rerank | Memory recall, extraction and reranking can run when enabled by the expert. |
+
+In **Settings → Models**, add the missing role to enable its features.
+SRW checks the selected models when dispatching work. A workload with
+`memory.required: true` still needs both vector roles. A configured model
+whose endpoint fails can still cause an error.
+
+For a strict installation, the system setting
+`llm.fallback_optional_capabilities_to_chat` set to `false` keeps all four
+roles and their default pins mandatory. It also disables the vision fallback.
+SRW never uses a chat model as a substitute for embedding or rerank.
+
+### Other optional roles
 
 - `vision` describes images. Without a vision model, SRW uses the chat model
   (the `llm.fallback_optional_capabilities_to_chat` setting, on by default).
@@ -92,8 +121,10 @@ calls OpenRouter.
 
 ### With Helm values
 
-The chart's seed Job writes keys, catalog rows and default pins. It runs after
-every install and upgrade.
+The chart's seed Job writes keys, catalog rows and default pins after each
+install and upgrade. For a single model, keep only the first entry under
+`systemModels` and omit the `defaults` block. The full example adds both
+vector roles.
 
 ```yaml
 llm:
@@ -139,9 +170,9 @@ How the seed behaves:
   entry to make Helm the source of truth for that entry.
 - An empty or missing key is skipped, together with the models that need it.
   Add the key and run `helm upgrade`, and the next run seeds them.
-- Without `defaults`, a required role that has models but no pin gets one
-  automatically: the first model by display label, which is the only one when
-  you seed one model per role. Declare `defaults` to choose among several. A
+- Without `defaults`, SRW automatically pins the first eligible model by
+  display label for each available role among chat, auxiliary, embedding
+  and rerank. Declare `defaults` to choose among several. A
   declared default replaces such an automatic pin, but never one an
   administrator chose.
 - In chart-managed development mode (`secrets.create: true`) the key may be
@@ -159,21 +190,13 @@ An administrator can do the same after login. The model pages are under
 1. On the **Providers** tab, under **Provider API Keys**, choose **OpenRouter**,
    paste the key and select **Save Key**. SRW then lists OpenRouter's models
    so that you can add chat models from the list.
-2. On the **Catalog** tab, use **Add model** with the provider `openrouter`:
-   - a chat model with the capabilities `chat` and `auxiliary`, unless you
-     added one from the list in step 1;
-   - model ID `qwen/qwen3-embedding-8b` with only the `embedding` capability;
-   - model ID `qwen/qwen3-reranker-8b` with only the `rerank` capability.
-
-   The Cockpit adds the `openrouter/` prefix to the ID. The family setting
-   matters only for chat models; `default` is fine for the other two.
-3. On the **Defaults** tab, check **Chat**, **Auxiliary**, **Embedding** and
-   **Rerank**. SRW pins a role automatically when its first model is added, and
-   the tab marks such pins as picked automatically. Choose another model where
-   you want one.
-
-When all four have a default, the readiness check passes and new sessions and
-jobs start.
+2. If you have not added a chat model from the list, open **Catalog → Add
+   model**. Choose `openrouter` and a model with tool calling, then select
+   `chat` and `auxiliary`. Check the two pins in **Defaults**.
+3. To enable memory recall, also add `qwen/qwen3-embedding-8b` with only the
+   `embedding` capability and `qwen/qwen3-reranker-8b` with only `rerank`.
+   The Cockpit adds the `openrouter/` prefix to each ID. Use the `default`
+   family for both. Check **Embedding** and **Rerank** in **Defaults**.
 
 ### Editing a model
 
@@ -316,7 +339,7 @@ while the model is open to everyone, so switching back restores it.
 - **Not a deployment default.** A restricted model cannot be a default on the
   **Defaults** tab, and a model that is a default cannot be restricted until
   you choose another default.
-- **Embedding and rerank** are never restricted: every job needs them.
+- **Embedding and rerank** are available to all users when configured.
 - **Removing someone** takes effect when their job next starts or resumes,
   their session next connects, or their next voice request. Work that is
   already running continues.
@@ -400,7 +423,7 @@ the legion.
 | Anthropic key | Yes | No embedding API | No |
 | Groq key | Yes | No | No |
 | Cortecs key | Yes | Not checked. Cortecs lists embedding models, but none has been confirmed to return 4096 dimensions. | No `/rerank` route |
-| AI subscriptions (the subscription proxy) | Yes | No. SRW imports only chat models from it. | No |
+| AI subscriptions (the subscription proxy) | Yes | No embedding models. | No |
 | Self-hosted OpenAI-compatible server | Whatever it serves | If it serves a 4096-dim model | If it serves a Cohere-shaped `/rerank` |
 
 [Cortecs](https://cortecs.ai) is a European router in the OpenRouter mould,

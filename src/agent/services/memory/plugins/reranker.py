@@ -246,8 +246,8 @@ def resolve_reranker_transport(
     which beats the embedding transport. ``base_url`` and ``api_key`` travel
     as a pair: a host chosen by ``RERANK_BASE_URL`` is authenticated only by
     ``RERANK_API_KEY`` (the embedding key never leaves the embedding host),
-    and when no rerank endpoint resolves at all both fall back to
-    ``EMBEDDING_*`` — the single-router deployment the plugin was built for.
+    and only legacy dispatches can fall back to a shared ``EMBEDDING_*``
+    router when no rerank endpoint resolves.
     An explicit ``memory.reranker.base_url`` is authenticated by its own
     ``memory.reranker.api_key``, or by an env key only when that key's paired
     base URL is the same host: a key follows its endpoint.
@@ -261,6 +261,12 @@ def resolve_reranker_transport(
     """
     if env is None:
         env = os.environ
+    if env.get("SRW_RERANK_AVAILABLE") == "1":
+        from shared.runtime.core.transport_resolution import rerank_role_violation
+
+        reason = rerank_role_violation(env, base_url=cfg.base_url, api_key=cfg.api_key)
+        if reason:
+            raise ValueError(reason)
     model = cfg.model or env.get("RERANK_MODEL") or DEFAULT_RERANK_MODEL
     tls_pin: Optional[TlsPin] = None
     if cfg.base_url:

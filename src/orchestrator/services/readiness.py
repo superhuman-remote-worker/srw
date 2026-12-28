@@ -1,38 +1,9 @@
-"""Readiness gate for the LLM stack.
+"""Readiness for the Cockpit checklist and the job and Session admission gate.
 
-Today an admin can configure a provider key, skip Admin → Models entirely,
-create a session, and hit a 503/401 on first turn because no chat-capability
-catalog row exists. This module computes the readiness signal that:
-
-- Powers the cockpit's onboarding checklist (provider → models → model defaults
-  pinned → application expert defaults selected).
-- Gates ``POST /api/jobs`` and ``POST /api/persistent/threads`` with a
-  503 when a required capability is missing.
-
-It also owns the auto-pin (:func:`auto_pin_required_defaults`): a required
-capability that has enabled catalog rows but no default pin gets one, so a
-fresh install that adds one model per capability is ready without a trip to
-Admin → Models → Defaults.
-
-Required capabilities: ``chat``, ``embedding``, ``auxiliary``, ``rerank``.
-Optional: ``vision`` (falls back to chat when
-``llm.fallback_optional_capabilities_to_chat`` is true), ``whisper``, ``tts``
-(audio features disable when missing).
-
-Rerank is required for the same reason embedding is: the memory pipeline binds
-the reranker scorer unconditionally (``scorers: [reranker]`` in
-``config/expert_base.yaml``) and a configured scorer is required — a session or
-job whose ``/rerank`` route is unreachable fails every turn, so a fresh install
-must not be able to start one. Embedding and rerank are slated to become
-optional together (grep-based knowledge navigation already works without
-vectors); until then the gate holds both.
-
-Auxiliary is required (not optional + chat-fallback) because the
-auxiliary LLM runs the memory observer and knowledge curator on a
-separate task budget; defaulting it to chat means every observer pass
-competes with the live agent for chat-model tokens, defeats per-capability
-rate-limiting, and tends to surface as "the agent feels slower" without
-an obvious cause.
+One model can fill both the chat and auxiliary slots. Embedding and rerank
+are auto-pinned when available. They block admission only for installations
+that explicitly disable optional capability fallback. Dispatch separately
+determines which vector features a particular workload can use.
 """
 
 from __future__ import annotations
@@ -45,20 +16,15 @@ from shared.helm_provenance import AUTO_PIN_BREADCRUMB, SOURCE_DEFAULT
 
 logger = logging.getLogger(__name__)
 
-# Capabilities that *must* be ready before the cockpit releases. Aligns
-# with knowledge-base/knowledge/features/models_yaml_removal.md §"Role-completeness gate".
-REQUIRED_CAPABILITIES = ("chat", "embedding", "auxiliary", "rerank")
-
-# Optional capabilities — surfaced in the readiness payload so the cockpit
-# can show "vision is missing → falls back to chat" hints, but they don't
-# block the gate.
+REQUIRED_CAPABILITIES = ("chat", "auxiliary")
+VECTOR_CAPABILITIES = ("embedding", "rerank")
+# Preserve pin order across startup, catalog updates, seeds and imports.
+AUTO_PIN_CAPABILITIES = ("chat", "embedding", "auxiliary", "rerank")
 OPTIONAL_CAPABILITIES = ("vision", "whisper", "tts")
 REQUIRED_EXPERT_DEFAULTS = ("worker", "session")
 
-# When ``llm.fallback_optional_capabilities_to_chat`` is true (the default),
-# missing ``vision`` resolves to the configured chat model and audio
-# features simply disable; when false, the optional capabilities also
-# gate the cockpit (operators who want strict capability separation).
+# Strict installations retain the original four-role gate. Vision and
+# audio remain optional in both modes.
 DEFAULT_FALLBACK_OPTIONAL_TO_CHAT = True
 
 
@@ -105,19 +71,19 @@ async def compute_readiness(db: Any) -> dict[str, Any]:
     counts = await db.count_enabled_models_by_capability()
     pinned_caps = set(await db.list_default_pin_capabilities())
 
-    missing_capabilities = [
-        cap for cap in REQUIRED_CAPABILITIES if counts.get(cap, 0) <= 0
-    ]
+    fallback_to_chat = await _fallback_optional_capabilities_to_chat(db)
+    required = REQUIRED_CAPABILITIES if fallback_to_chat else AUTO_PIN_CAPABILITIES
+    missing_capabilities = [cap for cap in required if counts.get(cap, 0) <= 0]
     # A default pin is required only when at least one row exists for the
     # capability; pinning into a thin air doesn't help anyone.
     missing_defaults = [
-        cap
-        for cap in REQUIRED_CAPABILITIES
-        if counts.get(cap, 0) > 0 and cap not in pinned_caps
+        cap for cap in required if counts.get(cap, 0) > 0 and cap not in pinned_caps
     ]
 
-    fallback_to_chat = await _fallback_optional_capabilities_to_chat(db)
-    optional_fallbacks: dict[str, str | None] = {}
+    # Report absent vector roles explicitly. They never use a chat model.
+    optional_fallbacks: dict[str, str | None] = {
+        cap: "disabled" for cap in VECTOR_CAPABILITIES if counts.get(cap, 0) <= 0
+    }
     for cap in OPTIONAL_CAPABILITIES:
         if counts.get(cap, 0) > 0:
             optional_fallbacks[cap] = None  # natively available
@@ -166,7 +132,7 @@ async def compute_readiness(db: Any) -> dict[str, Any]:
 
 
 async def auto_pin_required_defaults(db: Any) -> list[tuple[str, str]]:
-    """Pin a default for each required capability that has rows but no pin.
+    """Pin each unpinned conversational or vector role that has enabled rows.
 
     The pinned row is the one dispatch already falls back to when no pin
     exists (the first enabled row by ``display_label``, see
@@ -184,7 +150,7 @@ async def auto_pin_required_defaults(db: Any) -> list[tuple[str, str]]:
     """
     pinned = set(await db.list_default_pin_capabilities())
     pinned_now: list[tuple[str, str]] = []
-    for capability in REQUIRED_CAPABILITIES:
+    for capability in AUTO_PIN_CAPABILITIES:
         if capability in pinned:
             continue
         candidates = await db.list_models_by_capability_alphabetical(capability)
