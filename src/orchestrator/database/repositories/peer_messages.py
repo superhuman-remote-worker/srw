@@ -49,14 +49,61 @@ async def sent_already(conn: Any, sender: str, recipient: str, body: str) -> boo
     )
 
 
-async def writers_to(conn: Any, recipient: str) -> list[tuple[str, str]]:
-    """Who wrote to this agent: they can be answered, listed or not."""
-    rows = await conn.fetch(
-        "SELECT DISTINCT sender_kind, sender_id FROM peer_messages "
-        "WHERE recipient_id = $1 AND kind = 'message'",
+async def unanswered(conn: Any, recipient: str, project_id: str) -> list[Any]:
+    """Who wrote to this agent and has no answer yet: they can be answered,
+    listed or not. A message that was read after the last answer counts, so two
+    in a row do not lose the second one. Not a session that is in another
+    project now, or whose person has left this one."""
+    return await conn.fetch(
+        """SELECT asked.sender_kind AS kind, asked.sender_id::text AS id
+             FROM peer_messages asked
+            WHERE asked.recipient_id = $1 AND asked.kind = 'message'
+              AND (asked.sender_kind = 'job' OR EXISTS (
+                  SELECT 1 FROM threads t
+                    JOIN project_members m
+                      ON m.project_id = t.project_id AND m.user_id = t.user_id
+                   WHERE t.id = asked.sender_id AND t.project_id = $2))
+            GROUP BY asked.sender_kind, asked.sender_id
+           HAVING max(GREATEST(asked.created_at, asked.settled_at)) > COALESCE((
+                  SELECT max(mine.created_at) FROM peer_messages mine
+                   WHERE mine.sender_id = $1 AND mine.kind = 'message'
+                     AND mine.recipient_id = asked.sender_id), '-infinity')""",
         UUID(recipient),
+        UUID(project_id),
     )
-    return [(row["sender_kind"], str(row["sender_id"])) for row in rows]
+
+
+async def wrote_to(conn: Any, recipient: str, beginning: str) -> bool:
+    """An agent whose ID begins like this has written to this one."""
+    return await conn.fetchval(
+        """SELECT EXISTS (SELECT 1 FROM peer_messages
+            WHERE recipient_id = $1 AND kind = 'message'
+              AND sender_id::text LIKE $2 || '%')""",
+        UUID(recipient),
+        beginning,
+    )
+
+
+async def withdraw_input(conn: Any, message_id: Any) -> bool:
+    """Take an unread message back out of its session, so that nobody reads it
+    after its sender was told otherwise. False when it was read just now."""
+    kept = await conn.fetchval(
+        """SELECT delivery.state IN ('admitted', 'settled')
+             FROM thread_input_deliveries delivery
+            WHERE delivery.delivery_id = $1 FOR UPDATE""",
+        UUID(str(message_id)),
+    )
+    if kept is None:
+        return True
+    if not kept:
+        # The delivery goes with the row of the transcript.
+        await conn.execute(
+            """DELETE FROM thread_messages WHERE id = (
+                   SELECT message_id FROM thread_input_deliveries
+                    WHERE delivery_id = $1)""",
+            UUID(str(message_id)),
+        )
+    return not kept
 
 
 async def insert(

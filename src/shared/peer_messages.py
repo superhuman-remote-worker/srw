@@ -13,6 +13,8 @@ import re
 from typing import Any, Mapping
 from uuid import UUID
 
+from shared.control_markers import neutralise_control_markers
+
 #: ``source`` of an entry in a job's inbox.
 SOURCE = "peer"
 MARKER = "[MESSAGE FROM ANOTHER AGENT]"
@@ -26,9 +28,6 @@ _ADDRESS = re.compile(
     r"\b(?:(job|session)\s*:\s*)?([0-9a-f]{8}[0-9a-f-]{0,28})\b", re.I
 )
 _TAG = re.compile(r"<(?=\s*/?\s*message\b)", re.I)
-_MARKERS = re.compile(
-    r"\[(MESSAGE FROM ANOTHER AGENT|MESSAGE NOT READ)\]", re.IGNORECASE
-)
 _CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
 
 WAITING_SQL = f"""
@@ -40,15 +39,29 @@ SELECT id, kind, sender_kind, sender_id, sender_label, recipient_label, body,
  LIMIT {BATCH}
 """
 
-#: Whether the newest message between ``$1`` and an agent whose ID begins with
-#: ``$2`` came from that agent: what ``$1`` writes to it now is an answer.
+#: Whether what session ``$1`` writes now to the agent whose ID begins with
+#: ``$2`` is an answer: a message of that agent is in the turn that runs, the
+#: session has written nothing to it since, and nobody was asked about this
+#: call (``$3``) yet. Once a person was, only the person decides.
 ANSWERS_SQL = """
-SELECT COALESCE((
-    SELECT sender_id <> $1 FROM peer_messages
-     WHERE kind = 'message'
-       AND ((recipient_id = $1 AND sender_id::text LIKE $2 || '%')
-         OR (sender_id = $1 AND recipient_id::text LIKE $2 || '%'))
-     ORDER BY created_at DESC, id DESC LIMIT 1), false)
+SELECT EXISTS (
+    SELECT 1
+      FROM peer_messages asked
+      JOIN thread_input_deliveries delivery ON delivery.delivery_id = asked.id
+     WHERE asked.kind = 'message' AND asked.recipient_id = $1
+       AND asked.sender_id::text LIKE $2 || '%'
+       AND delivery.state IN ('admitted', 'settled')
+       AND delivery.admitted_turn_number = (
+           SELECT max(admitted_turn_number) FROM thread_input_deliveries
+            WHERE thread_id = $1)
+       AND NOT EXISTS (
+           SELECT 1 FROM peer_messages mine
+            WHERE mine.kind = 'message' AND mine.sender_id = $1
+              AND mine.recipient_id = asked.sender_id
+              AND mine.created_at > delivery.admitted_at)
+) AND NOT EXISTS (
+    SELECT 1 FROM thread_permission_requests
+     WHERE thread_id = $1 AND tool_call_id = $3)
 """
 
 
@@ -68,7 +81,7 @@ def clean(body: Any) -> str:
 
 def _quoted(body: str) -> str:
     """The text so that it cannot end its frame or begin another one."""
-    return _MARKERS.sub(r"⟦\1⟧", _TAG.sub("‹", body))
+    return neutralise_control_markers(_TAG.sub("‹", body))
 
 
 def render(row: Mapping[str, Any]) -> str:

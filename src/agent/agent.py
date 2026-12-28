@@ -1380,6 +1380,10 @@ class UniversalAgent:
                     self._tool_context._delivered_reply_keys = {
                         str(key) for key in delivered_reply_keys if key is not None
                     }
+                    if not stateless_worker:
+                        self._tool_context._restored_reply_keys = set(
+                            self._tool_context._delivered_reply_keys
+                        )
                 if stateless_worker and self._tool_context is not None:
                     restored_instruction_reads = self._restore_worker_instruction_reads(
                         values

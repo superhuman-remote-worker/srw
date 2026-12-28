@@ -88,6 +88,20 @@ class TestAJob:
         graph._confirm_peer_messages("job", ctx)
         assert [ack["reply_keys"] for ack in acks] == [["id:one"]]
 
+    def test_a_persons_reply_whose_confirmation_was_lost_is_confirmed_once(
+        self, monkeypatch, acks, written
+    ):
+        """The Pod died after the step that held it was saved."""
+        reply = {"id": "mail", "source": "user", "message": "Go on"}
+        set_inbox(monkeypatch, [reply])
+        ctx, result = make_context(), {"messages": []}
+        key = queued_reply_key(reply)
+        ctx._delivered_reply_keys, ctx._restored_reply_keys = {key}, {key, "old"}
+        for _ in range(2):
+            graph._deliver_queued_replies("job", ctx, make_config(), result)
+        assert result["messages"] == []
+        assert [ack["reply_keys"] for ack in acks] == [[key]]
+
     def test_the_step_that_ends_the_job_takes_none(self, monkeypatch, acks, written):
         """Nobody would read it, and its sender would be told that it was."""
         set_inbox(monkeypatch, [message()])
@@ -174,26 +188,26 @@ class TestAnAnswerNeedsNoClick:
     async def test_only_the_answer(self, monkeypatch, mode):
         to = {"to": "HALL (job:3f9c1a2b)", "message": "Yes"}
         asked = self._session(monkeypatch, True)
-        assert await pa._asks_first(mode, "message_peer", to) is False
-        assert [args[1] for args in asked] == ["3f9c1a2b"]
+        assert await pa._asks_first(mode, "message_peer", to, "call") is False
+        assert [args[1:] for args in asked] == [("3f9c1a2b", "call")]
         self._session(monkeypatch, False)
-        assert await pa._asks_first(mode, "message_peer", to) is True
+        assert await pa._asks_first(mode, "message_peer", to, "call") is True
 
     @pytest.mark.asyncio
     async def test_a_doubt_asks(self, monkeypatch):
         self._session(monkeypatch, OSError("no database"))
         call = {"to": "job:3f9c1a2b", "message": "Yes"}
-        assert await pa._asks_first("read_only", "message_peer", call) is True
+        assert await pa._asks_first("read_only", "message_peer", call, "c") is True
         self._session(monkeypatch, True)
         for args in ({"to": "HALL"}, {}, None):
-            assert await pa._asks_first("read_only", "message_peer", args) is True
+            assert await pa._asks_first("read_only", "message_peer", args, "c") is True
 
     @pytest.mark.asyncio
     async def test_no_other_tool_is_let_through(self, monkeypatch):
         asked = self._session(monkeypatch, True)
         call = {"to": "job:3f9c1a2b", "command": "rm -r x"}
-        assert await pa._asks_first("read_only", "run_command", call) is True
-        assert await pa._asks_first("read_only", "list_peers", {}) is False
+        assert await pa._asks_first("read_only", "run_command", call, "c") is True
+        assert await pa._asks_first("read_only", "list_peers", {}, "c") is False
         assert asked == []
 
 

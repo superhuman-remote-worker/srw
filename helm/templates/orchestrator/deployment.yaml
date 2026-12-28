@@ -1829,6 +1829,11 @@ spec:
                 configMapKeyRef:
                   name: {{ include "srw.configMapName" . }}
                   key: AUTO_ASSIGN_ENABLED
+            - name: PEER_MESSAGES_PER_HOUR
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ include "srw.configMapName" . }}
+                  key: PEER_MESSAGES_PER_HOUR
             # The dispatcher's stall safeguards (orchestrator.dispatcher). A
             # values file from before these keys existed gets the defaults;
             # an explicit 0 turns the one it is set on off.

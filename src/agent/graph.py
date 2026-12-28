@@ -4296,6 +4296,13 @@ def _deliver_queued_replies(
     # persistent, so a duplicate would sit in history forever.
     delivered = tool_context._delivered_reply_keys
     pending = [r for r in inbox if _reply_key(r) not in delivered]
+    if tool_context._restored_reply_keys:
+        again = tool_context._restored_reply_keys & {
+            _reply_key(r) for r in inbox if not _is_peer_message(r)
+        }
+        if again:
+            tool_context._restored_reply_keys -= again
+            _ack_supervisor_guidance(job_id, reply_keys=sorted(again))
     if any(map(_is_peer_message, inbox)):
         # Read already, but the server still offers it: its confirmation was
         # lost, or came from a Pod that died.

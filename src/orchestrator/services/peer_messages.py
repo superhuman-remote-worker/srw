@@ -50,6 +50,7 @@ _ENDED_JOB = {
 }
 GONE = "it does not exist any more"
 ENDED_SESSION = "its session has ended"
+ID_TAKEN = "this message ID is taken."
 
 
 class Refused(Exception):
@@ -91,6 +92,9 @@ async def _send(
     caller = await peers.caller_of(actor, store)
     if caller is None or not caller.project_id:
         raise Refused(peers.NO_PROJECT)
+    async with store.acquire() as conn:
+        if stored := await rows.get(conn, message_id):
+            return _again(caller, stored)
     role = await store.get_user_role_in_project(caller.project_id, caller.user_id)
     if not role:
         raise Refused(peers.NO_ACCESS)
@@ -109,9 +113,7 @@ async def _send(
     async with store.acquire() as conn, conn.transaction():
         await rows.lock_pair(conn, me.id, target.id)
         if stored := await rows.get(conn, message_id):
-            if str(stored["sender_id"]) != me.id:
-                raise Refused("this message ID is taken.")
-            return _sent(caller, target, label, asleep=False)
+            return _again(caller, stored)
         if why := await _unreachable(conn, target.kind, target.id):
             raise Refused(f"{label}: {why}.")
         if per_hour:
@@ -125,22 +127,38 @@ async def _send(
             body=body,
         )
         if row is None:
-            raise Refused("this message ID is taken.")
+            raise Refused(ID_TAKEN)
         asleep = target.kind == "session" and not await _into_session(conn, row)
     return _sent(caller, target, label, asleep=asleep)
+
+
+def _again(caller: Caller, stored: Any) -> str:
+    """The same request once more: it was sent, whatever happened since."""
+    if str(stored["sender_id"]) != caller.me.id:
+        raise Refused(ID_TAKEN)
+    return f"Sent to {stored['recipient_label']}. Do not send it again."
 
 
 async def _recipient(
     caller: Caller, seen: Seen, to: str, store: Any
 ) -> tuple[Peer, bool]:
-    """The one agent ``to`` names, and whether it wrote to the caller."""
+    """The one agent ``to`` names, and whether it waits for an answer. A name
+    finds only who can read it; an address also finds who cannot any more, so
+    that the caller hears why."""
     async with store.acquire() as conn:
-        wrote = await rows.writers_to(conn, caller.me.id)
-        reach = {peer.id: peer for peer in seen.peers}
-        for kind, key in wrote:
-            if key not in reach and (peer := await _any(conn, kind, key)):
-                reach[key] = peer
+        waits = {
+            row["id"]: row["kind"]
+            for row in await rows.unanswered(conn, caller.me.id, caller.project_id)
+        }
         address = address_in(to)
+        reach = {peer.id: peer for peer in seen.peers}
+        for key, kind in waits.items():
+            if key in reach:
+                continue
+            if not address and await _unreachable(conn, kind, key):
+                continue
+            if peer := await _any(conn, kind, key):
+                reach[key] = peer
         if address:
             found = [p for p in reach.values() if p.id.startswith(address[1])]
             if not found:
@@ -162,7 +180,7 @@ async def _recipient(
     if len(found) > 1:
         which = ", ".join(sorted(f"{p.kind}:{p.id[:13]}" for p in found))
         raise Refused(f"more than one agent matches. Name one of: {which}.")
-    return found[0], any(key == found[0].id for _kind, key in wrote)
+    return found[0], found[0].id in waits
 
 
 async def _any(conn: Any, kind: str, key: str) -> Peer | None:
@@ -196,6 +214,11 @@ async def _not_listed(conn: Any, caller: Caller, beginning: str) -> Peer:
         if why is None and kind == "session" and (peer := await _any(conn, kind, key)):
             return peer
         raise Refused(f"{kind}:{key[:8]}: {why or 'it takes no messages'}.")
+    if await rows.wrote_to(conn, caller.me.id, beginning):
+        raise Refused(
+            f"you have answered {beginning}, and you can write to it again only "
+            "after it writes to you."
+        )
     raise Refused(
         f"no running agent of your project has the address {beginning}. "
         "list_peers shows who is running."
@@ -324,6 +347,10 @@ async def _close(conn: Any, row: Any) -> bool:
         "SELECT updated_at > now() - make_interval(secs => $2) FROM jobs WHERE id = $1",
         row["recipient_id"],
         SETTLE_AFTER_SECONDS,
+    ):
+        return False
+    if row["recipient_kind"] == "session" and not await rows.withdraw_input(
+        conn, row["id"]
     ):
         return False
     if not await rows.settle(conn, row["id"], "not_delivered", why):

@@ -6367,10 +6367,11 @@ def _gate_needed(mode: str, tool_name: str) -> bool:
     return tool_name == "email_send" or effect_asks(mode, tool_effect(tool_name))
 
 
-async def _asks_first(mode: str, tool_name: str, args: Any) -> bool:
+async def _asks_first(mode: str, tool_name: str, args: Any, tool_call_id: str) -> bool:
     """:func:`_gate_needed` for one call. An answer to another agent needs no
-    click: a session that its question woke has nobody there to click, and
-    only the newest message between the two makes the next one an answer."""
+    click: a session that its question woke has nobody there to click. One
+    answer to each message, in the turn that read it, and never for a call that
+    a person was already asked about (``peer_messages.ANSWERS_SQL``)."""
     if not _gate_needed(mode, tool_name):
         return False
     if tool_name != "message_peer":
@@ -6389,6 +6390,7 @@ async def _asks_first(mode: str, tool_name: str, args: Any) -> bool:
                 peer_messages.ANSWERS_SQL,
                 UUID(str(_session_identity.thread_id)),
                 address[1],
+                tool_call_id,
             )
     except Exception as e:
         logger.warning("Could not tell whether a message is an answer: %s", e)
@@ -6663,7 +6665,9 @@ async def _loop_announce_permission_batch(tool_calls: List[Dict[str, Any]]) -> N
     gated = [
         tc
         for tc in tool_calls
-        if await _asks_first(mode, tc.get("name", ""), tc.get("args"))
+        if await _asks_first(
+            mode, tc.get("name", ""), tc.get("args"), tc.get("id") or ""
+        )
     ]
     if not gated:
         return
@@ -7127,7 +7131,7 @@ async def _loop_permission_check(
     # so sweep them here, scoped by the mode so a call that still gates keeps
     # the row its own gate is about to claim. Without announced rows the sweep
     # returns at once, so a read in read_only costs nothing.
-    if not await _asks_first(mode, tool_name, tool_args):
+    if not await _asks_first(mode, tool_name, tool_args, tool_call_id):
         await _retire_announced_permission_rows(
             f"mode {mode} runs the call without asking", mode
         )

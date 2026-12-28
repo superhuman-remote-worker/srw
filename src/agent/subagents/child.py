@@ -964,6 +964,7 @@ def rebase_context(
     ctx._pending_memories = []
     ctx._delivered_reply_keys = set()
     ctx._unconfirmed_peer_keys = set()
+    ctx._restored_reply_keys = set()
     ctx._source_registry = {}
     ctx._current_phase = None
     ctx._current_phase_number = None

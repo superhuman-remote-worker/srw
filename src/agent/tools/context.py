@@ -397,7 +397,11 @@ class ToolContext:
         default_factory=set
     )  # Content keys of queued replies already appended to the conversation.
     # Pinned workers use this process-locally while their ack is in flight.
-    # Stateless workers hydrate it from checkpointed delivered_reply_keys.
+    # Every worker hydrates it from checkpointed delivered_reply_keys.
+    _restored_reply_keys: Set[str] = field(
+        default_factory=set, init=False
+    )  # Those of a pinned job's checkpoint: what the server still offers of them
+    # was read before, and its confirmation got lost with the Pod.
     _stateless_worker: bool = False
     _worker_lease_token: Optional[int] = None
     _parent_execution_authority: Optional["ParentExecutionAuthority"] = (
