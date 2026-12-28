@@ -49,11 +49,13 @@ export class ErrorMessageService {
 
     // A refusal detail is the server telling the user what to fix. Prefer it
     // over the generic per-status line, which would otherwise always shadow it.
-    if (info.structuredDetail && this.isRefusal(info.status)) {
+    if (info.structuredDetail && info.status !== null && this.isRefusal(info.status)) {
       return info.structuredDetail;
     }
 
-    const statusKey = this.statusKey(info.status);
+    // Without a status no request failed: the caller's own sentence stands,
+    // not "Can't reach the server".
+    const statusKey = info.status === null ? null : this.statusKey(info.status);
     if (statusKey) {
       const translated = this.transloco.translate(statusKey, params);
       if (translated !== statusKey) return translated;
@@ -75,7 +77,8 @@ export class ErrorMessageService {
   }
 
   private extract(err: unknown): {
-    status: number;
+    /** null: not the answer to a request. 0: no answer came. */
+    status: number | null;
     code?: string;
     detail?: string;
     /** Set only when `detail` came from a JSON body, i.e. from this API and
@@ -87,9 +90,9 @@ export class ErrorMessageService {
     }
     const maybe = err as {status?: number; error?: unknown} | null;
     if (maybe && typeof maybe === 'object') {
-      return {status: maybe.status ?? 0, ...this.fromBody(maybe.error)};
+      return {status: maybe.status ?? null, ...this.fromBody(maybe.error)};
     }
-    return {status: 0};
+    return {status: null};
   }
 
   /**
