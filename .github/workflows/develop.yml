@@ -154,7 +154,7 @@ jobs:
 
   # ---------------------------------------------------------------------------
   # Chart correctness gates (Phase 1) — render matrix + schema validation.
-  # Runs only when helm/ changed. Lint is advisory (soft); render + kubeconform
+  # Runs for chart and validator changes. Lint is advisory. Render + kubeconform
   # are HARD — a chart that won't render or validate is deploy-breaking, and
   # this branch publishes + deploys the srw-dev chart.
   #
@@ -167,7 +167,7 @@ jobs:
   # ---------------------------------------------------------------------------
   chart-test:
     needs: changes
-    if: needs.changes.outputs.chart == 'true'
+    if: needs.changes.outputs.validate-chart == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -213,14 +213,7 @@ jobs:
         continue-on-error: true
 
       - name: Render + kubeconform (${{ matrix.scenario }})
-        run: |
-          helm template srw helm/ -f helm/ci/${{ matrix.scenario }}-values.yaml \
-            | kubeconform \
-                -kubernetes-version 1.28.0 \
-                -ignore-missing-schemas \
-                -schema-location default \
-                -schema-location 'https://raw.githubusercontent.com/datreeio/CRDs-catalog/main/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json' \
-                -summary
+        run: bash scripts/check-chart-schemas.sh helm/ci/${{ matrix.scenario }}-values.yaml
 
       - name: Verify single-origin has no certificate controller or Traefik CRDs
         if: contains(matrix.scenario, 'single-origin')
@@ -826,6 +819,7 @@ jobs:
       vm-base-sha: ${{ steps.check.outputs.vm-base-sha }}
       vm-base-stage1-sha: ${{ steps.check.outputs.vm-base-stage1-sha }}
       chart: ${{ steps.check.outputs.chart }}
+      validate-chart: ${{ steps.check.outputs.validate-chart }}
       trial: ${{ steps.test-paths.outputs.trial }}
       python-changed: ${{ steps.test-paths.outputs.python }}
       cockpit-changed: ${{ steps.test-paths.outputs.cockpit }}
@@ -1298,6 +1292,11 @@ jobs:
           else
             CHART="false"
           fi
+          # Exercise the validator itself without publishing a new dev chart.
+          VALIDATE_CHART="$CHART"
+          if [ -n "$CHART_BASE" ] && ! git diff --quiet "$CHART_BASE" HEAD -- scripts/check-chart-schemas.sh; then
+            VALIDATE_CHART=true
+          fi
 
           echo ""
           echo "Change detection results:"
@@ -1351,6 +1350,7 @@ jobs:
             echo "vm-base-stage1=$VM_BASE_STAGE1"
             echo "vm-base-stage1-sha=$VM_BASE_STAGE1_SHA"
             echo "chart=$CHART"
+            echo "validate-chart=$VALIDATE_CHART"
           } >> "$GITHUB_OUTPUT"
 
   # ---------------------------------------------------------------------------

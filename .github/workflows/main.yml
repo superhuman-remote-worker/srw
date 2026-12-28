@@ -208,14 +208,7 @@ jobs:
         run: helm lint helm/ -f helm/ci/${{ matrix.scenario }}-values.yaml
 
       - name: Render + kubeconform (${{ matrix.scenario }})
-        run: |
-          helm template srw helm/ -f helm/ci/${{ matrix.scenario }}-values.yaml \
-            | kubeconform \
-                -kubernetes-version 1.28.0 \
-                -ignore-missing-schemas \
-                -schema-location default \
-                -schema-location 'https://raw.githubusercontent.com/datreeio/CRDs-catalog/main/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json' \
-                -summary
+        run: bash scripts/check-chart-schemas.sh helm/ci/${{ matrix.scenario }}-values.yaml
 
       - name: Verify single-origin has no certificate controller or Traefik CRDs
         if: contains(matrix.scenario, 'single-origin')
