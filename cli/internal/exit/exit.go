@@ -38,6 +38,14 @@ const (
 	Interrupted = 130
 )
 
+// OperationError locates a refusal in a batch. Index starts at zero on the wire.
+type OperationError struct {
+	Index   int    `json:"index"`
+	Status  int    `json:"status"`
+	Code    string `json:"code"`
+	Message string `json:"message"`
+}
+
 // Error is a failure with its exit code. Message is one line for a person.
 // The remaining fields are the machine-readable error shape printed when a
 // command's output is JSON.
@@ -50,6 +58,8 @@ type Error struct {
 	Status int
 	// ErrCode is the server's error code, when it sent one.
 	ErrCode string
+	// Operations gives the reasons a batch was refused.
+	Operations []OperationError
 	// Document, Path and File locate a manifest error.
 	Document int
 	Path     string

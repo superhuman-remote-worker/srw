@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -504,7 +505,11 @@ func readJSONObject(path string) (map[string]any, error) {
 	if err != nil {
 		return nil, exit.Usagef("cannot read %s: %v", path, unwrapPath(err))
 	}
-	decoder := json.NewDecoder(strings.NewReader(string(data)))
+	return decodeJSONObject(path, data)
+}
+
+func decodeJSONObject(path string, data []byte) (map[string]any, error) {
+	decoder := json.NewDecoder(bytes.NewReader(data))
 	decoder.UseNumber()
 	opening, err := decoder.Token()
 	if delimiter, ok := opening.(json.Delim); err != nil || !ok || delimiter != '{' {
