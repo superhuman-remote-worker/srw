@@ -123,12 +123,21 @@ class Link:
     angle: bool
     header: bool
 
+    @property
+    def prefix(self):
+        return next((s for s in ("/", ROOT) if self.ref.startswith(s)), "")
+
+    @property
+    def relative_markdown(self):
+        return self.markdown and not self.prefix
+
 
 # A destination span excludes its punctuation, fragment, title and display text.
 TOKEN = re.compile(
     r"(?P<code>^```.*?^```|^~~~.*?^~~~|`[^`\n]*`)"
     r"|(?P<embed>!)?(?:\[\[(?P<wiki>[^\]\n]+)\]\]"
-    r"|\[[^\]\n]*\]\((?:<(?P<angle>[^>\n]+)>|(?P<bare>[^\s)]+))(?: \"[^\n\"]*\")?\))",
+    r"|\[[^\]\n]*\]\((?:<(?P<angle>[^>\n]+)>|(?P<bare>(?:[^\s()]|\([^()\s]*\))+))"
+    r'(?: "[^\n"]*")?\))',
     re.M | re.S,
 )
 
@@ -193,6 +202,7 @@ class Book:
 
     def resolve(self, source, link):
         ref = unquote(link.ref)
+        plain = link.markdown and not ref.lower().endswith(".md")
         if link.markdown or "/" in ref:
             local = relative(source, link.ref)
             absolute = ref.lstrip("/")
@@ -204,9 +214,11 @@ class Book:
                 return Hit(None, outside=True)
             candidates = [local, absolute, path.normpath(ROOT + absolute)]
             for candidate in candidates:
-                for key in (fold(candidate), fold(candidate) + ".md"):
-                    if key in self.paths:
-                        return Hit(self.paths[key], 4)
+                key = fold(candidate)
+                if key in self.paths:
+                    return Hit(self.paths[key], 4)
+                if not link.markdown and key + ".md" in self.paths:
+                    return Hit(self.paths[key + ".md"], 4)
             if not link.markdown:
                 suffix = "/" + fold(ref).removesuffix(".md")
                 choices = [
@@ -218,9 +230,8 @@ class Book:
         name = fold(path.basename(ref)).removesuffix(".md")
         options = self.names.get(name)
         # A Markdown link shows what it leads to: without ".md" it is no note.
-        plain = link.markdown and not ref.lower().endswith(".md")
         if options and plain:
-            options = [p for p in options if not p.lower().endswith(".md")]
+            options = [p for p in options if not is_note(p)]
         if options:
             folder = path.dirname(source) + "/"
 
@@ -263,6 +274,7 @@ class Book:
         return result
 
     def spelling(self, source, link, target):
+        """One valid spelling for the model's own walks without HTTP."""
         ref = link.ref
         if ref.startswith("/"):
             value = "/" + target
@@ -274,6 +286,8 @@ class Book:
                 value = "./" + value
         elif "/" in ref:
             value = target.removeprefix(ROOT)
+            if "/" not in value:
+                value = target
         else:
             value = path.basename(target)
             trial = replace(link, ref=value)
@@ -314,6 +328,47 @@ def as_bytes(value):
     return value if isinstance(value, bytes) else value.encode()
 
 
+@dataclass(frozen=True)
+class Repair:
+    index: int
+    original: Link
+    target: str
+    rule: int
+
+    def check(self, book, source, link):
+        old = self.original
+        context = f"{source} link {self.index} {old.ref!r} -> {link.ref!r}"
+        diff(
+            (old.markdown, old.angle, old.embed, old.header),
+            (link.markdown, link.angle, link.embed, link.header),
+            context + " form",
+        )
+        if old.markdown or old.prefix:
+            diff(old.prefix, link.prefix, context + " prefix")
+        if is_note(self.target):
+            diff(
+                old.ref.lower().endswith(".md"),
+                link.ref.lower().endswith(".md"),
+                context + " suffix",
+            )
+        hit = book.resolve(source, link)
+        diff(self.target, hit.target, context + " target")
+        if hit.rule < self.rule:
+            rules = ("unresolved", "alias", "ID", "file name", "path")
+            pytest.fail(
+                f"{context} weaker rule {rules[self.rule]} -> {rules[hit.rule]}"
+            )
+        if old.relative_markdown:
+            diff(self.target, relative(source, link.ref), context + " relative path")
+
+
+def substitute(data, edits):
+    text = data.decode()
+    for link, ref in reversed(edits):
+        text = text[: link.start] + ref + text[link.start + len(link.ref) :]
+    return text.encode()
+
+
 class Transition:
     """Map old paths to final paths, even when a batch reuses a temporary name."""
 
@@ -342,50 +397,76 @@ class Transition:
                     if step.route != "push" and op.get("update_links", True):
                         self.enabled.add(old)
         self.dest = {old: new for new, old in origin.items()}
-        after = Book(draft)
-        self.checks = []
-        result = draft.copy()
+        self.draft = Book(draft)
+        self.repairs = {}
         moved_to = {self.dest[p] for p in self.enabled}
         disabled = {p for p, q in self.dest.items() if p != q and p not in self.enabled}
         for old in sorted(book.ids.keys() & self.dest.keys()):
             new = self.dest[old]
-            text = draft[new].decode()
-            edits = []
             for number, link in enumerate(links(draft[new])):
                 hit = book.resolve(old, link)
                 if hit.target not in self.dest:
                     continue
                 target = self.dest[hit.target]
-                current = after.resolve(new, link)
-                repair = (
-                    old in self.enabled
-                    or hit.target in self.enabled
-                    or current.target in moved_to
-                )
+                current = self.draft.resolve(new, link)
+                endpoint_moved = old in self.enabled or hit.target in self.enabled
+                captured = current.target in moved_to and current.target != target
                 # External and disabled moves can leave stale links by design.
-                if not repair and (old in disabled or hit.target in disabled):
+                if not (endpoint_moved or captured) and (
+                    old in disabled or hit.target in disabled
+                ):
                     continue
-                self.checks.append((new, number, target))
-                if not repair:
+                if not self.enabled:
+                    diff(target, current.target, f"{new} {link.ref} target")
                     continue
-                relative_dead = (
-                    link.markdown
-                    and not link.ref.startswith(("/", "knowledge/"))
-                    and relative(new, link.ref) != target
-                )
-                if current.target != target or current.rule < hit.rule or relative_dead:
-                    edits.append((link, after.spelling(new, link, target)))
-            for link, value in reversed(edits):
-                text = text[: link.start] + value + text[link.start + len(link.ref) :]
-            result[new] = text.encode()
-        self.after = Book(result)
+                if link.relative_markdown:
+                    was_exact = relative(old, link.ref) == hit.target
+                    needs_repair = (endpoint_moved or was_exact) and relative(
+                        new, link.ref
+                    ) != target
+                else:
+                    needs_repair = current.rule < hit.rule
+                if current.target != target or needs_repair:
+                    self.repairs.setdefault(new, []).append(
+                        Repair(number, link, target, hit.rule)
+                    )
 
-    def verify_links(self, actual):
-        parsed = {p: list(links(actual.tree[p])) for p in actual.ids}
-        for source, index, target in self.checks:
-            link = parsed[source][index]
-            found = actual.resolve(source, link).target
-            assert found == target, (source, link.ref, found, target)
+    def example(self):
+        result = self.draft.tree.copy()
+        for source, repairs in self.repairs.items():
+            edits = [
+                (r.original, self.draft.spelling(source, r.original, r.target))
+                for r in repairs
+            ]
+            result[source] = substitute(result[source], edits)
+        return result
+
+    def verify(self, actual):
+        """Only required destinations can vary. Carry their validated bytes forward."""
+        expected = self.draft.tree.copy()
+        diff(sorted(expected), sorted(actual), "paths")
+        for source in self.draft.ids:
+            repairs = {r.index: r for r in self.repairs.get(source, ())}
+            if not repairs and actual[source] == expected[source]:
+                continue
+            original = list(links(expected[source]))
+            received = list(links(actual[source]))
+            diff(len(original), len(received), f"{source} link count")
+            edits = []
+            for index, link in enumerate(received):
+                if index not in repairs:
+                    diff(
+                        original[index].ref,
+                        link.ref,
+                        f"{source} link {index} must stay unchanged",
+                    )
+                    continue
+                repair = repairs[index]
+                repair.check(self.draft, source, link)
+                edits.append((repair.original, link.ref))
+            expected[source] = substitute(expected[source], edits)
+        diff(expected, actual, "tree")
+        return Book(expected)
 
 
 def steps(rng, files, current):
@@ -630,7 +711,7 @@ def diff(expected, actual, context):
 
 async def execute(api, token, transition, step):
     before = transition.before.tree
-    after = transition.after.tree
+    after = transition.draft.tree
     if step.route == "push":
         changes = {
             p: after.get(p)
@@ -792,13 +873,11 @@ async def walk(api, seed, files, count):
             commits = len(repo.commits)
             await execute(api, token, transition, step)
             assert len(repo.commits) == commits + (0 if step.error else 1)
-            book = transition.after
             actual = {
                 p: api.forge.raw(REPO, p) if files else as_bytes(data)
                 for p, data in repo.files.items()
             }
-            diff(book.tree, actual, "tree")
-            transition.verify_links(Book(actual))
+            book = transition.verify(actual)
             await reader.check(api, token, book, files)
     except BaseException as exc:
         exc.add_note(f"seed {seed}, step {number}: {label}")
@@ -829,7 +908,7 @@ def test_model():
     assert [row["id"] for row in targets[:4]] == ["soup", "soup", "stock-id", None]
     assert [row["path"] for row in targets if row["ref"] == "plate.png"] == [
         ROOT + "pics/plate.png",
-        None,
+        ROOT + "pics/plate.png",
     ]
     assert [row["ref"] for row in targets].count("cards/report.pdf") == 1
     assert next(t for t in book.targets(SOUP) if t["ref"] == "bowl.png")["path"] == BOWL
@@ -840,12 +919,147 @@ def test_model():
         == ROOT + "garden/Bowl.png"
     )
     moved = Transition(book, Step("move", [move(BOWL, ROOT + "pics/hot bowl.png")]))
-    assert (
-        b"![Bowl](../pics/hot%20bowl.png) ![[hot bowl.png|300]]"
-        in moved.after.tree[SOUP]
+    result = moved.verify(moved.example())
+    assert b"![Bowl](../pics/hot%20bowl.png) ![[hot bowl.png|300]]" in result.tree[SOUP]
+    assert b"`![Bowl](bowl.png)`" in result.tree[SOUP]
+
+
+def test_model_markdown_file_fallback():
+    tree = {
+        SOUP: note("soup", "[png](lost/bowl.png) [note](lost/bowl) [id](soup)"),
+        ROOT + "cards/bowl.md": note("bowl", ""),
+        ROOT + "pics/bowl.png": PNG,
+    }
+    book = Book(tree)
+    assert [book.resolve(SOUP, link) for link in links(tree[SOUP])] == [
+        Hit(ROOT + "pics/bowl.png", 3),
+        Hit(None),
+        Hit(None),
+    ]
+
+
+@pytest.mark.parametrize(
+    "ref", ["Grün 50%.png", "./Gr%C3%BCn 50%25.png"], ids=["literal", "encoded"]
+)
+def test_model_checks_only_required_destinations(ref):
+    original = '![Pot](<bowl.png#top> "Hot") ![[bowl.png|300]]\r\n`[[bowl.png]]`\n'
+    tree = {
+        SOUP: note("soup", original),
+        BOWL: PNG,
+        ROOT + "pics/Grün 50%.png": b"other",
+    }
+    to = ROOT + "recipes/Grün 50%.png"
+    change = Transition(Book(tree), Step("move", [move(BOWL, to)]))
+    body = original.replace("<bowl.png", "<" + ref).replace(
+        "bowl.png|", "recipes/Grün 50%.png|"
     )
-    assert b"`![Bowl](bowl.png)`" in moved.after.tree[SOUP]
-    moved.verify_links(moved.after)
+    observed = {**change.draft.tree, SOUP: note("soup", body)}
+    assert change.verify(observed).tree == observed
+    for old, new in (
+        ("Pot", "Dish"),
+        ("#top", "#salt"),
+        ("Hot", "Cold"),
+        ("|300", "|200"),
+        ("![Pot]", "[Pot]"),
+        ("![[", "[["),
+        ("\r\n", "\n"),
+        ("`[[bowl.png]]`", "`[[new]]`"),
+        ("recipes/", "pics/"),
+        ("<" + ref + "#top>", "Gr%C3%BCn%2050%25.png#top"),
+        (ref, "../wrong/Grün 50%.png"),
+        (ref, "../recipes/grün 50%.png"),
+        (ref, "knowledge/recipes/Grün 50%.png"),
+    ):
+        with pytest.raises(pytest.fail.Exception):
+            change.verify({**observed, SOUP: note("soup", body.replace(old, new))})
+
+
+def test_model_rejects_weaker_rules_and_other_forms():
+    tree = {MENU: note("menu", "[[recipes/soup|Soup]]"), SOUP: note("soup", "# Soup")}
+    change = Transition(Book(tree), Step("move", [move(SOUP, ROOT + "cards/pot.md")]))
+    change.verify({**change.draft.tree, MENU: note("menu", "[[cards/pot|Soup]]")})
+    for wrong in ("[[pot|Soup]]", "[[soup|Soup]]", "[Soup](cards/pot.md)"):
+        with pytest.raises(pytest.fail.Exception):
+            change.verify({**change.draft.tree, MENU: note("menu", wrong)})
+
+
+def test_model_case_change_and_existing_fallback():
+    body = "![Pot](bowl.png) [[bowl.png]] [Other](lost/bowl.png)"
+    change = Transition(
+        Book({SOUP: note("soup", body), BOWL: PNG}),
+        Step("case", [move(BOWL, ROOT + "recipes/Bowl.png")]),
+    )
+    correct = "![Pot](Bowl.png) [[bowl.png]] [Other](Bowl.png)"
+    change.verify({**change.draft.tree, SOUP: note("soup", correct)})
+    for wrong in (
+        body,
+        correct.replace("[[bowl", "[[Bowl"),
+        correct.replace("[Other](Bowl.png)", "[Other](lost/bowl.png)"),
+    ):
+        with pytest.raises(pytest.fail.Exception):
+            change.verify({**change.draft.tree, SOUP: note("soup", wrong)})
+
+
+def test_model_moving_source_repairs_relative_fallbacks():
+    source, dest = ROOT + "old/menu.md", ROOT + "new/menu.md"
+    body = "[Bowl](bowl.png) [Recipe](soup.md) [List](cards/report.pdf)"
+    tree = {
+        source: note("menu", body),
+        BOWL: PNG,
+        ROOT + "cards/dish.md": note("soup", ""),
+        REPORT: PDF,
+    }
+    change = Transition(Book(tree), Step("source", [move(source, dest)]))
+    correct = "[Bowl](../recipes/bowl.png) [Recipe](../cards/dish.md) [List](../cards/report.pdf)"
+    change.verify({**change.draft.tree, dest: note("menu", correct)})
+    with pytest.raises(pytest.fail.Exception):
+        change.verify(change.draft.tree)
+
+
+def test_model_moving_target_repairs_id_fallback_and_keeps_prefixes():
+    source, dest = ROOT + "cards/dish.md", ROOT + "cards/stew.md"
+    body = "[A](soup.md) [B](/knowledge/cards/dish.md) [C](knowledge/cards/dish.md)"
+    tree = {MENU: note("menu", body), source: note("soup", "")}
+    change = Transition(Book(tree), Step("target", [move(source, dest)]))
+    correct = (
+        "[A](cards/stew.md) [B](/knowledge/cards/stew.md) [C](knowledge/cards/stew.md)"
+    )
+    change.verify({**change.draft.tree, MENU: note("menu", correct)})
+    for wrong in (
+        correct.replace("cards/stew.md", "soup.md", 1),
+        correct.replace("/knowledge/", "knowledge/"),
+        correct.replace("(knowledge/", "("),
+    ):
+        with pytest.raises(pytest.fail.Exception):
+            change.verify({**change.draft.tree, MENU: note("menu", wrong)})
+
+
+def test_model_leaves_unrelated_and_disabled_fallbacks_alone():
+    body = "[Bowl](bowl.png) [List](report.pdf)"
+    tree = {MENU: note("menu", body), BOWL: PNG, REPORT: PDF, ROOT + "plate.png": PNG}
+    ops = [
+        move(REPORT, ROOT + "garden/report.pdf", update_links=False),
+        move(ROOT + "plate.png", ROOT + "dish.png"),
+    ]
+    change = Transition(Book(tree), Step("unrelated", ops))
+    change.verify(change.draft.tree)
+    for wrong in (
+        body.replace("bowl.png", "recipes/bowl.png"),
+        body.replace("report.pdf", "garden/report.pdf"),
+    ):
+        with pytest.raises(pytest.fail.Exception):
+            change.verify({**change.draft.tree, MENU: note("menu", wrong)})
+
+
+def test_model_repairs_a_captured_fallback():
+    body = "[Bowl](bowl.png)"
+    tree = {MENU: note("menu", body), BOWL: PNG, ROOT + "plate.png": b"other"}
+    change = Transition(
+        Book(tree), Step("capture", [move(ROOT + "plate.png", ROOT + "bowl.png")])
+    )
+    change.verify({**change.draft.tree, MENU: note("menu", "[Bowl](recipes/bowl.png)")})
+    with pytest.raises(pytest.fail.Exception):
+        change.verify(change.draft.tree)
 
 
 @pytest.mark.parametrize("seed", SEEDS, ids=lambda n: f"seed-{n}")
@@ -856,8 +1070,7 @@ def test_model_walk(seed):
             break
         try:
             transition = Transition(book, step)
-            book = transition.after
-            transition.verify_links(book)
-        except Exception as exc:
+            book = transition.verify(transition.example())
+        except (Exception, pytest.fail.Exception) as exc:
             exc.add_note(f"seed {seed}, step {number}: {step.label}")
             raise
