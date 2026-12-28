@@ -970,7 +970,7 @@
       "inJob": "in einem Auftrag",
       "ofOfficer": "Lauf des Officers {{name}}",
       "withMemory": "Mit dem Gedächtnis {{name}}",
-      "whatIsDue": "Was dann ansteht",
+      "usualTask": "Seine übliche Aufgabe",
       "waits": {
         "in_line": "Wartet, bis er an der Reihe ist: Der Officer erledigt einen Lauf nach dem anderen.",
         "on_hold": "Wartet: Der Officer ist angehalten.",

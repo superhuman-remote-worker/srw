@@ -82,7 +82,7 @@ describe('Upcoming', () => {
     // Its turn has not come: nothing is wrong. A hold is for somebody to lift.
     expect(turn.querySelector('.reason')).toBeNull();
     expect(turn.textContent).toContain('jobs.upcoming.waits.in_line');
-    expect(turn.textContent).toContain('jobs.upcoming.whatIsDue');
+    expect(turn.textContent).toContain('jobs.upcoming.usualTask');
     expect(turn.textContent).toContain('jobs.upcoming.ofOfficer');
     expect(hold.querySelector('.reason.waiting')?.textContent).toContain('jobs.upcoming.waits.on_hold');
     expect(hold.textContent).not.toContain('jobs.upcoming.delayed');

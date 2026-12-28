@@ -64,7 +64,7 @@ const LOOK_AGAIN_SOON_MS = 5_000;
                     <span class="soft">{{ row.timezone }}</span>
                   }
                 </p>
-                <p class="task" [title]="row.description ?? ''">{{ row.description || ('jobs.upcoming.whatIsDue' | transloco) }}</p>
+                <p class="task" [title]="row.description ?? ''">{{ row.description || ('jobs.upcoming.usualTask' | transloco) }}</p>
                 @if (row.state === 'failed') {
                   <p class="reason">{{ 'jobs.upcoming.failed' | transloco }} {{ row.status_text }}</p>
                 } @else if (row.waits_for) {
@@ -157,7 +157,7 @@ const LOOK_AGAIN_SOON_MS = 5_000;
       size="sm"
       (closed)="cancelling.set(null)"
     >
-      <p class="task">{{ cancelling()?.description || ('jobs.upcoming.whatIsDue' | transloco) }}</p>
+      <p class="task">{{ cancelling()?.description || ('jobs.upcoming.usualTask' | transloco) }}</p>
       <p class="soft">{{ 'jobs.upcoming.cancelHint' | transloco }}</p>
       <div appDialogActions>
         <app-button variant="secondary" (clicked)="cancelling.set(null)">{{ 'jobs.upcoming.keep' | transloco }}</app-button>

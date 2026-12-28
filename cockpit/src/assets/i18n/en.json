@@ -970,7 +970,7 @@
       "inJob": "in a job",
       "ofOfficer": "Run of the officer {{name}}",
       "withMemory": "With the memory {{name}}",
-      "whatIsDue": "What is due then",
+      "usualTask": "Its usual task",
       "waits": {
         "in_line": "Waits for its turn: the officer does one run at a time.",
         "on_hold": "Waits: the officer is on hold.",
