@@ -1,9 +1,11 @@
 import {HttpErrorResponse} from '@angular/common/http';
-import {DestroyRef, signal} from '@angular/core';
+import {computed, DestroyRef, signal} from '@angular/core';
+import {MarkedExtension} from 'marked';
 import {firstValueFrom} from 'rxjs';
 import {FileEntry} from '../../core/models/knowledge.model';
 import {KnowledgeService} from '../../core/services/knowledge.service';
 import {rasterImageType} from '../../ui/external-image';
+import {localReferences, renameReference} from './knowledge-markdown';
 import {NoteDraft} from './note-draft';
 
 interface Attachment {
@@ -41,10 +43,12 @@ function relative(folder: string, path: string) {
 export class DraftFiles {
   readonly items = signal<Attachment[]>([]);
 
-  constructor(private readonly draft: NoteDraft) {}
+  private readonly references = computed(() => localReferences(this.draft.value().body, this.extensions));
+
+  constructor(private readonly draft: NoteDraft, private readonly extensions: MarkedExtension[] = []) {}
 
   add(file: File, pasted: boolean, files: FileEntry[]) {
-    const {title, body} = this.draft.value();
+    const {title} = this.draft.value();
     const image = rasterImageType(file.type);
     let name = clean(file.name);
     if (pasted && image) {
@@ -57,7 +61,7 @@ export class DraftFiles {
     const used = new Set(files.map(f => f.path));
     let index = 1;
     let ref = numbered(name, index);
-    while (used.has(this.folder() + '/' + ref) || this.items().some(a => a.ref === ref) || body.includes('](' + ref + ')')) {
+    while (used.has(this.folder() + '/' + ref) || this.items().some(a => a.ref === ref) || this.references().has(ref)) {
       ref = numbered(name, ++index);
     }
     this.items.update(items => [...items, {name, file, ref}]);
@@ -69,7 +73,8 @@ export class DraftFiles {
   }
 
   private rename(item: Attachment, ref: string) {
-    const body = this.draft.value().body.replaceAll('](' + item.ref + ')', '](' + ref + ')');
+    const body = renameReference(this.draft.value().body, item.ref, ref, this.extensions);
+    if (body === this.draft.value().body && ref !== item.ref) throw new Error('Could not rename the file link');
     this.draft.update({body});
     item.ref = ref;
     this.items.update(items => [...items]);
@@ -78,7 +83,7 @@ export class DraftFiles {
   async send(api: KnowledgeService, project: string, owner?: DestroyRef) {
     const folder = this.folder();
     for (const item of this.items()) {
-      if (!this.draft.value().body.includes('](' + item.ref + ')')) continue;
+      if (!this.references().has(item.ref)) continue;
       if (item.uploaded) {
         this.rename(item, relative(folder, item.uploaded));
         continue;
@@ -113,7 +118,7 @@ export class DraftFiles {
           if (error.status === 409 && index > 1) throw error;
           let ref: string;
           do { ref = numbered(item.name, ++index); }
-          while (this.items().some(a => a.ref === ref) || this.draft.value().body.includes('](' + ref + ')'));
+          while (this.items().some(a => a.ref === ref) || this.references().has(ref));
           this.rename(item, ref);
         }
       }

@@ -1,4 +1,4 @@
-import {DatePipe, JsonPipe} from '@angular/common';
+import {JsonPipe} from '@angular/common';
 import {
   afterNextRender, ChangeDetectionStrategy, Component, computed, DestroyRef, ElementRef,
   inject, Injector, input, output, signal,
@@ -13,6 +13,7 @@ import {AppButtonComponent} from '../../ui/button';
 import {AppIconComponent} from '../../ui/icon';
 import {AppMenuComponent, AppMenuItemComponent, AppMenuTriggerDirective} from '../../ui/menu';
 import {AppSelectComponent} from '../../ui/select';
+import {KnowledgeDatePipe} from './knowledge-date.pipe';
 import {KnowledgeBodyComponent} from './knowledge-body.component';
 import {message} from './knowledge-error';
 import {KnowledgeHistoryComponent} from './knowledge-history.component';
@@ -21,13 +22,16 @@ import {KnowledgeMoveComponent} from './knowledge-move.component';
 @Component({
   selector: 'app-knowledge-note',
   changeDetection: ChangeDetectionStrategy.OnPush,
-  imports: [DatePipe, JsonPipe, RouterLink, TranslocoPipe, AppButtonComponent, AppIconComponent,
+  imports: [KnowledgeDatePipe, JsonPipe, RouterLink, TranslocoPipe, AppButtonComponent, AppIconComponent,
     AppMenuComponent, AppMenuItemComponent, AppMenuTriggerDirective, AppSelectComponent,
     KnowledgeBodyComponent, KnowledgeHistoryComponent, KnowledgeMoveComponent],
   styleUrl: './knowledge.scss',
   styles: `
     .status { max-width: 11rem; }
     .intro { gap: .625rem; }
+    .location { text-align: end; }
+    .location time { display: block; }
+    @media (max-width: 620px) { .location { flex-basis: 100%; text-align: start; } }
     .intro p { max-width: 76ch; }
     h2 { font-size: clamp(1.25rem, 2.4vw, 1.625rem); }
     table { text-align: left; width: 100%; table-layout: fixed; font-size: .8125rem; }
@@ -45,7 +49,7 @@ import {KnowledgeMoveComponent} from './knowledge-move.component';
           @if (n.access.can_edit) {
             <app-button class="edit" [disabled]="busy()" (clicked)="edit.emit()">{{ 'knowledge.edit' | transloco }}</app-button>
           }
-          <app-button variant="secondary" (clicked)="history.set(!history())">{{ 'knowledge.history' | transloco }}</app-button>
+          <app-button variant="secondary" [disabled]="busy()" (clicked)="history.set(!history())">{{ 'knowledge.history' | transloco }}</app-button>
           @if (n.access.can_edit || n.access.can_delete) {
             <app-button class="actions" variant="secondary" [ariaLabel]="'knowledge.actions' | transloco"
               [disabled]="busy()" [appMenuTrigger]="actions" menuPlacement="bottom-end">
@@ -73,7 +77,10 @@ import {KnowledgeMoveComponent} from './knowledge-move.component';
                 @for (s of statuses; track s) { <option [value]="s">{{ 'knowledge.statuses.' + s | transloco }}</option> }
               </app-select>
             } @else { <span class="quiet">{{ 'knowledge.statuses.' + n.status | transloco }}</span> }
-            <time class="end">{{ 'knowledge.changed' | transloco }} {{ n.modified_at | date:'yyyy-MM-dd HH:mm' }}</time>
+            <div class="location quiet end">
+              <time>{{ 'knowledge.changed' | transloco }} {{ n.modified_at | knowledgeDate }}</time>
+              {{ n.path }}
+            </div>
           </div>
           <h2 tabindex="-1">{{ n.title }}</h2>
           @if (n.description) { <p>{{ n.description }}</p> }
@@ -92,7 +99,7 @@ import {KnowledgeMoveComponent} from './knowledge-move.component';
             </details>
           }
         </div>
-        <app-knowledge-body [project]="n.kb_id" [note]="n" />
+        <app-knowledge-body [project]="n.kb_id" [note]="n" [filesSupported]="filesSupported()" />
         @if (n.links?.incoming?.length || n.links?.outgoing?.length) {
           <div class="pair links">
             @for (side of directions; track side) {
@@ -110,7 +117,10 @@ import {KnowledgeMoveComponent} from './knowledge-move.component';
           </div>
         }
       </article>
-      @if (history()) { <app-knowledge-history [note]="n" (reload)="reload.emit()" /> }
+      @if (history()) {
+        <app-knowledge-history [note]="n" [writing]="busy()" (restoring)="busy.set($event)"
+          (changed)="changed.emit($event)" (reload)="reload.emit()" />
+      }
       @if (moving()) { <app-knowledge-move [note]="n" (cancel)="closeMove()" (moved)="moving.set(false); reload.emit()" /> }
     </div>
   `,
@@ -122,6 +132,8 @@ export class KnowledgeNoteComponent {
   private readonly i18n = inject(TranslocoService);
   private readonly destroyRef = inject(DestroyRef);
   readonly note = input.required<Note>();
+  readonly filesSupported = input(true);
+  readonly changed = output<Note>();
   readonly edit = output<void>();
   readonly reload = output<void>();
   readonly deleted = output<void>();
@@ -145,12 +157,19 @@ export class KnowledgeNoteComponent {
   changeStatus(status: string | null) {
     const n = this.note();
     if (!status || this.busy() || status === n.status) return;
+    const select = this.host.nativeElement.querySelector<HTMLElement>('.status select:focus');
     this.status.set(status);
     this.busy.set(true);
     this.error.set('');
     this.api.save(n.kb_id, n.id, {status}).pipe(takeUntilDestroyed(this.destroyRef),
-      finalize(() => { this.busy.set(false); this.status.set(null); })).subscribe({
-      next: () => this.reload.emit(),
+      finalize(() => {
+        this.busy.set(false);
+        this.status.set(null);
+        if (select && !this.destroyRef.destroyed) afterNextRender(() => {
+          if (document.activeElement === document.body) select.focus({preventScroll: true});
+        }, {injector: this.injector});
+      })).subscribe({
+      next: note => this.changed.emit(note),
       error: err => this.error.set(message(err, this.i18n)),
     });
   }

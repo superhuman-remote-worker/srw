@@ -59,3 +59,39 @@ describe('Draft files', () => {
     expect(lookup('../../soup.png')).toBeNull();
   });
 });
+
+describe('Links edited before save', () => {
+  it.each([
+    ['![[bowl.png|300]]', '![[bowl-2.png|300]]'],
+    ['[[bowl.png]]', '[[bowl-2.png]]'],
+    ['![bowl.png](<bowl.png>)', '![bowl.png](<bowl-2.png>)'],
+    ['![Bowl](bowl.png "bowl.png")', '![Bowl](bowl-2.png "bowl.png")'],
+    ['[Bowl](<bowl.png#top> "Picture")', '[Bowl](<bowl-2.png#top> "Picture")'],
+  ])('uploads and renames only the parsed destinations in %s', async (link, renamed) => {
+    const draft = new NoteDraft();
+    const files = new DraftFiles(draft);
+    files.add(new File([], 'bowl.png', {type: 'image/png'}), false, []);
+    const literal = 'bowl.png `' + link + '` [Web](https://example.test/bowl.png) ';
+    draft.update({body: literal + link + ' ' + link});
+    const upload = vi.fn().mockReturnValueOnce(throwError(() => new HttpErrorResponse({status: 412})))
+      .mockReturnValue(of({}));
+    const api = {upload} as unknown as KnowledgeService;
+    await files.send(api, 'garden');
+    expect(draft.value().body).toBe(literal + renamed + ' ' + renamed);
+    await files.send(api, 'garden');
+    expect(upload.mock.calls.map(c => c[1])).toEqual(['knowledge/bowl.png', 'knowledge/bowl-2.png']);
+  });
+
+  it('reserves wiki and titled targets and skips removed links, plain text and code', async () => {
+    const draft = new NoteDraft();
+    const files = new DraftFiles(draft);
+    draft.update({body: '[[list.pdf]] [Menu](list-2.pdf "Menu")'});
+    expect(files.add(new File([], 'list.pdf'), false, [])).toContain('(list-3.pdf)');
+    files.add(new File([], 'peas.pdf'), false, []);
+    files.add(new File([], 'salt.pdf'), false, []);
+    draft.update({body: '[[list-3.pdf]] peas.pdf `[[peas.pdf]]`\n\n~~~\n[Peas](peas.pdf)\n~~~'});
+    const upload = vi.fn().mockReturnValue(of({}));
+    await files.send({upload} as unknown as KnowledgeService, 'garden');
+    expect(upload.mock.calls.map(c => c[1])).toEqual(['knowledge/list-3.pdf']);
+  });
+});

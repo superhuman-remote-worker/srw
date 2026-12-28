@@ -5,6 +5,8 @@ import {
 } from '@angular/core';
 import {takeUntilDestroyed} from '@angular/core/rxjs-interop';
 import {RouterLink} from '@angular/router';
+import {MarkedExtension} from 'marked';
+import {MARKED_EXTENSIONS} from 'ngx-markdown';
 import {TranslocoPipe, TranslocoService} from '@jsverse/transloco';
 import {firstValueFrom} from 'rxjs';
 import {Base, FileEntry, NOTE_TYPES, Note, STATUSES} from '../../core/models/knowledge.model';
@@ -27,6 +29,12 @@ import {NoteDraft} from './note-draft';
   templateUrl: './knowledge-editor.component.html',
   styleUrl: './knowledge.scss',
   styles: `
+    .editor-head {
+      position: sticky; top: 0; z-index: 2; background: var(--panel-bg);
+      padding-block: .625rem; margin-block: -.625rem 0;
+      border-bottom: 1px solid var(--border-color);
+    }
+    @media (max-width: 520px) { .editor-head h2 { font-size: 1rem; } }
     fieldset { border: none; margin: 0; padding: 0; min-width: 0; }
     .warning { background: var(--warning-tint); padding: .75rem; border-radius: var(--radius-control); }
     .feedback:empty { display: none; }
@@ -53,7 +61,7 @@ export class KnowledgeEditorComponent implements OnInit {
   readonly saved = output<Note>();
   readonly current = output<Note>();
   readonly draft = new NoteDraft();
-  readonly attachments = new DraftFiles(this.draft);
+  readonly attachments = new DraftFiles(this.draft, inject<MarkedExtension[]>(MARKED_EXTENSIONS, {optional: true}) ?? []);
   readonly types = NOTE_TYPES.filter(t => t !== 'datasource');
   readonly statuses = STATUSES;
   readonly error = signal('');

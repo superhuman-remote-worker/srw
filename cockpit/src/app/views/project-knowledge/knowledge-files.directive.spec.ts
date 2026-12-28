@@ -21,9 +21,10 @@ import {KnowledgeFilesDirective} from './knowledge-files.directive';
 
 @Component({
   imports: [MarkdownComponent, ExternalImageDirective, KnowledgeFilesDirective],
-  template: '<markdown [data]="note().body" appKnowledgeFiles="garden" [knowledgeNote]="note()" />',
+  template: '<markdown [data]="note().body" appKnowledgeFiles="garden" [filesSupported]="filesSupported()" [knowledgeNote]="note()" />',
 })
 class Host {
+  readonly filesSupported = signal(true);
   readonly note = signal({id: 'soup', body: ''});
 }
 
@@ -120,6 +121,31 @@ describe('KnowledgeFilesDirective', () => {
       el => el.style.getPropertyValue('--picture-width'))).toEqual(['300px', '160px']);
     fixture.destroy();
     expect(revoke).toHaveBeenCalledExactlyOnceWith('blob:picture');
+  });
+
+  it('keeps the picture and object URL when only note metadata changes', async () => {
+    const req = await render('![Bowl](bowl.png)');
+    req.flush({targets: [file('bowl.png')]});
+    http.expectOne(files + 'bowl.png').flush(png());
+    fixture.detectChanges();
+    const img = root.querySelector('img');
+    fixture.componentInstance.note.update(note => ({...note, status: 'resolved'}));
+    fixture.detectChanges();
+    await fixture.whenStable();
+    expect(root.querySelector('img')).toBe(img);
+    expect(revoke).not.toHaveBeenCalled();
+    http.expectNone(() => true);
+  });
+
+  it('keeps labels without per-link retries when an older base lacks targets', async () => {
+    fixture.componentInstance.filesSupported.set(false);
+    const req = await render('[[mint|Fresh mint]] ![Bowl](bowl.png) [[list.pdf]]');
+    req.flush({}, {status: 422, statusText: 'Unknown include'});
+    fixture.detectChanges();
+    expect(Array.from(root.querySelectorAll('.unavailable'), el => el.textContent))
+      .toEqual(['Fresh mint', 'Bowl', 'list.pdf']);
+    expect(root.querySelector('button, a, img, .missing')).toBeNull();
+    http.expectNone(() => true);
   });
 
   it('shows the text and retries target lookup without replacing the note or loading the web', async () => {

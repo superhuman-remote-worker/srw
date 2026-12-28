@@ -1,5 +1,5 @@
-import {DatePipe, KeyValuePipe} from '@angular/common';
-import {ChangeDetectionStrategy, Component, DestroyRef, inject, input, OnChanges, output, signal} from '@angular/core';
+import {KeyValuePipe} from '@angular/common';
+import {ChangeDetectionStrategy, Component, computed, DestroyRef, inject, input, OnChanges, output, signal} from '@angular/core';
 import {RouterLink} from '@angular/router';
 import {TranslocoPipe} from '@jsverse/transloco';
 import {Subscription, map} from 'rxjs';
@@ -10,11 +10,12 @@ import {AppButtonComponent} from '../../ui/button';
 import {AppIconComponent} from '../../ui/icon';
 import {AppInputComponent} from '../../ui/input';
 import {AppSelectComponent} from '../../ui/select';
+import {KnowledgeDatePipe} from './knowledge-date.pipe';
 
 @Component({
   selector: 'app-knowledge-list',
   changeDetection: ChangeDetectionStrategy.OnPush,
-  imports: [DatePipe, KeyValuePipe, RouterLink, TranslocoPipe, AppButtonComponent,
+  imports: [KnowledgeDatePipe, KeyValuePipe, RouterLink, TranslocoPipe, AppButtonComponent,
     AppIconComponent, AppInputComponent, AppSelectComponent],
   styleUrl: './knowledge.scss',
   styles: `
@@ -72,14 +73,21 @@ import {AppSelectComponent} from '../../ui/select';
               <option [value]="entry.key">{{ entry.key }} ({{ entry.value }})</option>
             }
           </app-select>
-          <app-select [ariaLabel]="'knowledge.sort' | transloco" [value]="sort" (changed)="sort = $event || 'modified_at'; load()">
+          <app-select [ariaLabel]="'knowledge.sort' | transloco" [value]="searching ? hitSort() : sort" (changed)="changeSort($event)">
+            @if (searching) { <option value="relevance">{{ 'knowledge.bestMatch' | transloco }}</option> }
             <option value="modified_at">{{ 'knowledge.changed' | transloco }}</option>
             <option value="title">{{ 'knowledge.title' | transloco }}</option>
           </app-select>
         </div>
       }
-      @for (file of base().index.skipped; track file.path) {
-        <p class="quiet">{{ 'knowledge.broken' | transloco:{path: file.path} }} {{ file.reason }}</p>
+      @let skipped = base().index.skipped;
+      @if (skipped.length) {
+        <details class="quiet">
+          <summary>{{ (skipped.length === 1 ? 'knowledge.skippedOne' : 'knowledge.skipped') | transloco:{count: skipped.length} }}</summary>
+          @for (file of skipped; track file.path) {
+            <p><b>{{ file.path }}</b> {{ file.reason }}</p>
+          }
+        </details>
       }
       <div aria-live="polite">
         @if (notice() || pending()) {
@@ -113,7 +121,7 @@ import {AppSelectComponent} from '../../ui/select';
             <div class="row">
               @for (tag of note.tags.slice(0, 4); track $index) { <span class="tag">{{ tag }}</span> }
               @if (note.tags.length > 4) { <span class="quiet">+{{ note.tags.length - 4 }}</span> }
-              <time class="end">{{ note.modified_at | date:'yyyy-MM-dd HH:mm' }}</time>
+              <time class="end">{{ note.modified_at | knowledgeDate }}</time>
             </div>
           </a>
         }
@@ -135,7 +143,15 @@ export class KnowledgeListComponent implements OnChanges {
   readonly deleted = output<void>();
   readonly types = NOTE_TYPES;
   readonly statuses = STATUSES;
-  readonly notes = signal<NoteCard[]>([]);
+  private readonly results = signal<NoteCard[]>([]);
+  readonly hitSort = signal('relevance');
+  readonly notes = computed(() => {
+    const notes = this.results();
+    const sort = this.hitSort();
+    if (sort === 'relevance') return notes;
+    return [...notes].sort((a, b) => sort === 'title' ? a.title.localeCompare(b.title)
+      : (b.modified_at ?? '').localeCompare(a.modified_at ?? ''));
+  });
   readonly total = signal(0);
   readonly cursor = signal<string | null>(null);
   readonly notice = signal(false);
@@ -145,6 +161,17 @@ export class KnowledgeListComponent implements OnChanges {
   filters: Filters = {};
   sort = 'modified_at';
   query = '';
+  private searchTerm = '';
+
+  get searching() { return !!this.searchTerm; }
+
+  changeSort(sort: string | null) {
+    if (this.searching) this.hitSort.set(sort || 'relevance');
+    else {
+      this.sort = sort || 'modified_at';
+      this.load();
+    }
+  }
 
   constructor() {
     inject(DestroyRef).onDestroy(() => this.request?.unsubscribe());
@@ -173,17 +200,17 @@ export class KnowledgeListComponent implements OnChanges {
     this.notice.set(false);
     this.pending.set(0);
     if (!more) {
-      this.notes.set([]);
+      this.results.set([]);
       this.cursor.set(null);
     }
     const base = this.base().id;
     const query = more ? '' : this.query.trim();
+    if (query !== this.searchTerm) this.hitSort.set('relevance');
+    this.searchTerm = query;
     const request = query ? this.api.search(base, query, this.filters).pipe(map(result => {
       this.notice.set(!!result.notice);
       this.pending.set(result.pending);
       const notes = result.hits.map(({note, section, snippet}) => ({...note, section, preview: snippet}));
-      notes.sort((a, b) => this.sort === 'title' ? a.title.localeCompare(b.title)
-        : (b.modified_at ?? '').localeCompare(a.modified_at ?? ''));
       return {notes, total: notes.length, cursor: null};
     })) : this.api.list(base, this.filters, this.sort, this.cursor()).pipe(map(result => ({
       ...result, notes: result.notes.map(note => ({
@@ -193,7 +220,7 @@ export class KnowledgeListComponent implements OnChanges {
     })));
     this.request = request.subscribe({
       next: result => {
-        this.notes.update(previous => [...previous, ...result.notes]);
+        this.results.update(previous => [...previous, ...result.notes]);
         this.cursor.set(result.cursor);
         this.total.set(result.total);
         this.busy.set(false);

@@ -1,5 +1,5 @@
 import {HttpErrorResponse} from '@angular/common/http';
-import {ElementRef, signal} from '@angular/core';
+import {ElementRef, SimpleChange, signal} from '@angular/core';
 import {TestBed} from '@angular/core/testing';
 import {Router} from '@angular/router';
 import {TranslocoService} from '@jsverse/transloco';
@@ -72,6 +72,38 @@ describe('Knowledge list and note', () => {
     expect(list.pending()).toBe(2);
   });
 
+  it('keeps relevance order, supports both overrides and restores the list sort', () => {
+    const list = component(KnowledgeListComponent);
+    list.sort = 'title';
+    list.query = 'soup';
+    const hits = ['Bowl', 'Soup', 'Herbs'].map((title, i) => ({
+      note: {...n, id: title, title, modified_at: '2026-12-0' + (i + 1)},
+    }));
+    api.search.mockReturnValue(of({hits, pending: 0}));
+    api.list.mockReturnValue(of({notes: [], cursor: null}));
+    list.load();
+    const titles = () => list.notes().map(note => note.title);
+    expect(list.searching).toBe(true);
+    expect(list.hitSort()).toBe('relevance');
+    expect(titles()).toEqual(['Bowl', 'Soup', 'Herbs']);
+    list.changeSort('modified_at');
+    expect(titles()).toEqual(['Herbs', 'Soup', 'Bowl']);
+    list.changeSort('title');
+    expect(titles()).toEqual(['Bowl', 'Herbs', 'Soup']);
+    list.changeSort('relevance');
+    expect(titles()).toEqual(['Bowl', 'Soup', 'Herbs']);
+    expect(api.search).toHaveBeenCalledOnce();
+    list.changeSort('title');
+    list.filter('type', 'plan');
+    expect(list.hitSort()).toBe('title');
+    list.query = 'garden';
+    list.load();
+    expect(titles()).toEqual(['Bowl', 'Soup', 'Herbs']);
+    list.clear();
+    expect(list.searching).toBe(false);
+    expect(api.list).toHaveBeenCalledWith('garden', {}, 'title', null);
+  });
+
   it('cancels the previous read when the address changes', () => {
     const page = TestBed.runInInjectionContext(() => new ProjectKnowledgeComponent());
     const id = signal('soup');
@@ -112,6 +144,38 @@ describe('Knowledge list and note', () => {
     api.save.mockReturnValue(of(n));
     note.changeStatus('archived');
     expect(api.save).toHaveBeenCalledWith('garden', 'soup', {status: 'archived'});
+  });
+
+  it('applies the status response in place and preserves link names and open history', () => {
+    const page = TestBed.runInInjectionContext(() => new ProjectKnowledgeComponent());
+    const links = {incoming: [{id: 'mint', title: 'Mint'}], outgoing: []};
+    page.note.set({...n, links});
+    const note = component(KnowledgeNoteComponent);
+    note.history.set(true);
+    note.changed.subscribe(saved => page.update(saved));
+    const saved = {...n, status: 'resolved', version: 'v4', links: {in: 1, out: 0}};
+    api.save.mockReturnValue(of(saved));
+    note.changeStatus('resolved');
+    expect(page.note()).toEqual({...saved, links});
+    expect(note.history()).toBe(true);
+    expect(api.note).not.toHaveBeenCalled();
+  });
+
+  it('uses the restored text immediately and ignores late link names after navigation', () => {
+    const page = TestBed.runInInjectionContext(() => new ProjectKnowledgeComponent());
+    page.note.set(n);
+    const history = component(KnowledgeHistoryComponent);
+    const saved = {...n, version: 'v4', body: 'Earlier soup'};
+    const late = new Subject();
+    api.restore.mockReturnValue(of(saved));
+    api.note.mockReturnValue(late);
+    vi.spyOn(window, 'confirm').mockReturnValue(true);
+    history.changed.subscribe(note => page.update(note));
+    history.restore(earlier);
+    expect(page.note()).toEqual(saved);
+    page.note.set({...n, id: 'mint'});
+    late.next({...saved, links: {incoming: [], outgoing: []}});
+    expect(page.note()?.id).toBe('mint');
   });
 
   it('asks once per delete action and restores the deleted id through Undo', () => {
@@ -163,6 +227,35 @@ describe('History and deleted notes', () => {
     expect(api.note).toHaveBeenCalledWith('garden', n.id, 'abc');
     expect(history.old()?.body).toBe('Old soup');
     expect(history.compare()).toBe(true);
+  });
+
+  it('refreshes the first page on a new version and drops a stale open comparison', () => {
+    const history = component(KnowledgeHistoryComponent);
+    const current = {...earlier, version: 'v4', commit: 'def'};
+    const late = new Subject();
+    api.note.mockReturnValue(late);
+    history.rows.set([earlier]);
+    history.cursor.set('older');
+    history.view(earlier, true);
+    api.versions.mockReturnValue(of({versions: [current], cursor: 'next'}));
+    history.ngOnChanges({note: new SimpleChange(n, {...n, version: 'v4'}, false)});
+    late.next(n);
+    expect(api.versions).toHaveBeenCalledWith('garden', 'soup', null);
+    expect(history.rows()).toEqual([current]);
+    expect(history.old()).toBeNull();
+    expect(history.cursor()).toBe('next');
+    history.ngOnChanges({note: new SimpleChange(current, {...current}, false)});
+    expect(api.versions).toHaveBeenCalledOnce();
+  });
+
+  it('also starts at the first page when a restored revision has identical bytes', () => {
+    const history = component(KnowledgeHistoryComponent);
+    history.cursor.set('older');
+    vi.spyOn(window, 'confirm').mockReturnValue(true);
+    api.restore.mockReturnValue(of(n));
+    api.versions.mockReturnValue(of({versions: [earlier], cursor: null}));
+    history.restore(earlier);
+    expect(api.versions).toHaveBeenCalledWith('garden', 'soup', null);
   });
 
   it('confirms restore with the current version and reloads after 412', () => {

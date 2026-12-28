@@ -1386,6 +1386,8 @@ type Tab = 'overview' | 'jobs' | 'knowledge' | 'memories' | 'datasources' | 'rep
 
     :host { display: block; height: 100%; overflow: auto; overflow-x: hidden; }
 
+    :host:has(app-knowledge-editor) { scroll-padding-top: 7rem; }
+    .page-container:has(app-knowledge-editor) { overflow-x: clip; }
     .page-container {
       padding: 24px;
       max-width: var(--content-max-width-wide);

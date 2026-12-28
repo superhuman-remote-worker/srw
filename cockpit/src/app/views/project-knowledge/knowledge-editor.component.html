@@ -1,5 +1,5 @@
 <div class="stack panel">
-  <div class="row">
+  <div class="row editor-head">
     <h2>{{ (note() ? 'knowledge.editNote' : 'knowledge.new') | transloco }}</h2>
     <div class="row end">
       <app-button variant="secondary" [disabled]="busy()" (clicked)="cancel.emit()">{{ 'knowledge.cancel' | transloco }}</app-button>
@@ -105,7 +105,7 @@
         </div>
       }
       @if (preview()) {
-        <app-knowledge-body [project]="base().id" [note]="previewNote()" />
+        <app-knowledge-body [project]="base().id" [note]="previewNote()" [filesSupported]="!!base().limits?.file_bytes" />
       }
     </div>
     <details [open]="field() === 'folder'">

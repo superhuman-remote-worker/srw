@@ -1,4 +1,3 @@
-import {DatePipe} from '@angular/common';
 import {ChangeDetectionStrategy, Component, DestroyRef, OnInit, inject, input, output, signal} from '@angular/core';
 import {takeUntilDestroyed} from '@angular/core/rxjs-interop';
 import {TranslocoPipe, TranslocoService} from '@jsverse/transloco';
@@ -7,12 +6,13 @@ import {Base, DeletedNote, Note} from '../../core/models/knowledge.model';
 import {KnowledgeService} from '../../core/services/knowledge.service';
 import {AppButtonComponent} from '../../ui/button';
 import {AppInputComponent} from '../../ui/input';
+import {KnowledgeDatePipe} from './knowledge-date.pipe';
 import {detail, message} from './knowledge-error';
 
 @Component({
   selector: 'app-knowledge-deleted',
   changeDetection: ChangeDetectionStrategy.OnPush,
-  imports: [DatePipe, TranslocoPipe, AppButtonComponent, AppInputComponent],
+  imports: [KnowledgeDatePipe, TranslocoPipe, AppButtonComponent, AppInputComponent],
   styleUrl: './knowledge.scss',
   template: `
     <div class="stack">
@@ -25,7 +25,7 @@ import {detail, message} from './knowledge-error';
           <div class="row">
             <span class="kind">{{ 'knowledge.types.' + n.type | transloco }}</span>
             <h3>{{ n.title }}</h3>
-            <time class="end">{{ n.deleted_at | date:'yyyy-MM-dd HH:mm' }}</time>
+            <time class="end">{{ n.deleted_at | knowledgeDate }}</time>
           </div>
           <div class="quiet">{{ n.path }}</div>
           @if (taken() === n.id) {

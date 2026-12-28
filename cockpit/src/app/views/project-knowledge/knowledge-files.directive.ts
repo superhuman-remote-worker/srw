@@ -1,6 +1,6 @@
 import {
   ComponentRef, Directive, ElementRef, Input, OnChanges, OnDestroy, SimpleChanges,
-  ViewContainerRef, inject,
+  ViewContainerRef, inject, signal,
 } from '@angular/core';
 import {MarkdownComponent, MarkdownService} from 'ngx-markdown';
 import {EMPTY, Subject, Subscription, catchError, map, mergeMap, of, tap} from 'rxjs';
@@ -13,6 +13,7 @@ import {KnowledgeFileComponent} from './knowledge-file.component';
 
 @Directive({
   selector: 'markdown[appKnowledgeFiles]',
+  exportAs: 'appKnowledgeFiles',
   providers: [
     KnowledgeMarkdownService,
     {provide: MarkdownService, useExisting: KnowledgeMarkdownService},
@@ -20,7 +21,9 @@ import {KnowledgeFileComponent} from './knowledge-file.component';
 })
 export class KnowledgeFilesDirective implements OnChanges, OnDestroy {
   @Input('appKnowledgeFiles') projectId!: string;
-  @Input() knowledgeNote!: Pick<Note, 'id' | 'body'> & {draftPreview?: Preview};
+  @Input() filesSupported = true;
+  @Input() knowledgeNote!: Pick<Note, 'id' | 'body'> & {path?: string; draftPreview?: Preview};
+  readonly unavailable = signal(false);
 
   private readonly api = inject(KnowledgeService);
   private readonly parser = inject(KnowledgeMarkdownService);
@@ -36,7 +39,10 @@ export class KnowledgeFilesDirective implements OnChanges, OnDestroy {
 
   ngOnChanges(changes: SimpleChanges): void {
     // Equal text in two different folders can point to different files.
-    if (changes['knowledgeNote']?.previousValue?.body === this.knowledgeNote.body) {
+    const previous = changes['knowledgeNote']?.previousValue;
+    const note = this.knowledgeNote;
+    if (previous?.body === note.body && (previous.id !== note.id || previous.path !== note.path ||
+        previous.draftPreview !== note.draftPreview || changes['projectId'])) {
       this.markdown.loadContent();
     }
   }
@@ -57,6 +63,7 @@ export class KnowledgeFilesDirective implements OnChanges, OnDestroy {
 
   private render(): void {
     this.clear();
+    this.unavailable.set(false);
     this.requests = new Subscription();
     this.requests.add(this.queue.pipe(
       mergeMap(file => this.api.file(this.projectId, file.path).pipe(
@@ -117,7 +124,8 @@ export class KnowledgeFilesDirective implements OnChanges, OnDestroy {
           }
         },
         error: () => {
-          for (const card of cards) card.instance.file.state.set('failed');
+          this.unavailable.set(!this.filesSupported);
+          for (const card of cards) card.instance.file.state.set(this.filesSupported ? 'failed' : 'unavailable');
         },
       }));
   }

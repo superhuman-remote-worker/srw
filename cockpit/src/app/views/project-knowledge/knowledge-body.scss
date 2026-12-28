@@ -5,8 +5,10 @@
   overflow-wrap: anywhere;
 }
 
-:host ::ng-deep > :first-child { margin-top: 0; }
-:host ::ng-deep > :last-child { margin-bottom: 0; }
+.note-body { display: block; }
+.quiet { color: var(--text-secondary); font-size: .8125rem; }
+:host ::ng-deep .note-body > :first-child { margin-top: 0; }
+:host ::ng-deep .note-body > :last-child { margin-bottom: 0; }
 
 :host ::ng-deep p { margin: 8px 0; }
 
@@ -18,12 +20,13 @@
 :host ::ng-deep h6 {
   color: var(--text-primary);
   font-weight: 700; line-height: 1.3;
-  margin: 16px 0 8px 0;
+  margin: 16px 0 8px;
 }
 
 :host ::ng-deep h1 { font-size: 18px; }
 :host ::ng-deep h2 { font-size: 16px; }
 :host ::ng-deep h3 { font-size: 14px; }
+
 :host ::ng-deep h4,
 :host ::ng-deep h5,
 :host ::ng-deep h6 {
@@ -38,6 +41,7 @@
 :host ::ng-deep ul { list-style-type: disc; }
 :host ::ng-deep ol { list-style-type: decimal; }
 :host ::ng-deep li { margin: 3px 0; }
+
 :host ::ng-deep li > ul,
 :host ::ng-deep li > ol { margin: 2px 0; }
 
@@ -71,12 +75,14 @@
   display: block; width: max-content; max-width: 100%;
   overflow-x: auto; margin: 8px 0; font-size: 12px;
 }
+
 :host ::ng-deep th,
 :host ::ng-deep td {
   padding: 6px 12px;
   border-bottom: 1px solid var(--border-color);
   text-align: left;
 }
+
 :host ::ng-deep th {
   font-weight: 600; color: var(--accent-color);
   font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em;

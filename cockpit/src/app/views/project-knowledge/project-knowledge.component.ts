@@ -35,7 +35,8 @@ import {KnowledgeNoteComponent} from './knowledge-note.component';
         <app-knowledge-editor [base]="b" [note]="note()" (cancel)="cancel()" (current)="note.set($event)" (saved)="saved($event)" />
       } @else if (noteId()) {
         @if (note(); as n) {
-          <app-knowledge-note [note]="n" (edit)="editing.set(true)" (reload)="reload()" (deleted)="removed(n)" />
+          <app-knowledge-note [note]="n" [filesSupported]="!!b.limits?.file_bytes" (edit)="editing.set(true)"
+            (changed)="update($event)" (reload)="reload(true)" (deleted)="removed(n)" />
         } @else { <p role="status">{{ 'knowledge.loading' | transloco }}</p> }
       } @else if (deleted()) {
         <app-knowledge-deleted [base]="b" (back)="back()" (restored)="saved($event)" />
@@ -93,10 +94,10 @@ export class ProjectKnowledgeComponent implements OnChanges {
     this.reload();
   }
 
-  reload() {
+  reload(inPlace = false) {
     this.request.unsubscribe();
     this.request = new Subscription();
-    this.note.set(null);
+    if (!inPlace) this.note.set(null);
     this.failure.set(null);
     const error = (err: unknown) => this.failure.set(err);
     const id = this.noteId();
@@ -105,8 +106,30 @@ export class ProjectKnowledgeComponent implements OnChanges {
     }
     if (id) {
       this.request.add(this.api.note(this.project(), id).subscribe({
-        next: n => { this.note.set(n); this.focus('.edit button, h2'); },
+        next: n => {
+          this.note.set(n);
+          if (!inPlace) this.focus('.edit button, h2');
+        },
         error,
+      }));
+    }
+  }
+
+  update(note: Note) {
+    const previous = this.note();
+    if (previous?.id !== note.id || previous.kb_id !== note.kb_id) return;
+    if (note.links?.outgoing && note.links.incoming) {
+      this.note.set(note);
+    } else if (previous.path === note.path && previous.body === note.body) {
+      this.note.set({...note, links: previous.links});
+    } else {
+      this.note.set(note);
+      // Writes include link counts. Only add names for the version still on screen.
+      this.request.add(this.api.note(note.kb_id, note.id).subscribe({
+        next: full => {
+          if (this.note() === note && full.version === note.version) this.note.set({...note, links: full.links});
+        },
+        error: err => this.toast.warning(message(err, this.i18n)),
       }));
     }
   }

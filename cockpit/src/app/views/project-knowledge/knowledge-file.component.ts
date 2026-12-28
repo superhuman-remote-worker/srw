@@ -13,7 +13,9 @@ import {KnowledgeFile} from './knowledge-file';
   template: `
     @let state = file.state();
     @let name = file.name || reference.ref.split('/').pop();
-    @if (link) {
+    @if (state === 'unavailable') {
+      <span class="unavailable">{{ reference.label || reference.ref }}</span>
+    } @else if (link) {
       <a [routerLink]="['/projects', link.project]"
         [queryParams]="{tab:'knowledge', note:link.id}">{{ reference.label || reference.ref }}</a>
     } @else if (!reference.embed && state === 'missing') {
@@ -76,6 +78,9 @@ import {KnowledgeFile} from './knowledge-file';
   `,
   styles: `
     :host { overflow-wrap: anywhere; }
+    :host:has(.picture) { display: block; margin-block: .75rem; }
+    :host:has(.picture):last-child { margin-bottom: 0; }
+    .unavailable { color: var(--text-secondary); }
     .missing { border-bottom: 1px dotted var(--text-muted); }
     .missing > span:first-child { vertical-align: super; font-size: .75em; color: var(--text-secondary); }
     .sr-only { position: absolute; width: 1px; height: 1px; clip-path: inset(50%); overflow: hidden; }
@@ -88,14 +93,13 @@ import {KnowledgeFile} from './knowledge-file';
       grid-template-columns: minmax(0, 1fr);
       align-items: center;
       max-width: 100%;
-      margin-block: 0.75rem;
-      min-height: var(--preview-height);
     }
+    .picture:has(.notice) { min-height: var(--preview-height); }
     .picture a {
       display: block;
       width: fit-content;
       max-width: min(100%, var(--picture-width, 100%));
-      border-radius: var(--radius-surface);
+      border-radius: min(8%, var(--radius-surface));
       cursor: zoom-in;
     }
     a:focus-visible {
