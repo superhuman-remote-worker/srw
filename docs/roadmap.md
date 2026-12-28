@@ -11,18 +11,16 @@ is heading. It gives no dates, and the order can change. What has already
 shipped is in the
 [release notes](https://github.com/superhuman-remote-worker/srw/releases).
 
+For a first installation, see the [one-container Docker trial](trial.md)
+or the [small Helm profile](../helm/README.md#small-profile-for-local-trials).
+The [sizing guide](getting-started.md#requirements) covers both measured and
+recommended host sizes. [One tool-capable model](models.md#model-roles)
+can handle chat and auxiliary work.
+
 ## Next
 
 The work that comes first. Some of it is still being designed.
 
-- **A small install profile.** SRW starts on one modest machine, and the
-  documentation states measured resource figures for it.
-- **One chat model is enough to start.** Today SRW needs a chat model, an
-  embedding model and a rerank model before it does any work. The embedding
-  and rerank models become optional, with memory and knowledge search off
-  until they are set, so a single chat model is enough for a first reply.
-- **A trial image.** One `docker run` starts SRW for two or three agents, to
-  try it without setting up a cluster first.
 - **PDFs in the Canvas.** An agent can show a PDF in the Canvas, and a session
   can fetch a PDF that a job produced.
 - **Idle release of workspaces.** Since v0.6 an idle container workspace can be
