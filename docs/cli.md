@@ -350,11 +350,33 @@ srw kb search --mode exact --kb Home '- [ ]'            # every open item, with 
 srw kb create Home 'Summer party' --type plan --set due=2027-06-12 -f party.md
 srw kb edit Home shopping --old '- [ ] Milk' --new '- [x] Milk' --line
 srw kb edit Home shopping --append '- [ ] Soap' --section Drugstore
+
+srw kb history Home shopping --limit 5                  # the last five changes
+srw kb history Home shopping COMMIT                     # the text at that commit
+srw kb restore Home shopping COMMIT --id old-list       # a copy beside the original
+srw kb restore Home shopping COMMIT --version VERSION
+
 srw kb rm Home shopping
+srw kb deleted Home                                     # notes you can bring back
+srw kb restore Home shopping                            # undo the deletion
 ```
 
 An edit changes only what it names, in the newest text. `-f` replaces the whole
-text and needs `--version` or `--overwrite`.
+text and needs `--version` or `--overwrite`. The same goes for restoring a note
+that still exists. Use the `version` from `srw kb get Home shopping -o json`
+for `VERSION`. With `--overwrite` you replace whatever is there.
+
+For `COMMIT`, copy the full ID from the `COMMIT` column of `srw kb history`.
+`FROM` gives the old path for a move and the source commit for a restore.
+History follows a note across moves and works after you delete it too.
+`history` and `deleted` fetch all pages unless you set `--limit`. With
+`-o json` each list is in `items`.
+
+Leave out `COMMIT` to bring back the last version before deletion. With
+`--id` you create a new note and leave the original alone. Use
+`--path knowledge/lists/shopping.md` to give a deleted note or a copy a
+different path. A [restore](api.md#history-and-undo) makes a new commit.
+Use `--message` to say why.
 
 A knowledge base is named by its name or its ID, a note by its ID. `--property`
 filters by any field of the notes' headers. A field that no note has is named on
@@ -418,8 +440,8 @@ Errors go to standard error: one line for a person, or
 | `get`, `describe`, `logs`, `wait`, `files`, `cp`, `record`, `validate`, `preview`, `export`, `cache list` | `jobs:read` |
 | `get sessions`, `record session/ID` | `chat:read` |
 | `record --project … --kind session` | `jobs:read` and `chat:read` |
-| `kb list`, `kb get`, `kb search` | `knowledge:read`, or `knowledge:read:ID` for one knowledge base |
-| `kb create`, `kb edit`, `kb rm` | `knowledge:write`, or `knowledge:write:ID`; also `knowledge:read` to name a knowledge base by its name |
+| `kb list`, `kb get`, `kb search`, `kb history`, `kb deleted` | `knowledge:read`, or `knowledge:read:ID` for one knowledge base |
+| `kb create`, `kb edit`, `kb rm`, `kb restore` | `knowledge:write` and also `knowledge:read` to look up a name, or `knowledge:write:ID` for one knowledge base, which includes reading |
 | `memory` | `memory:read`, or `memory:write` to change something; also `jobs:read` to name a project by its name |
 | `legion` | `jobs:read`; your sessions show only with `chat:read` as well |
 | `run`, `cancel`, `pause`, `resume`, `approve`, `delete job` | `jobs:write`; also `jobs:read` for names, id prefixes and `delete job` |

@@ -68,9 +68,9 @@ installation's `release_version`, `source_revision`, the
 `cockpit_url`. `job_idempotency_key: true` there says that creating a job
 takes an [`idempotency_key`](#repeat-a-creation-safely), and `knowledge_api`
 lists what the [knowledge base routes](#knowledge-bases) can do (`read`,
-`write`, `changes`); an installation without them has no such field. `GET /api/users/me/capabilities`
-returns what its owner may use (the resolved grants). These routes work with
-any token.
+`write`, `changes`, `history`). An installation without them has no such field.
+`GET /api/users/me/capabilities` returns what its owner may use (the resolved
+grants). These routes work with any token.
 
 **Rotate** creates a replacement token with the same name, scopes and expiry.
 The old token keeps working for 24 hours so you can switch your tool over.
@@ -86,8 +86,8 @@ A token with the `admin` scope can be rotated only while you are an admin.
 | `live:start` | Starting [a talk on a live automation](#talk-to-an-automation-from-a-page), and nothing else. `jobs:write` does not include it. |
 | `chat:read` | Reading sessions, their message history and their run records; with `jobs:read`, your sessions in the legion and the archived model requests of your sessions. |
 | `chat:write` | Starting sessions and sending messages. |
-| `knowledge:read` | Listing, reading and searching [knowledge notes](#knowledge-bases); reading sources and citations. |
-| `knowledge:write` | Creating, changing and deleting [knowledge notes](#write-notes), and rebuilding the index. |
+| `knowledge:read` | Listing, reading and searching [knowledge notes](#knowledge-bases), reading their [history](#history-and-undo), listing deleted notes and reading sources and citations. |
+| `knowledge:write` | [Creating, changing and deleting notes](#write-notes), [restoring them](#history-and-undo) and rebuilding the index. |
 | `memory:read` | Reading your own notes, and [the memories](#memories) of your projects and officers. |
 | `memory:write` | Changing your own notes, and making and changing the memories you may write. |
 | `resources:write` | Applying manifests and deleting stored resources: the configuration of your own account and of projects you can edit. This changes what later jobs run. A manifest that contains a Job also needs `jobs:write`; one that contains a Project also needs `projects:write`. |
@@ -1314,11 +1314,14 @@ project's ID, a connected one the connector's.
 | `GET /api/knowledge/bases` | Your knowledge bases, with your `role` in each. |
 | `GET /api/knowledge/bases/{id}` | One of them: the state of its index, and its types, statuses and tags with the number of notes. |
 | `GET /api/knowledge/bases/{id}/notes` | Its notes, filtered and sorted. |
-| `GET /api/knowledge/bases/{id}/notes/{note}` | One note with its text. |
+| `GET /api/knowledge/bases/{id}/notes/{note}` | One note with its text, at an earlier commit with `?commit=…`. |
+| `GET /api/knowledge/bases/{id}/notes/{note}/versions` | [The note's history](#history-and-undo), newest first. |
+| `GET /api/knowledge/bases/{id}/deleted` | Deleted notes you can bring back. |
 | `POST /api/knowledge/bases/{id}/notes` | [Create a note](#write-notes). |
 | `PATCH`, `DELETE /api/knowledge/bases/{id}/notes/{note}` | Change or delete one. |
+| `POST /api/knowledge/bases/{id}/notes/{note}/restore` | [Bring back a deleted note or an earlier version](#history-and-undo). |
 | `GET /api/knowledge/bases/{id}/files` | Every file in the repository's knowledge folder. |
-| `GET`, `PUT`, `DELETE /api/knowledge/bases/{id}/files/{path}` | [A note's Markdown file](#notes-as-files) as it is. |
+| `GET`, `PUT`, `DELETE /api/knowledge/bases/{id}/files/{path}` | [A note's Markdown file](#notes-as-files). `GET` also takes `?commit=…`. |
 | `POST /api/knowledge/search` | Search one, several or all of your knowledge bases. |
 | `GET /api/knowledge/bases/{id}/changes` | [What changed](#follow-changes) since you last asked. |
 | `POST /api/knowledge/bases/{id}/reindex` | Look at the repository now. Needs `knowledge:write`. |
@@ -1477,8 +1480,7 @@ When the repository does not answer, it is `503 storage_unavailable` with
 does not try it again later on its own.
 
 `DELETE …/notes/{note}` deletes a note, with `If-Match` only if it still has
-that version. Its text stays in the history of the repository, and members of
-the project can read it there.
+that version. You can [bring it back](#history-and-undo).
 
 **Only the project's owner** may add or remove the tags `ready` and
 `parallel-safe`, which release a ticket for work, and change or delete the
@@ -1487,8 +1489,8 @@ charter. Others get `403 owner_only`.
 #### Repeat a write safely
 
 When a connection breaks, you cannot know whether the change was made. Send an
-`idempotency_key` of your choice with a creation or a change. The same request
-with the same key is done once, and a repeat answers with the note and
+`idempotency_key` of your choice when you create, change or restore a note.
+The same request with the same key is done once, and a repeat answers with the note and
 `"repeated": true`. The same key with another request gets
 `409 idempotency_key_reused`. A key belongs to your user and is kept for 30
 days. A delete needs none: the second one answers `404`.
@@ -1589,6 +1591,149 @@ by its `id` may still bring the old text, and its file has the new one. The stat
 of the embedding and the number of links are not part of the feed. A connected
 knowledge base answers `501`.
 
+### History and undo
+
+You can read the history of a project's note even after you delete it. SRW
+follows the note's ID across moves. If another note takes over the same file,
+its changes belong to that other ID. A connected knowledge base answers
+`501 not_supported_here` for the requests in this section.
+
+```bash
+NOTE="$SRW/api/knowledge/bases/$KB/notes/summer-party"
+curl "$NOTE/versions" -H "Authorization: Bearer $TOKEN"
+```
+
+```json
+{
+  "id": "summer-party",
+  "versions": [
+    {
+      "commit": "8fc251949677d7e3a58f6ef427cb6035bf92fb88",
+      "at": "2026-12-28T10:00:00+00:00",
+      "change": "created",
+      "path": "knowledge/summer-party.md",
+      "moved_from": null,
+      "version": "aba1b18f84b154b864770a15fabcdf23d935202a",
+      "title": "Summer party",
+      "error": null,
+      "by": {"id": "b98bd11c-615f-414e-8e44-14819ced513a", "name": "Party team"},
+      "via": "api",
+      "job_id": null,
+      "session_id": null,
+      "restored_from": null,
+      "message": "Start the guest list"
+    }
+  ],
+  "cursor": null
+}
+```
+
+You get the newest changes first, 20 at a time (`limit` from 1 to 50). Send
+the answer's `cursor` for the next page. It is `null` on the last page. Later
+changes stay out of these pages until you start again.
+
+| `change` | What happened |
+|---|---|
+| `created` | The note was added. |
+| `changed` | Its file changed. |
+| `moved` | `moved_from` gives the old path. The text may have changed too. |
+| `restored` | `restored_from` gives the commit whose state came back. |
+| `deleted` | `path` gives the last path. Both `version` and `title` are `null`. |
+
+`at` is the commit time in UTC. If SRW could not read the file as a note,
+`error` says why, `title` is `null` and you still get the file's `version`.
+
+`via` tells you how the change was made (`cockpit`, `api`, `mcp`, `agent` or
+`system`). `by` gives the account ID and its display name if the account still
+exists. For a direct push, `via` is `git` and `by` gives the author's name
+with a null ID. Older commits can have `null` for `by` or `via`. These names
+come from the commits, and anyone who can push to the repository can write
+anything there.
+
+#### Read an earlier version
+
+Use the full `commit` ID (40 to 64 hexadecimal digits). You can pick any
+commit in the repository, even one that changed only other notes.
+
+```bash
+COMMIT=8fc251949677d7e3a58f6ef427cb6035bf92fb88
+curl "$NOTE?commit=$COMMIT" -H "Authorization: Bearer $TOKEN"
+curl "$SRW/api/knowledge/bases/$KB/files/knowledge/summer-party.md?commit=$COMMIT" \
+     -H "Authorization: Bearer $TOKEN"
+```
+
+The first request gives you [the note](#a-note) as it was at that commit,
+including its path. `modified_at` is the last change up to then. `access`
+gives your rights today. `index` and `links` are `null`. Sending `include`
+with `commit` gives you `422 invalid_parameter`.
+
+The second request gives you the exact bytes at that path and the file's
+`version` as its `ETag`. If SRW could not read the note, use the path from
+`422 invalid_header` to get the file this way. You get `404 version_not_found`
+if the commit does not exist or the note or file was missing then.
+
+#### Restore a note
+
+A restore makes a new commit. Later changes stay in the history. You get the
+same answer as for [other writes](#write-notes), and you can send `message`
+and `idempotency_key` here too.
+
+**The note still exists.** Pick the `commit` to bring back. Set `VERSION` to
+the `version` you read on the **current** note (`GET …/notes/{note}` without
+`commit`). The file stays at its current path. You cannot send `path` here.
+
+```bash
+curl "$NOTE/restore" -H "Authorization: Bearer $TOKEN" \
+     -H "Content-Type: application/json" \
+     -d "{\"commit\":\"$COMMIT\",\"version\":\"$VERSION\"}"
+```
+
+You can also use `If-Match` for the version. Without either you get
+`428 version_required`. If the note changed you get `412 version_changed`
+with the current note. `"version": "*"` replaces whatever is there. If the
+text is the same already, you get `"already_applied": true` and no new commit.
+
+**You deleted the note.** Send `{}` to get its last state before deletion,
+or give a `commit` to choose another. It gets its old ID and path back.
+If another file uses the path, you get `409 path_exists`. Send a different
+`path`, for example `knowledge/plans/summer-party.md`.
+
+```bash
+curl "$NOTE/restore" -H "Authorization: Bearer $TOKEN" \
+     -H "Content-Type: application/json" -d '{}'
+```
+
+**You want a copy.** Give the copy a new `id` and leave out `version`. It
+goes beside the original as `<id>.md` unless you give a `path`. The original
+stays as it is, even if you deleted it. Only a deleted note lets you leave
+out `commit`.
+
+```bash
+curl "$NOTE/restore" -H "Authorization: Bearer $TOKEN" \
+     -H "Content-Type: application/json" \
+     -d "{\"commit\":\"$COMMIT\",\"id\":\"party-copy\"}"
+```
+
+In all three cases the file comes back byte for byte, except when SRW needs
+to set the header's `id` to keep the right ID. The usual write permissions
+apply, including the owner's rights over the charter and the tags `ready`
+and `parallel-safe`.
+
+#### Find deleted notes
+
+```bash
+curl "$SRW/api/knowledge/bases/$KB/deleted" -H "Authorization: Bearer $TOKEN"
+```
+
+`notes` lists each deleted ID once, newest first, with its last `title`,
+`type`, `status`, `tags`, `path` and `version`. `deleted_at` is when SRW saw
+the deletion. You get 50 notes per page (`limit` from 1 to 200). Use `cursor`
+as above. The list leaves out notes deleted before this version of SRW.
+If the file was `knowledge/<id>.md`, you can still look up its history by ID.
+
+Deleting a note leaves its old text in the repository. Members of the project
+can still read it there. SRW has no function that erases that text.
+
 ### A token for one knowledge base
 
 Give an application its own token, and let it open only what it needs: tick
@@ -1609,7 +1754,7 @@ a token into a web page.
 | Status | Codes |
 |---|---|
 | `403` | `read_only`, `owner_only` |
-| `404` | `not_found` |
+| `404` | `not_found`, `version_not_found` |
 | `409` | `id_exists`, `path_exists`, `archived` (the project), `no_repository`, `idempotency_key_reused` |
 | `410` | `cursor_unknown` |
 | `412`, `428` | `version_changed`, `version_required` |
