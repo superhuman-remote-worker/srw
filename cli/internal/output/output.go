@@ -171,6 +171,9 @@ func Error(w io.Writer, asJSON bool, err error) {
 		if coded.Status != 0 {
 			body["status"] = coded.Status
 		}
+		if coded.IdempotencyKey != "" {
+			body["idempotency_key"] = coded.IdempotencyKey
+		}
 		if len(coded.Operations) > 0 {
 			body["errors"] = coded.Operations
 		}

@@ -371,12 +371,18 @@ that still exists. Use the `version` from `srw kb get Home shopping -o json`
 for `VERSION`. With `--overwrite` you replace whatever is there.
 
 `srw kb mv` keeps the note's ID. End a folder with `/` to keep the file
-name too. `lists/groceries` means `knowledge/lists/groceries.md`. Use
-`knowledge/` to move a note back to the top folder. You can give a
-`--message` for the commit and a `--version` to move only the version you
-read. The command prints the new path and how many other files had
+name too. Use `knowledge/` to move a note back to the top folder.
+`srw` adds `.md` if it is missing, so `lists/groceries` becomes
+`knowledge/lists/groceries.md` and `test.v2` becomes `knowledge/test.v2.md`.
+Leave `[`, `]`, `#`, `^` and `|` out of the whole path and avoid `.md.md`
+at the end. Use `--message` for the commit and `--version` to move only
+the version you read.
+
+The command prints the new path and how many other files had
 [links updated](api.md#how-links-work). Use `-o json` to see which files,
-or `--no-links` to leave all links alone.
+or `--no-links` to leave all links alone. A move skips paths outside the
+knowledge folder, code examples and links in reserved header fields other
+than `related`. A link in a code example can show as unresolved afterwards.
 
 `srw kb batch` reads one JSON or YAML file, or standard input with `-f -`.
 For example, save this as `party.yaml`.
@@ -392,10 +398,12 @@ operations:
 ```
 
 The [operations](api.md#several-changes-at-once) run in order, in one
-commit. `--dry-run` checks them without writing anything. By default `srw`
-makes a new key each time you run the command. To repeat a batch safely,
-give the same `--idempotency-key` both times. Flags override
-`dry_run`, `message` and `idempotency_key` in the file.
+commit. `--dry-run` checks them without writing anything. Flags override
+`dry_run`, `message` and `idempotency_key` in the file. Each move updates
+links by default. If you move a menu with `update_links: false`, that
+move leaves links alone. If you also move a recipe with `update_links: true`,
+links to the recipe change even in the menu.
+See the [limits on moves](api.md#several-changes-at-once).
 
 You get one line per operation, or the whole answer with `-o json` or
 `-o yaml`. With `-o name` you get `note/ID`, or `file/PATH` for a file
@@ -403,6 +411,17 @@ without a note ID. If the server refuses the batch, nothing is written. For
 `operations_refused`, `srw` exits with code 1 and prints one line per
 failed operation on stderr, counting from 1. With `-o json`, `error.errors`
 gives the server's indexes, counting from 0.
+
+**If the answer is lost**, `kb create`, `kb edit`, `kb mv`, `kb restore`
+and `kb batch` ask again with the same key. They do the same if the server
+says the change may have been written. You can give `--idempotency-key`
+yourself. If you leave it out of both the command and the file, `srw`
+makes a new key for each write.
+
+If the outcome stays unknown, `srw` exits with code 6 and prints the key
+on stderr (`error.idempotency_key` with `-o json`). Repeat the same
+command with `--idempotency-key KEY`, using that key and the same input,
+including any file or standard input. A new key can append a line twice.
 
 For `COMMIT`, copy the full ID from the `COMMIT` column of `srw kb history`.
 `FROM` gives the old path for a move and the source commit for a restore.
@@ -462,7 +481,7 @@ format never depends on whether the output goes to a terminal.
 | 3 | Not logged in, or the token may not do this |
 | 4 | Not found: the API says the object does not exist |
 | 5 | Conflict: something changed in between |
-| 6 | Outcome unknown: a change was sent and the answer was lost, or a proxy in front of the API answered it after passing it on (a 502 or a timeout) |
+| 6 | The outcome is unknown. A change was sent and the answer was lost, the server could not confirm the write, or a proxy answered after passing the request on (a 502 or a timeout). |
 | 7 | The API could not be reached, or its certificate was not accepted. Also a proxy's answer in the API's place, such as Cloudflare's 52x, unless the request was a change that may have reached the API (then 6) |
 | 8 | `wait`: the job failed or was cancelled |
 | 9 | `wait`: timed out |

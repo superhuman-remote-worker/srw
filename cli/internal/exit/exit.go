@@ -23,7 +23,7 @@ const (
 	NotFound = 4
 	// Conflict: 409.
 	Conflict = 5
-	// Unknown: a mutation was sent and the response was lost.
+	// Unknown: a change was sent and the outcome is uncertain.
 	Unknown = 6
 	// Unreachable: the server could not be reached, or TLS failed. A
 	// request that never left is Unreachable, not Unknown.
@@ -58,6 +58,8 @@ type Error struct {
 	Status int
 	// ErrCode is the server's error code, when it sent one.
 	ErrCode string
+	// IdempotencyKey lets a script recover the result of an uncertain write.
+	IdempotencyKey string
 	// Operations gives the reasons a batch was refused.
 	Operations []OperationError
 	// Document, Path and File locate a manifest error.

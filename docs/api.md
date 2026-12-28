@@ -1375,6 +1375,8 @@ you cannot reach answers `404`, as if it did not exist.
   note is found by its words as soon as it is stored, and by its meaning once
   this is `ready`.
 - `include=links` adds `outgoing` and `incoming` for links between notes.
+  The index counts each target once per note, even if you link to it
+  several ways.
   `unresolved` lists the targets of [links](#how-links-work) that lead to
   no note, as written, without the heading or label.
 
@@ -1443,7 +1445,8 @@ Only `title` is needed. `body` is stored as you send it. `type`, `status`,
 `description`, `tags`, `aliases` and `superseded_by` are fields SRW understands;
 everything else goes into `properties`. The note's id is made from the title and
 its file is `knowledge/<id>.md`, unless you send `id`, `folder` or `path`. If a
-note has that id, the answer is `409 id_exists` with that note in it. A note
+note has that id, the answer is `409 id_exists`. You get the note in
+`detail.note` if the index has it, otherwise `null`. A note
 that is archived or superseded does not hold its title: the new one gets an id
 of its own.
 
@@ -1477,6 +1480,7 @@ header `If-Match`. If the note has another version by now, nothing is written,
 and the answer is `412 version_changed` with the current note in
 `detail.note`: apply your change to it and send it again. `"*"` replaces
 whatever is there. You can name a version with any other change too.
+An empty `version` gets `422`.
 
 **The answer** is the note as it is afterwards, also for a token that has only
 `knowledge:write`, with `commit`, `previous_version`, `repeated` and
@@ -1513,9 +1517,11 @@ file name would change it, creating the header if needed.
 
 Changing only the case of the name is a move. Giving the current path
 changes nothing. A file already at the new path means `409 path_exists`.
-Use a [note path](#notes-as-files) and leave `[`, `]`, `#`, `^` and `|` out
-of the new file name (`422 invalid_path`). Giving both `folder` and `path`,
-or `update_links` without a move, gets `422 invalid_parameter`.
+Use a [note path](#notes-as-files). Dots are fine, as in `pie.v2.md`.
+Leave `[`, `]`, `#`, `^` and `|` out of every part of the new path,
+including the folders. A name ending in `.md.md` is also refused
+(`422 invalid_path`). Giving both `folder` and `path`, or `update_links`
+without a move, gets `422 invalid_parameter`.
 
 The move and all link edits go into one commit, on Gitea and GitHub alike.
 The answer includes these fields if the move also changed a party plan and
@@ -1527,18 +1533,19 @@ the list of recipes in `index.md`.
   "path": "knowledge/menus/Pea soup.md",
   "moved_from": "knowledge/recipes/soup.md",
   "links_updated": [
-    {"id": "party", "path": "knowledge/party.md", "version": "eb73…"},
-    {"id": null, "path": "knowledge/index.md", "version": "148b…"}
+    {"id": null, "path": "knowledge/index.md", "version": "148b…"},
+    {"id": "party", "path": "knowledge/party.md", "version": "eb73…"}
   ]
 }
 ```
 
 Each entry gives the file's new `version`. Its `id` is `null` for a file
-that is not a note. With `"update_links": false`, SRW leaves all links
-alone, including those in the moved note. A commit can change at most
-500 files. If you get `422 too_many_files`, the message gives the count.
-You can move the note alone with `"update_links": false` and fix the links
-yourself.
+that is not a note. `links_updated` leaves out the moved note itself.
+With `"update_links": false`, a single move leaves all links alone,
+including those in the moved note. A commit can change at most 500 files.
+The old and new paths each count as one. If you get `422 too_many_files`,
+the message gives the count. You can move the note alone with
+`"update_links": false` and fix the links yourself.
 
 #### How links work
 
@@ -1550,10 +1557,14 @@ ignores case and treats equivalent Unicode spellings alike.
    from the repository root (`knowledge/…` or `/knowledge/…`), then one
    from the knowledge folder. A path in `[[…]]` can also be the last part
    of just one file's path. If a Markdown path ending in `.md` misses,
-   SRW tries the file name alone.
-2. **File name.** Leave off `.md`. If several files have that name, SRW
-   prefers one in the linking file's folder or below it, then the shortest
-   path, then the first in alphabetical order.
+   SRW tries the file name alone. A path that leads outside the knowledge
+   folder is never looked up by name or changed. For example, `../docs/pie.md`
+   in `knowledge/party.md` stays as written when you move `knowledge/pie.md`.
+2. **File name.** Leave off `.md`. Other dots are part of the name, so
+   `[[pie.v2]]` can point to `pie.v2.md`. If several names match, SRW
+   prefers a file in the linking file's folder or below it, then the shortest
+   path, then the first in alphabetical order. An exact match of upper and
+   lower case gets no preference.
 3. **ID.** The target is a note's ID.
 4. **Alias.** Exactly one note lists the target in its header's `aliases`.
 
@@ -1581,26 +1592,40 @@ stays there. In the moved note, `![Bowl](bowl.png)` becomes
 `![Bowl](../recipes/bowl.png)`. Links to other files, such as `[[bowl.png]]`,
 use the path and name rules but do not count as links between notes.
 
-A link that still points to the same file stays as written. One exception
-is a file name that would now work only as an ID. SRW updates the name
-in that case, as with `[[soup]]` above. If the new name alone would
-be ambiguous, SRW gives the path from the knowledge folder. It keeps
-relative paths relative, keeps headings, labels and titles, and preserves
-`.md`, angle brackets and percent encoding where used. It changes no other
-text or line endings.
+SRW leaves a link alone if it still finds the same file by the same rule
+or an earlier one. It updates a path that would now work only by file
+name, and a file name that would now work only as an ID, as with `[[soup]]`
+above. If the new name alone would be ambiguous, SRW gives the path from
+the knowledge folder.
 
-Links in header values count too, including bare names in `related`. SRW
-leaves a link alone if changing it would spoil the YAML or change another
-value. It also leaves unresolved links, examples in inline or fenced code,
-links within a page (`[[#Stock]]` or `#Stock`) and external addresses
-(including `mailto:` and `//…`) alone.
+Relative Markdown links must also work in other programs. For example,
+`[Soup](./recipes/soup.md)` in `knowledge/menus/list.md` might have worked
+only because SRW found `soup.md` by name. If you rename the recipe to
+`knowledge/recipes/stew.md`, the link becomes `[Soup](../recipes/stew.md)`.
+Paths starting with `/` or `knowledge/` keep that start. SRW keeps headings,
+labels, titles, `.md`, angle brackets and percent encoding where used.
+It changes no other text or line endings.
+
+In the header, SRW updates links in `related` (including bare names) and
+in your own fields. It never rewrites links in `id`, `title`, `type`,
+`description`, `tags`, `status`, `superseded_by`, `aliases`, `created`,
+`modified`, `updated`, `ready_at`, `job` or `branch`. A value shared by
+several fields through a YAML anchor stays as it is. If a link edit would
+spoil the YAML or change another value, the header stays as it was.
+
+SRW leaves unresolved links, links within a page (`[[#Stock]]` or `#Stock`)
+and external addresses (including `mailto:` and `//…`) alone. It never
+changes a link in inline code or a fenced code block. The index counts
+such examples, so one can show up in `unresolved` after a move.
 
 #### Repeat a write safely
 
 When a connection breaks, you cannot know whether the change was made. Send an
 `idempotency_key` of your choice when you create, change, move or restore a
-note, or send a batch. SRW makes the change once. Repeat the same request
-with the same key to get the answer with `"repeated": true`.
+note, or send a batch. If you lose the answer or get `503 storage_unavailable`
+saying the change may have been written, send the same request with the
+same key. If the change already landed, you get its answer with
+`"repeated": true`. Using a new key can apply the change twice.
 The same key with another request gets
 `409 idempotency_key_reused`. A key belongs to your user and is kept for 30
 days. A single delete needs none. The second one answers `404`.
@@ -1640,11 +1665,17 @@ before the append. The usual rules for replacing a whole text still apply.
 | `put_file` | `path` and the whole file as `text`. Without `version` this only creates. To replace a file give its `version` or `"*"` for whatever is there. |
 | `delete_file` | `path` and, if you want to check it, `version`. |
 
-Give `message` and `idempotency_key` once for the whole batch. Unknown
+Give `message` and `idempotency_key` once for the whole batch. Use only
+`true` or `false` for `dry_run` and `update_links`. Other values, unknown
 operations and unknown fields get `422`. Each note can hold up to 1 MB.
-SRW updates links once, after all the operations, using the final texts.
 All changes go into one commit or none do. The limit of 500 files includes
 files whose links change.
+
+SRW updates links once, in the final texts, using the names from before
+the batch. Each move has its own `update_links`. If you move the menu
+with `false`, that move leaves links to and from the menu alone. If you
+also move the pie recipe with `true`, SRW updates links to the recipe
+even in the menu. `links_updated` leaves out every note moved in the batch.
 
 Here is the answer if the move also changed a link in `party.md`.
 
@@ -1673,8 +1704,9 @@ Here is the answer if the move also changed a link in `party.md`.
 ```
 
 You get one result per operation, in order. Several operations on the same
-note show its final state. A deletion has `"version": null`. If nothing
-changed in the end, `commit` is `null`. SRW indexes up to 25 changed files
+note show its final state. A deletion has `"version": null`. For a file
+that cannot be read as a note, `id` is `null`. If nothing changed in the
+end, `commit` is `null`. SRW indexes up to 25 changed files
 one by one. For more, it checks the repository as a whole. When `pending`
 is true, the index does not have all the changes yet.
 
@@ -1701,10 +1733,17 @@ You get `422 operations_refused`.
 {
   "detail": {
     "code": "operations_refused",
-    "message": "Some operations could not be applied.",
+    "message": "Some operations cannot be applied",
     "errors": [
-      {"index": 0, "status": 404, "code": "not_found", "message": "There is no note 'jam'."},
-      {"index": 2, "status": 409, "code": "path_exists", "message": "There is a file at knowledge/party.md already."}
+      {
+        "index": 0, "status": 404, "code": "not_found",
+        "message": "There is no note 'jam' in this knowledge base"
+      },
+      {
+        "index": 2, "status": 409, "code": "path_exists",
+        "message": "There is a file at knowledge/party.md already",
+        "path": "knowledge/party.md"
+      }
     ]
   }
 }
@@ -1713,6 +1752,11 @@ You get `422 operations_refused`.
 `index` starts at zero. Each error gives the status, code and message of
 the single request, without the current note. SRW skips later operations
 on a note or path it already refused. That is why the delete has no entry.
+
+**Known limits.** A link someone adds while you move a note can stay
+unresolved. So can a link to a name that exists only between two operations
+in a batch. If two notes swap paths, the [change feed](#follow-changes)
+lists both as `changed` with `moved_from` set to `null`.
 
 ### Notes as files
 
@@ -1783,7 +1827,7 @@ ten.
 
 | `change` | Meaning |
 |---|---|
-| `changed` | The file is new, moved or has another `version`. `moved_from` gives the old path of a moved file. |
+| `changed` | The file is new, moved or has another `version`. `moved_from` gives the old path when it is now vacant. |
 | `deleted` | The file is gone. |
 | `unreadable` | The file is there but cannot be read as a note; `error` says why. Do not delete your copy. |
 

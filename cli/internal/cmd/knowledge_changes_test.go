@@ -23,6 +23,8 @@ func TestKnowledgeMove(t *testing.T) {
 		{"lists/groceries", nil, map[string]any{"path": "knowledge/lists/groceries.md"},
 			"knowledge/lists/groceries.md", `[{"id":"party"},{"id":null}]`,
 			"note/shopping now at knowledge/lists/groceries.md, links updated in 2 files\n"},
+		{"test.v2", nil, map[string]any{"path": "knowledge/test.v2.md"},
+			"knowledge/test.v2.md", `[]`, "note/shopping now at knowledge/test.v2.md, links updated in 0 files\n"},
 		{"lists/", nil, map[string]any{"folder": "knowledge/lists"},
 			"knowledge/lists/shopping.md", `[{"id":"party"}]`,
 			"note/shopping now at knowledge/lists/shopping.md, links updated in 1 file\n"},
@@ -224,6 +226,83 @@ func TestKnowledgeBatchLostAnswer(t *testing.T) {
 	}
 }
 
+const uncertainWrite = `{"detail":{"code":"storage_unavailable","message":"The repository of this knowledge base took too long. The change may have been written: send the same request again to find out"}}`
+
+func TestKnowledgeUnknownWriteCanBeRecovered(t *testing.T) {
+	const note = `{"id":"shopping","path":"knowledge/shopping.md","repeated":true,"links_updated":[]}`
+	const batch = `{"results":[{"op":"update","id":"shopping","path":"knowledge/shopping.md"}],"repeated":true}`
+	for _, test := range []struct {
+		args          []string
+		route, answer string
+	}{
+		{[]string{"create", homeBase, "Shopping"}, "POST /api/knowledge/bases/" + homeBase + "/notes", note},
+		{[]string{"edit", homeBase, "shopping", "--append", "Flour"}, "PATCH " + shoppingRoute, note},
+		{[]string{"mv", homeBase, "shopping", "lists/"}, "PATCH " + shoppingRoute, note},
+		{[]string{"restore", homeBase, "shopping"}, "POST " + shoppingRoute + "/restore", note},
+		{[]string{"batch", homeBase, "-f", "-"}, batchRoute, batch},
+	} {
+		t.Run(test.args[0], func(t *testing.T) {
+			h := newHarness(t)
+			h.login()
+			input := "operations: [{op: update, id: shopping, append: Flour}]"
+			args := append([]string{"kb"}, test.args...)
+			sent := h.record(test.route, 503, json.RawMessage(uncertainWrite))
+			out, errOut, code := h.run(input, args...)
+			if code != exit.Unknown || out != "" || len(*sent) != 1+len(createPauses) {
+				t.Fatalf("code %d, out %q, err %q, attempts %d", code, out, errOut, len(*sent))
+			}
+			first := (*sent)[0]
+			key, _ := first["idempotency_key"].(string)
+			if !strings.HasPrefix(key, "srw-") {
+				t.Fatalf("no generated key: %v", first)
+			}
+			want(t, errOut, "Asking again", "--idempotency-key "+key)
+			for _, body := range (*sent)[1:] {
+				if !reflect.DeepEqual(body, first) {
+					t.Fatalf("retry changed the request: %v, first %v", body, first)
+				}
+			}
+			replay := h.record(test.route, 200, json.RawMessage(test.answer))
+			out, errOut, code = h.run(input, append(args, "--idempotency-key", key)...)
+			if code != 0 || !strings.Contains(out, "note/shopping") || len(*replay) != 1 || !reflect.DeepEqual((*replay)[0], first) {
+				t.Fatalf("code %d, out %q, err %q, replay %v", code, out, errOut, *replay)
+			}
+		})
+	}
+}
+
+func TestKnowledgeUnknownWriteJSON(t *testing.T) {
+	h := newHarness(t)
+	h.login()
+	for _, status := range []int{502, 503} {
+		var answer any
+		if status == 503 {
+			answer = json.RawMessage(uncertainWrite)
+		}
+		h.record("PATCH "+shoppingRoute, status, answer)
+		out, errOut, code := h.run("", "kb", "edit", homeBase, "shopping", "--append", "Flour", "--idempotency-key", "pie-list", "-o", "json")
+		if code != exit.Unknown || out != "" || !json.Valid([]byte(errOut)) {
+			t.Fatalf("code %d, out %q, err %q", code, out, errOut)
+		}
+		want(t, errOut, `"idempotency_key":"pie-list"`, "--idempotency-key pie-list")
+	}
+}
+
+func TestKnowledgeStorageFailureWithoutAWrite(t *testing.T) {
+	h := newHarness(t)
+	h.login()
+	sent := h.record("PATCH "+shoppingRoute, 503, json.RawMessage(`{"detail":{"code":"storage_unavailable","message":"Nothing was written; try again"}}`))
+	out, errOut, code := h.run("", "kb", "edit", homeBase, "shopping", "--append", "Flour")
+	if code != exit.Failed || out != "" || len(*sent) != 1 || strings.Contains(errOut, "--idempotency-key") {
+		t.Fatalf("code %d, out %q, err %q, sent %v", code, out, errOut, *sent)
+	}
+	dry := h.record(batchRoute, 503, json.RawMessage(uncertainWrite))
+	_, _, code = h.run("operations: [{op: delete, id: shopping}]", "kb", "batch", homeBase, "-f", "-", "--dry-run")
+	if code != exit.Failed || len(*dry) != 1 {
+		t.Fatalf("dry run: code %d, sent %v", code, *dry)
+	}
+}
+
 func TestKnowledgeBatchRefused(t *testing.T) {
 	h := newHarness(t)
 	h.login()
@@ -250,7 +329,12 @@ func TestKnowledgeChangesUsage(t *testing.T) {
 	for _, args := range [][]string{
 		{"kb", "mv", "Home", "shopping"},
 		{"kb", "mv", "Home", "shopping", ""},
-		{"kb", "mv", "Home", "shopping", "list.txt"},
+		{"kb", "mv", "Home", "shopping", "test.v2", "--version", ""},
+		{"kb", "edit", "Home", "shopping", "--append", "Flour", "--version", ""},
+		{"kb", "restore", "Home", "shopping", "--version", ""},
+		{"kb", "rm", "Home", "shopping", "--yes", "--version", ""},
+		{"kb", "edit", "Home", "shopping", "--idempotency-key", "key"},
+		{"kb", "mv", "Home", "shopping", "test.v2", "--idempotency-key", ""},
 		{"kb", "mv", "Home", "lists/shopping", "party/"},
 		{"kb", "batch", "Home"},
 		{"kb", "batch", "Home", "-f", "-", "--token-stdin"},

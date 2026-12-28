@@ -19,7 +19,7 @@ import (
 )
 
 func (a *App) knowledgeBatch() *cobra.Command {
-	var file, message, key string
+	var file, message string
 	var dryRun bool
 	command := &cobra.Command{
 		Use:   "batch KB -f FILE",
@@ -51,21 +51,16 @@ func (a *App) knowledgeBatch() *cobra.Command {
 			if changed("message") {
 				body["message"] = message
 			}
-			if changed("idempotency-key") {
-				body["idempotency_key"] = key
-			}
-			response, err := a.sendKnowledgeWrite(command.Context(), routes.KnowledgeBatch, args[0], "", body)
-			if err != nil {
-				return err
-			}
-			return a.printBatch(response.Body, len(operations), body["dry_run"] == true)
+			return a.writeKnowledge(command, routes.KnowledgeBatch, args[0], "", body, func(raw []byte) error {
+				return a.printBatch(raw, len(operations), body["dry_run"] == true)
+			})
 		},
 	}
 	flags := command.Flags()
 	flags.StringVarP(&file, "file", "f", "", "Read the changes from this JSON or YAML file, or from standard input with -")
 	flags.BoolVar(&dryRun, "dry-run", false, "Check the changes without writing them or using up the key")
 	flags.StringVar(&message, "message", "", "Commit message for all changes")
-	flags.StringVar(&key, "idempotency-key", "", "Repeat the same batch with the same key to recover a lost answer")
+	knowledgeKeyFlag(command)
 	return command
 }
 
