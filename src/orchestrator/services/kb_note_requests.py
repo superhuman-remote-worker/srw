@@ -92,8 +92,10 @@ def guard(if_match: Optional[str], version: Optional[str] = None) -> Guard:
     """The version of ``If-Match``, with or without its quotes, or of the body."""
     header = None
     if if_match is not None:
-        header = if_match.strip().removeprefix("W/").strip('"')
-        if not header.strip():
+        header = if_match.strip().removeprefix("W/")
+        quoted, header = header.startswith('"'), header.strip('"')
+        # A quoted star is a version like any other, not "whatever is there".
+        if not header.strip() or (quoted and header == "*"):
             raise _invalid("If-Match needs a version or *")
     if header and version and header != version:
         raise _invalid("If-Match and version name two versions")

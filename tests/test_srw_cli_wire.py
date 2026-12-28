@@ -880,7 +880,11 @@ def test_knowledge_picture_round_trip(srw, installation, user, knowledge, tmp_pa
     assert stored["size"] == picture.stat().st_size
     version = stored["version"]
     duplicate = srw(token, *upload)
-    assert duplicate.code == 5 and json.loads(duplicate.err)["error"]["status"] == 412
+    assert duplicate.code == 0 and json.loads(duplicate.out)["already_applied"]
+    picture.write_bytes(picture.read_bytes() + b"changed")
+    taken = srw(token, *upload)
+    assert taken.code == 5 and json.loads(taken.err)["error"]["status"] == 412
+    picture.write_bytes(picture.read_bytes().removesuffix(b"changed"))
     again = srw(token, *upload, "--version", version)
     assert again.code == 0 and json.loads(again.out)["already_applied"]
     listed = srw(reader, "kb", "files", project, "knowledge/bowl", "-o", "json")

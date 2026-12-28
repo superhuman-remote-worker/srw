@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"crypto/sha1"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -108,6 +109,36 @@ func TestKnowledgeUpload(t *testing.T) {
 			want(t, out, test.remote, "uploaded")
 			if test.name == "soup.md" {
 				want(t, out, "note/soup")
+			}
+		})
+	}
+}
+
+func TestKnowledgeUploadRepeated(t *testing.T) {
+	for _, test := range []struct {
+		name, version string
+		code          int
+	}{
+		{"the same bytes", "", 0},
+		{"another file", "0000000000000000000000000000000000000000", exit.Conflict},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			h := filesServer(t)
+			local := manifestFileIn(t, "bowl.png", pngData)
+			version := test.version
+			if test.code == 0 {
+				version = fmt.Sprintf("%x", sha1.Sum(fmt.Appendf(nil, "blob %d\x00%s", len(pngData), pngData)))
+			}
+			h.record("PUT "+filesRoute+"/"+bowlPath, 412, json.RawMessage(`{"detail":{"code":"version_changed","message":"The file changed or is gone. Check its version"}}`))
+			h.record("GET "+filesRoute, 200, json.RawMessage(`{"files":[{"path":"knowledge/bowl.png","version":"`+version+`","size":4}],"total":1}`))
+			out, errOut, code := h.run("", "kb", "upload", homeBase, local)
+			if code != test.code {
+				t.Fatalf("code %d, out %q, err %q", code, out, errOut)
+			}
+			if code == 0 {
+				want(t, out, bowlPath, "already applied")
+			} else {
+				want(t, errOut, "Check its version")
 			}
 		})
 	}

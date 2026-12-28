@@ -1,6 +1,9 @@
 package cmd
 
 import (
+	"context"
+	"crypto/sha1"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -155,6 +158,11 @@ func (a *App) knowledgeUpload() *cobra.Command {
 				err = a.printWritten(response.Body, "uploaded")
 			}
 			var lost *exit.Error
+			if errors.As(err, &lost) && lost.Status == http.StatusPreconditionFailed && !replace && version == "" {
+				if there := a.alreadyUploaded(ctx, client, request, args[0], target); there != nil {
+					return a.printWritten(there, "uploaded")
+				}
+			}
 			if errors.As(err, &lost) && lost.Code == exit.Unknown {
 				lost.WithHint("the file may have been stored. You can repeat the upload with the same bytes. Check for later edits before using --replace again")
 			}
@@ -164,6 +172,42 @@ func (a *App) knowledgeUpload() *cobra.Command {
 	command.Flags().BoolVar(&replace, "replace", false, "Replace whatever is there")
 	command.Flags().StringVar(&version, "version", "", "Replace only this version")
 	return command
+}
+
+// alreadyUploaded tells a repeated upload from a name that is taken: Git names
+// a file's version after its bytes. Nil means that something else is there.
+func (a *App) alreadyUploaded(ctx context.Context, client *api.Client, upload api.Request, kb, target string) []byte {
+	sum := sha1.New()
+	fmt.Fprintf(sum, "blob %d\x00", upload.Upload.Size())
+	if _, err := io.Copy(sum, io.NewSectionReader(upload.Upload, 0, upload.Upload.Size())); err != nil {
+		return nil
+	}
+	_, request, err := a.knowledgeRequest(ctx, routes.KnowledgeFiles, kb, "")
+	if err != nil {
+		return nil
+	}
+	request.Query = url.Values{"path_prefix": {target}}
+	var answer struct {
+		Files []struct {
+			Path    string `json:"path"`
+			Version string `json:"version"`
+			Size    int64  `json:"size"`
+			NoteID  string `json:"note_id"`
+		} `json:"files"`
+	}
+	if client.JSON(ctx, request, &answer) != nil {
+		return nil
+	}
+	for _, file := range answer.Files {
+		if file.Path == target && file.Version == hex.EncodeToString(sum.Sum(nil)) {
+			raw, _ := json.Marshal(map[string]any{
+				"kind": "file", "id": file.NoteID, "path": file.Path, "version": file.Version,
+				"size": file.Size, "commit": nil, "already_applied": true,
+			})
+			return raw
+		}
+	}
+	return nil
 }
 
 func (a *App) knowledgeDownload() *cobra.Command {

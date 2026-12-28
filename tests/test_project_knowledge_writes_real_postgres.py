@@ -13,6 +13,7 @@ from orchestrator.application import projects
 from orchestrator.routers import knowledge
 from orchestrator.services import kb_materialize, project_backlog
 from orchestrator.services.kb_changes import FeedMemory
+from orchestrator.services.kb_files import MB, FileBudget
 from shared.commit_turns import CommitTurns
 from shared.runtime.knowledge.gardener import parse_note_md
 from shared.runtime.services.knowledge_graph import KnowledgeGraphDB
@@ -42,6 +43,8 @@ async def project(api, monkeypatch):
         gitea_client=api.forge,
         knowledge_graph=api.handle,
         kb_write_turns=CommitTurns(),
+        kb_file_budget=FileBudget(),
+        settings=SimpleNamespace(knowledge_file_max_bytes=25 * MB),
         kb_feeds=FeedMemory(),
         kb_datasource_tasks=api.index.tasks,
         kb_embedder=SimpleNamespace(wake=lambda: None),
