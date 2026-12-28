@@ -27,6 +27,20 @@ Use `[[soup|the recipe]]` to choose the words readers see. Open **Soup**
 to see which notes link to it. When you use **Move or rename**, leave
 **Change links to this note** on to keep links working.
 
+## Add a picture or a file
+
+While you write, paste a picture, drop a file on the text or choose **Add
+picture or file**. The preview shows it at once. It is stored in the note's
+folder when you save, and nothing is stored if you cancel. A file can have up
+to 25 MB, unless your administrator has set another limit.
+
+A PNG, JPEG, GIF or WebP picture appears in the note. Add a width in pixels
+with `![Bowl|300](bowl.png)`. Select a picture to open it in full size. Any
+other file becomes a link that downloads it.
+
+Deleting a note leaves its pictures in place, because other notes may show
+them.
+
 ## Change a note
 
 Open it and choose **Edit**. Save with **Save**, Ctrl+S or Cmd+S.
