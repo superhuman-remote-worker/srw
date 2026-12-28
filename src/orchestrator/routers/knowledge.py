@@ -190,7 +190,11 @@ async def update_knowledge_note(
     *,
     dependencies: KnowledgeDependencies = Depends(get_knowledge_dependencies),
 ) -> dict[str, Any]:
-    """Change tags or status. Only owners and admins may arm a ticket."""
+    """Change tags or status. Only owners and admins may arm a ticket.
+
+    A 503 includes Retry-After. There is no background retry. If the change
+    may have been written, read the note before trying again.
+    """
     user, project = await dependencies.require_project_member(
         request,
         dependencies.store,
@@ -217,7 +221,12 @@ async def delete_knowledge_note(
     *,
     dependencies: KnowledgeDependencies = Depends(get_knowledge_dependencies),
 ) -> dict[str, Any]:
-    """Deleting a charter or a note with dispatch tags needs the owner or an admin."""
+    """Delete the indexed version or the first version read from Git.
+
+    Charters and dispatch tags need the owner or an admin.
+    A changed file returns 409. A 503 includes Retry-After. There is no
+    background retry. Check the note before sending the delete again.
+    """
     user, project = await dependencies.require_project_member(
         request, dependencies.store, project_id, min_role="editor", include_role=True
     )

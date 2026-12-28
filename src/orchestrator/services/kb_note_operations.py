@@ -319,18 +319,19 @@ class Change:
     def applied(self, text: str, now: datetime) -> str:
         try:
             parts = split_note(text)
-            body = parts.body if self.body is None else self.body
+            body = self.body
             if self.edits or self.prepend is not None or self.append is not None:
                 body, _ = edit_text(
-                    body,
+                    parts.body if body is None else body,
                     edits=self.edits,
                     prepend=self.prepend,
                     append=self.append,
                     section=self.section,
                 )
-            changed = text[: len(text) - len(parts.body)] + body
             if self.title is not None:
-                changed = set_title(changed, self.title)
+                changed = set_title(text, self.title, body=body)
+            else:
+                changed = text if body is None else replace(parts, body=body).join()
             add, remove = self.tags_add, self.tags_remove
             if self.tags is not None:
                 # As single changes, so the others keep their place and spelling.
@@ -449,11 +450,19 @@ class Delete:
 
     note_id: str
     guard: Guard = Guard()
+    indexed_path: str | None = None
+    pin_first_version: bool = False
 
     op = "delete"
     archived_too = True
 
     async def plan(self, branch: Branch, desk: Desk) -> Step:
+        # A new note can occupy the path of a missing one.
+        if (
+            self.indexed_path in branch.files
+            and branch.paths.get(self.note_id) != self.indexed_path
+        ):
+            raise _refuse(409, "version_changed", "The file at this path changed")
         before = await branch.find(self.note_id)
         _check_guard(self.guard, branch.version(self.note_id))
         return Step(self.note_id, before.path, None, before)

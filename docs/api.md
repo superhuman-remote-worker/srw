@@ -1545,6 +1545,11 @@ Change a note with `PATCH …/notes/{note}`. Send only what should change:
 | `update_links` | On a move, update links to keep them pointing to the same files. The default is `true`. |
 | `version` | Change the note only if it still has this version. |
 
+When you change the title and edit or replace the body, SRW updates the
+`title:` line if there is one. If the title came from the first `#` heading
+and the new body still begins with that heading, SRW renames it there.
+Otherwise SRW adds a `title:` line and keeps your new body exactly as sent.
+
 All of it is applied together or not at all, to the newest text. What somebody
 else changed since you read the note stays. To tick an item in a list, say just
 that:

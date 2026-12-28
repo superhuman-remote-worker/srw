@@ -108,6 +108,36 @@ async def test_ready_ticket_and_projection(project):
     assert p.graph.update_note.call_args.kwargs["add_tags"] == ["parallel-safe"]
 
 
+@pytest.mark.parametrize("when", ["during", "before"])
+async def test_delete_keeps_a_newer_edit(project, when):
+    p = project
+    newer = TEXT + "Add thyme.\n"
+    if when == "during":
+        p.forge.before_commit = lambda: p.forge.write_outside(REPO, PATH, newer)
+    else:
+        p.forge.write_outside(REPO, PATH, newer)
+    response = await p.http.delete(URL)
+    assert response.status_code == 409, response.text
+    assert "changed" in response.json()["detail"].lower()
+    assert p.forge.text(REPO, PATH) == newer
+    assert await ticket(p)
+    assert len(p.forge.commit_calls) == (1 if when == "during" else 0)
+    await finish_graph(p)
+    p.graph.delete_note.assert_not_called()
+
+
+async def test_delete_without_an_indexed_version_keeps_a_concurrent_edit(project):
+    p = project
+    path = "knowledge/recipes/bread.md"
+    p.forge.write_outside(REPO, path, "# Bread\n")
+    newer = "# Bread\nAdd seeds.\n"
+    p.forge.before_commit = lambda: p.forge.write_outside(REPO, path, newer)
+    response = await p.http.delete(URL.replace("/soup", "/bread"))
+    assert response.status_code == 409
+    assert p.forge.text(REPO, path) == newer
+    assert len(p.forge.commit_calls) == 1
+
+
 async def test_delete(project):
     p = project
     response = await p.http.delete(URL)
@@ -160,8 +190,9 @@ async def test_dispatch_tags_need_the_owner_even_on_a_repeat(project, tag):
     for field in ("add_tags", "remove_tags"):
         response = await p.http.patch(URL, json={field: [tag]})
         assert response.status_code == 403
-        assert response.json()["detail"]["code"] == "owner_only"
+        assert "owner" in response.json()["detail"].lower()
     p.forge.write_outside(REPO, PATH, TEXT.replace("herbs", tag))
+    await p.sweep()
     for url in (URL, f"/api/knowledge{BASE}/notes/soup"):
         assert (await p.http.delete(url)).status_code == 403
     assert not p.forge.commit_calls
@@ -172,7 +203,9 @@ async def test_dispatch_tags_need_the_owner_even_on_a_repeat(project, tag):
 async def test_archived_project_allows_only_deletion(project):
     p = project
     p.people.projects[HOME]["status"] = "archived"
-    assert (await p.http.patch(URL, json={"status": "resolved"})).status_code == 409
+    refused = await p.http.patch(URL, json={"status": "resolved"})
+    assert refused.status_code == 409
+    assert "archived" in refused.json()["detail"].lower()
     assert not p.forge.commit_calls
     assert (await p.http.delete(URL)).status_code == 200
 
@@ -219,8 +252,8 @@ async def test_repository_failure(project, method, failure, expected):
     assert response.status_code == 503, response.text
     assert int(response.headers["Retry-After"]) > 0
     detail = response.json()["detail"]
-    assert detail["code"] == "storage_unavailable"
-    assert expected in detail["message"]
+    assert isinstance(detail, str)
+    assert expected in detail
     assert (await ticket(p))["status"] == "active"
     assert not p.index.tasks.pending()
     p.graph.update_note.assert_not_called()
@@ -231,9 +264,13 @@ async def test_charter(project):
     p = project
     p.people.roles[HOME, p.user] = "editor"
     p.forge.write_outside(REPO, PATH, TEXT.replace("issue", "charter"))
-    assert (await p.http.delete(URL)).status_code == 403
     await p.sweep()
-    assert (await p.http.patch(URL, json={"add_tags": ["hot"]})).status_code == 403
+    for refused in (
+        await p.http.delete(URL),
+        await p.http.patch(URL, json={"add_tags": ["hot"]}),
+    ):
+        assert refused.status_code == 403
+        assert "charter" in refused.json()["detail"].lower()
     assert not p.forge.commit_calls
 
 
@@ -268,7 +305,9 @@ async def test_fileless_row_still_needs_owner_authority(project):
     )
     url = URL.replace("/soup", "/bread")
     p.people.roles[HOME, p.user] = "editor"
-    assert (await p.http.delete(url)).status_code == 403
+    refused = await p.http.delete(url)
+    assert refused.status_code == 403
+    assert "owner" in refused.json()["detail"].lower()
     p.people.roles[HOME, p.user] = "owner"
     assert (await p.http.delete(url)).status_code == 200
     await finish_graph(p)
@@ -304,17 +343,19 @@ async def test_a_reused_path_keeps_the_other_file(project):
     other = TEXT.replace("id: soup", "id: bread")
     p.forge.write_outside(REPO, PATH, other)
     response = await p.http.delete(URL)
-    assert response.json()["file_removed"] is False
+    assert response.status_code == 409
+    assert "changed" in response.json()["detail"].lower()
+    assert await ticket(p)
     assert p.forge.text(REPO, PATH) == other
     assert not p.forge.commit_calls
 
 
-async def test_a_concurrent_charter_edit_is_checked_again(project):
+async def test_a_concurrent_charter_edit_prevents_deletion(project):
     p = project
     p.people.roles[HOME, p.user] = "editor"
     charter = TEXT.replace("issue", "charter")
     p.forge.before_commit = lambda: p.forge.write_outside(REPO, PATH, charter)
-    assert (await p.http.delete(URL)).status_code == 403
+    assert (await p.http.delete(URL)).status_code == 409
     assert p.forge.text(REPO, PATH) == charter
     p.graph.delete_note.assert_not_called()
 
@@ -368,7 +409,7 @@ async def test_no_repository_keeps_the_row(project, monkeypatch):
         )
         r = await project.http.patch(URL, json={"status": "resolved"})
         assert r.status_code == 409
-        assert r.json()["detail"]["code"] == "no_repository"
+        assert "no repository" in r.json()["detail"].lower()
         assert (await project.http.delete(URL)).status_code == 404
     assert await ticket(project)
     assert not project.forge.commit_calls

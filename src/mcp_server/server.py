@@ -22,6 +22,7 @@ from uuid import UUID
 
 import httpx
 from fastmcp import FastMCP
+from fastmcp.exceptions import ToolError
 from starlette.responses import JSONResponse
 
 # Shared-surface imports resolve through the installed package in every environment.
@@ -1430,7 +1431,40 @@ async def get_thread_log(
 # =============================================================================
 
 
+def _knowledge_errors(function):
+    """Keep the KB refusal and the MCP error flag across all seven tools."""
+
+    @functools.wraps(function)
+    async def invoke(*args, **kwargs):
+        try:
+            return await function(*args, **kwargs)
+        except httpx.HTTPStatusError as error:
+            response = error.response
+            try:
+                payload = response.json()
+            except ValueError:
+                payload = None
+            detail = payload.get("detail") if isinstance(payload, dict) else None
+            raise ToolError(
+                fmt.format_knowledge_error(
+                    response.status_code, detail, response.headers.get("Retry-After")
+                )
+            ) from None
+        except MutationOutcomeUnknown as error:
+            if error.method == "POST":
+                raise ToolError(
+                    "The refresh may have started. Check with get_knowledge_summary."
+                ) from None
+            raise ToolError(
+                "The change may have been written. Check with get_knowledge_note "
+                "before trying again."
+            ) from None
+
+    return invoke
+
+
 @mcp_tool
+@_knowledge_errors
 async def get_knowledge_summary(project_id: str) -> str:
     """Get knowledge base summary statistics for a project.
 
@@ -1449,6 +1483,7 @@ async def get_knowledge_summary(project_id: str) -> str:
 
 
 @mcp_tool
+@_knowledge_errors
 async def list_knowledge_notes(
     project_id: str,
     note_type: str | None = None,
@@ -1461,16 +1496,17 @@ async def list_knowledge_notes(
     """List knowledge notes for a project with optional filters.
 
     Shows note previews with type, status, tags, and confidence scores.
-    Use get_knowledge_note to read full content of a specific note.
+    job_id selects the job that created the note, from the job field in its header.
+    Use get_knowledge_note to read the full text.
 
     Args:
         project_id: Project UUID
-        note_type: Filter by type (insight, decision, pattern, issue, etc.).
+        note_type: Filter by type (plan, decision, learning, issue, etc.).
             A note whose file names no type is found by the one its tag or
             folder suggests, and marked "derived": it is no backlog ticket.
         status: Filter by status (active, resolved, superseded, archived)
         tag: Filter by tag
-        job_id: Filter by the job UUID in the note header
+        job_id: UUID of the job that created the note (header field job)
         limit: Max results (1-200, default 50)
         offset: Pagination offset (default 0)
 
@@ -1491,11 +1527,13 @@ async def list_knowledge_notes(
 
 
 @mcp_tool
+@_knowledge_errors
 async def get_knowledge_note(project_id: str, note_id: str) -> str:
     """Get a single knowledge note with full content and relationships.
 
     Returns the complete note including content, metadata, tags, keywords,
-    confidence score, and the notes it links to or is linked from.
+    confidence score, the job that created it if recorded in the header,
+    and links in both directions.
 
     Args:
         project_id: Project UUID
@@ -1510,6 +1548,7 @@ async def get_knowledge_note(project_id: str, note_id: str) -> str:
 
 
 @mcp_tool
+@_knowledge_errors
 async def search_knowledge(
     project_id: str,
     query: str,
@@ -2269,6 +2308,7 @@ async def unlink_datasource_from_project(project_id: str, datasource_id: str) ->
 
 
 @mcp_tool
+@_knowledge_errors
 async def update_knowledge_note(
     project_id: str,
     note_id: str,
@@ -2304,6 +2344,7 @@ async def update_knowledge_note(
 
 
 @mcp_tool
+@_knowledge_errors
 async def delete_knowledge_note(project_id: str, note_id: str) -> str:
     """Delete a note. You can restore it under Deleted notes in the Cockpit.
 
@@ -2320,6 +2361,7 @@ async def delete_knowledge_note(project_id: str, note_id: str) -> str:
 
 
 @mcp_tool
+@_knowledge_errors
 async def reindex_knowledge(project_id: str, full: bool = False) -> str:
     """Schedule an index refresh. Check progress with get_knowledge_summary.
 

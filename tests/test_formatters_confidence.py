@@ -161,6 +161,19 @@ class TestFormatKnowledgeNoteDetail:
         out = format_knowledge_note_detail(self._detail(None))
         assert "Confidence:" not in out
 
+    def test_knowledge_detail_keeps_zero_phase_and_the_embedding_retry_time(self):
+        note = self._detail("high")
+        note["properties"]["phase"] = 0
+        note["index"] = {
+            "text": "ready",
+            "embedding": "failed",
+            "error": "Model busy",
+            "next_attempt_at": "2027-01-02T03:04:05+00:00",
+        }
+        out = format_knowledge_note_detail(note)
+        assert "Model busy" in out and "2027-01-02T03:04:05+00:00" in out
+        assert "Phase: 0" in out
+
 
 class TestFormatKnowledgeNoteDetailLinks:
     def _detail(self, **links):

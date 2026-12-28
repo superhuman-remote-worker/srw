@@ -298,6 +298,10 @@ class TestKnowledgeGatePositivePaths:
         caller = user_admin if role == "admin" else user_a
         _as_member(fake_db, None if role == "admin" else role)
         vector = AsyncMock()
+        vector.fetchrow.return_value = {
+            "path": "knowledge/soup.md",
+            "blob_sha": "first",
+        }
         vector.fetchval.return_value = None
         deps = _deps(fake_db, vector_db=vector)
         with (
@@ -321,7 +325,9 @@ class TestKnowledgeGatePositivePaths:
             tags_add=("herbs",),
             tags_remove=("hot",),
         )
-        assert delete_call.args[0] == kb_note_commands.Delete("soup")
+        assert delete_call.args[0] == kb_note_commands.Delete(
+            "soup", kb_note_commands.Guard("first"), indexed_path="knowledge/soup.md"
+        )
         for recorded in (patch_call, delete_call):
             assert recorded.args[1].role == ("owner" if role == "admin" else role)
             assert recorded.kwargs["actor"].user_id == str(caller["id"])

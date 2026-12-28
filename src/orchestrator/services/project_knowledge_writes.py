@@ -23,8 +23,42 @@ async def write(
     user: dict,
     dependencies: KnowledgeOperationDependencies,
 ) -> dict:
+    kb = KnowledgeBase(
+        UUID(str(project["id"])),
+        project.get("name", ""),
+        project["role"],
+        archived=project_is_archived(project),
+    )
+    try:
+        return await _write(kb, note_id, body, commands.Actor.of(user), dependencies)
+    except KnowledgeApiError as error:
+        if error.status_code == 412:
+            raise HTTPException(
+                409, "The note changed. Read it again before deleting it."
+            ) from error
+        raise HTTPException(
+            error.status_code, error.detail["message"], headers=error.headers
+        ) from error
+
+
+async def _write(kb, note_id, body, actor, dependencies):
+    db = dependencies.vector_db
+    row = None
     if body is None:
-        command = commands.Delete(note_id)
+        # Keep the version from before Git's check so cleanup cannot remove a new edit.
+        row = await db.fetchrow(
+            "SELECT note_type AS type, tags, path, blob_sha FROM knowledge_index "
+            "WHERE project_id = $1 AND note_id = $2",
+            kb.id,
+            note_id,
+        )
+        version = row["blob_sha"] if row else None
+        command = commands.Delete(
+            note_id,
+            guard=commands.Guard(version),
+            indexed_path=row["path"] if row else None,
+            pin_first_version=version is None,
+        )
     else:
         if body.status and body.status not in VALID_STATUSES:
             raise HTTPException(
@@ -39,26 +73,8 @@ async def write(
             tags_remove=tuple(body.remove_tags or ()),
         )
 
-    kb = KnowledgeBase(
-        UUID(str(project["id"])),
-        project.get("name", ""),
-        project["role"],
-        archived=project_is_archived(project),
-    )
-    db = dependencies.vector_db
-    row = None
-    if body is None:
-        # Keep the version from before Git's check so cleanup cannot remove a new edit.
-        row = await db.fetchrow(
-            "SELECT note_type AS type, tags, path, blob_sha FROM knowledge_index "
-            "WHERE project_id = $1 AND note_id = $2",
-            kb.id,
-            note_id,
-        )
     try:
-        result = await commands.run(
-            command, kb, actor=commands.Actor.of(user), dependencies=dependencies
-        )
+        result = await commands.run(command, kb, actor=actor, dependencies=dependencies)
     except KnowledgeApiError as error:
         code = error.detail["code"]
         if code == "not_found" and body is None and row:

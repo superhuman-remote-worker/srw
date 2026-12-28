@@ -302,6 +302,12 @@ async def _commit(
         unanswered |= done.status in ("unanswered", "committed")
         if landed := await _find_commit(history, request, since, outcomes, sent):
             return landed
+        if isinstance(command, Delete) and command.pin_first_version:
+            command = Delete(
+                command.note_id,
+                Guard(outcome["previous_version"]),
+                indexed_path=outcome["path"],
+            )
         logger.info(
             "kb-write: commit in %s not taken (%s), attempt %d",
             desk.kb.id,

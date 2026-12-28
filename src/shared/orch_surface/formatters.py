@@ -3105,6 +3105,36 @@ def format_todo_archive_detail(
 # =============================================================================
 
 
+def format_knowledge_error(status: int, detail: Any, retry_after: str | None) -> str:
+    """Show the refusal and the next step without printing the note or request."""
+    lines = [f"HTTP {status}"]
+    if isinstance(detail, dict):
+        code = detail.get("code")
+        if code:
+            lines[0] += f" {code}"
+        if message := detail.get("message"):
+            lines.append(message)
+        if status == 412 or code == "id_exists":
+            note = detail.get("note")
+            if isinstance(note, dict) and note.get("title") and note.get("version"):
+                lines.append(
+                    f"Current note: {note['title']} | Version: {note['version']}"
+                )
+            lines.append("Check with get_knowledge_note before trying again.")
+    elif isinstance(detail, list):
+        for issue in detail[:3]:
+            if isinstance(issue, dict) and issue.get("msg"):
+                field = ".".join(map(str, issue.get("loc", [])))
+                lines.append(
+                    f"{field} ({issue.get('type', 'invalid')}): {issue['msg']}"
+                )
+    elif isinstance(detail, str):
+        lines.append(detail)
+    if retry_after:
+        lines.append(f"Retry-After: {retry_after}")
+    return "\n".join(lines)
+
+
 def _fmt_note_type(note: dict[str, Any]) -> str:
     name = note.get("type", "")
     return f"{name}, derived" if note.get("type_derived") else name
@@ -3120,6 +3150,8 @@ def _note_location(note: dict[str, Any]) -> str:
         parts.append(f"Index: text {index['text']}, embedding {index['embedding']}")
         if index.get("error"):
             parts.append(index["error"])
+        if index.get("next_attempt_at"):
+            parts.append(f"Next embedding attempt: {index['next_attempt_at']}")
     return " | ".join(parts)
 
 
@@ -3156,6 +3188,8 @@ def format_knowledge_summary(project_id: str, data: dict[str, Any]) -> str:
 def format_knowledge_notes(data: dict[str, Any]) -> str:
     notes = data["notes"]
     if not notes:
+        if "job" in data.get("unknown_properties", []):
+            return "No knowledge notes have a job field in their header."
         return "No knowledge notes found matching filters."
     start = data.get("offset", 0)
     end = start + len(notes)
@@ -3192,10 +3226,11 @@ def format_knowledge_note_detail(
         lines.append(f"Confidence: {_fmt_confidence(confidence)}")
     for key, label in (
         ("phase", "Phase"),
-        ("job", "Source job"),
+        ("job", "Created by job"),
         ("keywords", "Keywords"),
     ):
-        if value := properties.get(key):
+        value = properties.get(key)
+        if value or (key == "phase" and value == 0):
             lines.append(
                 f"{label}: "
                 + (

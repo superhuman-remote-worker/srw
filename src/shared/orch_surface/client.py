@@ -2539,7 +2539,7 @@ class AsyncCockpitClient:
                 ("tag", tag),
                 ("property.job", job_id),
             )
-            if value
+            if value is not None
         }
         skip = offset
         while True:
@@ -3248,7 +3248,7 @@ class AsyncCockpitClient:
                 ("tags_add", add_tags),
                 ("tags_remove", remove_tags),
             )
-            if value
+            if value is not None
         }
         resp = await self._mutation_request(
             "PATCH", _knowledge_path(project_id, note_id), json=body

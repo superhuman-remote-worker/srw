@@ -21,6 +21,80 @@ os.environ.setdefault("MCP_TRANSPORT", "stdio")
 from mcp_server import server as _mcp_server_mod  # noqa: E402
 
 
+@pytest.mark.asyncio
+async def test_knowledge_conflict_names_the_existing_note_without_its_text(monkeypatch):
+    from fastmcp import Client
+
+    def taken(request):
+        return httpx.Response(
+            409,
+            json={
+                "detail": {
+                    "code": "id_exists",
+                    "message": "There is a note 'soup' already",
+                    "note": {
+                        "id": "soup",
+                        "title": "Herbs",
+                        "version": "mint",
+                        "body": "Chop.",
+                    },
+                }
+            },
+        )
+
+    server = _mcp_server_mod
+    async with (
+        server.AsyncCockpitClient(
+            "http://srw", transport=httpx.MockTransport(taken)
+        ) as client,
+        Client(server.mcp) as mcp,
+    ):
+        monkeypatch.setattr(server, "_get_client", lambda: client)
+        result = await mcp.call_tool(
+            "update_knowledge_note",
+            {"project_id": "garden", "note_id": "soup", "add_tags": ["warm"]},
+            raise_on_error=False,
+        )
+        assert result.is_error
+        text = result.content[0].text
+        for expected in ("id_exists", "already", "Herbs", "mint", "get_knowledge_note"):
+            assert expected in text
+        assert "Chop." not in text
+
+
+@pytest.mark.asyncio
+async def test_knowledge_tools_report_plain_refusals_and_lost_answers(monkeypatch):
+    from fastmcp import Client
+
+    def respond(request):
+        if request.method == "GET":
+            return httpx.Response(403, json={"detail": "Missing knowledge scope"})
+        raise httpx.ReadTimeout("Lost answer")
+
+    server = _mcp_server_mod
+    async with (
+        server.AsyncCockpitClient(
+            "http://srw", transport=httpx.MockTransport(respond)
+        ) as client,
+        Client(server.mcp) as mcp,
+    ):
+        monkeypatch.setattr(server, "_get_client", lambda: client)
+        for tool, args, expected in (
+            ("list_knowledge_notes", {}, "Missing knowledge scope"),
+            (
+                "update_knowledge_note",
+                {"note_id": "soup", "status": "active"},
+                "may have been written",
+            ),
+            ("reindex_knowledge", {}, "get_knowledge_summary"),
+        ):
+            result = await mcp.call_tool(
+                tool, {"project_id": "garden", **args}, raise_on_error=False
+            )
+            assert result.is_error
+            assert expected in result.content[0].text
+
+
 def test_ambiguous_mutation_is_not_labeled_as_confirmed_failure():
     error = _mcp_server_mod.MutationOutcomeUnknown("POST", "/api/jobs")
 
