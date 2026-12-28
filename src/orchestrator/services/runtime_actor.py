@@ -211,6 +211,26 @@ async def _thread_project_ids(db: Any, thread: dict[str, Any]) -> list[str]:
     return durable_project_ids(thread, legacy_mounts=legacy_mounts)
 
 
+async def thread_caller_kind(
+    db: Any, thread: dict[str, Any], project_id: str | None
+) -> tuple[str, int | None]:
+    """Who a session acts as: a person, the old officer of its project (with
+    its incarnation) or a conference with that officer."""
+    if not project_id:
+        return "human", None
+    post = await db.get_project_officer(project_id)
+    if post and str(post.get("thread_id") or "") == str(thread["id"]):
+        incarnations = post.get("incarnations") or []
+        return "officer", len(incarnations) if isinstance(incarnations, list) else 0
+    config_override = _metadata(thread).get("config_override") or {}
+    officer_config = (
+        config_override.get("officer") if isinstance(config_override, dict) else None
+    )
+    if isinstance(officer_config, dict) and officer_config.get("conference") is True:
+        return "conference", None
+    return "human", None
+
+
 async def derive_runtime_actor(
     db: Any,
     *,
@@ -253,29 +273,7 @@ async def derive_runtime_actor(
             raw_role = await db.get_user_role_in_project(project_id, user_id)
             project_role = str(raw_role) if raw_role else None
 
-    caller_kind = "human"
-    officer_incarnation: int | None = None
-    if project_id:
-        post = await db.get_project_officer(project_id)
-        if post and str(post.get("thread_id") or "") == str(thread_id):
-            caller_kind = "officer"
-            incarnations = post.get("incarnations") or []
-            officer_incarnation = (
-                len(incarnations) if isinstance(incarnations, list) else 0
-            )
-        else:
-            config_override = _metadata(thread).get("config_override") or {}
-            officer_config = (
-                config_override.get("officer")
-                if isinstance(config_override, dict)
-                else None
-            )
-            if (
-                isinstance(officer_config, dict)
-                and officer_config.get("conference") is True
-            ):
-                caller_kind = "conference"
-
+    caller_kind, officer_incarnation = await thread_caller_kind(db, thread, project_id)
     return RuntimeActorContext(
         caller_kind=caller_kind,
         project_id=project_id,

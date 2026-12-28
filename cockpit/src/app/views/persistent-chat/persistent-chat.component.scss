@@ -114,8 +114,10 @@
         align-items: center;
         gap: 4px;
         flex: 0 1 auto;
-        min-width: 0;
+        // Room for a short name where the settings pane leaves none for the title.
+        min-width: 4rem;
         max-width: 14rem;
+        overflow: hidden;
         color: var(--text-muted);
         font-size: 13px;
 

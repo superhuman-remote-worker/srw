@@ -376,14 +376,12 @@ async def _session_memory_grant(
 ) -> dict[str, bool]:
     """The same grant for a Pod that attaches itself: who the session acts for
     is read from the thread, as for the credential it got when it registered."""
-    from orchestrator.services.runtime_actor import derive_runtime_actor
+    from orchestrator.services.runtime_actor import thread_caller_kind
 
-    actor = await derive_runtime_actor(
-        resources.postgres_db, thread_id=str(thread["id"]), project_ids=project_ids
+    kind, _ = await thread_caller_kind(
+        resources.postgres_db, thread, project_ids[0] if project_ids else None
     )
-    return await _personal_memory_grant(
-        resources, thread, actor.caller_kind, project_ids
-    )
+    return await _personal_memory_grant(resources, thread, kind, project_ids)
 
 
 async def _personal_memory_grant(

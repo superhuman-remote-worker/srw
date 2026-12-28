@@ -23,6 +23,8 @@ OFFICER = {"name": "assistant", "state": "Active"}
 def _deps(*, member=None, owner=None, grant=True) -> mod.ProjectOfficersDependencies:
     store = MagicMock()
     store.user_can_run_unattended_operations = AsyncMock(return_value=grant)
+    store.get_user = AsyncMock(return_value={"id": "u", "is_approved": True})
+    store.get_user_role_in_project = AsyncMock(return_value="owner")
     return mod.ProjectOfficersDependencies(
         store=store,
         memory=MagicMock(),
