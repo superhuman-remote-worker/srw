@@ -66,11 +66,6 @@ import {
     JobRejectResult,
     JobReviewSessionResult,
     JobStatistics,
-    KnowledgeListResponse,
-    KnowledgeNoteDetail,
-    KnowledgeSearchResponse,
-    KnowledgeSummary,
-    KnowledgeTarget,
     MemoryListResponse,
     MemoryStats,
     OfficerCommissionResult,
@@ -3694,87 +3689,6 @@ export class ApiService {
           return of(null);
         }),
       );
-  }
-
-  // ===== Knowledge Base Endpoints =====
-
-  getKnowledgeSummary(projectId: string): Observable<KnowledgeSummary | null> {
-    return this.http.get<KnowledgeSummary>(
-      `${this.baseUrl}/projects/${projectId}/knowledge/summary`,
-    ).pipe(catchError(() => of(null)));
-  }
-
-  getKnowledgeNotes(
-    projectId: string,
-    filters?: { type?: string; status?: string; tag?: string; job_id?: string; limit?: number; offset?: number },
-  ): Observable<KnowledgeListResponse | null> {
-    let params = new HttpParams();
-    if (filters?.type) params = params.set('type', filters.type);
-    if (filters?.status) params = params.set('status', filters.status);
-    if (filters?.tag) params = params.set('tag', filters.tag);
-    if (filters?.job_id) params = params.set('job_id', filters.job_id);
-    if (filters?.limit) params = params.set('limit', filters.limit.toString());
-    if (filters?.offset) params = params.set('offset', filters.offset.toString());
-    return this.http.get<KnowledgeListResponse>(
-      `${this.baseUrl}/projects/${projectId}/knowledge`, { params },
-    ).pipe(catchError(() => of(null)));
-  }
-
-  getKnowledgeNote(projectId: string, noteId: string): Observable<KnowledgeNoteDetail | null> {
-    return this.http.get<KnowledgeNoteDetail>(
-      `${this.baseUrl}/projects/${projectId}/knowledge/${encodeURIComponent(noteId)}`,
-    ).pipe(catchError(() => of(null)));
-  }
-
-  getKnowledgeTargets(projectId: string, noteId: string): Observable<KnowledgeTarget[]> {
-    return this.http.get<{targets: KnowledgeTarget[]}>(
-      `${this.baseUrl}/knowledge/bases/${encodeURIComponent(projectId)}/notes/${encodeURIComponent(noteId)}`,
-      {params: {include: 'targets'}},
-    ).pipe(map(({targets}) => {
-      if (!Array.isArray(targets)) throw new Error('Missing knowledge targets');
-      return targets;
-    }));
-  }
-
-  getKnowledgeFile(projectId: string, path: string): Observable<Blob> {
-    const parts = path.split('/');
-    if (parts[0] !== 'knowledge' || parts.length < 2 ||
-        parts.some(part => !part || part === '.' || part === '..' || part.includes('\\'))) {
-      return throwError(() => new Error('Invalid knowledge file path'));
-    }
-    const encoded = parts.map(encodeURIComponent).join('/');
-    return this.http.get(
-      `${this.baseUrl}/knowledge/bases/${encodeURIComponent(projectId)}/files/${encoded}`,
-      {responseType: 'blob'},
-    );
-  }
-
-  searchKnowledge(projectId: string, query: string, limit: number = 10): Observable<KnowledgeSearchResponse | null> {
-    return this.http.post<KnowledgeSearchResponse>(
-      `${this.baseUrl}/projects/${projectId}/knowledge/search`,
-      { query, limit },
-    ).pipe(catchError(() => of(null)));
-  }
-
-  updateKnowledgeNote(
-    projectId: string, noteId: string,
-    body: { status?: string; add_tags?: string[]; remove_tags?: string[] },
-  ): Observable<{ status: string } | null> {
-    return this.http.patch<{ status: string }>(
-      `${this.baseUrl}/projects/${projectId}/knowledge/${noteId}`, body,
-    ).pipe(catchError(() => of(null)));
-  }
-
-  deleteKnowledgeNote(projectId: string, noteId: string): Observable<{ status: string } | null> {
-    return this.http.delete<{ status: string }>(
-      `${this.baseUrl}/projects/${projectId}/knowledge/${noteId}`,
-    ).pipe(catchError(() => of(null)));
-  }
-
-  exportKnowledge(projectId: string): Observable<{ status: string; path: string; note_count: number } | null> {
-    return this.http.post<{ status: string; path: string; note_count: number }>(
-      `${this.baseUrl}/projects/${projectId}/knowledge/export`, {},
-    ).pipe(catchError(() => of(null)));
   }
 
   // ===== Memory Endpoints =====

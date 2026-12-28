@@ -90,6 +90,8 @@ export const routes: Routes = [
   },
   {
     path: 'projects/:id',
+    runGuardsAndResolvers: 'paramsOrQueryParamsChange',
+    canDeactivate: [(page: {canLeaveKnowledge(): boolean}) => page.canLeaveKnowledge()],
     loadComponent: () =>
       import('./views/project-detail/project-detail.component').then((m) => m.ProjectDetailPageComponent),
     canActivate: [authGuard, projectAccessGuard],

@@ -3,10 +3,11 @@ import {
   ViewContainerRef, inject,
 } from '@angular/core';
 import {MarkdownComponent, MarkdownService} from 'ngx-markdown';
-import {EMPTY, Subject, Subscription, catchError, map, mergeMap, tap} from 'rxjs';
-import {KnowledgeMarkdownService, indexKnowledgeTargets} from '../../core/markdown/knowledge-markdown';
-import {KnowledgeNoteDetail} from '../../core/models/api.model';
-import {ApiService} from '../../core/services/api.service';
+import {EMPTY, Subject, Subscription, catchError, map, mergeMap, of, tap} from 'rxjs';
+import {KnowledgeMarkdownService, indexKnowledgeTargets} from './knowledge-markdown';
+import {Note} from '../../core/models/knowledge.model';
+import {KnowledgeService} from '../../core/services/knowledge.service';
+import {Preview, previewLookup} from './draft-files';
 import {KnowledgeFile} from './knowledge-file';
 import {KnowledgeFileComponent} from './knowledge-file.component';
 
@@ -19,9 +20,9 @@ import {KnowledgeFileComponent} from './knowledge-file.component';
 })
 export class KnowledgeFilesDirective implements OnChanges, OnDestroy {
   @Input('appKnowledgeFiles') projectId!: string;
-  @Input() knowledgeNote!: Pick<KnowledgeNoteDetail, 'note_id' | 'content'>;
+  @Input() knowledgeNote!: Pick<Note, 'id' | 'body'> & {draftPreview?: Preview};
 
-  private readonly api = inject(ApiService);
+  private readonly api = inject(KnowledgeService);
   private readonly parser = inject(KnowledgeMarkdownService);
   private readonly markdown = inject(MarkdownComponent, {self: true});
   private readonly host = inject<ElementRef<HTMLElement>>(ElementRef).nativeElement;
@@ -35,7 +36,7 @@ export class KnowledgeFilesDirective implements OnChanges, OnDestroy {
 
   ngOnChanges(changes: SimpleChanges): void {
     // Equal text in two different folders can point to different files.
-    if (changes['knowledgeNote']?.previousValue?.content === this.knowledgeNote.content) {
+    if (changes['knowledgeNote']?.previousValue?.body === this.knowledgeNote.body) {
       this.markdown.loadContent();
     }
   }
@@ -58,7 +59,7 @@ export class KnowledgeFilesDirective implements OnChanges, OnDestroy {
     this.clear();
     this.requests = new Subscription();
     this.requests.add(this.queue.pipe(
-      mergeMap(file => this.api.getKnowledgeFile(this.projectId, file.path).pipe(
+      mergeMap(file => this.api.file(this.projectId, file.path).pipe(
         tap(blob => file.received(blob)),
         catchError(error => {
           file.failed(error.status === 404);
@@ -80,20 +81,29 @@ export class KnowledgeFilesDirective implements OnChanges, OnDestroy {
       marker.replaceWith(card.location.nativeElement);
       cards.push(card);
     }
-    this.resolve(cards);
+    if (cards.length) this.resolve(cards);
   }
 
   private resolve(cards: ComponentRef<KnowledgeFileComponent>[]): void {
     for (const card of cards) card.instance.file.state.set('loading');
-    this.requests.add(this.api.getKnowledgeTargets(this.projectId, this.knowledgeNote.note_id)
+    const {id, draftPreview: preview} = this.knowledgeNote;
+    const resolve = preview ? previewLookup(preview) : null;
+    const targets = id ? this.api.targets(this.projectId, id) : of([]);
+    this.requests.add(targets
       .pipe(map(indexKnowledgeTargets))
       .subscribe({
         next: lookup => {
           for (const card of cards) {
             const ref = card.instance.reference;
-            const target = lookup(ref);
+            const candidate = resolve?.(ref.ref);
+            const local = candidate?.local;
+            const saved = lookup(ref);
+            const target = local || !saved?.kind ? candidate : saved;
+            if (target?.kind === 'note' && target.id) {
+              card.setInput('link', {project: this.projectId, id: target.id});
+              continue;
+            }
             if (target?.kind !== 'file' || !target.path) {
-              card.setInput('plain', !ref.embed || target?.kind === 'note');
               card.instance.file.state.set('missing');
               continue;
             }
@@ -102,7 +112,8 @@ export class KnowledgeFilesDirective implements OnChanges, OnDestroy {
               new KnowledgeFile(target.path, item => this.queue.next(item));
             this.files.set(file.path, file);
             card.setInput('file', file);
-            if (ref.embed) this.observe(card.location.nativeElement, file);
+            if (local && file.state() === 'idle') file.received(local);
+            if (ref.embed && !local) this.observe(card.location.nativeElement, file);
           }
         },
         error: () => {

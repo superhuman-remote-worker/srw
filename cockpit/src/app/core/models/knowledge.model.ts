@@ -1,0 +1,85 @@
+export interface KnowledgeTarget {
+  ref: string;
+  embed: boolean;
+  markdown: boolean;
+  kind: 'note' | 'file' | null;
+  path: string | null;
+  id: string | null;
+  version: string | null;
+  size: number | null;
+}
+
+export const NOTE_TYPES = [
+  'goal', 'plan', 'decision', 'learning', 'code', 'source', 'question', 'state',
+  'retrospective', 'feature', 'issue', 'idea', 'charter', 'report', 'datasource',
+];
+export const STATUSES = ['active', 'resolved', 'superseded', 'archived'];
+
+interface Access {
+  can_edit: boolean;
+  can_delete: boolean;
+}
+
+export interface Base {
+  id: string;
+  access: Access;
+  notes: number;
+  types: Record<string, number>;
+  tags: Record<string, number>;
+  index: {skipped: {path: string; reason: string}[]};
+  limits?: {note_bytes: number; file_bytes?: number};
+}
+
+interface Link {
+  id: string;
+  title: string;
+}
+
+export interface NoteCard extends Link {
+  path: string;
+  type: string;
+  status: string;
+  tags: string[];
+  modified_at: string | null;
+  preview?: string;
+  section?: string | null;
+}
+
+export interface Note extends NoteCard {
+  kb_id: string;
+  body: string;
+  version: string;
+  access: Access;
+  description: string | null;
+  properties: Record<string, unknown> | null;
+  links: {incoming?: Link[]; outgoing?: Link[]; unresolved?: string[]} | null;
+}
+
+export type NoteWrite = Partial<Pick<Note, 'title' | 'body' | 'description' | 'type' | 'status'
+  | 'tags' | 'version' | 'path'>> & {folder?: string; update_links?: boolean; idempotency_key?: string};
+
+export interface WrittenNote extends Note {
+  links_updated: {id: string | null; path: string; version: string}[];
+}
+
+export interface Version {
+  commit: string;
+  at: string;
+  change: 'created' | 'changed' | 'moved' | 'restored' | 'deleted';
+  version: string | null;
+  by: {name: string | null; id: string | null} | null;
+  via: string | null;
+  job_id: string | null;
+  session_id: string | null;
+  path: string;
+  error: string | null;
+}
+
+export type DeletedNote = Pick<Note, 'id' | 'path' | 'type' | 'title'> & {deleted_at: string};
+
+export interface FileEntry {
+  path: string;
+  kind: 'note' | 'file';
+  note_id?: string | null;
+  error?: string | null;
+}

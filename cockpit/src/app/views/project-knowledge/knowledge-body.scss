@@ -1,0 +1,91 @@
+:host {
+  display: block; min-width: 0; max-width: 80ch;
+  font-size: 0.9375rem; line-height: 1.7;
+  color: var(--text-primary);
+  overflow-wrap: anywhere;
+}
+
+:host ::ng-deep > :first-child { margin-top: 0; }
+:host ::ng-deep > :last-child { margin-bottom: 0; }
+
+:host ::ng-deep p { margin: 8px 0; }
+
+:host ::ng-deep h1,
+:host ::ng-deep h2,
+:host ::ng-deep h3,
+:host ::ng-deep h4,
+:host ::ng-deep h5,
+:host ::ng-deep h6 {
+  color: var(--text-primary);
+  font-weight: 700; line-height: 1.3;
+  margin: 16px 0 8px 0;
+}
+
+:host ::ng-deep h1 { font-size: 18px; }
+:host ::ng-deep h2 { font-size: 16px; }
+:host ::ng-deep h3 { font-size: 14px; }
+:host ::ng-deep h4,
+:host ::ng-deep h5,
+:host ::ng-deep h6 {
+  font-size: 13px;
+  color: var(--text-secondary);
+}
+
+:host ::ng-deep ul,
+:host ::ng-deep ol {
+  margin: 6px 0; padding-left: 20px;
+}
+:host ::ng-deep ul { list-style-type: disc; }
+:host ::ng-deep ol { list-style-type: decimal; }
+:host ::ng-deep li { margin: 3px 0; }
+:host ::ng-deep li > ul,
+:host ::ng-deep li > ol { margin: 2px 0; }
+
+:host ::ng-deep code {
+  background: color-mix(in srgb, var(--accent-color) 20%, transparent);
+  padding: 1px 5px; border-radius: var(--radius-tag);
+  font-family: var(--font-mono); font-size: 0.9em;
+}
+
+:host ::ng-deep pre {
+  background: var(--surface-0);
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-surface);
+  padding: 12px 16px; margin: 8px 0;
+  overflow-x: auto;
+  font-family: var(--font-mono); font-size: 12px; line-height: 1.5;
+}
+:host ::ng-deep pre code { background: transparent; padding: 0; }
+
+:host ::ng-deep blockquote {
+  border-left: 3px solid var(--accent-color);
+  margin: 8px 0; padding: 4px 12px;
+  color: var(--text-secondary);
+}
+
+:host ::ng-deep a { color: var(--info); text-decoration: none; }
+:host ::ng-deep a:hover { text-decoration: underline; }
+
+:host ::ng-deep table {
+  border-collapse: collapse;
+  display: block; width: max-content; max-width: 100%;
+  overflow-x: auto; margin: 8px 0; font-size: 12px;
+}
+:host ::ng-deep th,
+:host ::ng-deep td {
+  padding: 6px 12px;
+  border-bottom: 1px solid var(--border-color);
+  text-align: left;
+}
+:host ::ng-deep th {
+  font-weight: 600; color: var(--accent-color);
+  font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em;
+}
+
+:host ::ng-deep hr {
+  border: none; border-top: 1px solid var(--border-color);
+  margin: 16px 0;
+}
+
+:host ::ng-deep img { max-width: 100%; height: auto; }
+

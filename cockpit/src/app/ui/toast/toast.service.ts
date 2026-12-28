@@ -3,12 +3,14 @@ import {Injectable, signal} from '@angular/core';
 export type ToastTone = 'info' | 'success' | 'warning' | 'danger';
 
 export interface ToastOptions {
+  action?: {label: string; run: () => void};
   tone?: ToastTone;
   duration?: number;
   dismissible?: boolean;
 }
 
 export interface ToastEntry {
+  readonly action?: ToastOptions['action'];
   readonly id: number;
   readonly message: string;
   readonly tone: ToastTone;
@@ -29,7 +31,7 @@ export class AppToastService {
     const tone = options.tone ?? 'info';
     const duration = options.duration ?? (tone === 'danger' ? 6000 : 4000);
     const dismissible = options.dismissible ?? true;
-    const entry: ToastEntry = {id, message, tone, duration, dismissible};
+    const entry: ToastEntry = {id, message, tone, duration, dismissible, action: options.action};
     this.toasts.update((list) => [...list, entry]);
     if (duration > 0) {
       this.timers.set(

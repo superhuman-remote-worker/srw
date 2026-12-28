@@ -1,8 +1,8 @@
 import {Injectable, inject} from '@angular/core';
 import {Marked, MarkedExtension} from 'marked';
 import {MARKED_EXTENSIONS, MarkdownService} from 'ngx-markdown';
-import {KnowledgeTarget} from '../models/api.model';
-import {sanitizeMarkdownHtml} from './markdown-sanitizer';
+import {KnowledgeTarget} from '../../core/models/knowledge.model';
+import {sanitizeMarkdownHtml} from '../../core/markdown/markdown-sanitizer';
 
 export type KnowledgeReference = Pick<KnowledgeTarget, 'ref' | 'markdown' | 'embed'> & {
   label: string;

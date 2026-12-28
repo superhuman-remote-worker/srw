@@ -1,6 +1,7 @@
+import {RouterLink} from '@angular/router';
 import {ChangeDetectionStrategy, Component, Input} from '@angular/core';
 import {TranslocoPipe} from '@jsverse/transloco';
-import {KnowledgeReference} from '../../core/markdown/knowledge-markdown';
+import {KnowledgeReference} from './knowledge-markdown';
 import {AppButtonComponent} from '../../ui/button';
 import {AppIconComponent} from '../../ui/icon';
 import {KnowledgeFile} from './knowledge-file';
@@ -8,11 +9,18 @@ import {KnowledgeFile} from './knowledge-file';
 @Component({
   selector: 'app-knowledge-file',
   changeDetection: ChangeDetectionStrategy.OnPush,
-  imports: [AppButtonComponent, AppIconComponent, TranslocoPipe],
+  imports: [RouterLink, AppButtonComponent, AppIconComponent, TranslocoPipe],
   template: `
     @let state = file.state();
     @let name = file.name || reference.ref.split('/').pop();
-    @if (plain || (!reference.embed && !file.path)) {
+    @if (link) {
+      <a [routerLink]="['/projects', link.project]"
+        [queryParams]="{tab:'knowledge', note:link.id}">{{ reference.label || reference.ref }}</a>
+    } @else if (!reference.embed && state === 'missing') {
+      <span class="missing" [title]="'knowledge.missing' | transloco">{{ reference.label || reference.ref }}<span aria-hidden="true">?</span>
+        <span class="sr-only">{{ 'knowledge.missing' | transloco }}</span>
+      </span>
+    } @else if (!reference.embed && !file.path) {
       <ng-content />
     } @else if (reference.embed) {
       <span class="picture" [style.--picture-width]="reference.width ? reference.width + 'px' : null">
@@ -68,6 +76,9 @@ import {KnowledgeFile} from './knowledge-file';
   `,
   styles: `
     :host { overflow-wrap: anywhere; }
+    .missing { border-bottom: 1px dotted var(--text-muted); }
+    .missing > span:first-child { vertical-align: super; font-size: .75em; color: var(--text-secondary); }
+    .sr-only { position: absolute; width: 1px; height: 1px; clip-path: inset(50%); overflow: hidden; }
     button { max-width: 100%; overflow-wrap: anywhere; }
     button app-icon { vertical-align: middle; margin-inline-start: 3px; }
     .picture {
@@ -80,7 +91,7 @@ import {KnowledgeFile} from './knowledge-file';
       margin-block: 0.75rem;
       min-height: var(--preview-height);
     }
-    a {
+    .picture a {
       display: block;
       width: fit-content;
       max-width: min(100%, var(--picture-width, 100%));
@@ -119,5 +130,5 @@ import {KnowledgeFile} from './knowledge-file';
 export class KnowledgeFileComponent {
   @Input() reference!: KnowledgeReference;
   @Input() file!: KnowledgeFile;
-  @Input() plain = false;
+  @Input() link?: {project: string; id: string};
 }

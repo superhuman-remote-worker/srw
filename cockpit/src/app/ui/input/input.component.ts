@@ -32,6 +32,7 @@ export type InputSize = 'sm' | 'md' | 'lg';
     <input
       #inputEl
       [attr.id]="inputId() || null"
+      [attr.list]="listId() || null"
       class="app-input__field"
       [type]="type()"
       [value]="value()"
@@ -75,6 +76,7 @@ export class AppInputComponent {
   ariaLabel = input<string>('');
   /** `id` of the native control, so an `<app-form-field [forId]>` label can point at it. */
   inputId = input<string>('');
+  listId = input<string>('');
   autocomplete = input<string>('');
   inputmode = input<string>('');
   /** Native bounds, unset by default: `min`/`max`/`step` for number and
