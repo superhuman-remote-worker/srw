@@ -42,15 +42,13 @@ def message(key: str = "one") -> dict[str, str]:
     }
 
 
-PERSON = {"thread_id": "t1", "message": "From a person", "timestamp": iso(0)}
-
-
 class TestAJob:
     def test_it_arrives_after_the_running_step_as_an_event(
         self, monkeypatch, acks, written
     ):
         """Not as mail of a person, which waits for a completed to-do."""
-        set_inbox(monkeypatch, [PERSON, message("one"), message("two")])
+        mail = {"thread_id": "t1", "message": "From a person", "timestamp": iso(0)}
+        set_inbox(monkeypatch, [mail, message("one"), message("two")])
         ctx, result = make_context(), {"messages": []}
         graph._deliver_queued_replies("job", ctx, make_config(), result)
 
@@ -134,11 +132,12 @@ class TestTheInboxOfAPod:
         monkeypatch.setattr(dual_app, "_guidance_inbox", {})
 
     def test_the_heartbeat_brings_them_in_a_field_of_their_own(self):
+        mail = {"thread_id": "t1", "message": "From a person", "timestamp": iso(0)}
         one = message()
         dual_app._update_guidance_inbox(
-            {"queued_replies": [PERSON], "peer_messages": [one]}
+            {"queued_replies": [mail], "peer_messages": [one]}
         )
-        assert dual_app.get_queued_replies("job") == [PERSON, one]
+        assert dual_app.get_queued_replies("job") == [mail, one]
         # An older server knows no such field; a failed read sends null.
         for response in ({}, {"peer_messages": None}):
             dual_app._update_guidance_inbox(response)
