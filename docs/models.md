@@ -52,6 +52,28 @@ Other roles are optional:
   chart registers the bundled SearXNG (and Crawl4AI, when enabled) by itself.
   **Test** on those two asks the service's own health route. It does not cover
   hosted services such as Tavily or ElevenLabs.
+- `image_generation` is the model behind the agents' `generate_image` tool.
+  Pin it on the **Defaults** tab. Without it, or without a model that
+  can look at the result (a chat model that sees images, or a `vision` model),
+  agents have no image tool. An image model from an OpenAI or Gemini key makes
+  the size, quality and number of images an agent asks for, and each job or
+  Session may make 20 of them (**Paid images per job or Session**; 0 switches
+  the cap off). An image model through an AI subscription spends the
+  subscription's shared quota instead and stops at the **Subscription
+  threshold** (80 % by default), so chat keeps the rest. ChatGPT then decides
+  more than the agent does:
+  - The size sets only the shape. SRW writes the shape into the prompt, and
+    each shape comes at a fixed size of about 1 to 1.6 megapixels, for example
+    1024×1536 for 2:3 and 1672×941 for 16:9.
+  - Quality has no effect.
+  - Each request makes one image. SRW sends one request per image, and one
+    tool call makes at most two.
+  - Every subscription image model draws with the same model, which the reply
+    names (`gpt-image-2-codex`).
+
+  The tool tells the agent what came back next to what it asked for, and each
+  image's provenance file records the model that drew it. Use a key-based image
+  model when exact sizes or many images matter.
 
 ## Why embeddings must be 4096-dimensional
 
@@ -400,7 +422,7 @@ the legion.
 | Anthropic key | Yes | No embedding API | No |
 | Groq key | Yes | No | No |
 | Cortecs key | Yes | Not checked. Cortecs lists embedding models, but none has been confirmed to return 4096 dimensions. | No `/rerank` route |
-| AI subscriptions (the subscription proxy) | Yes | No. SRW imports only chat models from it. | No |
+| AI subscriptions (the subscription proxy) | Yes | No. SRW imports only chat and image-generation models from it. | No |
 | Self-hosted OpenAI-compatible server | Whatever it serves | If it serves a 4096-dim model | If it serves a Cohere-shaped `/rerank` |
 
 [Cortecs](https://cortecs.ai) is a European router in the OpenRouter mould,
