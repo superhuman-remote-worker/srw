@@ -1,5 +1,6 @@
 """Forge adapter: one PR call, three forges."""
 
+import base64
 import json
 from pathlib import Path
 
@@ -12,6 +13,7 @@ from shared.runtime.services.forge import (
     GitHubClient,
     forge_web_url_matches_connector,
     get_pull_request_status,
+    git_blob_sha,
     open_pull_request,
     parse_owner_repo,
     resolve_api_base,
@@ -440,20 +442,28 @@ def _github_client(token: str = "sekrit") -> GitHubClient:
 @pytest.mark.asyncio
 async def test_github_list_tree_uses_recursive_git_tree_api(monkeypatch):
     seen = {}
+    entries = [
+        {
+            "path": "knowledge/nested/note.md",
+            "type": "blob",
+            "sha": "a1",
+            "size": 0,
+            "mode": "100644",
+        },
+        {"path": "knowledge/nested", "type": "tree", "sha": "b2", "mode": "040000"},
+        {
+            "path": "knowledge/link",
+            "type": "blob",
+            "sha": "c3",
+            "size": 4,
+            "mode": "120000",
+        },
+    ]
 
     def handler(request: httpx.Request) -> httpx.Response:
         seen["url"] = str(request.url)
         seen["headers"] = dict(request.headers)
-        return httpx.Response(
-            200,
-            json={
-                "tree": [
-                    {"path": "knowledge/nested/note.md", "type": "blob", "sha": "a1"},
-                    {"path": "knowledge/nested", "type": "tree", "sha": "b2"},
-                ],
-                "truncated": False,
-            },
-        )
+        return httpx.Response(200, json={"tree": entries, "truncated": False})
 
     monkeypatch.setattr(
         "shared.runtime.services.forge._transport",
@@ -467,10 +477,7 @@ async def test_github_list_tree_uses_recursive_git_tree_api(monkeypatch):
         "https://api.github.com/repos/acme/vault/git/trees/feature%2Fkb?recursive=1"
     )
     assert seen["headers"]["authorization"] == "Bearer sekrit"
-    assert tree == [
-        {"path": "knowledge/nested/note.md", "type": "blob", "sha": "a1"},
-        {"path": "knowledge/nested", "type": "tree", "sha": "b2"},
-    ]
+    assert tree == entries
 
 
 @pytest.mark.asyncio
@@ -677,3 +684,143 @@ async def test_github_says_whether_it_has_a_commit(monkeypatch, status, there):
     assert await client.commit_exists("vault", "a" * 40) is there
     assert seen["url"].endswith(f"/repos/acme/vault/git/commits/{'a' * 40}")
     assert await client.commit_exists("another", "a" * 40) is None
+
+
+@pytest.mark.asyncio
+async def test_github_raw_blob_checks_the_version_and_limit(monkeypatch):
+    data = b"\x00\xff\xfe"
+    version = git_blob_sha(data)
+    client = _github_client()
+    replies = iter(
+        [
+            httpx.Response(200, content=data),
+            httpx.Response(200, content=data),
+            httpx.Response(200, content=b"target"),
+            httpx.Response(404),
+            httpx.Response(503),
+        ]
+    )
+
+    def handler(request):
+        assert request.method == "GET"
+        assert request.url.path == f"/repos/acme/vault/git/blobs/{version}"
+        assert request.headers["accept"] == "application/vnd.github.raw+json"
+        assert request.headers["authorization"] == "Bearer sekrit"
+        return next(replies)
+
+    monkeypatch.setattr(
+        "shared.runtime.services.forge._transport", httpx.MockTransport(handler)
+    )
+
+    async def read(limit):
+        return await client.read_blob(
+            "vault", "knowledge/soup", ref="old", version=version, max_bytes=limit
+        )
+
+    found = await read(3)
+    assert found.status == "found" and found.data == data
+    big = await read(2)
+    assert big.status == "too_large" and big.size == 3 and not big.data
+    for status in ("unreadable", "missing", "unavailable"):
+        result = await read(20)
+        assert result.status == status and not result.data
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reuse_only", [False, True])
+async def test_github_uploads_blobs_before_one_tree_and_reuses_existing_ids(
+    monkeypatch, reuse_only
+):
+    binary = b"\x00\xff"
+    large = b"x" * (1024 * 1024 + 1)
+    small = b"y" * (1024 * 1024)
+    previous = git_blob_sha(b"previous")
+    bowl = git_blob_sha(b"picture")
+    old = {"path": "garden", "type": "blob", "mode": "100755", "sha": previous}
+    files = [{"path": "bowl.png", "operation": "create", "blob": bowl}]
+    tree = [{"path": "bowl.png", "type": "blob", "mode": "100644", "sha": bowl}]
+    uploads = []
+
+    def encoded(data):
+        return base64.b64encode(data).decode()
+
+    if not reuse_only:
+        for path, data in [("garden", binary), ("soup", large), ("note.md", small)]:
+            file = {"path": path, "operation": "create", "content_b64": encoded(data)}
+            entry = {"path": path, "type": "blob", "mode": "100644"}
+            if path == "garden":
+                file.update(operation="update", sha=previous)
+                entry["mode"] = old["mode"]
+            if path == "note.md":
+                entry["content"] = small.decode()
+            else:
+                uploads.append(data)
+                entry["sha"] = git_blob_sha(data)
+            files.append(file)
+            tree.append(entry)
+
+    script = [
+        ("GET", "branches/main", None, {"commit": {"sha": "head"}}),
+        ("GET", "git/trees/head", None, {"sha": "base", "tree": [old]}),
+        *[
+            (
+                "POST",
+                "git/blobs",
+                {"encoding": "base64", "content": encoded(data)},
+                {"sha": git_blob_sha(data)},
+            )
+            for data in uploads
+        ],
+        ("POST", "git/trees", {"base_tree": "base", "tree": tree}, {"sha": "tree"}),
+        (
+            "POST",
+            "git/commits",
+            {"message": "Soup", "parents": ["head"], "tree": "tree"},
+            {"sha": "next"},
+        ),
+        ("PATCH", "git/refs/heads/main", {"sha": "next", "force": False}, {}),
+    ]
+
+    def handler(request):
+        method, path, body, response = script.pop(0)
+        assert (request.method, request.url.path) == (
+            method,
+            f"/repos/acme/vault/{path}",
+        )
+        assert request.headers["authorization"] == "Bearer sekrit"
+        if body is not None:
+            assert request.headers["content-type"] == "application/json"
+            assert json.loads(request.content) == body
+        return httpx.Response(201 if method == "POST" else 200, json=response)
+
+    monkeypatch.setattr(
+        "shared.runtime.services.forge._transport", httpx.MockTransport(handler)
+    )
+    result = await _github_client().commit_files("vault", "main", files, "Soup")
+    assert result.status == "committed" and result.commit_sha == "next"
+    assert not script
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stale", [False, True])
+async def test_github_stops_before_publishing_a_failed_batch(monkeypatch, stale):
+    def handler(request):
+        path = request.url.path
+        if path.endswith("/branches/main"):
+            return httpx.Response(200, json={"commit": {"sha": "head"}})
+        if path.endswith("/git/trees/head"):
+            return httpx.Response(200, json={"sha": "base", "tree": []})
+        assert not stale and path.endswith("/git/blobs")
+        return httpx.Response(201, json={"sha": None})
+
+    monkeypatch.setattr(
+        "shared.runtime.services.forge._transport", httpx.MockTransport(handler)
+    )
+    files = [
+        {"path": "soup", "operation": "create", "content_b64": "/w=="},
+        {"path": "note.md", "operation": "create", "content_b64": ""},
+    ]
+    if stale:
+        files[1].update(operation="update", sha="gone")
+    result = await _github_client().commit_files("vault", "main", files, "Soup")
+    assert result.status == ("refused" if stale else "unknown")

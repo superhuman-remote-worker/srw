@@ -11,10 +11,11 @@ supports one, unlike GitHub Apps which are GitHub-only.
 import base64
 import binascii
 import hashlib
+import io
 import json
 import logging
 import os
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any, Optional
 from urllib.parse import quote, urlparse
@@ -166,9 +167,48 @@ class ForgeRepo:
 
 def git_blob_sha(data: bytes) -> str:
     """The object id Git gives these bytes as a blob."""
-    return hashlib.sha1(
-        b"blob %d\0" % len(data) + data, usedforsecurity=False
-    ).hexdigest()
+    digest = hashlib.sha1(b"blob %d\0" % len(data), usedforsecurity=False)
+    digest.update(data)
+    return digest.hexdigest()
+
+
+@dataclass(frozen=True)
+class BlobRead:
+    """Only return bytes that match the blob in the caller's tree."""
+
+    status: str
+    data: bytes = field(default=b"", repr=False)
+    size: int | None = None
+
+    @classmethod
+    def verified(cls, data: bytes, version: str) -> "BlobRead":
+        if git_blob_sha(data) != version:
+            return cls("unreadable")
+        return cls("found", data=data, size=len(data))
+
+    @classmethod
+    async def from_response(
+        cls, response: httpx.Response, version: str, max_bytes: int
+    ) -> "BlobRead":
+        if response.status_code == 404:
+            return cls("missing")
+        if response.status_code != 200:
+            return cls("unavailable")
+        # A decompressor can expand a single block past the entire limit.
+        if response.headers.get("content-encoding", "identity").lower() != "identity":
+            return cls("unavailable")
+        try:
+            size = int(response.headers["content-length"])
+        except (KeyError, ValueError):
+            size = None
+        if size is not None and size > max_bytes:
+            return cls("too_large", size=size)
+        with io.BytesIO() as data:
+            async for chunk in response.aiter_bytes():
+                if data.tell() + len(chunk) > max_bytes:
+                    return cls("too_large")
+                data.write(chunk)
+            return cls.verified(data.getvalue(), version)
 
 
 @dataclass(frozen=True)
@@ -254,6 +294,48 @@ class FilesCommit:
     detail: str = ""
 
 
+async def stream_file_json(body: dict) -> AsyncIterator[bytes]:
+    """Keep the base64 strings in place while sending a file or a batch."""
+    fields = body.copy()
+    if "files" in fields:
+        files = fields.pop("files")
+        yield json.dumps(fields)[:-1].encode() + b',"files":['
+        for index, file in enumerate(files):
+            if index:
+                yield b","
+            async for block in stream_file_json(file):
+                yield block
+        yield b"]}"
+        return
+
+    content = fields.pop("content", None)
+    if content is None:
+        yield json.dumps(fields).encode()
+        return
+    yield json.dumps(fields)[:-1].encode() + b',"content":"'
+    block_size = 64 * 1024
+    for start in range(0, len(content), block_size):
+        block = content[start : start + block_size]
+        yield json.dumps(block)[1:-1].encode()
+    yield b'"}'
+
+
+_INLINE_BYTES = 1024 * 1024
+
+
+def _inline_text(encoded: str) -> str | None:
+    """Only decode files small enough to go in GitHub's tree."""
+    if len(encoded) > 4 * ((_INLINE_BYTES + 2) // 3):
+        return None
+    data = base64.b64decode(encoded, validate=True)
+    if len(data) > _INLINE_BYTES:
+        return None
+    try:
+        return data.decode()
+    except UnicodeDecodeError:
+        return None
+
+
 class GitHubClient:
     """Keep the KB writer's calls the same on GitHub and Gitea."""
 
@@ -297,8 +379,8 @@ class GitHubClient:
             return None
         return "/".join(quote(part, safe="") for part in candidate.split("/"))
 
-    async def list_tree(self, repo_name: str, ref: str) -> list[dict[str, str]] | None:
-        """Return GitHub's recursive tree normalized to path/type/sha."""
+    async def list_tree(self, repo_name: str, ref: str) -> list[dict[str, Any]] | None:
+        """Keep the mode and blob size from GitHub's recursive tree."""
         if not self._matches_repo(repo_name):
             return None
         safe_ref = self._ref_segment(ref)
@@ -334,6 +416,7 @@ class GitHubClient:
                     "path": str(entry["path"]),
                     "type": str(entry["type"]),
                     "sha": str(entry["sha"]),
+                    **{key: entry[key] for key in ("size", "mode") if key in entry},
                 }
                 for entry in entries
                 if isinstance(entry, dict)
@@ -424,7 +507,7 @@ class GitHubClient:
         """Contents handles one file. Several need one fast-forward of the branch."""
         if not self._matches_repo(repo_name) or not files:
             return FilesCommit("refused", detail="missing files or wrong repository")
-        if len(files) > 1:
+        if len(files) > 1 or "blob" in files[0]:
             return await self._commit_tree(repo_name, branch, files, message)
         (file,) = files
         path = self._content_path(str(file["path"]))
@@ -440,8 +523,8 @@ class GitHubClient:
                 response = await client.request(
                     "DELETE" if file["operation"] == "delete" else "PUT",
                     f"{self._repo_api()}/contents/{path}",
-                    headers=self._headers(),
-                    json=body,
+                    headers={**self._headers(), "Content-Type": "application/json"},
+                    content=stream_file_json(body),
                 )
             answer = response.json()
         except (httpx.HTTPError, ValueError) as exc:
@@ -485,6 +568,7 @@ class GitHubClient:
                     return FilesCommit("unknown", detail="incomplete tree")
                 entries = {item["path"]: item for item in base["tree"]}
                 changes = []
+                uploads = []
                 for file in files:
                     path, operation = file["path"], file["operation"]
                     old = entries.get(path)
@@ -506,11 +590,30 @@ class GitHubClient:
                     }
                     if operation == "delete":
                         entry["sha"] = None
+                    elif "blob" in file:
+                        if not isinstance(file["blob"], str) or not file["blob"]:
+                            return FilesCommit("refused", detail="missing blob id")
+                        entry["sha"] = file["blob"]
                     else:
-                        entry["content"] = base64.b64decode(
-                            file["content_b64"], validate=True
-                        ).decode("utf-8")
+                        text = _inline_text(file["content_b64"])
+                        if text is None:
+                            uploads.append((entry, file["content_b64"]))
+                        else:
+                            entry["content"] = text
                     changes.append(entry)
+                for entry, content in uploads:
+                    response = await client.post(
+                        f"{git}/blobs",
+                        headers={"Content-Type": "application/json"},
+                        content=stream_file_json(
+                            {"encoding": "base64", "content": content}
+                        ),
+                    )
+                    response.raise_for_status()
+                    blob = response.json()["sha"]
+                    if not isinstance(blob, str) or not blob:
+                        return FilesCommit("unknown", detail="missing blob id")
+                    entry["sha"] = blob
                 response = await client.post(
                     f"{git}/trees", json={"base_tree": base["sha"], "tree": changes}
                 )
@@ -583,6 +686,32 @@ class GitHubClient:
         ) as exc:
             logger.warning("GitHub KB commit list failed: %s", exc)
             return None
+
+    async def read_blob(
+        self, repo_name: str, path: str, *, ref: str, version: str, max_bytes: int
+    ) -> BlobRead:
+        """GitHub serves the tree's blob directly, even for large files."""
+        blob = self._ref_segment(version)
+        if (
+            not self._matches_repo(repo_name)
+            or not self._content_path(path)
+            or not blob
+        ):
+            return BlobRead("unavailable")
+        try:
+            async with httpx.AsyncClient(timeout=30.0, transport=_transport) as client:
+                async with client.stream(
+                    "GET",
+                    f"{self._repo_api()}/git/blobs/{blob}",
+                    headers={
+                        **self._headers(),
+                        "Accept": "application/vnd.github.raw+json",
+                        "Accept-Encoding": "identity",
+                    },
+                ) as response:
+                    return await BlobRead.from_response(response, version, max_bytes)
+        except httpx.HTTPError:
+            return BlobRead("unavailable")
 
     async def read_text_file(
         self,
