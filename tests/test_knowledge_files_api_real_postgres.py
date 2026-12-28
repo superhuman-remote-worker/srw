@@ -1,6 +1,7 @@
 """One knowledge tree for the raw file routes, moves and note targets."""
 
 import asyncio
+import json
 import socket
 from dataclasses import replace
 from unittest.mock import patch
@@ -254,13 +255,21 @@ async def test_targets_and_mixed_moves(api):
     assert [(t["ref"], t["embed"], t["kind"], t["id"]) for t in note["targets"]] == [
         ("bowl.png", True, "file", None),
         ("bowl.png", False, "file", None),
+        ("bowl.png", False, "file", None),
         ("shopping", False, "note", "shopping"),
         ("gone bowl.png", True, None, None),
         ("shopping", False, None, None),
     ]
     assert note["targets"][0]["size"] == len(PNG)
     assert note["targets"][0]["version"] == blob_id(PNG)
-    assert note["targets"][4]["markdown"] and not note["targets"][2]["markdown"]
+    assert [t["markdown"] for t in note["targets"]] == [
+        False,
+        False,
+        True,
+        False,
+        True,
+        True,
+    ]
     await api.get(url, include="links,targets")
     await api.get(url, status=422, include="targets", commit="0" * 40)
     await api.get(f"/bases/{CONNECTED}/notes/menu", status=501, include="targets")
@@ -345,12 +354,19 @@ async def test_access_archive_and_path_move_rules(api):
 
 
 async def test_large_upload_limit_on_a_socket(api):
-    from orchestrator.application.http import install
+    from fastapi import FastAPI
 
-    install(api.http._transport.app)
+    from orchestrator.application.http import install
+    from orchestrator.routers.knowledge_bases import router
+
+    app = FastAPI()
+    install(app)
+    app.include_router(router)
     service = configure(api, knowledge_file_max_bytes=MB)
     assert (await api.get(BASE))["limits"]["file_bytes"] == MB
-    app = api.http._transport.app
+    app.state.knowledge_bases_dependencies_factory = (
+        api.http._transport.app.state.knowledge_bases_dependencies_factory
+    )
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
@@ -377,6 +393,13 @@ async def test_large_upload_limit_on_a_socket(api):
                         and got.json()["detail"]["code"] == "file_too_large"
                     )
                     assert "1 MB" in got.json()["detail"]["message"]
+                with patch.object(kb_files, "commit_limit", return_value=MB):
+                    for content in (b"x" * (4 * MB), parts()):
+                        got = await client.post(
+                            f"/api/knowledge{CHANGES}", content=content
+                        )
+                        assert got.status_code == 413
+                        assert got.json()["detail"]["code"] == "commit_too_large"
                 sent = await client.put(
                     f"/api/knowledge{FILES}/{PIC}", content=b"x" * MB
                 )
@@ -394,8 +417,8 @@ async def test_large_upload_limit_on_a_socket(api):
                     batch.status_code == 200
                     and batch.json()["results"][0]["size"] == MB
                 )
-                for _ in range(4):
-                    await service.file_slots.acquire()
+                budget = service.file_budget
+                await budget.acquire(budget.capacity)
                 try:
                     with patch.object(kb_files, "WAIT_SECONDS", 0.02):
                         refused = await client.post(
@@ -408,12 +431,11 @@ async def test_large_upload_limit_on_a_socket(api):
                         )
                     assert refused.status_code == 503 and refused.headers["retry-after"]
                 finally:
-                    for _ in range(4):
-                        service.file_slots.release()
+                    budget.release(budget.capacity)
         finally:
             server.should_exit = True
             await task
-    assert not service.file_slots.locked()
+    assert budget.available == budget.capacity
 
 
 async def test_large_transfers_share_capacity_and_release_it_on_failure(
@@ -421,11 +443,10 @@ async def test_large_transfers_share_capacity_and_release_it_on_failure(
 ):
     data = b"x" * (MB + 1)
     api.forge.push(REPO, {PIC: data})
-    slots = configure(api).file_slots
+    budget = configure(api).file_budget
     monkeypatch.setattr(kb_files, "WAIT_SECONDS", 0.05)
-    for _ in range(4):
-        await slots.acquire()
-    assert slots.locked()
+    await budget.acquire(budget.capacity)
+    assert not budget.available
     try:
         assert (await raw(api, PIC, headers={"If-None-Match": "*"})).status_code == 304
         busy = await raw(api, PIC)
@@ -449,22 +470,20 @@ async def test_large_transfers_share_capacity_and_release_it_on_failure(
         )
         assert dry["results"][0]["size"] == len(data)
     finally:
-        for _ in range(4):
-            slots.release()
+        budget.release(budget.capacity)
     with patch.object(api.forge, "read_blob", return_value=BlobRead("unavailable")):
         assert (await raw(api, PIC)).status_code == 503
     assert (await raw(api, PIC)).content == data
-    assert slots._value == 4
+    assert budget.available == budget.capacity
 
 
 @pytest.mark.parametrize("phase", ["waiting", "reading", "answering"])
 async def test_disconnect_frees_the_place(api, phase):
     data = b"x" * (MB + 1)
     api.forge.push(REPO, {PIC: data})
-    slots = configure(api).file_slots
+    budget = configure(api).file_budget
     if phase == "waiting":
-        for _ in range(4):
-            await slots.acquire()
+        await budget.acquire(budget.capacity)
     app = kb_files.FileTransfers(api.http._transport.app)
     reached, disconnect = asyncio.Event(), asyncio.Event()
 
@@ -500,13 +519,14 @@ async def test_disconnect_frees_the_place(api, phase):
     with patch.object(api.forge, "read_blob", block):
         call = asyncio.create_task(app(scope, receive, send))
         await asyncio.wait_for(reached.wait(), 2)
-        assert slots._value == (0 if phase == "waiting" else 3)
+        assert budget.available == (
+            0 if phase == "waiting" else budget.capacity - len(data)
+        )
         disconnect.set()
         await asyncio.wait_for(call, 2)
     if phase == "waiting":
-        for _ in range(4):
-            slots.release()
-    assert slots._value == 4 and not slots._waiters
+        budget.release(budget.capacity)
+    assert budget.available == budget.capacity and not budget._waiting
 
 
 async def test_batch_of_files_swaps_and_preserves_a_skipped_link(api):
@@ -602,3 +622,237 @@ async def test_a_pushed_file_can_exceed_the_upload_limit(api):
         patch.object(api.forge, "read_blob", side_effect=AssertionError),
     ):
         assert (await raw(api, PIC)).status_code == 413
+
+
+@pytest.mark.parametrize(
+    "source,target", [(PIC, "knowledge/Bowl.png"), (MENU, "knowledge/Menu.md")]
+)
+async def test_move_repairs_links_in_existing_names(api, source, target):
+    paths = [
+        "knowledge/.trash/old.md",
+        "knowledge/ bowl.md",
+        "knowledge/" + "p" * 127 + ".md",
+    ]
+    old = source.split("/")[-1]
+    new = target.split("/")[-1]
+    tree = {PIC: PNG, MENU: "# Menu\n", "knowledge/plate.png": b"plate"}
+    for i, path in enumerate(paths):
+        prefix = "../" if i == 0 else ""
+        tree[path] = (
+            f"---\nid: dish-{i}\n---\n![Dish]({prefix}{old}) "
+            f"![[{old}]] [Plate]({prefix}PLATE.PNG)"
+        )
+    api.forge.push(REPO, tree)
+    await api.sweep()
+    result = await api.ask("PATCH", f"{FILES}/{source}", json={"to": target})
+    assert {item["path"] for item in result["links_updated"]} == set(paths)
+    for path in paths:
+        assert api.forge.text(REPO, path) == tree[path].replace(old + ")", new + ")")
+
+
+async def test_targets_distinguish_the_same_file_in_both_forms(api):
+    plate = "knowledge/plate.png"
+    api.forge.push(
+        REPO,
+        {
+            MENU: "[[plate.png]] [Plate](plate.png) [[plate.png]] [More](plate.png)",
+            plate: PNG,
+        },
+    )
+    await api.sweep()
+    targets = (await api.get(f"{BASE}/notes/menu", include="targets"))["targets"]
+    assert [(t["ref"], t["markdown"], t["path"]) for t in targets] == [
+        ("plate.png", False, plate),
+        ("plate.png", True, plate),
+    ]
+
+
+async def test_refresh_does_not_hold_the_write_or_hide_it_from_waiters(
+    api, monkeypatch
+):
+    from orchestrator.services import knowledge_index
+
+    started, release = asyncio.Event(), asyncio.Event()
+    real = knowledge_index.reindex_project_kb
+    calls = 0
+
+    async def busy(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return {"status": "already-indexing"}
+        if calls == 2:
+            result = await real(*args, **kwargs)
+            started.set()
+            await release.wait()
+            return result
+        return await real(*args, **kwargs)
+
+    monkeypatch.setattr(knowledge_index, "reindex_project_kb", busy)
+    first = await asyncio.wait_for(api.ask("PUT", f"{FILES}/{PIC}", content=PNG), 1)
+    await asyncio.wait_for(started.wait(), 2)
+    since = (await api.get(CHANGES, since="now"))["cursor"]
+    waiting = asyncio.create_task(api.get(CHANGES, since=since, wait=8))
+    try:
+        await asyncio.sleep(0.1)
+        second = await asyncio.wait_for(
+            api.ask("PUT", f"{FILES}/{NEW}", content=PNG), 1
+        )
+        assert (await api.get(BASE))["index"]["indexed_commit"] == first["commit"]
+        assert (await asyncio.wait_for(waiting, 2))["changes"][0]["path"] == NEW
+        assert calls == 2
+    finally:
+        release.set()
+        waiting.cancel()
+        await asyncio.gather(waiting, return_exceptions=True)
+    await asyncio.wait_for(asyncio.gather(*api.index.tasks.pending()), 2)
+    assert calls == 3
+    assert (await api.get(BASE))["index"]["indexed_commit"] == second["commit"]
+
+
+async def test_batch_checks_sign_in_and_drains_oversize_content(api, monkeypatch):
+    url = f"/api/knowledge{CHANGES}"
+    received = 0
+
+    async def stream():
+        nonlocal received
+        for _ in range(6):
+            received += 1
+            yield b" " * MB
+
+    assert (await api.http.post(url, content=stream())).status_code == 401
+    assert received == 0
+    assert kb_files.commit_limit(MB) == 50 * MB
+    assert kb_files.commit_limit(75 * MB) == 75 * MB
+    monkeypatch.setattr(kb_files, "commit_limit", lambda limit: 2 * MB)
+    for headers in ({}, {"Content-Length": str(6 * MB)}):
+        received = 0
+        refused = await api.http.post(
+            url, headers={**auth(api), **headers}, content=stream()
+        )
+        assert refused.status_code == 413
+        assert refused.json()["detail"]["code"] == "commit_too_large"
+        assert received == 6
+    body = b'{"operations":[{"op":"put_file","path":"knowledge/list","text":"soup"}]}'
+    ok = await api.http.post(
+        url,
+        headers={**auth(api), "Content-Type": "application/json"},
+        content=body.ljust(4 * MB),
+    )
+    assert ok.status_code == 200
+
+
+@pytest.mark.parametrize("server_stops", [False, True])
+async def test_disconnected_write_and_repeat(api, server_stops):
+    from orchestrator.services import kb_write_requests
+
+    budget = configure(api).file_budget
+    app = kb_files.FileTransfers(api.http._transport.app)
+    key = "store-soup"
+    data = {
+        "operations": [
+            {"op": "put_file", "path": PIC, "text": "x" * (MB + 12)},
+            {"op": "create", "id": "soup", "title": "Soup", "body": "A bowl"},
+        ],
+        "idempotency_key": key,
+    }
+    body = json.dumps(data).encode()
+    sent, disconnected, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    pending = [{"type": "http.request", "body": body, "more_body": False}]
+
+    async def receive():
+        if pending:
+            return pending.pop()
+        await disconnected.wait()
+        return {"type": "http.disconnect"}
+
+    async def send(message):
+        pass
+
+    commit = api.forge.commit_files
+
+    async def slow(*args, **kwargs):
+        result = await commit(*args, **kwargs)
+        sent.set()
+        await release.wait()
+        return result
+
+    scope = {
+        "type": "http",
+        "method": "POST",
+        "path": f"/api/knowledge{CHANGES}",
+        "headers": [
+            (b"authorization", auth(api)["Authorization"].encode()),
+            (b"content-type", b"application/json"),
+        ],
+        "query_string": b"",
+        "scheme": "http",
+        "server": ("srw", 80),
+    }
+    with (
+        patch.object(api.forge, "commit_files", slow),
+        patch.object(
+            kb_write_requests, "give_back", wraps=kb_write_requests.give_back
+        ) as give_back,
+        patch.object(
+            kb_write_requests, "let_go", wraps=kb_write_requests.let_go
+        ) as let_go,
+    ):
+        task = asyncio.create_task(app(scope, receive, send))
+        await asyncio.wait_for(sent.wait(), 3)
+        if server_stops:
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            let_go.assert_awaited_once()
+        else:
+            disconnected.set()
+            await asyncio.sleep(0.05)
+            assert not task.done()
+            assert budget.available < budget.capacity
+            release.set()
+            await asyncio.wait_for(task, 3)
+            assert await api.pool.fetchval(
+                "SELECT finished_at IS NOT NULL FROM knowledge_write_requests WHERE idempotency_key=$1",
+                key,
+            )
+            assert (await api.get(f"{BASE}/notes/soup"))["body"] == "A bowl"
+        give_back.assert_not_awaited()
+    assert budget.available == budget.capacity
+    again = await api.ask("POST", CHANGES, json=data)
+    assert again["repeated"] and not again["pending"]
+    assert len(api.forge.commit_calls) == 1
+
+
+async def test_two_text_batches_can_take_turns_with_space_for_one(api, monkeypatch):
+    budget = kb_files.FileBudget(9 * MB)
+    configure(api, file_budget=budget)
+    monkeypatch.setattr(kb_files, "WAIT_SECONDS", 2)
+    sent, release = asyncio.Event(), asyncio.Event()
+    commit = api.forge.commit_files
+
+    async def hold_first(*args, **kwargs):
+        if not sent.is_set():
+            sent.set()
+            await release.wait()
+        return await commit(*args, **kwargs)
+
+    async def batch(path):
+        return await api.ask(
+            "POST",
+            CHANGES,
+            json={
+                "operations": [{"op": "put_file", "path": path, "text": "x" * (2 * MB)}]
+            },
+        )
+
+    with patch.object(api.forge, "commit_files", hold_first):
+        first = asyncio.create_task(batch(PIC))
+        second = asyncio.create_task(batch(NEW))
+        try:
+            await asyncio.wait_for(sent.wait(), 1)
+            assert budget.available < MB
+        finally:
+            release.set()
+            await asyncio.gather(first, second)
+    assert budget.available == budget.capacity

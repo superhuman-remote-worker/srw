@@ -473,7 +473,7 @@ class PutFile:
                 size = len(self.text)
             if size > branch.limit:
                 raise kb_files.too_large(branch.limit)
-            await desk.dependencies.hold(size)
+            await desk.dependencies.hold(kb_files.write_cost(size))
             after = await asyncio.to_thread(Asset.of, path, self.text, before)
             if (
                 before

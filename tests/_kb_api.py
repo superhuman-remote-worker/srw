@@ -28,6 +28,7 @@ from orchestrator.routers import knowledge_bases as routes  # noqa: E402
 from orchestrator.services import kb_changes, knowledge_index  # noqa: E402
 from orchestrator.services import knowledge_bases as service  # noqa: E402
 from orchestrator.services.kb_embedder import embed_due_notes  # noqa: E402
+from orchestrator.services.kb_files import BatchUploads  # noqa: E402
 from orchestrator.services.kb_reindex import KbRepoRef, reindex_kb  # noqa: E402
 from orchestrator.services.kb_task_registry import (  # noqa: E402
     KbDatasourceTaskRegistry,
@@ -221,6 +222,7 @@ class Api:
             inject_system_kb_embedding_profile=AsyncMock(),
         )
         app = FastAPI()
+        app.add_middleware(BatchUploads)
         app.include_router(routes.router)
         dependencies = routes.KnowledgeBasesDependencies(
             store=self.people,
@@ -315,7 +317,10 @@ async def stage(pg_dsn):
             assert (await api.sweep())["errors"] == 0
             await embed_due_notes(api.store, api.embeddings)
             async with api.http:
-                yield api
+                try:
+                    yield api
+                finally:
+                    await api.index.tasks.drain()
 
 
 BASE = f"/bases/{HOME}"

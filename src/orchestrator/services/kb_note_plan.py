@@ -273,6 +273,17 @@ class Plan:
     note: File | None
     head: str
 
+    def write_cost(self) -> int:
+        """The encoded payload grows while only one source blob is read at a time."""
+        encoded = peak = 0
+        for change in self.changes:
+            if not change.after:
+                continue
+            size = change.after.size
+            peak = max(peak, encoded + kb_files.write_cost(size))
+            encoded += 4 * ((size + 2) // 3)
+        return max(peak, encoded) if peak else 0
+
     def outcome(self, batch: bool) -> dict[str, Any]:
         versions = {
             r["path"]: r["version"]
@@ -831,12 +842,10 @@ class Branch:
                 f"This would change {len(changes)} files. The limit is {MAX_FILES}. "
                 "With update_links: false only the file moves",
             )
-        if sum(c.after.size for c in changes if c.after) > max(50 * MB, self.limit):
-            raise KnowledgeApiError(
-                413,
-                "commit_too_large",
-                "Too many bytes for one commit. Use several batches",
-            )
+        if sum(c.after.size for c in changes if c.after) > kb_files.commit_limit(
+            self.limit
+        ):
+            raise kb_files.commit_too_large()
         note = None
         for result, key in zip(self.results, self.result_keys, strict=True):
             note = None

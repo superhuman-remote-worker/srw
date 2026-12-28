@@ -1,5 +1,6 @@
 """Plan file operations against tree metadata without a forge download."""
 
+import asyncio
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -8,6 +9,7 @@ from uuid import uuid4
 import pytest
 
 from orchestrator.security.knowledge_access import KnowledgeApiError, KnowledgeBase
+from orchestrator.services import kb_files
 from orchestrator.services.kb_changes import Files
 from orchestrator.services.kb_files import MB
 from orchestrator.services.kb_note_commands import _payload
@@ -126,3 +128,51 @@ async def test_commit_limit_counts_destinations_once():
     with pytest.raises(KnowledgeApiError) as caught:
         await plan(*ops, limit=1, sizes={A: MB + 1, B: 1})
     assert caught.value.detail["errors"][0]["code"] == "file_too_large"
+
+
+async def test_batch_budget_covers_encoded_files_and_the_current_source():
+    result = await plan(MoveFile(A, C), MoveFile(B, A), sizes={A: 3 * MB, B: 6 * MB})
+    assert result.write_cost() == 8 * MB + kb_files.write_cost(3 * MB)
+    assert kb_files.write_cost(10 * MB) == 24 * MB
+    small = await plan(MoveFile(A, C), sizes={A: MB, B: 1})
+    assert small.write_cost() == 0
+
+
+async def test_budget_fairness_and_cancellation_before_and_after_grant():
+    budget = kb_files.FileBudget()
+    await budget.acquire(200 * MB)
+    big = asyncio.create_task(budget.acquire(240 * MB))
+    small = asyncio.create_task(budget.acquire(20 * MB))
+    await asyncio.sleep(0)
+    assert not big.done() and not small.done()
+    budget.release(200 * MB)
+    await big
+    assert not small.done()
+    budget.release(240 * MB)
+    small.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await small
+    assert budget.available == 256 * MB
+
+    await budget.acquire(200 * MB)
+    big = asyncio.create_task(budget.acquire(240 * MB))
+    small = asyncio.create_task(budget.acquire(20 * MB))
+    await asyncio.sleep(0)
+    big.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await big
+    await asyncio.wait_for(small, 1)
+    budget.release(220 * MB)
+    assert budget.available == budget.capacity
+
+
+async def test_a_single_batch_is_capped_and_small_transfers_stay_free():
+    budget = kb_files.FileBudget()
+    waiting = asyncio.Event()
+    with kb_files.transfer({}, waiting.wait) as transfer:
+        await transfer.reserve(budget, MB)
+        assert not transfer.watcher and budget.available == budget.capacity
+        await transfer.reserve(budget, 180 * MB)
+        await asyncio.wait_for(transfer.reserve(budget, 400 * MB), 1)
+        assert budget.available == 0
+    assert budget.available == budget.capacity

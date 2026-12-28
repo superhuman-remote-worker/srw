@@ -30,6 +30,7 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Set, Tuple
 from urllib.parse import urlparse
+from weakref import WeakValueDictionary
 
 from shared.runtime.services.forge import parse_owner_repo
 from shared.runtime.services.knowledge_store import (
@@ -790,21 +791,14 @@ def _combined_advisory(
     return part[:2000] if part else None
 
 
-_kb_locks: Dict[uuid.UUID, asyncio.Lock] = {}
+_kb_locks: WeakValueDictionary[
+    tuple[asyncio.AbstractEventLoop, uuid.UUID], asyncio.Lock
+] = WeakValueDictionary()
 
 
 def _kb_lock(kb_id: uuid.UUID) -> asyncio.Lock:
-    """Per-KB serialization for reindex runs (PR3.1).
-
-    Two post-merge triggers ~30s apart ran concurrent full rebuilds against the
-    same KB on dev (interleaved chunk delete+insert batches). All in-process
-    entry points (post-merge trigger, sweeper tick, operator endpoint) funnel
-    through :func:`reindex_kb`, so an asyncio lock suffices — the sweeper is
-    leader-gated and loop advances run on the leader. The second replica's
-    operator endpoint can still race in theory; the up-to-date short-circuit
-    under the lock makes the overlap window one HEAD read.
-    """
-    return _kb_locks.setdefault(kb_id, asyncio.Lock())
+    """Share a lock among active sweeps on this loop. PostgreSQL orders other loops."""
+    return _kb_locks.setdefault((asyncio.get_running_loop(), kb_id), asyncio.Lock())
 
 
 @asynccontextmanager

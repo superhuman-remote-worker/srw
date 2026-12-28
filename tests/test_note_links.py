@@ -367,9 +367,19 @@ def test_unquoted_lists_folded_names_and_escaped_quotes():
     assert move(text, {SOUP: NEW}) == text.replace("soup", "Pea soup")
 
 
-def test_a_case_change_without_a_collision_needs_no_edit():
-    text = "[[soup]] [Soup](../recipes/soup.md)"
-    assert move(text, {SOUP: "knowledge/recipes/Soup.md"}) is text
+def test_case_only_rename_keeps_relative_markdown_exact_and_wiki_unchanged():
+    text = "[[soup]] [Soup](../recipes/soup.md#Salt)"
+    assert move(text, {SOUP: "knowledge/recipes/Soup.md"}) == (
+        "[[soup]] [Soup](../recipes/Soup.md#Salt)"
+    )
+
+
+def test_case_change_in_the_source_folder_leaves_wrong_case_links_alone():
+    photo = "knowledge/party/bowl.png"
+    text = "![Bowl](bowl.png) [Other](BOWL.PNG) ![[bowl.png]]"
+    assert move(
+        text, {HERE: "knowledge/Party/menu.md"}, extra=[Named(photo, "bowl")]
+    ) == ("![Bowl](../party/bowl.png) [Other](BOWL.PNG) ![[bowl.png]]")
 
 
 def test_a_relative_markdown_link_keeps_its_label_title_and_heading():

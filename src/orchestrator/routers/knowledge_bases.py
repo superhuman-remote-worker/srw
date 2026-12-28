@@ -33,16 +33,15 @@ from orchestrator.security.knowledge_access import (
     require_knowledge_base,
     require_knowledge_reader,
 )
-from orchestrator.services import kb_note_commands as commands
 from orchestrator.services import (
     kb_changes,
     kb_files,
-    kb_note_plan,
     kb_history,
+    kb_note_plan,
     kb_note_requests,
     knowledge_bases,
 )
-
+from orchestrator.services import kb_note_commands as commands
 
 router = APIRouter(prefix="/api/knowledge", tags=["knowledge bases"])
 

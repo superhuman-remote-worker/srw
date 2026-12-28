@@ -11,6 +11,7 @@ import base64
 import json
 import logging
 from collections.abc import Mapping
+from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Optional
@@ -47,8 +48,8 @@ from orchestrator.services.kb_note_plan import (
     File,
     FileChange,
     Plan,
-    note_id_at,
     is_note_path,
+    note_id_at,
 )
 from orchestrator.services.kb_reindex import NoteIndexError
 from orchestrator.services.kb_write_requests import WriteRequest
@@ -255,6 +256,9 @@ async def _commit(
         outcome = plan.outcome(desk.batch)
         if not plan.changes or (isinstance(command, Batch) and command.dry_run):
             return plan, outcome
+        transfer = desk.dependencies.transfer
+        if transfer:
+            await desk.dependencies.hold(2 * transfer.body_size + plan.write_cost())
         await _before_delete(plan, desk, history)
         since = since or head
         key = kb_write_requests.request_digest(
@@ -332,8 +336,6 @@ async def _catch_up(desk: Desk) -> bool:
 async def _store(plan: Plan, desk: Desk) -> bool:
     """Release old paths before storing the notes that take their place."""
     notes = [c for c in plan.changes if is_note_path(c.path)]
-    if plan.changes and not notes:
-        return await _catch_up(desk)
     if len(notes) > 25:
         return await _catch_up(desk)
     store = KnowledgeStore(db=desk.db, embedding_service=None)
@@ -425,7 +427,9 @@ async def run(
             try:
                 if not isinstance(command, Batch):
                     check_archive(kb, command)
-                return await _run(command, desk, actor, message, request, deadline)
+                transfer = dependencies.transfer
+                with transfer.write() if transfer and not dry else nullcontext():
+                    return await _run(command, desk, actor, message, request, deadline)
             except KnowledgeApiError as error:
                 await kb_write_requests.give_back(dependencies.store, request)
                 if (
@@ -437,7 +441,7 @@ async def run(
                 raise
     except asyncio.CancelledError:
         if request:
-            await kb_write_requests.give_back(dependencies.store, request)
+            await kb_write_requests.let_go(dependencies.store, request)
         raise
     except (TimeoutError, _Unsure):
         if request:
@@ -503,11 +507,14 @@ async def _index(
     budget = asyncio.timeout_at(deadline - 0.05)
     try:
         async with budget:
+            if not versions and outcome["commit"]:
+                reads.look_at_git(
+                    desk.kb, after_write=True, dependencies=desk.dependencies
+                )
+                return False
             if plan is not None:
                 if await _store(plan, desk):
                     return True
-            elif not versions and outcome["commit"]:
-                return await _catch_up(desk)
             elif not await _pending(desk, versions):
                 # After a lost answer only Git has confirmed the change.
                 if outcome.get("pending", desk.batch):

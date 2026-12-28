@@ -8,7 +8,7 @@ import tempfile
 import time
 from dataclasses import replace
 from pathlib import Path
-from unittest.mock import AsyncMock, patch
+from unittest.mock import patch
 from urllib.parse import quote
 
 import httpx
@@ -1186,8 +1186,11 @@ async def test_write_deadline_after_the_body(api):
 
 
 async def test_large_reads_hold_capacity_through_send_and_disconnect(api, monkeypatch):
-    """Stop four ASGI sends after the application has fetched their bytes."""
-    size = MB + 1
+    """Slow phones share the byte budget with other readers and writers."""
+    size = 3 * MB
+    state = api.http._transport.app.state
+    budget = state.knowledge_bases_dependencies_factory().service.file_budget
+    assert budget.capacity == 256 * MB
     api.forge.push(REPO, {BOWL: "x" * size})
     transport = api.http._transport
     app = transport.app
@@ -1217,6 +1220,14 @@ async def test_large_reads_hold_capacity_through_send_and_disconnect(api, monkey
         async with asyncio.timeout(5):
             for _ in tasks:
                 await blocked.get()
+        assert (
+            len((await request(api, "GET", BOWL, params={"commit": head(api)})).content)
+            == size
+        )
+        assert budget.available == budget.capacity - 4 * size
+        # Leave room for one writer only after three phones disconnect.
+        reserved = budget.available
+        await budget.acquire(reserved)
         start = time.monotonic()
         r = await request(
             api, "GET", BOWL, 503, "storage_unavailable", params={"commit": head(api)}
@@ -1231,11 +1242,14 @@ async def test_large_reads_hold_capacity_through_send_and_disconnect(api, monkey
         tasks.append(moving)
         await asyncio.sleep(0.25)
         assert not pending.done() and not moving.done()
-        tasks[0].cancel()
+        for task in tasks[:3]:
+            task.cancel()
         async with asyncio.timeout(5):
             await asyncio.gather(pending, moving)
         release.set()
-        await asyncio.gather(*tasks[1:4])
+        await tasks[3]
+        budget.release(reserved)
+        assert budget.available == budget.capacity
     finally:
         release.set()
         for task in tasks:

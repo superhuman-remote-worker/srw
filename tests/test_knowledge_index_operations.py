@@ -36,13 +36,36 @@ PROJECT_ID = "99999999-8888-7777-6666-555555555555"
 
 @pytest.fixture
 def datasource_id() -> str:
-    """A KB id nothing else in the suite has used.
-
-    ``kb_reindex._kb_locks`` caches one process-global ``asyncio.Lock`` per KB
-    id and never prunes it, so two tests that share an id also share a lock
-    bound to whichever event loop touched it first.
-    """
     return str(uuid.uuid4())
+
+
+def test_overlapping_sweeps_on_a_new_event_loop():
+    kb_id = uuid.uuid4()
+
+    async def sweep():
+        async with kb_index_lock(None, kb_id):
+            return True
+
+    async def overlap():
+        async with kb_index_lock(None, kb_id):
+            waiting = asyncio.create_task(sweep())
+            await asyncio.sleep(0)
+            assert not waiting.done()
+        assert await waiting
+
+    for _ in range(2):
+        asyncio.run(overlap())
+
+
+@pytest.mark.asyncio
+async def test_refresh_cancelled_before_start_can_be_scheduled_again():
+    tasks = KbDatasourceTaskRegistry()
+    run = AsyncMock(return_value={"status": "completed"})
+    tasks.refresh_after_write(PROJECT_ID, run)
+    await tasks.drain()
+    assert not tasks.refreshing(PROJECT_ID)
+    await tasks.refresh_after_write(PROJECT_ID, run)
+    run.assert_awaited_once()
 
 
 class _CoordinatedStore:

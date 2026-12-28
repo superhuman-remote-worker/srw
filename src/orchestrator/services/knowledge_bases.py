@@ -27,6 +27,7 @@ from orchestrator.security.knowledge_access import KnowledgeApiError, KnowledgeB
 from orchestrator.services.kb_files import (
     MAX_NOTE_BYTES,
     MB,
+    FileBudget,
     Transfer,
     storage_unavailable,
 )
@@ -73,12 +74,12 @@ class KnowledgeBaseDependencies:
     #: This application's waiting lines for writing, one per branch.
     turns: CommitTurns
     knowledge_file_max_bytes: int = 25 * MB
-    file_slots: asyncio.Semaphore = field(default_factory=lambda: asyncio.Semaphore(4))
+    file_budget: FileBudget = field(default_factory=FileBudget)
     transfer: Transfer | None = None
 
     async def hold(self, size: int) -> None:
         if self.transfer:
-            await self.transfer.reserve(self.file_slots, size)
+            await self.transfer.reserve(self.file_budget, size)
 
 
 # =============================================================================
@@ -684,7 +685,11 @@ async def refresh(
 
 
 def look_at_git(
-    kb: KnowledgeBase, *, full: bool = False, dependencies: KnowledgeBaseDependencies
+    kb: KnowledgeBase,
+    *,
+    full: bool = False,
+    after_write: bool = False,
+    dependencies: KnowledgeBaseDependencies,
 ) -> asyncio.Task[dict[str, Any]]:
     """Have the index of a project's own knowledge base take in what is new.
 
@@ -692,6 +697,7 @@ def look_at_git(
     failed has the status ``failed``.
     """
     index = dependencies.knowledge_index
+    logger = dependencies.logger
 
     async def run() -> dict[str, Any]:
         try:
@@ -699,9 +705,11 @@ def look_at_git(
                 str(kb.id), force_full=full, dependencies=index
             )
         except Exception:
-            dependencies.logger.exception("knowledge API: reindex of %s failed", kb.id)
+            logger.exception("knowledge API: reindex of %s failed", kb.id)
             return {"status": "failed"}
 
+    if after_write:
+        return index.tasks.refresh_after_write(str(kb.id), run)
     return index.tasks.schedule(str(kb.id), run(), name=f"kb-reindex-{str(kb.id)[:8]}")
 
 

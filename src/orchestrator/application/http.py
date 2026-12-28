@@ -4,8 +4,7 @@
 at import, which is load-bearing for middleware: Starlette runs the
 most recently added middleware outermost. The resulting stack, outermost
 first, is CorrelationId → trusted-parent anti-framing → file transfers →
-request logging →
-CORS → CSRF → the application.
+request logging → CORS → CSRF → batch uploads → the application.
 """
 
 from __future__ import annotations
@@ -30,7 +29,7 @@ from fastapi.responses import JSONResponse
 from orchestrator.logging_config import CorrelationIdMiddleware
 from orchestrator.security.csrf import CSRFMiddleware
 from orchestrator.services.gitea import GiteaPathError
-from orchestrator.services.kb_files import FileTransfers
+from orchestrator.services.kb_files import BatchUploads, FileTransfers
 from orchestrator.services.project_status import PROJECT_DELETING_DETAIL
 from shared.anti_framing import TrustedParentAntiFramingMiddleware
 from shared.network_tiers import InvalidNetworkSettings, NetworkTierRefused
@@ -303,6 +302,8 @@ def isolated_ide_frame_authorities() -> dict[str, tuple[str, ...]]:
 
 def install(app: FastAPI) -> None:
     """Register middleware and exception handlers in their fixed order."""
+
+    app.add_middleware(BatchUploads)
 
     # CSRF defense for the cookie BFF. Middleware order matters: Starlette
     # runs the OUTERMOST `add_middleware` last, so we add CSRF first and CORS

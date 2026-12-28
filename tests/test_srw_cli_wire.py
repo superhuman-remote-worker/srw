@@ -879,7 +879,9 @@ def test_knowledge_picture_round_trip(srw, installation, user, knowledge, tmp_pa
     assert stored["kind"] == "file" and stored["path"] == old
     assert stored["size"] == picture.stat().st_size
     version = stored["version"]
-    again = srw(token, *upload)
+    duplicate = srw(token, *upload)
+    assert duplicate.code == 5 and json.loads(duplicate.err)["error"]["status"] == 412
+    again = srw(token, *upload, "--version", version)
     assert again.code == 0 and json.loads(again.out)["already_applied"]
     listed = srw(reader, "kb", "files", project, "knowledge/bowl", "-o", "json")
     assert listed.code == 0, listed.err

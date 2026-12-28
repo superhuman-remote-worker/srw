@@ -318,7 +318,8 @@ class _Feed(Git):
         """Notice a stored note or a new Git head on any orchestrator."""
         row = await self.dependencies.vector_db.fetchrow(
             """SELECT COUNT(*), MAX(indexed_at),
-                      (SELECT source_head FROM kb_index_watermark WHERE kb_id = $1)
+                      (SELECT source_head FROM kb_index_watermark WHERE kb_id = $1),
+                      (SELECT status = 'indexing' FROM kb_index_watermark WHERE kb_id = $1)
                FROM knowledge_index WHERE kb_id = $1""",
             self.kb.id,
         )
@@ -572,7 +573,14 @@ async def list_changes(
                 return _answer([], position, head, limit)
             await asyncio.sleep(min(MARK_SECONDS, rest))
             before, mark = mark, await feed.mark()
-            if mark != before or time.monotonic() - looked >= look_every:
+            # A running sweep may have read HEAD before a file-only write.
+            refreshing = dependencies.knowledge_index.tasks.refreshing(str(kb.id))
+            if (
+                refreshing
+                or mark[-1]
+                or mark != before
+                or time.monotonic() - looked >= look_every
+            ):
                 head, looked = await feed.head(), time.monotonic()
 
 

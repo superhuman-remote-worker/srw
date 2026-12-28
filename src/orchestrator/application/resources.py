@@ -50,6 +50,7 @@ if TYPE_CHECKING:
     )
     from orchestrator.services.job_dispatcher import JobDispatchState
     from orchestrator.services.kb_changes import FeedMemory
+    from orchestrator.services.kb_files import FileBudget
     from orchestrator.services.kb_embedder import KbEmbedder
     from shared.commit_turns import CommitTurns
     from orchestrator.services.kb_task_registry import KbDatasourceTaskRegistry
@@ -123,7 +124,7 @@ class ApplicationResources:
     kb_write_turns: CommitTurns
     #: What the change feeds of the knowledge bases keep between requests.
     kb_feeds: FeedMemory
-    kb_file_slots: asyncio.Semaphore
+    kb_file_budget: FileBudget
     cloud_task_registry: CloudTaskRegistry
     project_repair_state: ProjectRepairState
     stateless_workspace_ensure_registry: StatelessWorkspaceEnsureRegistry

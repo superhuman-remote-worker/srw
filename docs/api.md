@@ -1406,8 +1406,9 @@ angle brackets or `#…`. For `[[soup#Salt|the soup]]` it is `soup`.
 Markdown from wiki links. The same text can find different files in the
 two forms.
 
-Targets appear in text order, once per spelling and use. An embed and
-a plain link get separate entries. Links in code, links to a heading
+Targets appear in text order, once per combination of `ref`, `embed` and
+`markdown`. A wiki link and a Markdown link get separate entries even if
+they lead to the same file. Links in code, links to a heading
 alone and addresses such as `https:` and `mailto:` are left out.
 SRW [looks up](#how-links-work) each destination in Git now. A missing
 target has `null` for all five fields from `kind` through `size`.
@@ -1618,9 +1619,11 @@ related: [soup]                           related: [Pea soup]
 [Soup](<recipes/soup.md>)                 [Soup](<menus/Pea soup.md>)
 ```
 
-SRW checks every Markdown file under `knowledge/`, including `index.md`,
-`log.md` and files with unreadable headers. It updates links to the note,
-links in the note itself and links that would otherwise point to the wrong
+SRW checks Markdown files under `knowledge/`, including `index.md`,
+`log.md` and files with unreadable headers. It can repair a link in an
+existing file even when its name would be refused for a new file.
+It updates links to the note, links in the note itself and links that
+would otherwise point to the wrong
 file because of the new name. For example, a picture beside the old file
 stays there. In the moved note, `![Bowl](bowl.png)` becomes
 `![Bowl](../recipes/bowl.png)`. Links to other files, such as `[[bowl.png]]`,
@@ -1632,9 +1635,14 @@ name, and a file name that would now work only as an ID, as with `[[soup]]`
 above. If the new name alone would be ambiguous, SRW gives the path from
 the knowledge folder.
 
-Relative Markdown links must also work in other programs. For example,
-`[Soup](./recipes/soup.md)` in `knowledge/menus/list.md` might have worked
-only because SRW found `soup.md` by name. If you rename the recipe to
+Relative Markdown links must also work in other programs. If you rename
+`bowl.png` to `Bowl.png`, an exact link `![Bowl](bowl.png)` becomes
+`![Bowl](Bowl.png)`. The wiki link `![[bowl.png]]` still works as written.
+Moving a different file leaves an existing case mismatch alone.
+
+SRW can also repair a link that worked only by name. For example,
+`[Soup](./soup.md)` in `knowledge/menus/list.md` can find
+`knowledge/recipes/soup.md` by name. If you rename the recipe to
 `knowledge/recipes/stew.md`, the link becomes `[Soup](../recipes/stew.md)`.
 Paths starting with `/` or `knowledge/` keep that start. SRW keeps headings,
 labels, titles, `.md`, angle brackets and percent encoding where used.
@@ -1696,14 +1704,16 @@ before the append. The usual rules for replacing a whole text still apply.
 | `update` | The note's `id` and the fields for `PATCH`. Use `path` or `folder` to move it. |
 | `delete` | The note's `id` and, if you want to check it, `version`. |
 | `restore` | The original `id` and the [restore fields](#history-and-undo). Use `as_id` for a copy's new ID. |
-| `put_file` | `path` and the whole file as UTF-8 `text`. Without `version` this only creates. To replace a file give its `version` or `"*"` for whatever is there. |
+| `put_file` | `path` and the whole file as UTF-8 `text`. Give its `version` or `"*"` to replace it. Without a version you can create a file or resend identical bytes for a file other than a note. |
 | `delete_file` | `path` and an optional `version`. |
 | `move_file` | `path`, `to` and optionally `version` and `update_links`. You can also move a note by path. |
 
 The [file rules](#files-and-pictures) apply. A JSON batch carries text only.
 Upload pictures with `PUT` first. You can then move a picture and a note
 that shows it together. SRW updates the link for their final paths.
-You can also chain moves or swap paths.
+You can chain moves. To swap two files, move the first to the second's
+path and the second to the first's path in the same batch. To swap
+notes, move one to a free temporary path first.
 
 ```json
 {
@@ -1720,14 +1730,17 @@ operations and unknown fields get `422`. All changes go into one commit
 or none do. The limit of 500 files includes files whose links change.
 
 The total size written or moved in one commit may be at most 50 MB or
-the installation's file limit, whichever is larger. Over that limit the
-whole batch gets `413 commit_too_large`. Split it into several batches.
+the installation's file limit, whichever is larger. This includes link
+edits. The JSON body may be up to twice that limit, including whitespace
+and escapes. Exceeding either limit gives `413 commit_too_large` for the
+whole batch. Split it into several batches.
 
 SRW updates links once, in the final texts, using the names from before
 the batch. Each move has its own `update_links`. If you move the menu
 with `false`, that move leaves links to and from the menu alone. If you
 also move the pie recipe with `true`, SRW updates links to the recipe
-even in the menu. `links_updated` leaves out every note moved in the batch.
+even in the menu. `links_updated` leaves out the notes and files moved in
+the batch.
 
 Here is the answer if the move also changed a link in `party.md`.
 
@@ -1759,7 +1772,8 @@ You get one result per operation, in order. Several operations on the same
 note show its final state. A deletion has `"version": null`. For a file
 that is not a note, `id` is `null` and the result includes `size` in bytes.
 If nothing changed in the end, `commit` is `null`. When `pending` is true,
-the index does not have all the changes yet.
+the note index may still be catching up. A commit of files alone returns
+without waiting for the index to record the new Git head.
 
 To check the batch first, add `"dry_run": true` beside `operations`. You
 get the same checks and results with `"commit": null`. Nothing is written
@@ -1850,13 +1864,14 @@ for example `red%20bowl.png` for `red bowl.png`.
 `GET …/files` lists the contents of the knowledge folder in Git. Use
 `?path_prefix=knowledge/pics/` to narrow the list. The answer has `total` and
 `files`. Each entry gives `path`, `size` in bytes, `version` (the Git blob ID)
-and `kind` (`note` or `file`). For notes, `note_id` gives the ID, `error`
-says why a note could not be read and `pending` is true while the index has
-yet to see this version.
+and `kind` (`note` or `file`). For notes, `note_id` gives the last indexed ID
+or `null`. Check `pending` before using it. While `pending` is true the index
+has yet to see this version. If the index skipped it, `error` says why.
 
 `GET …/files/{path}` returns the exact bytes, even for a note with a broken
 header. SRW checks that the bytes match the version in Git. Add `?commit=<id>`
-for the bytes at that path in an earlier commit.
+with the full Git commit ID for the bytes at that path in an earlier commit.
+An incomplete or malformed commit ID gives `422 invalid_parameter`.
 An unknown commit or a missing file gives `404 not_found`. A symlink can
 appear in the list, but reading it gives `422 invalid_path`. Submodules are
 absent and give `404`. You can read a file pushed with Git up to 100 MB.
@@ -1868,8 +1883,8 @@ to get `304` with no body if it still matches. A list of tags, weak tags
 
 | Content | `Content-Type` | `Content-Disposition` |
 |---|---|---|
-| UTF-8 text with a `.md` name | `text/markdown; charset=utf-8` | `inline` |
 | PNG, JPEG, GIF or WebP, identified by the first bytes | `image/png`, `image/jpeg`, `image/gif` or `image/webp` | `inline` |
+| Other UTF-8 text with a `.md` name | `text/markdown; charset=utf-8` | `inline` |
 | Anything else, including HTML and SVG | `application/octet-stream` | `attachment` |
 
 The disposition includes the encoded name, for example
@@ -1892,7 +1907,7 @@ header or a change to the note's ID is refused. You get back [the note](#a-note)
 |---|---|
 | `If-None-Match: *` | Create only. |
 | `If-Match: "<version>"` | Replace only the version you read. |
-| `If-Match: *` | Replace whatever is there. |
+| `If-Match: *` | Replace the current file regardless of its version. For a file other than a note this requires an existing path. |
 
 Replacing different bytes without a header gives `428 version_required`.
 A failed check gives `412 version_changed`. For a file, `detail.file` has
@@ -1911,15 +1926,18 @@ Here is the answer for a new picture.
 }
 ```
 
-If you lose the answer for a file, send the same bytes with the same
-version check. When the file already holds those bytes, you get
-`already_applied: true` and `commit: null`. Check before repeating
-`If-Match: *` because it can overwrite a later edit.
+SRW checks the condition first, even for identical bytes. Repeating a
+successful create with `If-None-Match: *` gives `412`. So does sending
+the old version after a successful replacement. If you lose the answer,
+check the current file. Sending the same bytes with the current version
+or without a condition gives `already_applied: true` and `commit: null`.
+Repeating `If-Match: *` can overwrite a later edit.
 
 A path starts with `knowledge/`. It cannot reach `memory/` or any other
 folder outside `knowledge/`. Leave out backslashes, control characters,
-empty parts, `.` and `..`, also in encoded form. For a write, use up to 400
-characters in all and 1 to 120 per part. No part may begin with a dot or
+empty parts, `.` and `..`, also in encoded form. For `PUT` or the destination
+of a move, use up to 400 characters in all and 1 to 120 per part.
+No part may begin with a dot or
 have leading or trailing spaces. You can read or delete existing dot files.
 A bad path gives `422 invalid_path`. A folder at the file's path or a file
 in the way of a folder gives `409 path_exists`.
@@ -1931,9 +1949,12 @@ bytes). An installation can set the file limit from 1 to 100 MB. An upload
 or move above the file limit gets `413 file_too_large` with the limit in MB.
 An oversized note gets `413 note_too_large`.
 
-Each server process can hold four files over 1 MB in memory at once,
-across reads, writes and moves. Other requests for large files wait up
-to 15 seconds for space, then get `503 storage_unavailable` with `Retry-After`.
+Each application shares a 256 MB memory budget across reads, writes and
+moves. A file up to 1 MB is free. A larger read counts its size. A write
+or move counts about 2.4 times its size to allow for encoding. A batch
+counts the estimated bytes held at once, up to the whole budget.
+Requests wait in order of arrival for up to 15 seconds, then get
+`503 storage_unavailable` with `Retry-After`.
 
 #### Move, delete and undo
 
@@ -1949,21 +1970,23 @@ Use a JSON boolean for `update_links`. Unknown fields are refused.
 As for a [note move](#move-or-rename-a-note), leave `[`, `]`, `#`, `^` and
 `|` out of the new path and avoid `.md.md` at the end. A move cannot turn a
 file into a note or the reverse (`422 invalid_path`). A taken path gives
-`409 path_exists`. The same path gives `already_applied: true`. A missing
-source gives `404`.
+`409 path_exists`. A missing source gives `404`. Moving to the current path
+gives `already_applied: true` with `commit` and `moved_from` both `null`.
 
-A file keeps its bytes. The answer gives the old path in `moved_from`,
-the same blob ID in `previous_version` and `version`, and the other files
-edited in `links_updated`. By default SRW updates [links](#how-links-work)
-in the same commit, including `![Bowl](bowl.png)`, `![[bowl.png|300]]` and
+After a move, the answer gives the old path in `moved_from` and the other
+files edited in `links_updated`. The blob ID stays the same unless SRW
+edits links in the moved file itself, for example in `index.md`.
+By default SRW updates [links](#how-links-work) in the same commit,
+including `![Bowl](bowl.png)`, `![[bowl.png|300]]` and
 `[Report](report.pdf#page=3)`. Labels, widths and fragments stay. Set
 `update_links` to `false` to leave links alone. Moving a note by path
 works like moving it by ID and returns the note.
 
 `DELETE …/files/{path}` accepts `If-Match`. For a file you get the same
 fields as on a write, with `deleted: true`, `version: null` and `size: null`.
-Links stay in place and lead nowhere. A second delete gives `404`. You can
-delete in an archived project. Uploads and moves there give `409 archived`.
+Links stay as written. They may stop working or find another file of the
+same name. A second delete gives `404`. You can delete in an archived
+project. Uploads and moves there give `409 archived`.
 
 Keep the answer to undo a change. For a file, `previous_version` is its old
 blob ID and `previous_commit` names a commit where you can still read it.
@@ -1979,7 +2002,8 @@ The versions and restore routes are for notes only.
   old path and `version` set to the version the move returned.
 - To undo creation, `DELETE` with `If-Match` set to the returned version.
 
-For a note, use [history and restore](#history-and-undo).
+These steps require a valid write path and a file within the current
+size limit. For a note, use [history and restore](#history-and-undo).
 
 ### Follow changes
 
@@ -2019,8 +2043,9 @@ curl -G "$SRW/api/knowledge/bases/$KB/changes" -H "Authorization: Bearer $TOKEN"
 Each note and each other file that changed is there once, as it is now, however
 often it changed. The changes come from Git, so it does not matter who made
 them: people, agents, applications, or a push to the repository. With `wait`, an
-application sees a file written through SRW within about two seconds and a
-push within about ten.
+application normally sees a file written through SRW within about two
+seconds. For outside pushes SRW checks Gitea every ten seconds and GitHub
+every thirty seconds. Each new request also checks Git.
 
 | `change` | Meaning |
 |---|---|

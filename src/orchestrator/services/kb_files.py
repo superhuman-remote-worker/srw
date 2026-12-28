@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import codecs
+from collections import deque
 from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass
@@ -12,10 +13,9 @@ from typing import Any, BinaryIO
 from urllib.parse import quote
 
 from fastapi import Request, Response
-from starlette.requests import ClientDisconnect
-from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from orchestrator.security.auth import require_approved_user
 from orchestrator.security.knowledge_access import KnowledgeApiError
 from orchestrator.services.media_detection import image_signature
 from shared.repo_path_safety import check_repo_path_shape
@@ -25,6 +25,60 @@ MB = 1024 * 1024
 MAX_NOTE_BYTES = 1_000_000
 READ_LIMIT = 100 * MB
 WAIT_SECONDS = 15.0
+BUDGET = 256 * MB
+
+
+def commit_limit(file_limit: int) -> int:
+    return max(50 * MB, file_limit)
+
+
+def commit_too_large() -> KnowledgeApiError:
+    return KnowledgeApiError(
+        413, "commit_too_large", "Too many bytes for one commit. Use several batches"
+    )
+
+
+def write_cost(size: int) -> int:
+    """Allow for the bytes and their base64 encoding."""
+    return (size * 12 + 4) // 5 if size > MB else 0
+
+
+class FileBudget:
+    """Grant requests in arrival order, including across knowledge bases."""
+
+    def __init__(self, capacity: int = BUDGET):
+        self.capacity = self.available = capacity
+        self._waiting: deque[tuple[int, asyncio.Future]] = deque()
+
+    async def acquire(self, amount: int) -> None:
+        if not self._waiting and amount <= self.available:
+            self.available -= amount
+            return
+        ready = asyncio.get_running_loop().create_future()
+        entry = (amount, ready)
+        self._waiting.append(entry)
+        try:
+            await ready
+        except asyncio.CancelledError:
+            if ready.cancelled():
+                self._waiting.remove(entry)
+                self._wake()
+            else:
+                self.release(amount)
+            raise
+
+    def release(self, amount: int) -> None:
+        self.available += amount
+        self._wake()
+
+    def _wake(self) -> None:
+        while self._waiting:
+            amount, ready = self._waiting[0]
+            if ready.cancelled() or amount > self.available:
+                return
+            self._waiting.popleft()
+            self.available -= amount
+            ready.set_result(None)
 
 
 def storage_unavailable(message: str = "") -> KnowledgeApiError:
@@ -100,7 +154,9 @@ class Upload:
 
 
 @asynccontextmanager
-async def spool(request: Request, limit: int | None = None) -> AsyncIterator[Upload]:
+async def spool(
+    request: Request, limit: int, *, batch: bool = False
+) -> AsyncIterator[Upload]:
     """Drain refused bodies so a client still receives the error over TCP."""
     try:
         declared = int(request.headers.get("content-length", "0"))
@@ -112,8 +168,8 @@ async def spool(request: Request, limit: int | None = None) -> AsyncIterator[Upl
     with SpooledTemporaryFile(max_size=MAX_NOTE_BYTES) as stream:
         async for part in request.stream():
             size += len(part)
-            if limit is not None and max(size, declared) > limit:
-                if size >= READ_LIMIT:
+            if max(size, declared) > limit:
+                if size >= (limit + READ_LIMIT if batch else READ_LIMIT):
                     break
                 continue
             if size > MAX_NOTE_BYTES:
@@ -122,7 +178,9 @@ async def spool(request: Request, limit: int | None = None) -> AsyncIterator[Upl
                 await asyncio.to_thread(stream.write, part)
             else:
                 stream.write(part)
-        if limit is not None and max(size, declared) > limit:
+        if max(size, declared) > limit:
+            if batch:
+                raise commit_too_large()
             if limit == MAX_NOTE_BYTES:
                 raise KnowledgeApiError(
                     413,
@@ -140,7 +198,11 @@ class Transfer:
         self.receive = receive
         self.owner = asyncio.current_task()
         self.watcher: asyncio.Task | None = None
-        self.held: asyncio.Semaphore | None = None
+        self.budget: FileBudget | None = None
+        self.held = 0
+        self.body_size = 0
+        self.waited = 0.0
+        self.writing = False
         self.disconnected = False
         self.started: float | None = None
 
@@ -149,45 +211,46 @@ class Transfer:
             message = await self.receive()
             if message["type"] == "http.disconnect":
                 self.disconnected = True
-                self.owner.cancel()
+                if not self.writing:
+                    self.owner.cancel()
                 return
 
-    async def reserve(self, slots: asyncio.Semaphore, size: int) -> None:
-        if self.held or size <= MAX_NOTE_BYTES:
+    async def reserve(self, budget: FileBudget, size: int) -> None:
+        """Reserve the peak for this request, counting bytes already held once."""
+        amount = min(size, budget.capacity)
+        if size <= MB or amount <= self.held:
             return
-        # The request body has been consumed. Only disconnects remain.
-        self.started = asyncio.get_running_loop().time()
-        self.watcher = asyncio.create_task(self._watch())
+        loop = asyncio.get_running_loop()
+        start = loop.time()
+        if not self.watcher:
+            self.started = start
+            self.watcher = asyncio.create_task(self._watch())
         try:
-            async with asyncio.timeout(WAIT_SECONDS):
-                await slots.acquire()
-                self.held = slots
+            async with asyncio.timeout(WAIT_SECONDS - self.waited):
+                await budget.acquire(amount - self.held)
+                self.budget = budget
+                self.held = amount
         except TimeoutError:
             raise storage_unavailable("Too many large files. Try again soon") from None
+        finally:
+            self.waited += loop.time() - start
 
-    async def batch_reader(self, scope: Scope) -> Receive:
-        """FastAPI joins JSON chunks in memory. Wait for capacity before parsing."""
-        request = Request(scope, self.receive)
-        async with spool(request) as upload:
-            if upload.size > MAX_NOTE_BYTES:
-                deps = request.app.state.knowledge_bases_dependencies_factory()
-                await self.reserve(deps.service.file_slots, upload.size)
-                data = await asyncio.to_thread(upload.read)
-            else:
-                data = upload.read()
-        pending = [{"type": "http.request", "body": data, "more_body": False}]
-
-        async def receive() -> Message:
-            return pending.pop() if pending else await self.receive()
-
-        return receive
+    @contextmanager
+    def write(self) -> Iterator[None]:
+        """A lost connection must not interrupt a commit or its receipt."""
+        self.writing = True
+        try:
+            yield
+        finally:
+            self.writing = False
 
     def close(self) -> None:
         if self.watcher:
             self.watcher.cancel()
-        if self.held:
-            self.held.release()
-            self.held = None
+        if self.budget:
+            self.budget.release(self.held)
+            self.held = 0
+            self.budget = None
 
 
 @contextmanager
@@ -203,6 +266,48 @@ def transfer(scope: Scope, receive: Receive) -> Iterator[Transfer]:
         scope.pop("kb_transfer", None)
 
 
+class BatchUploads:
+    """Check sign-in and bound the incoming JSON before FastAPI decodes it."""
+
+    def __init__(self, app: ASGIApp):
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if not (
+            scope["type"] == "http"
+            and scope["method"] == "POST"
+            and scope["path"].startswith("/api/knowledge/bases/")
+            and scope["path"].endswith("/changes")
+        ):
+            return await self.app(scope, receive, send)
+        sent = False
+
+        async def batch_receive() -> Message:
+            nonlocal sent
+            if sent:
+                return await receive()
+            sent = True
+            # FastAPI has matched the route. A token can now be checked against its scope.
+            request = Request(scope, receive)
+            deps = request.app.state.knowledge_bases_dependencies_factory()
+            await require_approved_user(request, deps.store)
+            limit = commit_limit(deps.service.knowledge_file_max_bytes)
+            async with spool(request, 2 * limit, batch=True) as upload:
+                if upload.size > MB:
+                    # Claim the JSON, decoded text and its upload together. Otherwise
+                    # two batches can each hold their text waiting to encode it.
+                    active.body_size = upload.size
+                    cost = 2 * upload.size + write_cost(min(limit, upload.size))
+                    await active.reserve(deps.service.file_budget, cost)
+                    data = await asyncio.to_thread(upload.read)
+                else:
+                    data = upload.read()
+            return {"type": "http.request", "body": data, "more_body": False}
+
+        with transfer(scope, receive) as active:
+            await self.app(scope, batch_receive, send)
+
+
 class FileTransfers:
     """Hold capacity outside middleware that buffers the response."""
 
@@ -213,20 +318,13 @@ class FileTransfers:
         if scope["type"] != "http" or not scope["path"].startswith("/api/knowledge/"):
             return await self.app(scope, receive, send)
         with transfer(scope, receive) as active:
+
+            async def send_if_connected(message: Message) -> None:
+                if not active.disconnected:
+                    await send(message)
+
             try:
-                if scope["method"] == "POST" and scope["path"].endswith("/changes"):
-                    try:
-                        receive = await active.batch_reader(scope)
-                    except ClientDisconnect:
-                        return
-                    except KnowledgeApiError as error:
-                        response = JSONResponse(
-                            {"detail": error.detail},
-                            status_code=error.status_code,
-                            headers=error.headers,
-                        )
-                        return await response(scope, receive, send)
-                await self.app(scope, receive, send)
+                await self.app(scope, receive, send_if_connected)
             except asyncio.CancelledError:
                 if not active.disconnected:
                     raise
