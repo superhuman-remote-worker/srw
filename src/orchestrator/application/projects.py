@@ -267,6 +267,8 @@ def knowledge_bases_dependencies(
             logger=logger,
             knowledge_index=knowledge_index_dependencies(resources),
             turns=resources.kb_write_turns,
+            file_slots=resources.kb_file_slots,
+            knowledge_file_max_bytes=resources.settings.knowledge_file_max_bytes,
         ),
         feeds=resources.kb_feeds,
     )

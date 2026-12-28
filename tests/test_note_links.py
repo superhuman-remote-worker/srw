@@ -496,3 +496,34 @@ def test_a_move_uses_the_connected_root(root):
         after=Names([at, new], [], root=root),
         moved={old: new},
     ) == text.replace("food/soup", "dishes/broth")
+
+
+def test_embedded_destinations_keep_spelling_without_heading_or_width():
+    from shared.runtime.knowledge.note_links import body_links
+
+    links = body_links(
+        '![Bowl|300](<soup bowl.png#top> "Hot") ![[bowl.png|300]] '
+        "[[bowl.png#part]] [Bowl](soup%20bowl.png) `![[sample]]`"
+    )
+    assert [(t.ref, t.markdown, t.embed, t.code) for t in links] == [
+        ("soup bowl.png", True, True, False),
+        ("bowl.png", False, True, False),
+        ("bowl.png", False, False, False),
+        ("soup%20bowl.png", True, False, False),
+        ("sample", False, True, True),
+    ]
+
+
+def test_a_markdown_file_link_keeps_its_new_extension():
+    old, new = "knowledge/party/guide.pdf", "knowledge/party/index.md"
+    assert (
+        repoint(
+            "[Read](guide.pdf#page=3)",
+            at=HERE,
+            now_at=HERE,
+            before=Names([HERE, old], []),
+            after=Names([HERE, new], []),
+            moved={old: new},
+        )
+        == "[Read](index.md#page=3)"
+    )

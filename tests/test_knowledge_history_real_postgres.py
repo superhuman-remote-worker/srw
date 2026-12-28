@@ -339,10 +339,9 @@ async def test_old_note_and_bytes_at_an_unrelated_commit(api):
             ("a" * 40, 404, "version_not_found"),
             (api.forge.repos[REPO].commits[0].sha, 404, "version_not_found"),
         ):
-            assert (
-                await api.refused("GET", f"{route}?commit={commit}", ANNA, status)
-                == code
-            )
+            assert await api.refused(
+                "GET", f"{route}?commit={commit}", ANNA, status
+            ) == ("not_found" if route == file and status == 404 else code)
     assert (
         await api.refused("GET", f"{url}?commit={then}&include=", ANNA, 422)
         == "invalid_parameter"

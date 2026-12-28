@@ -3,7 +3,8 @@
 ``install(app)`` registers everything in the order ``orchestrator.main`` used
 at import, which is load-bearing for middleware: Starlette runs the
 most recently added middleware outermost. The resulting stack, outermost
-first, is CorrelationId → trusted-parent anti-framing → request logging →
+first, is CorrelationId → trusted-parent anti-framing → file transfers →
+request logging →
 CORS → CSRF → the application.
 """
 
@@ -29,6 +30,7 @@ from fastapi.responses import JSONResponse
 from orchestrator.logging_config import CorrelationIdMiddleware
 from orchestrator.security.csrf import CSRFMiddleware
 from orchestrator.services.gitea import GiteaPathError
+from orchestrator.services.kb_files import FileTransfers
 from orchestrator.services.project_status import PROJECT_DELETING_DETAIL
 from shared.anti_framing import TrustedParentAntiFramingMiddleware
 from shared.network_tiers import InvalidNetworkSettings, NetworkTierRefused
@@ -342,6 +344,7 @@ def install(app: FastAPI) -> None:
     app.add_exception_handler(Exception, unhandled_exception_handler)
 
     app.middleware("http")(request_logging_middleware)
+    app.add_middleware(FileTransfers)
 
     app.add_middleware(
         TrustedParentAntiFramingMiddleware,

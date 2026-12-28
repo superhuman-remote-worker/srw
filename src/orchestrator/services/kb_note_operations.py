@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import re
 import secrets
 import unicodedata
@@ -11,11 +12,12 @@ from datetime import datetime
 from typing import Any, Optional
 
 from orchestrator.security.knowledge_access import KnowledgeApiError, KnowledgeBase
-from orchestrator.services import kb_materialize
+from orchestrator.services import kb_files, kb_materialize
 from orchestrator.services import knowledge_bases as reads
 from orchestrator.services.kb_changes import FeedMemory
 from orchestrator.services.kb_history import History
 from orchestrator.services.kb_note_plan import (
+    Asset,
     Branch,
     Desk,
     File,
@@ -28,7 +30,6 @@ from orchestrator.services.kb_note_plan import (
     note_id_at,
 )
 from shared.backlog_tags import OFFICER_ONLY_TAGS, normalize_tags
-from shared.repo_path_safety import check_repo_path_shape
 from shared.runtime.knowledge.note_changes import (
     NoteChange,
     apply_note_change,
@@ -49,9 +50,6 @@ from shared.runtime.knowledge.note_header import (
 from shared.runtime.services.knowledge_graph import slugify
 from shared.runtime.services.knowledge_store import NOTE_ID_MAX
 
-_ROOT = f"{reads.ROOT}/"
-_SEGMENT = re.compile(r"[^\x00-\x1f\x7f/\\]{1,120}")
-
 
 @dataclass(frozen=True)
 class Guard:
@@ -70,38 +68,12 @@ def _refuse(status: int, code: str, message: str, **more: Any) -> KnowledgeApiEr
 
 
 def check_note_path(path: str, *, moving: bool = False) -> str:
-    """The path of a note, or a refusal: it stays in the knowledge folder."""
-    try:
-        check_repo_path_shape(path, what="Note path")
-    except ValueError as error:
-        raise _refuse(422, "invalid_path", str(error)) from error
-    parts = path.split("/")
-    if (
-        parts[0] != reads.ROOT
-        or len(parts) < 2
-        or len(path) > 400
-        or any(
-            not _SEGMENT.fullmatch(part) or part != part.strip() or part[0] == "."
-            for part in parts
-        )
-    ):
-        raise _refuse(
-            422,
-            "invalid_path",
-            f"A path begins with {_ROOT}, and no part of it is empty or begins "
-            "with a dot",
-        )
+    kb_files.check_write_path(path, moving=moving)
     if not is_note_path(path):
         raise _refuse(
             422,
             "invalid_path",
             "A note's file ends with .md and is not called index.md or log.md",
-        )
-    if moving and (any(c in path for c in "[]#^|") or path.lower().endswith(".md.md")):
-        raise _refuse(
-            422,
-            "invalid_path",
-            "A move needs a path without [ ] # ^ | and a name that does not end in .md.md",
         )
     return path
 
@@ -123,9 +95,12 @@ def _owner_matters(header: Mapping[str, Any]) -> tuple[bool, frozenset[str]]:
 
 def check_result(kb: KnowledgeBase, step: Step) -> None:
     """Compare the note across paths so a move cannot bypass owner checks."""
-    if step.text is not None:
-        check_size(step.text)
-        if "\x00" in step.text:
+    if not is_note_path(step.path):
+        return
+    text = step.after.text if step.after else None
+    if text is not None:
+        check_size(text)
+        if "\x00" in text:
             raise _refuse(422, "invalid_text", "A note is text, without NUL characters")
     try:
         before = (
@@ -135,7 +110,7 @@ def check_result(kb: KnowledgeBase, step: Step) -> None:
         )
     except HeaderError:
         before = {}  # A raw file write can repair or delete an unreadable note.
-    after = _header(step.text) if step.text is not None else {}
+    after = _header(text) if text is not None else {}
     if after.get("id") and note_id_at(step.path, after) != step.note_id:
         raise _refuse(
             422, "id_fixed", f"This note is '{step.note_id}', and an id stays"
@@ -235,7 +210,7 @@ class Create:
             text = new_note(self.body, {**header, **self.fields})
         except HeaderError as error:
             raise _refuse(422, "invalid_header", str(error)) from error
-        return Step(note_id, path, text)
+        return Step(note_id, path, File.of(path, text))
 
     async def _place(self, branch: Branch, desk: Desk) -> tuple[str, str]:
         """An id nobody has and a path nobody uses."""
@@ -316,7 +291,7 @@ class Change:
         return Step(
             self.note_id,
             path,
-            text,
+            File.of(path, text),
             before,
             moved_from=before.path if moving else None,
             update_links=self.update_links is not False,
@@ -449,7 +424,9 @@ class Restore:
         if before is None:
             _vacant(branch, path)
         text = keep_id(source.text, path, target)
-        return Step(target, path, text, before, source.commit, moved_from)
+        return Step(
+            target, path, File.of(path, text), before, source.commit, moved_from
+        )
 
 
 @dataclass(frozen=True)
@@ -470,10 +447,10 @@ class Delete:
 
 @dataclass(frozen=True)
 class PutFile:
-    """Store a note's file as it is sent, header included."""
+    """Store the bytes as sent. A note includes its header."""
 
     path: str
-    text: str
+    text: str | bytes | kb_files.Upload
     guard: Guard = Guard()
     #: ``If-None-Match: *``: only when there is no such file.
     only_new: bool = False
@@ -482,11 +459,30 @@ class PutFile:
     archived_too = False
 
     async def plan(self, branch: Branch, desk: Desk) -> Step:
-        path = check_note_path(self.path)
+        path = kb_files.check_write_path(self.path)
         before = await branch.blob(path)
         if before is None:
             _vacant(branch, path)
-        else:
+        if not is_note_path(path):
+            _file_guard(self.guard, branch, path, before, self.only_new)
+            if isinstance(self.text, kb_files.Upload):
+                size = self.text.size
+            elif isinstance(self.text, str) and not self.text.isascii():
+                size = await asyncio.to_thread(lambda: len(self.text.encode()))
+            else:
+                size = len(self.text)
+            if size > branch.limit:
+                raise kb_files.too_large(branch.limit)
+            await desk.dependencies.hold(size)
+            after = await asyncio.to_thread(Asset.of, path, self.text, before)
+            if (
+                before
+                and self.guard.version is None
+                and before.version != after.version
+            ):
+                raise version_required("the file")
+            return Step(None, path, after, before)
+        if before:
             if self.only_new:
                 raise _refuse(412, "version_changed", "This file exists already")
             if self.guard.version is None and (
@@ -507,12 +503,12 @@ class PutFile:
                 )
         else:
             await refuse_taken(note_id, branch, desk, besides=path)
-        return Step(note_id, path, self.text, before)
+        return Step(note_id, path, File.of(path, self.text), before)
 
 
 @dataclass(frozen=True)
 class DeleteFile:
-    """Take a note's file out by its path, also one that cannot be read."""
+    """Remove a file by path, even with an unreadable header."""
 
     path: str
     guard: Guard = Guard()
@@ -521,16 +517,105 @@ class DeleteFile:
     archived_too = True
 
     async def plan(self, branch: Branch, desk: Desk) -> Step:
-        path = check_note_path(self.path)
+        path = kb_files.check_path(self.path)
         before = await branch.blob(path)
         if before is None:
-            raise _refuse(404, "not_found", f"There is no file at {path}")
-        _check_guard(self.guard, branch.versions.get(path))
+            raise kb_files.missing(path)
+        if isinstance(before, Asset):
+            _file_guard(self.guard, branch, path, before)
+        else:
+            _check_guard(self.guard, branch.versions.get(path))
         note_id = branch.notes[path].id if path in branch.notes else None
         return Step(note_id, path, None, before)
 
 
-Command = Create | Change | Delete | PutFile | DeleteFile | Restore
+def _file_guard(
+    guard: Guard,
+    branch: Branch,
+    path: str,
+    before: Asset | None,
+    only_new: bool = False,
+) -> None:
+    if (only_new and before) or (
+        guard.version is not None
+        and (
+            not before
+            or (guard.named and guard.named != branch.versions.get(before.origin.path))
+        )
+    ):
+        current = None
+        if before:
+            current = {"path": path, "version": before.version, "size": before.size}
+        raise _refuse(
+            412,
+            "version_changed",
+            "The file changed or is gone. Check its version",
+            file=current,
+        )
+
+
+@dataclass(frozen=True)
+class MoveFile:
+    path: str
+    to: str
+    guard: Guard = Guard()
+    update_links: bool = True
+
+    op = "move_file"
+    archived_too = False
+
+    async def plan(self, branch: Branch, desk: Desk) -> Step:
+        path = kb_files.check_path(self.path)
+        before = branch.displaced.get(path) or await branch.blob(path)
+        if before is None:
+            raise kb_files.missing(path)
+        moving = self.to != path
+        if moving:
+            kb_files.check_write_path(self.to, moving=True)
+            if is_note_path(path) != is_note_path(self.to):
+                raise _refuse(
+                    422,
+                    "invalid_path",
+                    "A move cannot change a note into a file or a file into a note",
+                )
+        if is_note_path(path):
+            note = branch.notes.get(path)
+            if not note:
+                raise _refuse(
+                    422,
+                    "invalid_header",
+                    "Fix the note header before moving it",
+                    path=path,
+                )
+            if branch.paths.get(note.id) != path:
+                raise _refuse(409, "id_exists", "Another note has this id", path=path)
+            return await Change(
+                note.id,
+                self.guard,
+                path=self.to,
+                update_links=self.update_links if moving else None,
+            ).plan(branch, desk)
+        _file_guard(self.guard, branch, path, before)
+        if moving:
+            if before.size > branch.limit:
+                raise kb_files.too_large(branch.limit)
+            if (
+                self.to not in branch.later_moves
+                or self.to not in branch.files
+                or self.to in branch.displaced
+            ):
+                _vacant(branch, self.to)
+            elif not isinstance(await branch.blob(self.to), Asset):
+                _vacant(branch, self.to)
+        after = (
+            replace(before, path=self.to, update_links=self.update_links)
+            if moving
+            else before
+        )
+        return Step(None, self.to, after, before, moved_from=path if moving else None)
+
+
+Command = Create | Change | Delete | PutFile | MoveFile | DeleteFile | Restore
 
 
 def version_required(what: str) -> KnowledgeApiError:
@@ -557,7 +642,7 @@ class Batch:
 def check_archive(kb: KnowledgeBase, command: Command) -> None:
     if kb.archived and not command.archived_too:
         raise _refuse(
-            409, "archived", "This project is archived, so its notes cannot be changed"
+            409, "archived", "This project is archived, so its files cannot be changed"
         )
 
 
@@ -574,9 +659,11 @@ def _targets(command: Command, branch: Branch) -> tuple[set[str], set[str]]:
         paths.add(
             command.path or f"{(command.folder or reads.ROOT).rstrip('/')}/{note_id}.md"
         )
-    elif isinstance(command, (PutFile, DeleteFile)):
+    elif isinstance(command, (PutFile, DeleteFile, MoveFile)):
         paths.add(command.path)
-        if isinstance(command, PutFile):
+        if isinstance(command, MoveFile):
+            paths.add(command.to)
+        if isinstance(command, PutFile) and is_note_path(command.path):
             try:
                 ids.add(note_id_at(command.path, _header(command.text)))
             except KnowledgeApiError:
@@ -612,7 +699,11 @@ async def make_plan(command: Command | Batch, desk: Desk, branch: Branch) -> Pla
                 removed.add(path)
         if isinstance(item, (Create, Restore)):
             scan = True
-        if isinstance(item, (PutFile, DeleteFile)):
+        if isinstance(item, MoveFile):
+            files.add(item.path)
+            if item.path != item.to and (item.update_links or is_note_path(item.path)):
+                scan = True
+        if isinstance(item, (PutFile, DeleteFile)) and is_note_path(item.path):
             files.add(item.path)
             if isinstance(item, PutFile):
                 puts.add(item.path)
@@ -643,6 +734,12 @@ async def make_plan(command: Command | Batch, desk: Desk, branch: Branch) -> Pla
                 raise item.error
             if desk.batch:
                 check_archive(desk.kb, item)
+            if isinstance(item, MoveFile):
+                branch.later_moves = {
+                    later.path
+                    for later in commands[index + 1 :]
+                    if isinstance(later, MoveFile) and later.path != later.to
+                }
             step = await item.plan(branch, desk)
             if isinstance(item, Create) and not item.id and not item.path:
                 desk.generated_ids[str(index)] = step.note_id
@@ -654,7 +751,8 @@ async def make_plan(command: Command | Batch, desk: Desk, branch: Branch) -> Pla
                 raise
             ids, paths = _targets(target, branch)
             if step:
-                ids.add(step.note_id)
+                if step.note_id:
+                    ids.add(step.note_id)
                 paths.add(step.path)
             if path := error.detail.get("path"):
                 if path in failed_paths:
@@ -666,11 +764,14 @@ async def make_plan(command: Command | Batch, desk: Desk, branch: Branch) -> Pla
             detail.pop("note", None)
             errors.append({"index": index, "status": error.status_code, **detail})
             continue
-        previous = (
-            branch.versions.get(step.path)
-            if isinstance(item, (PutFile, DeleteFile))
-            else branch.version(step.note_id)
-        )
+        if isinstance(step.before, Asset):
+            previous = branch.versions.get(step.before.origin.path)
+        elif isinstance(step.after, Asset):
+            previous = None
+        elif isinstance(item, (PutFile, DeleteFile)):
+            previous = branch.versions.get(item.path)
+        else:
+            previous = branch.version(step.note_id)
         branch.apply(item.op, step, previous)
     if errors:
         raise _refuse(
@@ -679,4 +780,6 @@ async def make_plan(command: Command | Batch, desk: Desk, branch: Branch) -> Pla
             "Some operations cannot be applied",
             errors=errors,
         )
+    if branch.displaced:
+        _vacant(branch, next(iter(branch.displaced)))
     return await branch.finish()

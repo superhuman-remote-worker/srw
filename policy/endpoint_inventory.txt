@@ -394,6 +394,7 @@ GET    /api/knowledge/bases/{kb_id}/deleted                                     
 GET    /api/knowledge/bases/{kb_id}/files                                               pat=knowledge:read  gated:require_knowledge_base
 DELETE /api/knowledge/bases/{kb_id}/files/{path:path}                                   pat=knowledge:write gated:require_knowledge_base
 GET    /api/knowledge/bases/{kb_id}/files/{path:path}                                   pat=knowledge:read  gated:require_knowledge_base
+PATCH  /api/knowledge/bases/{kb_id}/files/{path:path}                                   pat=knowledge:write gated:require_knowledge_base
 PUT    /api/knowledge/bases/{kb_id}/files/{path:path}                                   pat=knowledge:write gated:require_knowledge_base
 GET    /api/knowledge/bases/{kb_id}/notes                                               pat=knowledge:read  gated:require_knowledge_base
 POST   /api/knowledge/bases/{kb_id}/notes                                               pat=knowledge:write gated:require_knowledge_base

@@ -166,7 +166,7 @@ class Names:
         # knowledge/ if there is another such path below this note.
         candidates = (name,) if link.markdown else (name, root, path, "/" + path)
         for candidate in candidates:
-            if not original.lower().endswith(".md"):
+            if not link.markdown and not original.lower().endswith(".md"):
                 candidate = _stem(candidate)
             if link.markdown:
                 if re.search(r"%[0-9a-fA-F]{2}", link.ref):
@@ -192,6 +192,7 @@ class Link:
     angle: bool = False
     code: bool = False
     related: bool = False
+    embed: bool = False
 
     @property
     def slug(self) -> str:
@@ -318,6 +319,7 @@ def body_links(body: str, *, related: bool = False) -> list[Link]:
             match.start(kind),
             kind != "wiki",
             angle=kind == "angle",
+            embed=match.start() > 0 and body[match.start() - 1] == "!",
             code=bool(mask[match.start()]),
             related=related,
         )

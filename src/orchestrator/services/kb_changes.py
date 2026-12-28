@@ -23,7 +23,7 @@ import json
 import re
 import sys
 import time
-from collections import OrderedDict
+from collections import OrderedDict, defaultdict, deque
 from collections.abc import Awaitable, Callable, Hashable, Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
@@ -112,6 +112,10 @@ class Files:
     versions: Mapping[str, str]
     #: The paths of those that are notes.
     notes: frozenset[str]
+    sizes: Mapping[str, int] = field(default_factory=dict)
+    modes: Mapping[str, str] = field(default_factory=dict)
+    #: Submodules and a file in place of the knowledge folder block writes.
+    blocked: frozenset[str] = frozenset()
 
 
 _NO_FILES = Files({}, frozenset())
@@ -245,7 +249,32 @@ class Git:
                 if entry.get("type") == "blob"
                 and str(entry.get("path") or "").startswith(f"{reads.ROOT}/")
             }
-            return Files(versions, frozenset(knowledge_blob_map(tree, reads.ROOT)))
+            return Files(
+                versions,
+                frozenset(knowledge_blob_map(tree, reads.ROOT)),
+                {
+                    e["path"]: e["size"]
+                    for e in tree
+                    if e.get("path") in versions and e.get("size") is not None
+                },
+                {
+                    e["path"]: str(e.get("mode") or "")
+                    for e in tree
+                    if e.get("path") in versions
+                },
+                frozenset(
+                    e["path"]
+                    for e in tree
+                    if (
+                        e.get("type") == "commit"
+                        and e["path"].startswith(f"{reads.ROOT}/")
+                    )
+                    or (
+                        e.get("type") in ("blob", "commit")
+                        and e.get("path") == reads.ROOT
+                    )
+                ),
+            )
 
         return await self.memory.files.get((*self.repository, commit), read)
 
@@ -286,10 +315,11 @@ class _Feed(Git):
     # -- the index --------------------------------------------------------------
 
     async def mark(self) -> tuple[Any, ...]:
-        """Another value after every note that SRW stored or removed, by any
-        orchestrator."""
+        """Notice a stored note or a new Git head on any orchestrator."""
         row = await self.dependencies.vector_db.fetchrow(
-            "SELECT COUNT(*), MAX(indexed_at) FROM knowledge_index WHERE kb_id = $1",
+            """SELECT COUNT(*), MAX(indexed_at),
+                      (SELECT source_head FROM kb_index_watermark WHERE kb_id = $1)
+               FROM knowledge_index WHERE kb_id = $1""",
             self.kb.id,
         )
         return tuple(row)
@@ -423,8 +453,15 @@ class _Feed(Git):
                 **more,
             }
 
-        for path in altered - notes:
-            entries[path] = entry("changed", path, False)
+        by_version = defaultdict(deque)
+        for path in sorted(gone - old.notes):
+            by_version[old.versions[path]].append(path)
+        for path in sorted(altered - notes):
+            previous = by_version[new.versions[path]]
+            moved = previous.popleft() if previous else None
+            if moved:
+                gone.remove(moved)
+            entries[path] = entry("changed", path, False, moved_from=moved)
         for path, reason in view.broken.items():
             entries[path] = entry("unreadable", path, True, error=reason)
         for path, (note_id, title) in view.notes.items():

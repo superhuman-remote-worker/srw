@@ -123,6 +123,7 @@ class ApplicationResources:
     kb_write_turns: CommitTurns
     #: What the change feeds of the knowledge bases keep between requests.
     kb_feeds: FeedMemory
+    kb_file_slots: asyncio.Semaphore
     cloud_task_registry: CloudTaskRegistry
     project_repair_state: ProjectRepairState
     stateless_workspace_ensure_registry: StatelessWorkspaceEnsureRegistry

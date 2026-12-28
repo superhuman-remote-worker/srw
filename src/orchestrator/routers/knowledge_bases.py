@@ -13,12 +13,15 @@ Design: knowledge-base/knowledge/features/knowledge_base_api.md §5.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import asyncio
+from collections.abc import AsyncIterator
+from dataclasses import dataclass, replace
 from typing import Any
 
 from fastapi import APIRouter, Depends, Header, Query, Request, Response
 
 from orchestrator.schemas.knowledge_bases import (
+    FileMove,
     KnowledgeChanges,
     KnowledgeSearch,
     NoteChangeRequest,
@@ -33,10 +36,13 @@ from orchestrator.security.knowledge_access import (
 from orchestrator.services import kb_note_commands as commands
 from orchestrator.services import (
     kb_changes,
+    kb_files,
+    kb_note_plan,
     kb_history,
     kb_note_requests,
     knowledge_bases,
 )
+
 
 router = APIRouter(prefix="/api/knowledge", tags=["knowledge bases"])
 
@@ -61,7 +67,7 @@ def _has_nul(value: Any) -> bool:
 
 async def get_knowledge_bases_dependencies(
     request: Request,
-) -> KnowledgeBasesDependencies:
+) -> AsyncIterator[KnowledgeBasesDependencies]:
     """Reject NUL before a parameter can reach PostgreSQL or Git."""
     if _has_nul(request.path_params.get("note_id")):
         raise KnowledgeApiError(404, "not_found", "There is no such note")
@@ -73,11 +79,27 @@ async def get_knowledge_bases_dependencies(
             raise KnowledgeApiError(
                 422, "invalid_parameter", "Send a JSON body"
             ) from None
+    if isinstance(body, dict) and isinstance(body.get("operations"), list):
+        # A file's text goes only to Git. It may contain any UTF-8 bytes.
+        body = {
+            **body,
+            "operations": [
+                {**op, "text": None}
+                if isinstance(op, dict)
+                and op.get("op") == "put_file"
+                and isinstance(op.get("path"), str)
+                and not kb_note_plan.is_note_path(op["path"])
+                else op
+                for op in body["operations"]
+            ],
+        }
     if _has_nul((request.path_params, request.query_params.multi_items(), body)):
         raise KnowledgeApiError(
             422, "invalid_parameter", "Parameters cannot contain NUL"
         )
-    return request.app.state.knowledge_bases_dependencies_factory()
+    deps = request.app.state.knowledge_bases_dependencies_factory()
+    with kb_files.transfer(request.scope, request.receive) as active:
+        yield replace(deps, service=replace(deps.service, transfer=active))
 
 
 @router.get("/bases")
@@ -163,7 +185,7 @@ async def get_note(
     kb_id: str,
     note_id: str,
     commit: str | None = None,
-    include: str = Query("", description="`links` names the notes on both ends"),
+    include: list[str] = Query([], description="links, targets or both"),
     dependencies: KnowledgeBasesDependencies = Depends(
         get_knowledge_bases_dependencies
     ),
@@ -179,11 +201,19 @@ async def get_note(
             )
         history = await kb_history.history(kb, dependencies.service, dependencies.feeds)
         return await history.note(note_id, kb_history.commit_id(commit))
-    if include not in ("", "links"):
-        raise KnowledgeApiError(422, "invalid_parameter", "include knows only links")
-    return await knowledge_bases.get_note(
-        kb, note_id, include=[include], dependencies=dependencies.service
+    fields = {name.strip() for part in include for name in part.split(",")}
+    if fields - {"", "links", "targets"}:
+        raise KnowledgeApiError(
+            422, "invalid_parameter", "Use links or targets for include"
+        )
+    if "targets" in fields:
+        history = await kb_history.history(kb, dependencies.service, dependencies.feeds)
+    note = await knowledge_bases.get_note(
+        kb, note_id, include=list(fields), dependencies=dependencies.service
     )
+    if "targets" in fields:
+        note["targets"] = await kb_note_plan.targets(history, note)
+    return note
 
 
 @router.get("/bases/{kb_id}/notes/{note_id}/versions")
@@ -351,7 +381,11 @@ async def apply_changes(
         actor=commands.Actor.of(user),
         message=body.message,
         idempotency_key=body.idempotency_key,
-        digest=kb_note_requests.digest("batch", kb.id, None, body),
+        digest=await asyncio.to_thread(
+            kb_note_requests.digest, "batch", kb.id, None, body
+        )
+        if body.idempotency_key
+        else "",
         dependencies=dependencies.service,
     )
 
@@ -428,21 +462,26 @@ async def get_file(
         get_knowledge_bases_dependencies
     ),
 ) -> Response:
-    """The Markdown file of a note, byte for byte, with its version as ``ETag``."""
+    """Return bytes from a single Git tree, with the blob id as ETag."""
     _user, kb = await require_knowledge_base(request, dependencies.store, kb_id)
-    path = commands.check_note_path(path)
-    if commit is not None:
-        history = await kb_history.history(kb, dependencies.service, dependencies.feeds)
-        text, version = await history.read_file(path, kb_history.commit_id(commit))
-    else:
-        text, version = await knowledge_bases.read_file(
-            kb, path, dependencies=dependencies.service
-        )
-    return Response(
-        text.encode("utf-8"),
-        media_type="text/markdown; charset=utf-8",
-        headers={"ETag": f'"{version}"', "X-Content-Type-Options": "nosniff"},
+    history = await kb_history.history(kb, dependencies.service, dependencies.feeds)
+    ref, files = await history.file_at(kb_files.check_path(path), commit)
+    version = files.versions[path]
+    for header in request.headers.getlist("if-none-match"):
+        if any(
+            tag.strip().removeprefix("W/") in ("*", f'"{version}"')
+            for tag in header.split(",")
+        ):
+            return kb_files.response(path, version, None)
+    size = files.sizes.get(path, kb_files.READ_LIMIT)
+    if size > kb_files.READ_LIMIT:
+        raise kb_files.too_large(kb_files.READ_LIMIT)
+    await dependencies.service.hold(size)
+    data = await kb_files.read_bytes(
+        history.client, history.ref.repo, ref, path, version, kb_files.READ_LIMIT
     )
+    media = await asyncio.to_thread(kb_files.media_type, path, data)
+    return kb_files.response(path, version, data, media)
 
 
 @router.put("/bases/{kb_id}/files/{path:path}")
@@ -456,24 +495,53 @@ async def put_file(
         get_knowledge_bases_dependencies
     ),
 ) -> dict[str, Any]:
-    """Store a note's Markdown file as it is sent, header included.
-
-    ``If-None-Match: *`` only creates, ``If-Match: "<version>"`` only replaces
-    that version, and ``If-Match: *`` replaces whatever is there. Replacing a
-    file without one of them is refused with 428. The answer is the note.
-    """
+    """Store the file as sent. Only a note needs a readable header."""
     user, kb = await require_knowledge_base(
-        request, dependencies.store, kb_id, need="write"
+        request, dependencies.store, kb_id, need="write", project_only=True
+    )
+    async with kb_note_requests.upload(
+        request, path, dependencies.service.knowledge_file_max_bytes
+    ) as content:
+        return await commands.run(
+            commands.PutFile(
+                path,
+                content,
+                kb_note_requests.guard(if_match),
+                only_new=if_none_match == "*",
+            ),
+            kb,
+            actor=commands.Actor.of(user),
+            dependencies=dependencies.service,
+        )
+
+
+@router.patch("/bases/{kb_id}/files/{path:path}")
+async def move_file(
+    request: Request,
+    kb_id: str,
+    path: str,
+    body: FileMove,
+    if_match: str | None = Header(None),
+    dependencies: KnowledgeBasesDependencies = Depends(
+        get_knowledge_bases_dependencies
+    ),
+) -> dict[str, Any]:
+    """Move a file, keeping links to it unless asked to leave them alone."""
+    user, kb = await require_knowledge_base(
+        request, dependencies.store, kb_id, need="write", project_only=True
     )
     return await commands.run(
-        commands.PutFile(
+        commands.MoveFile(
             path,
-            await kb_note_requests.text_of(request),
-            kb_note_requests.guard(if_match),
-            only_new=if_none_match == "*",
+            body.to,
+            kb_note_requests.guard(if_match, body.version),
+            body.update_links,
         ),
         kb,
         actor=commands.Actor.of(user),
+        message=body.message,
+        idempotency_key=body.idempotency_key,
+        digest=kb_note_requests.digest("move_file", kb.id, path, body, if_match),
         dependencies=dependencies.service,
     )
 
@@ -488,9 +556,9 @@ async def delete_file(
         get_knowledge_bases_dependencies
     ),
 ) -> dict[str, Any]:
-    """Delete a note's file by its path, also one that cannot be read as a note."""
+    """Delete a file by path, including a note with a broken header."""
     user, kb = await require_knowledge_base(
-        request, dependencies.store, kb_id, need="write"
+        request, dependencies.store, kb_id, need="write", project_only=True
     )
     return await commands.run(
         commands.DeleteFile(path, kb_note_requests.guard(if_match)),

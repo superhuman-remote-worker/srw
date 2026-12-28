@@ -1,0 +1,128 @@
+"""Plan file operations against tree metadata without a forge download."""
+
+from datetime import datetime, timezone
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+from uuid import uuid4
+
+import pytest
+
+from orchestrator.security.knowledge_access import KnowledgeApiError, KnowledgeBase
+from orchestrator.services.kb_changes import Files
+from orchestrator.services.kb_files import MB
+from orchestrator.services.kb_note_commands import _payload
+from orchestrator.services.kb_note_operations import (
+    Batch,
+    DeleteFile,
+    Guard,
+    MoveFile,
+    PutFile,
+    make_plan,
+)
+from orchestrator.services.kb_note_plan import Branch, Desk
+from shared.runtime.services.forge import git_blob_sha
+
+pytestmark = pytest.mark.asyncio
+A, B, C = ("knowledge/" + name for name in ("a.png", "b.png", "c.png"))
+VA, VB = git_blob_sha(b"a"), git_blob_sha(b"b")
+
+
+def branch(limit=25, sizes=None):
+    kb = KnowledgeBase(uuid4(), "Garden", "owner")
+    service = SimpleNamespace(
+        knowledge_file_max_bytes=limit * MB,
+        vector_db=SimpleNamespace(
+            fetch=AsyncMock(return_value=[]), fetchval=AsyncMock(return_value=None)
+        ),
+        hold=AsyncMock(),
+    )
+    history = SimpleNamespace(
+        kb=kb,
+        dependencies=service,
+        client=AsyncMock(),
+        ref=SimpleNamespace(forge="github", repo="soup"),
+        texts=AsyncMock(return_value={}),
+    )
+    desk = Desk(kb, service, True, datetime.now(timezone.utc), {})
+    return desk, Branch(
+        history, "head", Files({A: VA, B: VB}, frozenset(), sizes or {A: 1, B: 1})
+    )
+
+
+async def plan(*ops, **settings):
+    desk, tree = branch(**settings)
+    result = await make_plan(Batch(list(ops), True), desk, tree)
+    tree.history.client.read_blob.assert_not_called()
+    return result
+
+
+async def test_swap_and_chain_keep_each_source_and_guard():
+    swap = await plan(MoveFile(A, B, Guard(VA)), MoveFile(B, A, Guard(VB)))
+    assert {c.path: (c.before.version, c.after.version) for c in swap.changes} == {
+        A: (VA, VB),
+        B: (VB, VA),
+    }
+    assert sorted(swap.moves.values()) == [(A, B), (B, A)]
+    assert [(r["path"], r["previous_version"], r["version"]) for r in swap.results] == [
+        (B, VA, VA),
+        (A, VB, VB),
+    ]
+    chain = await plan(MoveFile(A, B), MoveFile(B, C))
+    assert {c.path: c.after.version if c.after else None for c in chain.changes} == {
+        A: None,
+        B: VA,
+        C: VB,
+    }
+    swap = await plan(MoveFile(A, C), MoveFile(B, A), MoveFile(C, B))
+    assert [r["version"] for r in swap.results] == [VA, VB, VA]
+    assert swap.results[0]["path"] == B
+    assert swap.outcome(True)["versions"] == {}
+
+
+async def test_same_bytes_and_reuse_of_an_old_path():
+    same = await plan(PutFile(A, "a"), MoveFile(A, A))
+    assert not same.changes and all(r["already_applied"] for r in same.results)
+    put = await plan(
+        MoveFile(A, C), PutFile(A, "new"), DeleteFile(B), PutFile(B, "soup")
+    )
+    assert [r["path"] for r in put.results] == [C, A, B, B]
+    assert [r["version"] for r in put.results] == [
+        VA,
+        git_blob_sha(b"new"),
+        None,
+        git_blob_sha(b"soup"),
+    ]
+    assert dict(put.moves.values()) == {A: C}
+    assert [r["previous_version"] for r in put.results] == [VA, None, VB, None]
+    changed = await plan(MoveFile(A, C), PutFile(C, "soup", Guard(VA)))
+    assert changed.results[-1]["previous_version"] == VA
+    with pytest.raises(KnowledgeApiError) as caught:
+        await plan(PutFile(A, "new"), PutFile(B, "old", Guard(VA)))
+    assert [e["status"] for e in caught.value.detail["errors"]] == [428, 412]
+
+
+async def test_github_reuses_an_existing_blob_without_downloading_it():
+    desk, tree = branch()
+    result = await make_plan(Batch([MoveFile(A, C)], False), desk, tree)
+    added = next(c for c in result.changes if c.after)
+    assert await _payload(added, tree.history, tree.head) == {
+        "operation": "create",
+        "path": C,
+        "blob": VA,
+    }
+    tree.history.client.read_blob.assert_not_called()
+
+
+async def test_commit_limit_counts_destinations_once():
+    ops = [MoveFile(A, C), MoveFile(B, A)]
+    result = await plan(*ops, sizes={A: 25 * MB, B: 25 * MB})
+    assert len(result.changes) == 3
+    with pytest.raises(KnowledgeApiError) as caught:
+        await plan(*ops, limit=60, sizes={A: 30 * MB, B: 30 * MB + 1})
+    assert (
+        caught.value.status_code == 413
+        and caught.value.detail["code"] == "commit_too_large"
+    )
+    with pytest.raises(KnowledgeApiError) as caught:
+        await plan(*ops, limit=1, sizes={A: MB + 1, B: 1})
+    assert caught.value.detail["errors"][0]["code"] == "file_too_large"

@@ -1265,6 +1265,7 @@ orchestrator:
 
 | Key | Shipped value | Meaning |
 |---|---|---|
+| `orchestrator.knowledgeFileMaxMb` | `25` | Largest knowledge file to write or move in MB (1 to 100). Every version stays in the repository at full size. |
 | `orchestrator.containerIdleRelease.enabled` | `false` | Release container workspaces that wait for a person |
 | `orchestrator.containerIdleRelease.waitMinutes` | `15` | Minutes a workspace stays warm after the wait starts, or after the last IDE or SSH connection ends, whichever is later |
 | `orchestrator.containerIdleRelease.maxFailuresPastMark` | `5` | How many passes of a Session's release may fail after its processes were stopped before the release is held |

@@ -6,6 +6,8 @@ that contradict each other.
 
 from __future__ import annotations
 
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from typing import Any, Mapping, Optional
 from uuid import UUID
 
@@ -13,6 +15,7 @@ from fastapi import Request
 
 from orchestrator.schemas.knowledge_bases import (
     CreateOperation,
+    FileMove,
     KnowledgeChanges,
     NoteChangeRequest,
     NoteCreate,
@@ -21,6 +24,8 @@ from orchestrator.schemas.knowledge_bases import (
     UpdateOperation,
 )
 from orchestrator.security.knowledge_access import KnowledgeApiError
+from orchestrator.services import kb_files
+from orchestrator.services.kb_note_plan import is_note_path
 from orchestrator.services.kb_changes import FeedMemory
 from orchestrator.services.kb_history import commit_id
 from orchestrator.services.kb_note_commands import (
@@ -32,6 +37,7 @@ from orchestrator.services.kb_note_commands import (
     Delete,
     DeleteFile,
     Guard,
+    MoveFile,
     PutFile,
     Refusal,
     Restore,
@@ -200,6 +206,8 @@ def _operation(op: Operation, memory: FeedMemory) -> Command:
         return Delete(op.id, named)
     if op.op == "put_file":
         return PutFile(op.path, op.text, named)
+    if op.op == "move_file":
+        return MoveFile(op.path, op.to, named, op.update_links)
     return DeleteFile(op.path, named)
 
 
@@ -226,7 +234,7 @@ def digest(
     route: str,
     kb_id: UUID,
     note_id: Optional[str],
-    body: NoteCreate | NoteChangeRequest | NoteRestore | KnowledgeChanges,
+    body: NoteCreate | NoteChangeRequest | NoteRestore | KnowledgeChanges | FileMove,
     if_match: Optional[str] = None,
 ) -> str:
     """What makes two requests the same: everything but the key. Fields the
@@ -238,19 +246,20 @@ def digest(
     )
 
 
-async def text_of(request: Request) -> str:
-    """The request's bytes as a note's text, no more than one can hold."""
-    received = bytearray()
-    async for part in request.stream():
-        received += part
-        if len(received) > MAX_NOTE_BYTES:
-            raise KnowledgeApiError(
-                413, "note_too_large", f"A note holds at most {MAX_NOTE_BYTES} bytes"
-            )
-    try:
-        return received.decode("utf-8")
-    except UnicodeDecodeError as error:
-        raise _invalid("A note is UTF-8 text", "invalid_text") from error
+@asynccontextmanager
+async def upload(
+    request: Request, path: str, limit: int
+) -> AsyncIterator[str | kb_files.Upload]:
+    note = is_note_path(path)
+    async with kb_files.spool(request, MAX_NOTE_BYTES if note else limit) as sent:
+        if not note:
+            yield sent
+            return
+        try:
+            text = sent.read().decode("utf-8")
+        except UnicodeDecodeError as error:
+            raise _invalid("A note is UTF-8 text", "invalid_text") from error
+        yield text
 
 
-__all__ = ["batch", "change", "creation", "digest", "guard", "restore", "text_of"]
+__all__ = ["batch", "change", "creation", "digest", "guard", "restore", "upload"]

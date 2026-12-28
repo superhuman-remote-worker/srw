@@ -19,6 +19,7 @@ exception, and it only builds resources (``build_application_resources``).
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
@@ -208,6 +209,7 @@ def build_application_resources(
         kb_embedder=KbEmbedder(),
         kb_write_turns=CommitTurns(),
         kb_feeds=FeedMemory(),
+        kb_file_slots=asyncio.Semaphore(4),
         cloud_task_registry=CloudTaskRegistry(),
         project_repair_state=ProjectRepairState(),
         stateless_workspace_ensure_registry=StatelessWorkspaceEnsureRegistry(),

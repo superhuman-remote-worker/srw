@@ -50,6 +50,7 @@ spec:
         # The session subagent fan-out switch is read once at startup and is
         # the rollback lever (parallel_subagents.md §12): clearing it must
         # replace every replica even when the optional Reloader is disabled.
+        checksum/knowledge-file-limit: {{ .Values.orchestrator.knowledgeFileMaxMb | default 25 | toString | sha256sum | quote }}
         checksum/session-composer: {{ .Values.orchestrator.sessionComposer | default "off" | sha256sum | quote }}
         checksum/session-subagent-fanout-lanes: {{ dict "sessionSubagentFanoutLanes" (.Values.orchestrator.sessionSubagentFanoutLanes | default "") | toJson | sha256sum | quote }}
         # Completion/control policy is read once at process startup. Hash the
@@ -1829,6 +1830,11 @@ spec:
                 configMapKeyRef:
                   name: {{ include "srw.configMapName" . }}
                   key: AUTO_ASSIGN_ENABLED
+            - name: KNOWLEDGE_FILE_MAX_MB
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ include "srw.configMapName" . }}
+                  key: KNOWLEDGE_FILE_MAX_MB
             - name: PEER_MESSAGES_PER_HOUR
               valueFrom:
                 configMapKeyRef:

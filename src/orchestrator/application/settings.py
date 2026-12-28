@@ -331,6 +331,7 @@ class DeploymentSettings:
     #: batches already in flight are still settled by the recovery path.
     session_subagent_fanout_lanes: frozenset[str] = frozenset()
     session_composer: str = "off"
+    knowledge_file_max_bytes: int = 25 * 1024 * 1024
     #: The deployment's default SSH host-key pins
     #: (``orchestrator.workspaceSshKnownHosts``): known_hosts lines
     #: an SSH connector without a pin of its own is checked against.
@@ -484,6 +485,18 @@ class DeploymentSettings:
     def from_environment(cls) -> DeploymentSettings:
         return cls(
             auto_assign_enabled=_enabled("AUTO_ASSIGN_ENABLED", "true"),
+            knowledge_file_max_bytes=int(
+                min(
+                    100,
+                    parse_positive_number(
+                        "KNOWLEDGE_FILE_MAX_MB",
+                        os.environ.get("KNOWLEDGE_FILE_MAX_MB"),
+                        default=25,
+                        minimum=1,
+                    ),
+                )
+            )
+            * (1024 * 1024),
             peer_messages_per_hour=int(
                 parse_positive_number(
                     "PEER_MESSAGES_PER_HOUR",

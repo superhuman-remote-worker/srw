@@ -4,6 +4,7 @@ next operation sees the result of the previous one.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import unicodedata
 from collections import Counter
@@ -14,8 +15,10 @@ from typing import Any
 from urllib.parse import unquote
 
 from orchestrator.security.knowledge_access import KnowledgeApiError, KnowledgeBase
+from orchestrator.services import kb_files
 from orchestrator.services import knowledge_bases as reads
 from orchestrator.services.kb_changes import Files
+from orchestrator.services.kb_files import MAX_NOTE_BYTES, MB
 from orchestrator.services.kb_history import History, note_path_rank
 from orchestrator.services.kb_reindex import (
     OKF_PARSER_VERSION,
@@ -31,11 +34,10 @@ from shared.runtime.knowledge.note_header import (
     load_header,
     split_note,
 )
-from shared.runtime.knowledge.note_links import Named, Names, repoint
+from shared.runtime.knowledge.note_links import Named, Names, body_links, repoint
 from shared.runtime.services.forge import git_blob_sha
 from shared.runtime.services.knowledge_store import NOTE_ID_MAX
 
-MAX_NOTE_BYTES = 1_000_000
 MAX_FILES = 500
 
 
@@ -70,7 +72,7 @@ def check_size(text: str, *, link_path: str | None = None) -> None:
             raise KnowledgeApiError(
                 413,
                 "note_too_large",
-                message + ". With update_links: false only the note moves",
+                message + ". With update_links: false only the file moves",
                 path=link_path,
             )
         raise KnowledgeApiError(413, "note_too_large", message)
@@ -156,18 +158,77 @@ class Blob:
 class File(Blob):
     text: str
 
+    @property
+    def size(self) -> int:
+        return len(self.text.encode())
+
     @classmethod
     def of(cls, path: str, text: str) -> File:
         return cls(path, git_blob_sha(text.encode("utf-8")), text)
 
 
+@dataclass(frozen=True, eq=False)
+class Origin:
+    """A path can be freed and used by a different file in the same batch."""
+
+    path: str | None
+
+
+def _bytes(source: str | bytes | kb_files.Upload) -> bytes:
+    if isinstance(source, kb_files.Upload):
+        return source.read()
+    return source if isinstance(source, bytes) else source.encode()
+
+
+@dataclass(frozen=True)
+class Asset(Blob):
+    """Unchanged bytes stay in Git until the forge needs them for a commit."""
+
+    origin: Origin
+    size: int
+    data: bytes | str | kb_files.Upload | None = field(default=None, repr=False)
+    update_links: bool = True
+
+    @classmethod
+    def of(
+        cls,
+        path: str,
+        source: bytes | str | kb_files.Upload,
+        before: Asset | None = None,
+    ) -> Asset:
+        data = _bytes(source)
+        return cls(
+            path,
+            git_blob_sha(data),
+            before.origin if before else Origin(None),
+            len(data),
+            source,
+            before.update_links if before else True,
+        )
+
+    async def read(self, history: History, head: str, limit: int) -> bytes:
+        if self.size > limit:
+            raise kb_files.too_large(limit)
+        await history.dependencies.hold(self.size)
+        if self.data is not None:
+            return await asyncio.to_thread(_bytes, self.data)
+        return await kb_files.read_bytes(
+            history.client,
+            history.ref.repo,
+            head,
+            self.origin.path,
+            self.version,
+            limit,
+        )
+
+
 @dataclass(frozen=True)
 class Step:
-    """Compare the same note on both sides, even if it changed paths."""
+    """Compare the same file on both sides, even if it changed paths."""
 
     note_id: str | None
     path: str
-    text: str | None
+    after: File | Asset | None
     before: Blob | None = None
     restored_from: str | None = None
     moved_from: str | None = None
@@ -176,9 +237,10 @@ class Step:
     @property
     def unchanged(self) -> bool:
         return bool(
-            isinstance(self.before, File)
+            self.before
+            and self.after
             and self.path == self.before.path
-            and self.text == self.before.text
+            and self.after.version == self.before.version
         )
 
 
@@ -188,7 +250,7 @@ class FileChange:
 
     path: str
     before: Blob | None
-    after: File | None
+    after: File | Asset | None
     old_id: str | None
     note_id: str | None
 
@@ -203,15 +265,20 @@ class FileChange:
 class Plan:
     changes: list[FileChange]
     obsolete: list[Blob]
-    moves: dict[str, tuple[str, str]]
+    moves: dict[str | Origin, tuple[str, str]]
     restores: dict[str, str]
     results: list[dict[str, Any]]
     links: list[dict[str, Any]]
     # Also needed when a single write changed nothing and the index is behind.
     note: File | None
+    head: str
 
     def outcome(self, batch: bool) -> dict[str, Any]:
-        versions = {r["path"]: r["version"] for r in self.results if r["version"]}
+        versions = {
+            r["path"]: r["version"]
+            for r in self.results
+            if r["version"] and is_note_path(r["path"])
+        }
         versions.update(
             {
                 c.path: c.after.version if c.after else None
@@ -223,9 +290,15 @@ class Plan:
         if batch:
             return {**common, "results": self.results}
         result = self.results[0]
+        if "size" in result:
+            common.update(
+                kind="file",
+                size=result["size"],
+                previous_commit=self.head if result["previous_version"] else None,
+            )
         return {
             **common,
-            "operation": "delete" if self.note is None else result["op"],
+            "operation": "delete" if result["version"] is None else result["op"],
             "note_id": result["id"],
             "path": result["path"],
             "version": result["version"],
@@ -290,10 +363,16 @@ class Branch:
 
     def __init__(self, history: History, head: str, snapshot: Files):
         self.history, self.head, self.versions = history, head, snapshot.versions
+        self.snapshot = snapshot
         self.note_paths = snapshot.notes
+        self.limit = history.dependencies.knowledge_file_max_bytes
+        self.symlinks = {p for p, mode in snapshot.modes.items() if mode == "120000"}
+        self.later_moves: set[str] = set()
+        self.displaced: dict[str, Asset] = {}
+        self.result_keys: list[Origin | None] = []
         self.originals: dict[str, Blob] = {}
-        self.edited: dict[str, File | None] = {}
-        self.files = set(self.versions)
+        self.edited: dict[str, File | Asset | None] = {}
+        self.files = set(self.versions) | snapshot.blocked
         self.directories = Counter(
             folder for path in self.files for folder in _parents(path)
         )
@@ -326,7 +405,7 @@ class Branch:
                 if row["note_id"]:
                     self.stale[row["note_id"]] = Blob(path, row["blob_sha"])
                 continue
-            if path not in self.note_paths:
+            if path not in self.note_paths or path in self.symlinks:
                 continue
             if note_id := row["note_id"]:
                 aliases = json.loads(row["aliases"]) if row["aliases"] else None
@@ -350,9 +429,9 @@ class Branch:
         puts: set[str] | None = None,
     ) -> None:
         """Only search the rest of the tree when an operation needs its names."""
-        unknown = self.note_paths - self.indexed - self.broken
+        unknown = self.note_paths - self.indexed - self.broken - self.symlinks
         requested = {self.paths[n] for n in wanted if n in self.paths}
-        raw = self.note_paths & paths
+        raw = (self.note_paths & paths) - self.symlinks
         scan = scan or not wanted.issubset(self.paths)
         await self._read(requested | raw | (unknown if scan else set()))
         # A large file may be available only from the forge's raw endpoint.
@@ -429,11 +508,24 @@ class Branch:
             self.originals[path] = file
 
     async def blob(self, path: str) -> Blob | None:
-        if path not in self.files:
+        if path not in self.files or path in self.snapshot.blocked:
             return None
         if path in self.edited:
             return self.edited[path]
+        if path in self.symlinks:
+            raise kb_files.invalid_link(path)
+        if path not in self.note_paths:
+            return self.asset(path)
         await self._read([path])
+        return self.originals[path]
+
+    def asset(self, path: str) -> Asset:
+        if path not in self.originals:
+            if path not in self.snapshot.sizes:
+                raise reads.storage_unavailable("Cannot check the size of this file")
+            self.originals[path] = Asset(
+                path, self.versions[path], Origin(path), self.snapshot.sizes[path]
+            )
         return self.originals[path]
 
     async def file(self, path: str) -> File | None:
@@ -476,7 +568,13 @@ class Branch:
 
     def apply(self, op: str, step: Step, previous: str | None) -> None:
         path, note_id = step.path, step.note_id
-        if step.before:
+        key = None
+        if isinstance(step.after, Asset):
+            key = step.after.origin
+        self.result_keys.append(key)
+        if step.before and step.before is self.displaced.get(step.before.path):
+            del self.displaced[step.before.path]
+        elif step.before:
             old = step.before.path
             self.files.remove(old)
             self.directories.subtract(_parents(old))
@@ -485,12 +583,16 @@ class Branch:
             if self.paths.get(note_id) == old:
                 del self.paths[note_id]
             self.edited[old] = None
-        if step.text is not None:
-            file = File.of(path, step.text)
-            self.files.add(path)
-            self.directories.update(_parents(path))
+        if step.after is not None:
+            if path in self.files:
+                self.displaced[path] = self.edited.get(path) or self.asset(path)
+            else:
+                self.files.add(path)
+                self.directories.update(_parents(path))
+            self.edited[path] = step.after
+        if isinstance(step.after, File):
+            file = step.after
             self.paths[note_id] = path
-            self.edited[path] = file
             self.notes[path] = Note.read(file, note_id)
             self.deleted.pop(note_id, None)
             if step.restored_from:
@@ -526,7 +628,7 @@ class Branch:
         if f":{OKF_PARSER_VERSION}:" not in (stamp or ""):
             # A previous parser may have recorded no links at all.
             return {p for p in self.files if p.lower().endswith(".md")}
-        names = {_fold(_stem(path)) for path in (*moves, *moves.values())}
+        names = {_stem(_fold(path)) for path in (*moves, *moves.values())}
         for path in moves:
             if source := self.start.get(path):
                 names.update(_fold(n) for n in (source.id, *source.aliases))
@@ -561,50 +663,116 @@ class Branch:
             if (
                 not ref
                 or row["target_key"] is None
+                or row["target_key"] in names
                 or target in ids
                 or _stem(_fold(unquote(ref))) in names
             ):
                 paths.add(path)
-        return paths | ((self.indexed - seen) & self.files)
+        paths |= (self.indexed - seen) & self.files
+        if any(not is_note_path(p) for p in moves):
+            await self._file_links(paths, names)
+        return paths
 
-    async def _links(self, by_id: dict[str, tuple[str, str]]) -> list[dict[str, Any]]:
+    async def _file_links(self, paths: set[str], names: set[str]) -> None:
+        """Markdown links to files leave no graph row. Bound each read by Git sizes."""
+        pending = list((self.indexed & self.files) - paths)
+        while pending:
+            batch = []
+            size = 0
+            while pending and size < 8 * MB:
+                path = pending.pop()
+                batch.append(path)
+                size += self.snapshot.sizes.get(path, MAX_NOTE_BYTES)
+            rows = await self.history.dependencies.vector_db.fetch(
+                """SELECT path, blob_sha,
+                          CASE WHEN strpos(content, '](') > 0 THEN content END AS body,
+                          CASE WHEN strpos(properties::text, '](') > 0 THEN properties::text END AS fields
+                     FROM knowledge_index
+                    WHERE kb_id = $1 AND path = ANY($2::text[])""",
+                self.history.kb.id,
+                batch,
+            )
+            unchecked = set(batch)
+            for row in rows:
+                path = row["path"]
+                if row["blob_sha"] != self.versions.get(path):
+                    continue
+                unchecked.discard(path)
+                text = (row["body"] or "") + (row["fields"] or "")
+                folded = _fold(unquote(text))
+                if "\\" in text or any(n in folded for n in names):
+                    paths.add(path)
+            paths.update(unchecked)
+
+    def names(self) -> Names:
+        return Names(
+            self.files - self.snapshot.blocked,
+            (Named(p, n.id, n.aliases) for p, n in self.notes.items()),
+        )
+
+    async def _links(
+        self, by_id: dict[str | Origin, tuple[str, str]]
+    ) -> list[dict[str, Any]]:
         # A restore can share its old path with the note that lives there now.
         moves, origins, skipped = {}, {}, set()
         for note_id, (old, new) in by_id.items():
-            if self.initial.get(note_id) != old or note_id not in self.rewrites:
+            if isinstance(note_id, Origin):
+                rewrite = self.edited[new].update_links
+            elif self.initial.get(note_id) == old and note_id in self.rewrites:
+                rewrite = self.rewrites[note_id]
+            else:
                 continue
             origins[new] = old
-            if self.rewrites[note_id]:
+            if rewrite:
                 moves[old] = new
             else:
                 skipped.add(old)
         if not moves:
             return []
         before = _OriginalNames(self, moves, skipped)
-        after = Names(
-            self.files, (Named(p, n.id, n.aliases) for p, n in self.notes.items())
+        after = self.names()
+        candidates = (
+            await self._candidates(moves) - self.symlinks - self.snapshot.blocked
         )
-        candidates = await self._candidates(moves)
-        await self._read(candidates - self.edited.keys())
+        await self._read((candidates - self.edited.keys()) & self.note_paths)
         links = []
         for path in sorted(candidates):
-            file = self.edited.get(path, self.originals.get(path))
-            if not isinstance(file, File):
+            file = await self.blob(path)
+            if isinstance(file, Asset):
+                try:
+                    data = await file.read(self.history, self.head, kb_files.READ_LIMIT)
+                    text = await asyncio.to_thread(data.decode, "utf-8")
+                    del data
+                except UnicodeDecodeError:
+                    continue
+            elif isinstance(file, File):
+                text = file.text
+            else:
                 continue
-            changed = repoint(
-                file.text,
+            changed = await asyncio.to_thread(
+                repoint,
+                text,
                 at=origins.get(path, path),
                 now_at=path,
                 before=before,
                 after=after,
                 moved=moves,
             )
-            if changed == file.text or not _safe_link_edit(file.text, changed):
+            if changed == text or not _safe_link_edit(text, changed):
                 continue
-            check_size(changed, link_path=path)
-            self.edited[path] = file = File.of(path, changed)
+            kb_files.check_write_path(path)
+            if isinstance(file, Asset):
+                file = await asyncio.to_thread(Asset.of, path, changed, file)
+                if file.size > self.limit:
+                    raise kb_files.too_large(self.limit)
+            else:
+                check_size(changed, link_path=path)
+                file = File.of(path, changed)
+            self.edited[path] = file
             note = self.notes.get(path)
-            if not note or self.origins.get(note.id, path) == path:
+            if path not in origins and (
+                not note or self.origins.get(note.id, path) == path
+            ):
                 links.append(
                     {
                         "path": path,
@@ -633,11 +801,19 @@ class Branch:
                 or old not in self.start
             ):
                 moves[note_id] = old, path
+        assets = {}
+        for path, file in self.edited.items():
+            if isinstance(file, Asset):
+                assets[file.origin] = path
+                if file.origin.path and file.origin.path != path:
+                    moves[file.origin] = file.origin.path, path
         links = await self._links(moves)
         changes = []
         for path, after in self.edited.items():
             before = self.originals.get(path)
-            if before == after:
+            if (before.version if before else None) == (
+                after.version if after else None
+            ):
                 continue
             old, new = self.start.get(path), self.notes.get(path)
             changes.append(
@@ -654,11 +830,25 @@ class Branch:
                 422,
                 "too_many_files",
                 f"This would change {len(changes)} files. The limit is {MAX_FILES}. "
-                "With update_links: false only the note moves",
+                "With update_links: false only the file moves",
+            )
+        if sum(c.after.size for c in changes if c.after) > max(50 * MB, self.limit):
+            raise KnowledgeApiError(
+                413,
+                "commit_too_large",
+                "Too many bytes for one commit. Use several batches",
             )
         note = None
-        for result in self.results:
+        for result, key in zip(self.results, self.result_keys, strict=True):
             note = None
+            if not is_note_path(result["path"]):
+                path = assets.get(key)
+                file = self.edited[path] if path else None
+                if path:
+                    result["path"] = path
+                result["version"] = file.version if file else None
+                result["size"] = file.size if file else None
+                continue
             if result["op"] not in ("delete", "delete_file"):
                 path = self.paths.get(result["id"])
                 if path:
@@ -675,4 +865,40 @@ class Branch:
                 and self.initial.get(note_id) != blob.path
             )
         ]
-        return Plan(changes, obsolete, moves, restores, self.results, links, note)
+        return Plan(
+            changes, obsolete, moves, restores, self.results, links, note, self.head
+        )
+
+
+async def targets(history: History, note: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """Match the displayed body against names and versions at one Git head."""
+    head = await history.head()
+    files = await history.files(head)
+    branch = Branch(history, head, files)
+    await branch.read_index()
+    await branch.prepare(set(), set(), scan=True)
+    names = branch.names()
+    found = []
+    seen = set()
+    for link in body_links(note["body"]):
+        if link.code or not link.inside(note["path"]):
+            continue
+        path = names.path_of(link.ref, at=note["path"], markdown=link.markdown)
+        key = link.ref, link.embed, path
+        if key in seen:
+            continue
+        seen.add(key)
+        target = branch.notes.get(path)
+        found.append(
+            {
+                "ref": link.ref,
+                "embed": link.embed,
+                "markdown": link.markdown,
+                "kind": ("note" if path in files.notes else "file") if path else None,
+                "path": path,
+                "id": target.id if target else None,
+                "version": files.versions.get(path),
+                "size": files.sizes.get(path),
+            }
+        )
+    return found

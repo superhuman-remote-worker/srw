@@ -772,6 +772,9 @@ orchestrator:
   # (message_peer), both directions together, and no text twice. It stops two
   # agents that answer each other without end. 0: no such brake.
   peerMessagesPerHour: 20
+  # -- Largest knowledge file to write or move, in MB (1 to 100).
+  # Every version of a file stays in the repository at full size.
+  knowledgeFileMaxMb: 25
   # -- The job dispatcher's own safeguards against a stall.
   dispatcher:
     # -- Log an error when the dispatcher has made no scheduling pass for

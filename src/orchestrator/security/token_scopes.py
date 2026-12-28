@@ -275,6 +275,7 @@ _RULES: tuple[_Rule, ...] = (
     _prefix(f"{_PROJECT}/memories", _MEMORY),
     # -- Knowledge ----------------------------------------------------------
     _exact(KNOWLEDGE_SEARCH, _KNOWLEDGE_READ),
+    _exact(f"{KNOWLEDGE_BASE}/files/{{path:path}}", _KNOWLEDGE),
     _prefix(KNOWLEDGE_BASES, _KNOWLEDGE),
     _exact(f"{_PROJECT}/knowledge/search", _KNOWLEDGE_READ),
     _exact(f"{_PROJECT}/knowledge/export", _KNOWLEDGE_READ),

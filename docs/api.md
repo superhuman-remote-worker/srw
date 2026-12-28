@@ -1322,7 +1322,7 @@ project's ID, a connected one the connector's.
 | `PATCH`, `DELETE /api/knowledge/bases/{id}/notes/{note}` | [Change, move or delete a note](#write-notes). |
 | `POST /api/knowledge/bases/{id}/notes/{note}/restore` | [Bring back a deleted note or an earlier version](#history-and-undo). |
 | `GET /api/knowledge/bases/{id}/files` | Every file in the repository's knowledge folder. |
-| `GET`, `PUT`, `DELETE /api/knowledge/bases/{id}/files/{path}` | [A note's Markdown file](#notes-as-files). `GET` also takes `?commit=…`. |
+| `GET`, `PUT`, `PATCH`, `DELETE /api/knowledge/bases/{id}/files/{path}` | [Read, store, move or delete a file](#notes-as-files). |
 | `POST /api/knowledge/search` | Search one, several or all of your knowledge bases. |
 | `GET /api/knowledge/bases/{id}/changes` | [What changed](#follow-changes) since you last asked. |
 | `POST /api/knowledge/bases/{id}/changes` | [Make several changes in one commit](#several-changes-at-once). |
@@ -1379,6 +1379,14 @@ you cannot reach answers `404`, as if it did not exist.
   several ways.
   `unresolved` lists the targets of [links](#how-links-work) that lead to
   no note, as written, without the heading or label.
+
+On a single project note, `include=targets` lists the destinations in the
+body, in order, without code, external addresses or links outside the knowledge
+folder. Use `include=links,targets` or repeat `include` to get both. Each entry
+has the written `ref` without its heading, `embed`, `markdown`, and the target's
+`kind`, `path`, `id`, `version` and `size` in Git. These last five are null for
+a missing target. Only notes have an ID. A spelling appears once per target,
+separately for a link and an embed.
 
 ### List notes
 
@@ -1661,14 +1669,18 @@ before the append. The usual rules for replacing a whole text still apply.
 | `update` | The note's `id` and the fields for `PATCH`. Use `path` or `folder` to move it. |
 | `delete` | The note's `id` and, if you want to check it, `version`. |
 | `restore` | The original `id` and the [restore fields](#history-and-undo). Use `as_id` for a copy's new ID. |
-| `put_file` | `path` and the whole file as `text`. Without `version` this only creates. To replace a file give its `version` or `"*"` for whatever is there. |
+| `put_file` | `path` and the whole file as UTF-8 `text`. Send its `version` or `"*"` to replace it. Upload pictures separately with `PUT`. |
+| `move_file` | `path`, `to` and optionally `version` and `update_links`. Works for notes too. |
 | `delete_file` | `path` and, if you want to check it, `version`. |
 
 Give `message` and `idempotency_key` once for the whole batch. Use only
 `true` or `false` for `dry_run` and `update_links`. Other values, unknown
 operations and unknown fields get `422`. Each note can hold up to 1 MB.
 All changes go into one commit or none do. The limit of 500 files includes
-files whose links change.
+files whose links change. The new contents together may take up to 50 MB or
+the installation's file limit, whichever is larger. Split larger changes
+into several batches. Results for other files have a null `id` and a `size`
+in bytes.
 
 SRW updates links once, in the final texts, using the names from before
 the batch. Each move has its own `update_links`. If you move the menu
@@ -1759,9 +1771,19 @@ lists both as `changed` with `moved_from` set to `null`.
 
 ### Notes as files
 
-An editor that keeps whole files can work with them directly. `GET
-…/files/knowledge/recipes/soup.md` returns the exact bytes, with the version as
-`ETag`. `PUT` stores what you send, header included, and answers with the note:
+Use `GET …/files/knowledge/pics/bowl.png` to read a file up to 100 MB, with
+its version as `ETag`. Send the tag as `If-None-Match` to get `304` without
+the bytes if it is still current. Markdown and PNG, JPEG, GIF and WebP
+pictures can be shown inline. Other files are downloads.
+
+`PUT` stores the bytes you send. For example, to add a picture, use
+
+```bash
+curl -X PUT "$SRW/api/knowledge/bases/$KB/files/knowledge/pics/bowl.png" \
+     -H "Authorization: Bearer $TOKEN" -H "If-None-Match: *" --data-binary @bowl.png
+```
+
+Choose the condition for the write.
 
 | Header | Meaning |
 |---|---|
@@ -1769,12 +1791,31 @@ An editor that keeps whole files can work with them directly. `GET
 | `If-None-Match: *` | Only create. |
 | `If-Match: *` | Replace whatever is there. |
 
-Without one of them an existing file is not replaced (`428 version_required`).
-A path begins with `knowledge/` and ends with `.md`. Use up to 400
-characters for the whole path and up to 120 for each part. Leave no part
-empty or starting with a dot. The names `index.md` and `log.md` are reserved.
-A header that cannot be read is refused, and so is one that gives the note
-another `id`. A note holds at most 1 MB.
+Replacing different bytes without a condition gives `428 version_required`.
+Sending the same bytes again without a condition succeeds with
+`already_applied: true` and no commit. On a conflict, `412 version_changed`
+gives the current `detail.file` or `detail.note`.
+
+A path begins with `knowledge/`. Use up to 400 characters for the whole
+path and up to 120 for each part. Leave no part empty, starting with a dot
+or padded with spaces. Files already under a dot name can be read and deleted.
+A file ending in `.md` other than `index.md` or `log.md` is a note. Send
+its header too. An unreadable header or a change of ID is refused. The
+answer is the note.
+
+For any other file the answer gives `kind: "file"`, `path`, `version`, `size`
+and `commit`. Use `previous_commit` to read its previous bytes at the old
+path, with `?commit=…`. A new file has no `previous_version` or
+`previous_commit`. Check `limits.note_bytes` and `limits.file_bytes` on
+`GET …/bases/{id}` before sending. The defaults are 1,000,000 bytes for a
+note and 25 MB for another file. Git keeps every version at full size.
+
+`PATCH` with `{"to":"knowledge/pics/blue.png"}` moves the file following
+the [same rules for links](#how-links-work) as a note. You can also send
+`version`, `update_links`, `message` and `idempotency_key`. The answer includes
+`moved_from` and `links_updated`. A move cannot turn a note into another
+kind of file or the reverse. `DELETE` leaves links alone. Both accept
+`If-Match`.
 
 `GET /api/knowledge/bases/{id}/files` lists what is in Git now: `path`, `size`,
 `version`, and `kind` (`note` or `file`). A note has its `note_id`. When a
@@ -1835,14 +1876,16 @@ To keep a copy:
 1. Ask without `since` and take everything over.
 2. Store the `cursor` together with your copy, and send it as `since` the next
    time, also after a restart. While `more` is true, ask again at once.
-3. A file holds one note. When an entry names another `id` for a path than your
-   copy has there, the old one is gone.
+3. Keep files by path. For notes, check the `id` too. A new ID at the same
+   path means the old note is gone from that path.
 4. On `410 cursor_unknown` the state the cursor names no longer exists, for
    example because the repository was replaced. Begin again without `since`, and
    drop what is not in that answer.
 
-An entry can name a `version` you have already. You can reuse the text, but
-check the path too. The file may have moved.
+An entry can name a `version` you have already. You can reuse the bytes.
+For files without a note ID, the feed matches a new path to a vacated path
+with the same version. When several files match, it uses each old path once,
+in sorted order.
 
 To show a filtered list instead, first ask for a cursor with `since=now`, then
 load the list, and load it again when something changes. In this order nothing
@@ -1937,11 +1980,10 @@ including its path. `modified_at` is the last change up to then. `access`
 gives your rights today. `index` and `links` are `null`. Sending `include`
 with `commit` gives you `422 invalid_parameter`.
 
-The second request gives you the exact bytes of a text file at that path and
-its `version` as the `ETag`. Even if SRW could not read the header, you can
-get the text using the path from `422 invalid_header`. A file that isn't text
-gives `422 invalid_text`. You get `404 version_not_found` if the commit does
-not exist or the note or file was missing then.
+The second request gives the exact bytes at that path and the file's
+`version` as the `ETag`, even with a broken header. A missing commit or
+missing path gives `404 not_found` for files. A missing note version gives
+`404 version_not_found`.
 
 #### Restore a note
 
@@ -2035,7 +2077,7 @@ request field has the wrong type or falls outside its allowed range, you get
 | `409` | `id_exists`, `path_exists`, `archived` (the project), `no_repository`, `idempotency_key_reused` |
 | `410` | `cursor_unknown` |
 | `412`, `428` | `version_changed`, `version_required` |
-| `413` | `note_too_large` |
+| `413` | `note_too_large`, `file_too_large`, `commit_too_large` |
 | `422` | `invalid_parameter`, `invalid_cursor`, `invalid_pattern`, `search_too_slow`, `edit_no_match`, `edit_not_unique`, `section_not_found`, `section_not_unique`, `invalid_header`, `invalid_text`, `invalid_path`, `invalid_id`, `id_fixed`, `reserved_field`, `too_many_files`, `operations_refused` |
 | `501`, `503` | `not_supported_here`, `storage_unavailable` |
 

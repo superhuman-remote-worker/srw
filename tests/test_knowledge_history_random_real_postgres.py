@@ -366,7 +366,7 @@ class Diary:
             assert response.headers["etag"] == f'"{file.version}"'
         else:
             assert response.status_code == 404
-            assert response.json()["detail"]["code"] == "version_not_found"
+            assert response.json()["detail"]["code"] == "not_found"
 
     async def check(self):
         deleted = await self.pages(f"{BASE}/deleted", "notes")
