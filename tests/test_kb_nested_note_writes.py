@@ -89,7 +89,7 @@ class FakeForge:
             self.commits.append((op, path, message))
         return True
 
-    async def get_file_content(self, repo, path):
+    async def get_file_content(self, repo, path, ref=None):
         return self.files.get(path)
 
     async def delete_path(self, repo, branch, path, message, expected_sha=None):
@@ -118,7 +118,12 @@ class FakeIndex:
         for p, r in self.rows.items():
             if r["note_id"] == note_id and p != path:
                 raise UniqueViolation(f"duplicate key {note_id}")
-        self.rows[path] = {"note_id": note_id, "path": path, "content": body}
+        self.rows[path] = {
+            "note_id": note_id,
+            "path": path,
+            "content": body,
+            "job_id": kw["job_id"],
+        }
         return StoredNote(True, blob_sha)
 
     async def find_note_id_owner(self, kb_id, note_id):
@@ -237,7 +242,7 @@ def _run_tool(
                 AsyncMock(return_value=object()),
             ),
             patch.object(
-                knowledge_operations, "_indexed_note_path", AsyncMock(return_value=path)
+                knowledge_operations, "indexed_note_path", AsyncMock(return_value=path)
             ),
         ):
             result = asyncio.run(
@@ -299,7 +304,7 @@ AGE_GUARD = "agent.tools.knowledge.knowledge_tools._retire_denied"
 class TestAgentUpdatesANestedNote:
     def test_a_session_writes_without_naming_its_thread_as_a_job(self):
         session = str(uuid.uuid4())
-        out, forge, _ = _run_tool(
+        out, forge, index = _run_tool(
             "kb_write",
             {"title": "Shopping", "type": "learning", "content": "Bring apples."},
             files={},
@@ -315,11 +320,12 @@ class TestAgentUpdatesANestedNote:
             )
         ], out
         assert session not in forge.files["knowledge/shopping.md"]
+        assert index.rows["knowledge/shopping.md"]["job_id"] == uuid.UUID(session)
 
     @pytest.mark.parametrize("session", [False, True])
     def test_a_change_names_the_writing_run(self, session):
         run = str(uuid.uuid4())
-        out, forge, _ = _run_tool(
+        out, forge, index = _run_tool(
             "kb_update",
             {"note": "foo", "append": "Bring apples."},
             files={NESTED: NESTED_TEXT},
@@ -334,6 +340,7 @@ class TestAgentUpdatesANestedNote:
             else f"kb: foo (job {run[:8]})\n\nSRW-Via: agent\nSRW-Job: {run}"
         )
         assert forge.commits == [("update", NESTED, message)], out
+        assert index.rows[NESTED]["job_id"] == uuid.UUID(run)
 
     @pytest.mark.parametrize("blob", [NESTED_SHA, None])
     @pytest.mark.parametrize("kg", [False, True])
@@ -468,6 +475,35 @@ def _materialize(forge, *, slug="foo", content=None, **kw):
 
 @pytest.mark.usefixtures("orchestrator_seams")
 class TestMaterializeResolvesThePath:
+    def test_whole_file_write_cannot_replace_a_copy_under_the_old_name(self):
+        copy = NESTED_TEXT.replace("id: foo", "id: shopping")
+        forge = FakeForge({FLAT: copy})
+
+        result = _materialize(forge, expected_blob_sha=blob_sha(copy))
+
+        assert result["status"] == "failed"
+        assert forge.files == {FLAT: copy}
+        assert forge.commits == []
+
+    def test_a_stale_hint_and_a_matching_filename_lose_to_the_actual_id(self):
+        copy = NESTED_TEXT.replace("id: foo", "id: shopping")
+        forge = FakeForge({FLAT: copy, NESTED: NESTED_TEXT})
+
+        result = asyncio.run(
+            km.materialize_knowledge_metadata_update(
+                postgres_db=ledger_db(),
+                gitea_client=forge,
+                project_id=PROJECT,
+                slug="foo",
+                path_hint=FLAT,
+                status="resolved",
+            )
+        )
+
+        assert result["status"] == "committed"
+        assert "status: resolved" in forge.files[NESTED]
+        assert forge.files[FLAT] == copy
+
     def test_ambiguous_name_is_refused_not_guessed(self):
         forge = FakeForge(
             {"knowledge/a/foo.md": NESTED_TEXT, "knowledge/b/foo.md": NESTED_TEXT + "x"}
@@ -543,6 +579,37 @@ class TestMaterializeResolvesThePath:
 
 @pytest.mark.usefixtures("orchestrator_seams")
 class TestRestMutationsOnANestedNote:
+    def test_delete_leaves_a_restored_copy_and_its_row_alone(self):
+        path = "knowledge/shopping.md"
+        copy = "---\nid: newlist\n---\nApples\n"
+        forge = FakeForge({path: copy})
+        index = FakeIndex([{"path": path, "note_id": "newlist"}])
+        result = asyncio.run(
+            km.materialize_knowledge_note_delete(
+                postgres_db=ledger_db(),
+                gitea_client=forge,
+                project_id=PROJECT,
+                slug="shopping",
+                store=index,
+            )
+        )
+        assert result["status"] == "failed"
+        assert forge.files == {path: copy}
+        assert index.rows[path]["note_id"] == "newlist"
+
+    def test_a_broken_header_still_allows_delete_by_filename(self):
+        forge = FakeForge({NESTED: "---\nid: [\n---\nApples\n"})
+        result = asyncio.run(
+            km.materialize_knowledge_note_delete(
+                postgres_db=ledger_db(),
+                gitea_client=forge,
+                project_id=PROJECT,
+                slug="foo",
+            )
+        )
+        assert result["status"] == "committed"
+        assert forge.files == {}
+
     def test_metadata_update_changes_the_nested_file(self):
         forge = FakeForge({NESTED: NESTED_TEXT})
 

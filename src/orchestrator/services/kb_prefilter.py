@@ -126,6 +126,7 @@ async def prefilter_kb_tick(
                 gitea_client=gitea_client,
                 project_id=str(kb_id),
                 slug=slug,
+                path_hint=row.get("path"),
                 status="archived",
             )
         except Exception:

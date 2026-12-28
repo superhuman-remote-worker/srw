@@ -345,7 +345,7 @@ srw kb list Home --tag family --sort title              # the notes of one
 srw kb list Home --property 'due<=2027-01-31' --sort property.due
 srw kb get Home shopping                                # a note's text
 srw kb search 'how do we renew certificates'            # by meaning and words
-srw kb search --mode exact --kb Home '- [ ]'            # every open item, with its line
+srw kb search --mode exact --kb Home -- '- [ ]'         # every open item, with its line
 
 srw kb create Home 'Summer party' --type plan --set due=2027-06-12 -f party.md
 srw kb edit Home shopping --old '- [ ] Milk' --new '- [x] Milk' --line
@@ -368,15 +368,20 @@ for `VERSION`. With `--overwrite` you replace whatever is there.
 
 For `COMMIT`, copy the full ID from the `COMMIT` column of `srw kb history`.
 `FROM` gives the old path for a move and the source commit for a restore.
-History follows a note across moves and works after you delete it too.
+History follows a note's ID across moves and works after you delete it too.
+If a push renames a file without an `id:` line and changes its ID, history
+under the new ID starts with `moved`. Use the old ID for earlier changes.
 `history` and `deleted` fetch all pages unless you set `--limit`. With
 `-o json` each list is in `items`.
 
 Leave out `COMMIT` to bring back the last version before deletion. With
-`--id` you create a new note and leave the original alone. Use
+`--id` you create a new note whose history starts with `restored`. Use
 `--path knowledge/lists/shopping.md` to give a deleted note or a copy a
-different path. A [restore](api.md#history-and-undo) makes a new commit.
-Use `--message` to say why.
+different path. Use `--message` to explain a [restore](api.md#history-and-undo).
+
+`srw kb deleted` leaves out notes created and deleted by pushes between
+repository checks. Removing a note leaves its history in Git. Deleting
+the whole project also deletes its managed repository.
 
 A knowledge base is named by its name or its ID, a note by its ID. `--property`
 filters by any field of the notes' headers. A field that no note has is named on

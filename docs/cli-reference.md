@@ -853,7 +853,7 @@ Examples:
 
 ```text
   srw kb search 'how do we renew certificates'
-  srw kb search --kb Home --mode exact '- [ ]'
+  srw kb search --kb Home --mode exact -- '- [ ]'
   srw kb search --tag recipe --mode words soup
 ```
 

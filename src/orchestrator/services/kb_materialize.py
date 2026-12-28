@@ -34,7 +34,7 @@ import re
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING, Any, Callable, Mapping, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, Mapping, Optional, Tuple
 
 from orchestrator.services.kb_forge import kb_client_for_repo
 
@@ -43,6 +43,7 @@ from orchestrator.services.kb_forge import kb_client_for_repo
 # diverge (that is the shape of kb_reindex_watermark_never_advances).
 from orchestrator.services.kb_reindex import (
     KNOWLEDGE_PREFIX,
+    KbRepoRef,
     NoteIndexError,
     _is_duplicate_note_id,
     index_single_note,
@@ -139,7 +140,7 @@ def _delete_reason(reason: str | None) -> str | None:
 
 @dataclass(frozen=True)
 class CommitAttribution:
-    """Only a job can also stamp the ledger and the index."""
+    """Only a job can also stamp the ledger."""
 
     trailers: str
     job_id: str | None
@@ -251,17 +252,14 @@ async def _path_exists(
 
 @dataclass(frozen=True)
 class _NoteLocation:
-    """Where a note lives on the branch, as far as the tree shows.
-
-    ``exists`` is ``None`` when the tree could not be read (the path is then
-    the flat guess); ``ambiguous`` lists the candidates when several files
-    carry the note's name and nothing else tells them apart.
-    """
+    """Keep the text that proved the id together with its compare-and-swap token."""
 
     path: str
     exists: Optional[bool]
     blob_sha: Optional[str]
-    ambiguous: Tuple[str, ...] = ()
+    text: str | None = None
+    charter: bool = False
+    error: str | None = None
 
 
 def _note_stem(path: str) -> str:
@@ -271,33 +269,19 @@ def _note_stem(path: str) -> str:
 
 async def _resolve_note_path(
     repo_client: Any,
-    repo_name: str,
-    branch: str,
+    resolved: KbRepoRef,
     slug: str,
     *,
     expected_blob_sha: Optional[str] = None,
     path_hint: Optional[str] = None,
 ) -> _NoteLocation:
-    """Find the file that holds note ``slug`` anywhere under ``knowledge/``.
+    """Check each likely file against the id the index would give it.
 
-    Writes used to go to ``knowledge/<slug>.md`` unconditionally, but a vault
-    keeps most hand-written notes in subfolders (86 % of the SRW design vault
-    on 2026-11-04). An update of such a note was refused forever, or, with no
-    compare-and-swap token, forked a second file with the same id beside it
-    (G14). Resolution order, first match wins:
-
-    1. ``path_hint``: the indexed path of the note, supplied by a server-side
-       caller that read the row. Used only if the tree holds that file.
-    2. The blob the caller read (``expected_blob_sha``): pins the exact file
-       even when the note's id is not its filename.
-    3. The flat path ``knowledge/<slug>.md``.
-    4. The single file whose name is ``<slug>.md`` in any subfolder. Several
-       such files with nothing else to choose between them are ``ambiguous``
-       and the caller must refuse rather than guess.
-
-    Nothing found means the note does not exist yet: the flat path, where a
-    new note is created.
+    Prefer the indexed path, then the blob the caller read, then the flat
+    path. Among the remaining subfolders there must be just one match.
+    A copy can occupy the old path under a new id.
     """
+    repo_name, branch = resolved.repo, resolved.branch or "main"
     flat = note_repo_path(slug)
     try:
         tree = await repo_client.list_tree(repo_name, branch)
@@ -320,39 +304,53 @@ async def _resolve_note_path(
             blobs[entry_path] = entry.get("sha")
 
     hint = str(path_hint or "").strip()
-    if hint and hint in blobs:
-        return _NoteLocation(hint, True, blobs[hint])
-
     expected = str(expected_blob_sha or "").strip()
+    named = [path for path in blobs if _note_stem(path) == slug]
+    preferred = [hint]
     if expected:
         same_blob = [path for path, sha in blobs.items() if sha == expected]
-        if flat in same_blob:
-            return _NoteLocation(flat, True, expected)
-        named = [path for path in same_blob if _note_stem(path) == slug]
-        if len(named) == 1:
-            return _NoteLocation(named[0], True, expected)
-        if len(same_blob) == 1:
-            return _NoteLocation(same_blob[0], True, expected)
+        matching = [path for path in same_blob if _note_stem(path) == slug]
+        if flat in matching:
+            preferred.append(flat)
+        elif len(matching) == 1:
+            preferred.extend(matching)
+        elif len(same_blob) == 1:
+            preferred.extend(same_blob)
+    preferred.append(flat)
 
+    found = None
+    for path in dict.fromkeys([*preferred, *named]):
+        if path not in blobs:
+            continue
+        sha = blobs[path]
+        text = await _read_version(repo_client, resolved, path, sha) if sha else None
+        if text is None:
+            return _NoteLocation(path, True, sha, error="canonical-read-error")
+        try:
+            header, body = parse_note_md(text)
+        except HeaderError:
+            # A broken header can still be removed by filename.
+            header, body = None, text
+        fields = note_fields(path, header, body)
+        if fields["note_id"] != slug:
+            continue
+        if found:
+            logger.error(
+                "kb-materialize: both %s and %s have id %r", found.path, path, slug
+            )
+            return _NoteLocation(flat, False, None, error="ambiguous-note-path")
+        found = _NoteLocation(
+            path, True, sha, text, charter=fields["note_type"] == "charter"
+        )
+        if path in preferred:
+            return found
+
+    if found:
+        return found
     if flat in blobs:
-        return _NoteLocation(flat, True, blobs[flat])
-    named = sorted(path for path in blobs if _note_stem(path) == slug)
-    if len(named) == 1:
-        return _NoteLocation(named[0], True, blobs[named[0]])
-    if named:
-        return _NoteLocation(flat, False, None, ambiguous=tuple(named))
+        # Neither an upsert nor the cleanup of an absent note may touch this path.
+        return _NoteLocation(flat, False, None, error="frontmatter-id-mismatch")
     return _NoteLocation(flat, False, None)
-
-
-def _ambiguous_result(slug: str, location: _NoteLocation, **fields: Any) -> dict:
-    logger.error(
-        "kb-materialize: refusing to change note %r — %d files carry its name "
-        "(%s); give one an explicit frontmatter id or rename it",
-        slug,
-        len(location.ambiguous),
-        ", ".join(location.ambiguous[:5]),
-    )
-    return _result(_STATUS_FAILED, reason="ambiguous-note-path", **fields)
 
 
 async def read_file(repo_client: Any, resolved: Any, path: str) -> Optional[str]:
@@ -413,7 +411,7 @@ async def _materialize_knowledge_note_once(
         gitea_client: ``GiteaClient`` (or any object with ``list_tree`` /
             ``change_files``).
         project_id: Project whose KB repo receives the note.
-        slug: Note id — the file stem the reindexer matches rows on.
+        slug: The note's id, taken from the filename only when the header omits it.
         content: Fully rendered OKF markdown. Rendering stays with the caller;
             the orchestrator does not know OKF's note format.
         writer: Attribution for all attempts at this write.
@@ -565,16 +563,19 @@ async def _materialize_knowledge_note_once(
             await pause_before_attempt(attempt)
         location = await _resolve_note_path(
             repo_client,
-            repo_name,
-            branch,
+            resolved,
             slug,
             expected_blob_sha=expected_blob_sha,
             path_hint=path_hint,
         )
-        if location.ambiguous:
-            return _ambiguous_result(slug, location, **common)
+        common["path"] = location.path
+        if location.error == "canonical-read-error":
+            unread = True
+            continue
+        unread = False
+        if location.error:
+            return _result(_STATUS_FAILED, reason=location.error, **common)
         path, exists, blob_sha = location.path, location.exists, location.blob_sha
-        common["path"] = path
         if exists is None:
             # Without the tree nobody knows whether the note exists or where it
             # lies, and a guess can put a second file with its id beside it.
@@ -619,11 +620,8 @@ async def _materialize_knowledge_note_once(
             return _result(_STATUS_FAILED, reason="precondition-failed", **common)
 
         if exists and plan is not None:
-            current = await _read_version(repo_client, resolved, path, blob_sha)
-            if current is None:
-                unread = True
-                continue
-            unread = False
+            current = location.text
+            assert current is not None
             try:
                 text = plan(current, path)
             except HeaderError as error:
@@ -1268,7 +1266,7 @@ async def materialize_knowledge_note(
         slug=slug,
         content=str(content or ""),
         retrieval_messages=retrieval_messages,
-        job_id=writer.job_id,
+        job_id=writer.job_id or _uuid(session_id),
     )
 
 
@@ -1383,20 +1381,14 @@ async def _read_canonical_metadata(
         if resolved is None:
             return _result(_STATUS_FAILED, reason="no-repo")
         repo_client = await kb_client_for_repo(postgres_db, gitea_client, resolved)
-        from orchestrator.services.project_backlog import _read_note_file
-
         location = await _resolve_note_path(
-            repo_client,
-            resolved.repo,
-            resolved.branch or "main",
-            slug,
-            path_hint=path_hint,
+            repo_client, resolved, slug, path_hint=path_hint
         )
-        if location.ambiguous:
-            return _ambiguous_result(slug, location, operation="metadata-update")
-        current = None
-        if location.exists is not False:
-            current, _ = await _read_note_file(repo_client, resolved, location.path)
+        if location.error:
+            return _result(
+                _STATUS_FAILED, reason=location.error, operation="metadata-update"
+            )
+        current = location.text
         if current is None:
             return _result(
                 _STATUS_FAILED,
@@ -1446,15 +1438,6 @@ async def _attempt_change_intent(
 ) -> dict[str, Any]:
     """Apply one change to the note's file as it is now, and commit it."""
 
-    def plan(current: str, path: str) -> str:
-        try:
-            _check_note_id(current, slug, path)
-        except HeaderError:
-            raise
-        except ValueError as error:
-            raise HeaderError(str(error)) from error
-        return apply_note_change(current, change)
-
     try:
         outcome = await _materialize_knowledge_note_once(
             postgres_db=postgres_db,
@@ -1470,7 +1453,7 @@ async def _attempt_change_intent(
             # A status or a tag is right on whatever text the note has now;
             # text put in twice, or over somebody else's, is not.
             repeat=repeat and change.touches_text,
-            plan=plan,
+            plan=lambda current, _path: apply_note_change(current, change),
         )
     except Exception as exc:
         logger.error(
@@ -1628,7 +1611,7 @@ async def materialize_knowledge_change(
         project_id=project_id,
         slug=slug,
         retrieval_messages=retrieval_messages,
-        job_id=writer.job_id,
+        job_id=writer.job_id or _uuid(session_id),
     )
 
 
@@ -1727,6 +1710,7 @@ async def _delete_note_once(
     reason: Optional[str],
     expected_blob_sha: Optional[str],
     path_hint: Optional[str] = None,
+    owner_authority: Callable[[], Awaitable[bool]] | None = None,
     repeat: bool = False,
     store: Any = None,
 ) -> dict[str, Any]:
@@ -1809,16 +1793,15 @@ async def _delete_note_once(
             await pause_before_attempt(attempt)
         location = await _resolve_note_path(
             repo_client,
-            repo_name,
-            branch,
+            resolved,
             slug,
             expected_blob_sha=expected_blob_sha,
             path_hint=path_hint,
         )
-        if location.ambiguous:
-            return _ambiguous_result(slug, location, **common)
         path, tree_sha = location.path, location.blob_sha
         common["path"] = path
+        if location.error:
+            return _result(_STATUS_FAILED, reason=location.error, **common)
         if location.exists is None:
             # A delete against an unknown tree could remove a note nobody
             # looked at. Refuse.
@@ -1842,6 +1825,13 @@ async def _delete_note_once(
                 str(tree_sha)[:12],
             )
             return _result(_STATUS_FAILED, reason="precondition-failed", **common)
+        # A push can turn a note into a charter before the next sweep.
+        if (
+            location.charter
+            and owner_authority is not None
+            and not await owner_authority()
+        ):
+            return _result(_STATUS_FAILED, reason="owner-only", **common)
         base = {"base_blob_sha": tree_sha}
         if store is not None and not await index_before_delete(
             store,
@@ -1851,6 +1841,7 @@ async def _delete_note_once(
             resolved,
             path,
             tree_sha,
+            location.text,
         ):
             return {**_result(_STATUS_FAILED, reason="index-error", **common), **base}
 
@@ -1895,6 +1886,7 @@ async def _attempt_delete_intent(
     slug: str,
     writer: CommitAttribution,
     mutation: dict[str, Any],
+    owner_authority: Callable[[], Awaitable[bool]] | None = None,
     repeat: bool = False,
     store: Any = None,
 ) -> dict[str, Any]:
@@ -1910,6 +1902,7 @@ async def _attempt_delete_intent(
             expected_blob_sha=mutation.get("expected_blob_sha")
             or (intent.get("expected_blob_sha") if repeat else None),
             path_hint=mutation.get("path"),
+            owner_authority=owner_authority,
             repeat=repeat,
         )
     except Exception as exc:  # noqa: BLE001 — never let the ledger dangle
@@ -1925,6 +1918,8 @@ async def _attempt_delete_intent(
         "invalid-slug",
         "precondition-failed",
         "ambiguous-note-path",
+        "frontmatter-id-mismatch",
+        "owner-only",
     }
     return await _finish_attempt(
         postgres_db=postgres_db,
@@ -1976,6 +1971,7 @@ async def materialize_knowledge_note_delete(
     project_id: str,
     slug: str,
     actor: Actor | None = None,
+    owner_authority: Callable[[], Awaitable[bool]] | None = None,
     job_id: Optional[str] = None,
     session_id: str | None = None,
     reason: Optional[str] = None,
@@ -2070,6 +2066,7 @@ async def materialize_knowledge_note_delete(
             slug=slug,
             writer=writer,
             mutation=json.loads(payload),
+            owner_authority=owner_authority,
         )
 
     row_deleted = False

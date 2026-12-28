@@ -143,7 +143,7 @@ def _stateful_gitea(initial: str, *, fail_first: bool = False):
     async def list_tree(_repo, _ref):
         return [{"path": NOTE_PATH, "type": "blob", "sha": _blob_sha(state["content"])}]
 
-    async def get_file_content(_repo, path):
+    async def get_file_content(_repo, path, ref=None):
         return state["content"] if path == NOTE_PATH else None
 
     async def change_files(_repo, _branch, files, *, message):

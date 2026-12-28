@@ -202,6 +202,24 @@ async def search_knowledge(
     )
 
 
+def _owner_authority(
+    dependencies: KnowledgeDependencies, project_id: str, user: dict[str, Any]
+) -> Callable[[], Awaitable[bool]]:
+    """Only privileged changes need another role lookup."""
+    allowed = bool(user.get("is_admin"))
+
+    async def owner_authority() -> bool:
+        nonlocal allowed
+        if not allowed:
+            role = await dependencies.store.get_user_role_in_project(
+                project_id, str(user["id"])
+            )
+            allowed = role == "owner"
+        return allowed
+
+    return owner_authority
+
+
 @router.patch("/api/projects/{project_id}/knowledge/{note_id}")
 async def update_knowledge_note(
     request: Request,
@@ -224,21 +242,13 @@ async def update_knowledge_note(
         request, dependencies.store, project_id, min_role="editor", allow_archived=False
     )
 
-    async def owner_authority() -> bool:
-        if user.get("is_admin"):
-            return True
-        role = await dependencies.store.get_user_role_in_project(
-            project_id, str(user["id"])
-        )
-        return role == "owner"
-
     return await knowledge_operations.update_knowledge_note(
         project_id,
         note_id,
         body,
         dependencies=dependencies.operations,
         actor=Actor.of(user),
-        owner_authority=owner_authority,
+        owner_authority=_owner_authority(dependencies, project_id, user),
     )
 
 
@@ -250,18 +260,16 @@ async def delete_knowledge_note(
     *,
     dependencies: KnowledgeDependencies = Depends(get_knowledge_dependencies),
 ) -> dict[str, Any]:
-    """Purge a knowledge note: file-removal commit, then both index stores.
-
-    Editor or higher. A human's delete is immediate and unconditional (no
-    compare-and-swap token) — that authority is the point of the cockpit
-    button. Before kb_gardening G2 this removed only the index row, and the
-    next sweep resurrected the note from the file it never touched.
-    """
+    """Editors can delete notes. Only the owner or an admin can delete the charter."""
     user, _project = await dependencies.require_project_member(
         request, dependencies.store, project_id, min_role="editor"
     )
     return await knowledge_operations.delete_knowledge_note(
-        project_id, note_id, actor=Actor.of(user), dependencies=dependencies.operations
+        project_id,
+        note_id,
+        actor=Actor.of(user),
+        owner_authority=_owner_authority(dependencies, project_id, user),
+        dependencies=dependencies.operations,
     )
 
 

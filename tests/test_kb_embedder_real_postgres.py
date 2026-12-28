@@ -226,6 +226,33 @@ def note(*sections: str, title="Plants", tags="[garden]") -> str:
 
 class TestStoredAtOnce:
     @pytest.mark.asyncio
+    async def test_a_sessions_question_no_longer_belongs_to_the_job(self, desk):
+        from orchestrator.services.job_records import fetch_job_knowledge_note_ids
+
+        job = {"id": str(uuid.uuid4()), "project_id": str(desk.kb)}
+        session = uuid.uuid4()
+        desk.forge.write_outside(REPO, PATH, note("Water the ferns"))
+        await desk.sweep()
+        await desk.change(NoteChange(append="Repot the basil"), job_id=job["id"])
+        assert await fetch_job_knowledge_note_ids(desk.pool, job) == ["plants"]
+
+        await desk.change(
+            NoteChange(append="Which pot?", tags_add=("user-question",)),
+            session_id=str(session),
+        )
+        assert await fetch_job_knowledge_note_ids(desk.pool, job) == []
+        desk.forge.write_outside(REPO, PATH, note("Use the red pot"))
+        assert (await desk.sweep())["upserted"] == 1
+        assert (
+            await desk.pool.fetchval(
+                "SELECT job_id FROM knowledge_index WHERE kb_id = $1 AND path = $2",
+                desk.kb,
+                PATH,
+            )
+            == session
+        )
+
+    @pytest.mark.asyncio
     async def test_a_write_is_found_by_its_words_before_any_vector(self, desk):
         desk.forge.write_outside(REPO, PATH, note("Water the ferns"))
         assert (await desk.sweep())["status"] == "completed"

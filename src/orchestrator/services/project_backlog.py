@@ -399,7 +399,10 @@ async def _read_note_file(
 ) -> tuple[str | None, str | None]:
     """Return note text and its blob SHA without adding a GitHub file GET."""
     if repo_ref.forge == "gitea":
-        return await repo_client.get_file_content(repo_ref.repo, file_path), None
+        text = await repo_client.get_file_content(
+            repo_ref.repo, file_path, ref=repo_ref.branch or "main"
+        )
+        return text, None
 
     source = GiteaKnowledgeGitSource(
         repo_client,
@@ -463,12 +466,15 @@ async def close_backlog_ticket(
         materialize_knowledge_metadata_update,
     )
 
+    from orchestrator.services.knowledge_operations import indexed_note_path
+
     try:
         materialization = await materialize_knowledge_metadata_update(
             postgres_db=postgres_db,
             gitea_client=gitea,
             project_id=project_id,
             slug=note_id,
+            path_hint=await indexed_note_path(vector_db, project_id, note_id),
             job_id=job_id,
             status=new_status,
         )

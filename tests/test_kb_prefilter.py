@@ -115,6 +115,7 @@ class TestPrefilterTick:
             "gitea_client": "g",
             "project_id": str(KB),
             "slug": "old-learning",
+            "path_hint": "knowledge/old-learning.md",
             "status": "archived",
         }
         flips = [

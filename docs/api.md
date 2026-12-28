@@ -1628,9 +1628,11 @@ curl "$NOTE/versions" -H "Authorization: Bearer $TOKEN"
 }
 ```
 
-You get the newest changes first, 20 at a time (`limit` from 1 to 50). Send
-the answer's `cursor` for the next page. It is `null` on the last page. Later
-changes stay out of these pages until you start again.
+You get the newest changes first, up to 20 per page by default (`limit` from
+1 to 50). When a path belonged to another note, a page can have fewer entries
+than requested or even an empty `versions` list. Keep sending the returned
+`cursor` until it is `null`. Later changes stay out of these pages until you
+start again.
 
 | `change` | What happened |
 |---|---|
@@ -1639,6 +1641,11 @@ changes stay out of these pages until you start again.
 | `moved` | `moved_from` gives the old path. The text may have changed too. |
 | `restored` | `restored_from` gives the commit whose state came back. |
 | `deleted` | `path` gives the last path. Both `version` and `title` are `null`. |
+
+Without an `id:` line, the filename gives the note its ID. If you push a
+rename that changes that ID, the new history starts with `moved` and
+`moved_from` gives the old path. Look up the deleted ID for earlier changes.
+A copy made by restoring to a new `id` starts its own history with `restored`.
 
 `at` is the commit time in UTC. If SRW could not read the file as a note,
 `error` says why, `title` is `null` and you still get the file's `version`.
@@ -1667,16 +1674,17 @@ including its path. `modified_at` is the last change up to then. `access`
 gives your rights today. `index` and `links` are `null`. Sending `include`
 with `commit` gives you `422 invalid_parameter`.
 
-The second request gives you the exact bytes at that path and the file's
-`version` as its `ETag`. If SRW could not read the note, use the path from
-`422 invalid_header` to get the file this way. You get `404 version_not_found`
-if the commit does not exist or the note or file was missing then.
+The second request gives you the exact bytes of a text file at that path and
+its `version` as the `ETag`. Even if SRW could not read the header, you can
+get the text using the path from `422 invalid_header`. A file that isn't text
+gives `422 invalid_text`. You get `404 version_not_found` if the commit does
+not exist or the note or file was missing then.
 
 #### Restore a note
 
-A restore makes a new commit. Later changes stay in the history. You get the
-same answer as for [other writes](#write-notes), and you can send `message`
-and `idempotency_key` here too.
+A restore keeps later changes in the history. You get the same answer as for
+[other writes](#write-notes), and you can send `message` and `idempotency_key`
+here too.
 
 **The note still exists.** Pick the `commit` to bring back. Set `VERSION` to
 the `version` you read on the **current** note (`GET …/notes/{note}` without
@@ -1690,8 +1698,9 @@ curl "$NOTE/restore" -H "Authorization: Bearer $TOKEN" \
 
 You can also use `If-Match` for the version. Without either you get
 `428 version_required`. If the note changed you get `412 version_changed`
-with the current note. `"version": "*"` replaces whatever is there. If the
-text is the same already, you get `"already_applied": true` and no new commit.
+with the current note. `"version": "*"` replaces whatever is there. A restore
+makes a new commit unless the text is already the same. In that case you get
+`"already_applied": true` and `"commit": null`.
 
 **You deleted the note.** Send `{}` to get its last state before deletion,
 or give a `commit` to choose another. It gets its old ID and path back.
@@ -1728,11 +1737,13 @@ curl "$SRW/api/knowledge/bases/$KB/deleted" -H "Authorization: Bearer $TOKEN"
 `notes` lists each deleted ID once, newest first, with its last `title`,
 `type`, `status`, `tags`, `path` and `version`. `deleted_at` is when SRW saw
 the deletion. You get 50 notes per page (`limit` from 1 to 200). Use `cursor`
-as above. The list leaves out notes deleted before this version of SRW.
+as above. The list leaves out notes deleted before this version of SRW and
+notes created and deleted by pushes between two checks of the repository.
 If the file was `knowledge/<id>.md`, you can still look up its history by ID.
 
-Deleting a note leaves its old text in the repository. Members of the project
-can still read it there. SRW has no function that erases that text.
+Deleting a note leaves its old text in the repository. Project members can
+still read it there. Deleting the whole project also deletes its managed
+repository.
 
 ### A token for one knowledge base
 
@@ -1749,7 +1760,10 @@ a token into a web page.
 
 ### What an error looks like
 
-`{"detail": {"code": "not_found", "message": "…"}}`. The codes:
+Knowledge base errors have a code and a message, for example
+`{"detail": {"code": "not_found", "message": "…"}}`. If a parameter or
+request field has the wrong type or falls outside its allowed range, you get
+`422` with a list of validation errors in `detail`, as on other routes.
 
 | Status | Codes |
 |---|---|
@@ -1762,8 +1776,8 @@ a token into a web page.
 | `422` | `invalid_parameter`, `invalid_cursor`, `invalid_pattern`, `search_too_slow`, `edit_no_match`, `edit_not_unique`, `section_not_found`, `section_not_unique`, `invalid_header`, `invalid_text`, `invalid_path`, `invalid_id`, `id_fixed`, `reserved_field` |
 | `501`, `503` | `not_supported_here`, `storage_unavailable` |
 
- A token without the scope, or limited to other knowledge bases, gets a plain
-text in `detail`, as everywhere.
+A token without the scope, or limited to other knowledge bases, gets plain
+text in `detail`.
 
 ## Message reply
 

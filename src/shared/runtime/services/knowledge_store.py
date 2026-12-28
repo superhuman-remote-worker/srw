@@ -744,16 +744,14 @@ class KnowledgeStore:
         note_id: str,
         limit: int = 20,
     ) -> List[Dict[str, Any]]:
-        """Prior versions of a note, newest change first (attributable history).
+        """What a trigger kept of a note before it was changed or deleted.
 
-        Reads ``knowledge_note_revisions`` — rows cut by the ``knowledge_index``
-        capture triggers (vector migration 0016, workspace_and_change_records.md
-        §6.2), one per content/title-changing UPDATE and one per DELETE. Each
-        dict is the note as it stood BEFORE that change, plus the change
-        envelope: ``action`` ('update'|'delete'), ``replaced_by_job_id`` (the
-        job whose write displaced this version; NULL for deletes) and
-        ``changed_at``. Revisions carry no embedding/search_doc by design —
-        a restore re-embeds through the normal upsert path.
+        The text of a note with a file is in Git: a change of it leaves nothing
+        here, and a delete (or another id for the file) only what it was called
+        and where it was, with ``content`` None. A note without a file keeps
+        its old text here, for a change as well. Newest first, each with its
+        ``action`` ('update'|'delete'), ``changed_at`` and, for a change,
+        ``replaced_by_job_id``.
 
         Args:
             project_id: Project UUID

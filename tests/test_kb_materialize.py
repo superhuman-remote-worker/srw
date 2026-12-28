@@ -71,7 +71,11 @@ def _knowledge_deps(
     real, because the ``X-Internal-Key`` tests below are about that gate.
     """
     log = logging.getLogger("tests.kb_materialize")
-    vector = MagicMock() if vector is None else vector
+    if vector is None:
+        vector = MagicMock()
+        conn = vector.acquire.return_value.__aenter__.return_value
+        conn.transaction = MagicMock()
+        conn.fetchrow = AsyncMock(return_value=None)
     store = AsyncMock() if store is None else store
     gitea = MagicMock() if gitea is None else gitea
     return KnowledgeDependencies(
@@ -419,7 +423,7 @@ class TestMaterializeUpdate:
     async def test_identical_bytes_are_not_recommitted(self):
         """A no-op commit would pollute the very per-job history §3 wants
         readable — and the tree already tells us the blob sha."""
-        g = _make_gitea(tree_paths={PATH: _blob_sha(BODY)})
+        g = _make_gitea(files={PATH: BODY})
 
         result, _, _ = await _run(g)
 
@@ -571,7 +575,7 @@ class TestCompareAndSwap:
 
     @pytest.mark.asyncio
     async def test_stale_token_is_refused_permanently_and_never_reaches_git(self):
-        g = _make_gitea(tree_paths={PATH: _blob_sha(BODY)})
+        g = _make_gitea(files={PATH: BODY})
         result, db = await self._write(g, expected="f" * 40)
         assert result["status"] == "failed"
         assert result["reason"] == "precondition-failed"
@@ -613,7 +617,7 @@ class TestCompareAndSwap:
         from orchestrator.routers.knowledge import materialize_knowledge_note
         from orchestrator.schemas.knowledge import KnowledgeMaterializeRequest
 
-        g = _make_gitea(tree_paths={PATH: _blob_sha(BODY)})
+        g = _make_gitea(files={PATH: BODY})
         fake_request.headers = {"X-Internal-Key": "secret"}
         body = KnowledgeMaterializeRequest(
             slug=SLUG, content=self.NEW_BODY, job_id=JOB, expected_blob_sha="e" * 40
@@ -660,9 +664,19 @@ class TestMaterializeDelete:
         return result, db
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("text", [None, OLD_BODY])
+    async def test_delete_requires_the_text_of_the_listed_blob(self, text):
+        g = _make_gitea(tree_paths={PATH: _blob_sha(BODY)})
+        g.get_file_content = AsyncMock(return_value=text)
+        g.delete_path = AsyncMock()
+        result, _ = await self._delete(g)
+        assert result["reason"] == "canonical-read-error"
+        g.delete_path.assert_not_awaited()
+
+    @pytest.mark.asyncio
     async def test_existing_file_is_removed_with_the_tree_sha_and_the_row_dropped(self):
         sha = _blob_sha(BODY)
-        g = _make_gitea(tree_paths={PATH: sha})
+        g = _make_gitea(files={PATH: BODY})
         g.delete_path = AsyncMock(return_value="deleted")
         store = self._store()
 
@@ -709,7 +723,7 @@ class TestMaterializeDelete:
     @pytest.mark.asyncio
     async def test_expected_sha_mismatch_is_a_permanent_precondition_failure(self):
         """CAS (G3): the caller read one version, the tree holds another."""
-        g = _make_gitea(tree_paths={PATH: _blob_sha(BODY)})
+        g = _make_gitea(files={PATH: BODY})
         g.delete_path = AsyncMock(return_value="deleted")
         store = self._store()
 
@@ -728,7 +742,7 @@ class TestMaterializeDelete:
     async def test_forge_conflict_is_a_permanent_precondition_failure(self):
         """The tree matched at probe time but the forge refused the SHA — a
         concurrent writer landed in between. Never retried blindly."""
-        g = _make_gitea(tree_paths={PATH: _blob_sha(BODY)})
+        g = _make_gitea(files={PATH: BODY})
         g.delete_path = AsyncMock(return_value="conflict")
         store = self._store()
 
@@ -741,7 +755,7 @@ class TestMaterializeDelete:
 
     @pytest.mark.asyncio
     async def test_forge_error_is_retryable_and_leaves_the_row(self):
-        g = _make_gitea(tree_paths={PATH: _blob_sha(BODY)})
+        g = _make_gitea(files={PATH: BODY})
         g.delete_path = AsyncMock(return_value="error")
         store = self._store()
 
@@ -756,7 +770,7 @@ class TestMaterializeDelete:
     async def test_forge_reports_absent_after_probe_said_present(self):
         """Probe saw the file, the forge 404s on delete: someone else removed
         it first. Still the desired state."""
-        g = _make_gitea(tree_paths={PATH: _blob_sha(BODY)})
+        g = _make_gitea(files={PATH: BODY})
         g.delete_path = AsyncMock(return_value="absent")
         store = self._store()
 
@@ -783,7 +797,7 @@ class TestMaterializeDelete:
 
     @pytest.mark.asyncio
     async def test_unsafe_slug_never_reaches_the_forge(self):
-        g = _make_gitea(tree_paths={PATH: _blob_sha(BODY)})
+        g = _make_gitea(files={PATH: BODY})
         g.delete_path = AsyncMock(return_value="deleted")
         db = _ledger_db()
         with _patch_resolve(_ref()):
@@ -802,7 +816,7 @@ class TestMaterializeDelete:
     @pytest.mark.asyncio
     async def test_row_cleanup_failure_does_not_undo_the_commit(self):
         """The file is gone; the sweep reaps the row on its next tree-diff."""
-        g = _make_gitea(tree_paths={PATH: _blob_sha(BODY)})
+        g = _make_gitea(files={PATH: BODY})
         g.delete_path = AsyncMock(return_value="deleted")
         store = self._store()
         store.delete_kb_note.side_effect = RuntimeError("vector db down")
@@ -815,7 +829,7 @@ class TestMaterializeDelete:
 
     @pytest.mark.asyncio
     async def test_without_a_store_the_commit_still_lands(self):
-        g = _make_gitea(tree_paths={PATH: _blob_sha(BODY)})
+        g = _make_gitea(files={PATH: BODY})
         g.delete_path = AsyncMock(return_value="deleted")
 
         result, _ = await self._delete(g, store=None)
@@ -829,7 +843,7 @@ class TestMaterializeDelete:
             retry_knowledge_materialization_intent,
         )
 
-        g = _make_gitea(tree_paths={PATH: _blob_sha(BODY)})
+        g = _make_gitea(files={PATH: BODY})
         g.delete_path = AsyncMock(return_value="deleted")
         db = _ledger_db()
         intent = {
@@ -862,15 +876,16 @@ async def test_gardening_and_purge_are_system_commits():
     from orchestrator.services.kb_purge import purge_kb_tick
 
     slug = "shopping"
-    path = f"knowledge/{slug}.md"
+    path = "knowledge/lists/fruit.md"
     g = _make_gitea(files={path: "---\nid: shopping\nstatus: active\n---\nApples\n"})
     store = AsyncMock()
-    store.list_unreachable_nursery.return_value = [{"note_id": slug}]
+    store.list_unreachable_nursery.return_value = [{"note_id": slug, "path": path}]
     db = _ledger_db()
     with _patch_resolve(_ref()):
         await prefilter_kb_tick(
             postgres_db=db, store=store, gitea_client=g, kb_id=PROJECT
         )
+        assert g.change_files.await_args.args[2][0]["path"] == path
         assert (
             g.change_files.await_args.kwargs["message"]
             == "kb: shopping\n\nSRW-Via: system"
@@ -1151,7 +1166,7 @@ class TestFailures:
             "projection_state": "pending",
             "retry_state": "none",
         }
-        g.get_file_content.assert_awaited_once_with(REPO, PATH)
+        g.get_file_content.assert_awaited_once_with(REPO, PATH, ref="main")
         g.change_files.assert_not_awaited()
 
     @pytest.mark.asyncio
@@ -1355,7 +1370,7 @@ class TestDeleteEndpoints:
         from orchestrator.schemas.knowledge import KnowledgeDeleteRequest
 
         sha = _blob_sha(BODY)
-        g = _make_gitea(tree_paths={PATH: sha})
+        g = _make_gitea(files={PATH: BODY})
         g.delete_path = AsyncMock(return_value="deleted")
         fake_request.headers = {"X-Internal-Key": "secret"}
         body = KnowledgeDeleteRequest(
@@ -1393,6 +1408,34 @@ class TestDeleteEndpoints:
         assert g.delete_path.await_args.kwargs["expected_sha"] == sha
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("role", ["owner", "editor"])
+    async def test_delete_checks_a_charter_before_the_next_sweep(
+        self, fake_request, role
+    ):
+        from orchestrator.routers.knowledge import delete_knowledge_note
+
+        g = _make_gitea(files={PATH: BODY.replace("id:", "type: charter\nid:")})
+        g.delete_path = AsyncMock(return_value="deleted")
+        db = _ledger_db()
+        db.get_user_role_in_project.return_value = role
+        deps = _knowledge_deps(
+            store=db, gitea=g, member_gate=AsyncMock(return_value=({"id": USER}, {}))
+        )
+        with _patch_resolve(_ref()):
+            if role == "editor":
+                with pytest.raises(HTTPException) as exc:
+                    await delete_knowledge_note(
+                        fake_request, PROJECT, SLUG, dependencies=deps
+                    )
+                assert exc.value.status_code == 403
+                g.delete_path.assert_not_awaited()
+            else:
+                await delete_knowledge_note(
+                    fake_request, PROJECT, SLUG, dependencies=deps
+                )
+                g.delete_path.assert_awaited_once()
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize(("method", "via"), DOORS)
     async def test_member_delete_removes_the_file_unconditionally(
         self, fake_request, method, via
@@ -1402,7 +1445,7 @@ class TestDeleteEndpoints:
         resurrected from the untouched file."""
         from orchestrator.routers.knowledge import delete_knowledge_note
 
-        g = _make_gitea(tree_paths={PATH: _blob_sha(BODY)})
+        g = _make_gitea(files={PATH: BODY})
         g.delete_path = AsyncMock(return_value="deleted")
         store_cls = MagicMock()
         store = MagicMock()
@@ -1418,7 +1461,6 @@ class TestDeleteEndpoints:
             ),
             store=_ledger_db(),
             gitea=g,
-            vector=MagicMock(),
             graph=SimpleNamespace(get=lambda: None),
         )
         with (
@@ -1435,8 +1477,13 @@ class TestDeleteEndpoints:
             "path": PATH,
         }
         assert g.delete_path.await_args.kwargs["expected_sha"] == _blob_sha(BODY)
+        reason = {
+            "cockpit": "from the cockpit",
+            "api": "through the API",
+            "mcp": "through MCP",
+        }[via]
         assert g.delete_path.await_args.args[3] == (
-            f"kb: delete {SLUG}\n\nreason: deleted from the cockpit\n\nSRW-User: {USER}\nSRW-Via: {via}"
+            f"kb: delete {SLUG}\n\nreason: deleted {reason}\n\nSRW-User: {USER}\nSRW-Via: {via}"
         )
 
     @pytest.mark.asyncio
@@ -1456,7 +1503,6 @@ class TestDeleteEndpoints:
             member_gate=AsyncMock(return_value=_ADMIN_CALLER),
             store=_ledger_db(),
             gitea=g,
-            vector=MagicMock(),
             graph=SimpleNamespace(get=lambda: None),
         )
         with (
@@ -1475,7 +1521,7 @@ class TestDeleteEndpoints:
     ):
         from orchestrator.routers.knowledge import delete_knowledge_note
 
-        g = _make_gitea(tree_paths={PATH: _blob_sha(BODY)})
+        g = _make_gitea(files={PATH: BODY})
         g.delete_path = AsyncMock(return_value="error")
         store_cls = MagicMock()
         store = MagicMock()
@@ -1488,7 +1534,6 @@ class TestDeleteEndpoints:
             member_gate=AsyncMock(return_value=_ADMIN_CALLER),
             store=_ledger_db(),
             gitea=g,
-            vector=MagicMock(),
         )
         with (
             patch("shared.runtime.services.knowledge_store.KnowledgeStore", store_cls),
