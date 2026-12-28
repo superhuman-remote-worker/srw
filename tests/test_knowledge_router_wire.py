@@ -658,14 +658,17 @@ def test_an_admin_may_arm_ready_without_a_membership_role():
     store.get_user_role_in_project.assert_not_awaited()
 
 
-def test_an_editor_cannot_change_the_charter():
+@pytest.mark.parametrize("method", ["PATCH", "DELETE"])
+def test_an_editor_cannot_change_the_charter(method):
     conn = _conn(
         fetchrow=AsyncMock(return_value={"note_id": "charter", "note_type": "charter"})
     )
     wired = _wire(conn=conn, store=_role_store("editor"))
 
-    response = wired.client.patch(
-        f"/api/projects/{PROJECT_ID}/knowledge/charter", json={"status": "resolved"}
+    response = wired.client.request(
+        method,
+        f"/api/projects/{PROJECT_ID}/knowledge/charter",
+        json={"status": "resolved"} if method == "PATCH" else None,
     )
 
     assert response.status_code == 403

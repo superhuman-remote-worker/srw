@@ -1188,7 +1188,7 @@ def _repo_db(**roles):
     return db
 
 
-def _tree_of(gitea):
+def _tree_of(gitea, *, path="knowledge/feature-x.md"):
     """The vault's file list, with the blob id of what ``gitea`` reads."""
     import hashlib
     from unittest.mock import AsyncMock
@@ -1197,8 +1197,8 @@ def _tree_of(gitea):
         data = (gitea.get_file_content.return_value or "").encode()
         sha = hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()  # noqa: S324
         return [
-            {"path": f"knowledge/{note}.md", "type": "blob", "sha": sha}
-            for note in ("feature-x", "decision-verdict-1")
+            {"path": file, "type": "blob", "sha": sha}
+            for file in (path, "knowledge/decision-verdict-1.md")
         ]
 
     return AsyncMock(side_effect=list_tree)
@@ -1281,7 +1281,7 @@ class TestCloseBacklogTicket:
         vector_db.acquire.assert_not_called()
 
     @pytest.mark.asyncio
-    async def test_writes_file_and_index(self):
+    async def test_writes_file_and_index_at_the_tickets_indexed_path(self):
         """Index-only would be reverted by the next kb_reindex pass, which
         re-ingests status from the markdown frontmatter."""
         from unittest.mock import AsyncMock, MagicMock
@@ -1300,6 +1300,8 @@ class TestCloseBacklogTicket:
 
         vector_db = MagicMock()
         vector_db.acquire = MagicMock(return_value=_CM())
+        path = "knowledge/backlog/other.md"
+        vector_db.fetchval = AsyncMock(return_value=path)
 
         gitea = MagicMock()
         gitea.get_file_content = AsyncMock(
@@ -1307,7 +1309,7 @@ class TestCloseBacklogTicket:
         )
         gitea.create_or_update_file = AsyncMock(return_value=True)
         gitea.change_files = AsyncMock(return_value=True)
-        gitea.list_tree = _tree_of(gitea)
+        gitea.list_tree = _tree_of(gitea, path=path)
 
         critic_job = str(uuid.uuid4())
         ok = await close_backlog_ticket(
@@ -1321,6 +1323,7 @@ class TestCloseBacklogTicket:
         )
 
         assert ok is True
+        assert gitea.change_files.await_args.args[2][0]["path"] == path
         assert gitea.change_files.await_args.kwargs["message"] == (
             f"kb: feature-x\n\nSRW-Via: agent\nSRW-Job: {critic_job}"
         )

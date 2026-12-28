@@ -280,7 +280,7 @@ func (a *App) knowledgeSearch() *cobra.Command {
 			"by line and in any upper or lower case. Without --status only active notes are\n" +
 			"searched, and without --kb every knowledge base you can reach.",
 		Example: "  srw kb search 'how do we renew certificates'\n" +
-			"  srw kb search --kb Home --mode exact '- [ ]'\n" +
+			"  srw kb search --kb Home --mode exact -- '- [ ]'\n" +
 			"  srw kb search --tag recipe --mode words soup",
 		Args: exactArgs(1, "the text to search for, in quotes when it has spaces"),
 		RunE: func(command *cobra.Command, args []string) error {

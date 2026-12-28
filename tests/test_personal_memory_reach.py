@@ -12,9 +12,10 @@ from __future__ import annotations
 import pytest
 
 from orchestrator.services.kb_materialize import _SAFE_SLUG, _resolve_note_path
-from orchestrator.services.kb_reindex import knowledge_blob_map
+from orchestrator.services.kb_reindex import KbRepoRef, knowledge_blob_map
 from orchestrator.services.memories import MEMORY_PATH, path_of
 
+VAULT = KbRepoRef(forge="gitea", repo_url="", owner="", repo="vault", branch="main")
 NAMED_PATH = path_of("22222222-2222-4222-8222-222222222222")
 #: Officers from before memories had rows of their own.
 OFFICER_PATH = "memory/officers/11111111-1111-4111-8111-111111111111/MEMORY.md"
@@ -62,14 +63,12 @@ def test_the_sweep_never_lists_the_memory_file():
 )
 @pytest.mark.asyncio
 async def test_the_note_resolver_never_finds_it(path, blob, slug):
-    location = await _resolve_note_path(_Repo(), "vault", "main", slug)
+    location = await _resolve_note_path(_Repo(), VAULT, slug)
     assert location.path not in (MEMORY_PATH, OFFICER_PATH)
     assert location.blob_sha not in ("bm", "bo")
-    pinned = await _resolve_note_path(
-        _Repo(), "vault", "main", slug, expected_blob_sha=blob
-    )
+    pinned = await _resolve_note_path(_Repo(), VAULT, slug, expected_blob_sha=blob)
     assert pinned.path not in (MEMORY_PATH, OFFICER_PATH)
-    hinted = await _resolve_note_path(_Repo(), "vault", "main", slug, path_hint=path)
+    hinted = await _resolve_note_path(_Repo(), VAULT, slug, path_hint=path)
     assert hinted.path not in (MEMORY_PATH, OFFICER_PATH)
 
 

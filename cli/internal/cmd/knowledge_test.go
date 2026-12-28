@@ -154,9 +154,16 @@ func TestKnowledgeSearch(t *testing.T) {
 		t.Fatalf("sent %v", (*sent)[0])
 	}
 
-	out, errOut, code = h.run("", "kb", "search", "[ ]", "--mode", "exact")
+	help, _, _ := h.run("", "kb", "search", "--help")
+	if !strings.Contains(help, "srw kb search --kb Home --mode exact -- '- [ ]'") {
+		t.Fatal("the example needs -- before a query starting with a dash")
+	}
+	out, errOut, code = h.run("", "kb", "search", "--kb", "Home", "--mode", "exact", "--", "- [ ]")
 	if code != 0 || out != "shopping:7: - [ ] Milk\n" || !strings.Contains(errOut, "4 more matching lines") {
 		t.Fatalf("code %d, out %q, err %q", code, out, errOut)
+	}
+	if (*sent)[1]["query"] != "- [ ]" {
+		t.Fatalf("sent %v", (*sent)[1])
 	}
 	for _, args := range [][]string{
 		{"kb", "search", "x", "--mode", "fuzzy"},
