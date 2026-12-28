@@ -64,16 +64,37 @@ The ZIP contains:
 
 ### Requirements
 
-- **A single k3s node:** at least 8 vCPU and 16 GiB RAM for the platform
-  itself. Each concurrently running agent pod needs roughly another 1 vCPU and
-  1 GiB (the form sets the maximum number of workers). With VMs, add the guest
-  memory of each VM.
+Choose a size for the work you want to try. These tests used dedicated
+Linux VMs without swap, a browser on another machine and a test endpoint
+that supplied model replies. Each run kept a chat open while the jobs
+wrote, read and delivered small files through Git.
+
+| Setup | Host size | Idle RAM | Tested workload |
+|---|---|---:|---|
+| [Docker trial](trial.md#host-sizing) | 2 vCPU, 4 GiB | 2.9–3.0 GiB | One chat and one light job |
+| Preloaded Docker trial | 2 vCPU, 6 GiB | 3.0 GiB | One chat and two simultaneous light jobs |
+| Evaluation on k3s | 4 vCPU, 8 GiB recommended | 3.8 GiB | One chat and one light job with bundled Nextcloud |
+
+Idle RAM includes the OS and cluster services. The smallest node we
+tested with **Evaluation v0.6.1** had **3 vCPU and 7 GiB RAM**. The job
+finished, but Kubernetes had to wait for the workspace to release
+resources before it could start the spare worker.
+
+On the recommended node, Evaluation used about 4.45 GiB at peak.
+Kubernetes needed room for 3.23 vCPU and 6.82 GiB of pod requests
+while the workers overlapped. Allow extra capacity for parallel work,
+builds, optional services and local models.
+
+For **Production**, start planning with 8 vCPU and 16 GiB RAM for the
+platform. Size the cluster for your actual workload and availability
+requirements. Include memory for each running VM if you use KubeVirt.
+
 - **An existing cluster:** Kubernetes 1.28 or newer, an ingress controller, a
   default StorageClass, and a CNI that enforces NetworkPolicy (Calico, Cilium,
   Antrea, OVN, or k3s with kube-router; Flannel alone ignores policies). On a
   cluster that enforces no policy, container workspaces don't start (see
-  [The start-up check](security-model.md#the-start-up-check)). Budget the same
-  8 vCPU and 16 GiB for the namespace.
+  [The start-up check](security-model.md#the-start-up-check)). Check the
+  allocatable resources on each node, existing workloads and namespace quotas.
 - **CPU architecture:** x86-64 (`linux/amd64`) nodes. SRW's images are built
   for amd64 only, so ARM hosts (arm64, such as a Raspberry Pi or AWS Graviton)
   cannot run them.
@@ -144,9 +165,9 @@ Subscriptions**. Import a supported model and check both required defaults.
 ## Run SRW locally with k3d
 
 To develop SRW, or to evaluate a change before it is released, run the chart
-from a clone on a single-node k3d cluster on a Linux workstation (8 vCPU and
-16 GiB RAM for the cluster). The values file there contains published
-development credentials; never expose that installation to other people.
+from a clone on a single-node k3d cluster on a Linux workstation. We recommend
+8 vCPU and 16 GiB RAM for this development setup. The values file contains
+published development credentials. Keep that installation private.
 
 ```bash
 git clone https://github.com/superhuman-remote-worker/srw.git

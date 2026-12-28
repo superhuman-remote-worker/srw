@@ -98,7 +98,10 @@ manage citations, delegate work to other agents, and
 
 ## Quick start
 
-For a local test on Linux amd64, [run SRW in one Docker container](docs/trial.md).
+On Linux amd64, [try SRW in one Docker container](docs/trial.md) with
+**2 vCPU and 4 GiB RAM** for one light job. We tested two simultaneous
+jobs with **2 vCPU and 6 GiB RAM**. Allow extra capacity for local models.
+
 The trial runs its own K3s node, serves Cockpit at <https://localhost:8443>
 and generates an administrator login. It needs privileged Docker access on
 a trusted machine. A preloaded build can start without registry access.
@@ -115,7 +118,10 @@ k3s, or a cluster you already have.
    the install and the first login, then adding models and running a first
    session and job.
 
-A single k3s node needs at least **8 vCPU and 16 GiB RAM**.
+The bundled **Evaluation** profile includes Nextcloud and keeps an agent
+ready. We tested it on a single k3s node with **4 vCPU and 8 GiB RAM**.
+See [hardware requirements](docs/getting-started.md#requirements) for
+workload assumptions and production sizing.
 
 One tool-capable model can serve both **chat** and **auxiliary**. Connect a
 supported subscription, add a provider key or point SRW to your own
@@ -128,8 +134,9 @@ on them and how to set up a fully self-hosted system.
 To develop SRW or evaluate changes to it, run the same chart on a single-node
 [k3d](https://k3d.io) cluster from a clone.
 
-You need a Linux host with at least **8 vCPU and 16 GiB RAM**, plus Docker,
-`kubectl`, Helm 3.12+ or Helm 4, k3d, OpenSSL, and an SSH client. The default multi-host
+For the full development setup, we recommend **8 vCPU and 16 GiB RAM**
+on Linux. Install Docker, `kubectl`, Helm 3.12+ or Helm 4, k3d, OpenSSL,
+and an SSH client. The default multi-host
 local profile also needs `mkcert`; the single-origin profile does not. For the
 models, an OpenRouter key is the quickest start and your own model server
 works as well. See the

@@ -44,7 +44,7 @@ server, etc.) — see [Production install](#production-install-bring-your-own).
 For a fresh K3s server, complete [host preparation](../docs/k3s-host-preparation.md)
 first, especially on shared Fedora hosts or when volumes must use a separate disk.
 
-- **Kubernetes** 1.28+ with at least 8 vCPU / 16 GiB RAM available for the namespace
+- **Kubernetes** 1.28+ with [capacity for the selected profile and workload](../docs/getting-started.md#requirements)
 - **Ingress controller** — `nginx`, `traefik`, or another. The chart defaults to `traefik` (override via `ingress.className`). The opt-in single-origin profile supplies its own namespaced gateway instead.
 - **cert-manager** with a `ClusterIssuer` for multi-host TLS (set `ingress.tls.issuerName`). It is not required by the self-signed single-origin profile.
 - **DNS** — wildcard or per-subdomain records pointing at your ingress LB for `*.<global.domain>` (`api`, `auth`, `git`, `cloud`, `mcp`). An IP-based single-origin profile needs no DNS.
@@ -396,9 +396,12 @@ executor and allows up to three on-demand agents with no reserved slots.
 It skips image prewarming and starts with no warm agent. With a zero minimum,
 idle agents can remain after a job finishes. Jobs default to `container-minimal`.
 Sessions use virtual workspaces by default and can start a container for
-shell tools. The profile reduces requests and PVC sizes
-while retaining the usual resource limits. The requests guide scheduling.
-Host requirements still need measurement.
+shell tools. The profile reduces requests and PVC sizes while retaining
+the usual resource limits. In the [Docker trial](../docs/trial.md#host-sizing)
+this profile ran one light job alongside a chat on 2 vCPU and 4 GiB RAM.
+Two simultaneous jobs with that chat ran on 2 vCPU and 6 GiB RAM.
+Check the node's allocatable capacity and other workloads before installing
+on a shared cluster.
 
 Keep the same profile, release name, namespace and Secrets across upgrades.
 Back up the data and Secrets together. A fresh offline `helm template` render

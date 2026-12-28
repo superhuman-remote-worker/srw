@@ -15,12 +15,11 @@ and the bundled object store has no independent failure domain.
 
 ## Prerequisites
 
-The maintained helper targets Linux. Allocate at least:
+For the full development cluster on Linux, we recommend 8 vCPU and
+16 GiB RAM. For a smaller setup, see the [one-container trial](trial.md).
 
-- 8 vCPU;
-- 16 GiB RAM available to the cluster;
-- enough local disk for container images and persistent volumes; and
-- host port 5005, plus either 80/443 for multi-host or 8443 for single-origin.
+Leave space for container images and persistent volumes. The helper uses
+host port 5005, plus either 80/443 for multi-host or 8443 for single-origin.
 
 Install these tools on the host:
 

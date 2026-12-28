@@ -11,6 +11,34 @@ privileged access to mount filesystems, start pods and enforce network
 policies. Treat it as having control of the host. Use a disposable machine,
 test data and trusted workloads. Keep the port bound to loopback.
 
+## Host sizing
+
+The smallest machine we tested for chat and one light job had **2 vCPU
+and 4 GiB RAM**. Choose **2 vCPU and 6 GiB RAM** for two light jobs at
+once or more room for other processes. These are whole Linux VM sizes.
+Keep model inference on another machine or budget for it separately.
+
+| Trial on a dedicated Linux VM | Idle RAM | Peak RAM during jobs |
+| --- | ---: | ---: |
+| Connected, 2 vCPU, 4 GiB, one job | 2.9 GiB | 3.6 GiB |
+| Preloaded, 2 vCPU, 4 GiB, one job | 3.0 GiB | 3.6 GiB |
+| Preloaded, 2 vCPU, 6 GiB, two concurrent jobs | 3.0 GiB | 4.3 GiB |
+
+All runs kept a chat workspace open after two messages. Each job wrote
+a small file, read it back and delivered it through Git. A test endpoint
+supplied the model responses. We sampled total memory minus Linux
+`MemAvailable` every two seconds, including the OS, Docker and K3s.
+The 4 GiB VMs had only about 250 MiB available at the busiest point.
+Large repositories, builds and additional sessions can need much more.
+
+Allow **25 GiB of free space** on Docker's storage filesystem for a
+first trial. After the jobs, disk use including the OS was about
+16 GiB for the connected trial and 18 GiB for the preloaded trial.
+Leave additional space for the downloaded archive, growing workspaces
+and data.
+
+## Start the trial
+
 Choose a release that provides an `srw-trial` image. Replace `vX.Y.Z` with
 its tag. For a build from a checkout, see [Build the image](#build-the-image).
 
@@ -25,11 +53,7 @@ The first start downloads several gigabytes and initializes the databases,
 identity service, Git and object storage. The connected image fetches the
 minimal workspace and its network check in the background during setup.
 If a download fails, Kubernetes retries when the workspace starts.
-Leave room for both compressed
-images and their unpacked files, plus workspaces and data. A preloaded
-build additionally stores the archives in Docker. The trial uses an
-absolute 3 GiB disk eviction threshold inside K3s. Keep substantially more
-free space than that on Docker's storage filesystem.
+K3s can evict pods when free disk space drops below 3 GiB.
 
 ```bash
 docker ps --filter name=srw
