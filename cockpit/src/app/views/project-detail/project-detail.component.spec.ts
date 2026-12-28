@@ -120,6 +120,7 @@ function createComponent(
     ensureProjectRepoAccess: vi.fn().mockReturnValue(of(null)),
     attachProjectKnowledgeRepository: vi.fn().mockReturnValue(of({status: 'attached'})),
     getKnowledgeSummary: vi.fn().mockReturnValue(of(null)),
+    getKnowledgeNote: vi.fn().mockReturnValue(of(null)),
     getProject: vi.fn().mockReturnValue(
       of(
         opts.userRole
@@ -422,6 +423,26 @@ describe('ProjectDetailPageComponent job outcomes', () => {
 
 
 describe('ProjectDetailPageComponent knowledge note controls', () => {
+  it('ignores a late note after opening another note or returning to the list', () => {
+    const {api, component} = createComponent();
+    const first = new Subject<KnowledgeNoteDetail>();
+    const last = new Subject<KnowledgeNoteDetail>();
+    api.getKnowledgeNote.mockReturnValueOnce(first)
+      .mockReturnValueOnce(of({note_id: 'bowl', content: 'Soup'}))
+      .mockReturnValueOnce(last);
+
+    component.openNote('garden');
+    component.openNote('bowl');
+    first.next({note_id: 'garden'} as KnowledgeNoteDetail);
+    expect(api.getKnowledgeNote).toHaveBeenLastCalledWith('project-a', 'bowl');
+    expect(component.kbSelectedNote()?.content).toBe('Soup');
+
+    component.openNote('salad');
+    component.closeNote();
+    last.next({note_id: 'salad'} as KnowledgeNoteDetail);
+    expect(component.kbSelectedNote()).toBeNull();
+  });
+
   // Mirrors the server gates (routers/knowledge.py, D9): a viewer reads, an
   // editor changes or deletes, the owner alone touches the charter.
   function asMember(role: 'viewer' | 'editor' | 'owner' | null) {

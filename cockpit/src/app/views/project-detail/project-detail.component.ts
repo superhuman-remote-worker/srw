@@ -1,7 +1,7 @@
 import {ChangeDetectionStrategy, Component, computed, DestroyRef, inject, OnDestroy, OnInit, signal} from '@angular/core';
 import {ProjectNamePipe} from '../../core/pipes/project-name.pipe';
 import {takeUntilDestroyed} from '@angular/core/rxjs-interop';
-import {forkJoin} from 'rxjs';
+import {forkJoin, Subscription} from 'rxjs';
 import {ActivatedRoute, Router} from '@angular/router';
 import {TranslocoPipe, TranslocoService} from '@jsverse/transloco';
 import {MarkdownComponent} from 'ngx-markdown';
@@ -53,6 +53,7 @@ import {AppCheckboxComponent} from '../../ui/checkbox';
 import {AppBadgeComponent} from '../../ui/badge';
 import {AppFormFieldComponent} from '../../ui/form-field';
 import {ProjectLoopComponent} from './project-loop.component';
+import {KnowledgeFilesDirective} from './knowledge-files.directive';
 import {HUMAN_ORIGINS, KNOWN_JOB_ORIGINS} from '../jobs/job-filters';
 import {ProjectOfficersComponent} from './project-officers.component';
 import {ProjectMemoriesComponent} from '../memories/project-memories.component';
@@ -150,6 +151,7 @@ const LINKED_TABS: ReadonlySet<string> = new Set<Tab>(['officers', 'memories']);
     AppBadgeComponent,
     AppFormFieldComponent,
     MarkdownComponent,
+    KnowledgeFilesDirective,
     ExternalImageDirective,
     ProjectLoopComponent,
     ProjectOfficersComponent,
@@ -531,7 +533,7 @@ const LINKED_TABS: ReadonlySet<string> = new Set<Tab>(['officers', 'memories']);
               @if (kbSelectedNote(); as note) {
                 <div class="kb-detail">
                   <div class="kb-detail-header">
-                    <app-button variant="ghost" size="sm" (clicked)="kbSelectedNote.set(null)">
+                    <app-button variant="ghost" size="sm" (clicked)="closeNote()">
                       <app-icon size="sm">arrow_back</app-icon>
                       {{ 'projectDetail.knowledge.back' | transloco }}
                     </app-button>
@@ -571,7 +573,9 @@ const LINKED_TABS: ReadonlySet<string> = new Set<Tab>(['officers', 'memories']);
                       }
                     </div>
                   }
-                  <div class="kb-detail-content"><markdown [data]="note.content"></markdown></div>
+                  <div class="kb-detail-content">
+                    <markdown [data]="note.content" [appKnowledgeFiles]="proj.id" [knowledgeNote]="note" />
+                  </div>
                   @if (note.relationships && note.relationships.length > 0) {
                     <div class="kb-relationships">
                       <h4>{{ 'projectDetail.knowledge.relationships' | transloco }}</h4>
@@ -2544,7 +2548,7 @@ const LINKED_TABS: ReadonlySet<string> = new Set<Tab>(['officers', 'memories']);
     }
 
     .kb-detail-header {
-      display: flex; align-items: center; gap: 8px; margin-bottom: 12px;
+      display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 12px;
     }
 
     .kb-detail-meta {
@@ -2573,7 +2577,7 @@ const LINKED_TABS: ReadonlySet<string> = new Set<Tab>(['officers', 'memories']);
     .kb-detail-content {
       font-size: 13px; line-height: 1.7;
       color: var(--text-primary);
-      word-wrap: break-word;
+      overflow-wrap: anywhere;
     }
 
     /* Rendered markdown — mirrors the chat renderer's cascade so KB notes
@@ -2952,6 +2956,7 @@ export class ProjectDetailPageComponent implements OnInit, OnDestroy {
   readonly kbNotes = signal<KnowledgeNote[]>([]);
   readonly kbTotal = signal(0);
   readonly kbSelectedNote = signal<KnowledgeNoteDetail | null>(null);
+  private noteRequest?: Subscription;
   readonly kbIsLoading = signal(false);
   readonly kbSearchQuery = signal('');
   readonly kbFilterType = signal('');
@@ -3001,6 +3006,7 @@ export class ProjectDetailPageComponent implements OnInit, OnDestroy {
         if (this.projectId) this.loadDatasourceCandidates(true);
       });
     this.route.paramMap.subscribe((params) => {
+      this.closeNote();
       this.projectId = params.get('id') ?? '';
       if (this.projectId) this.loadAll();
     });
@@ -4172,9 +4178,17 @@ export class ProjectDetailPageComponent implements OnInit, OnDestroy {
   }
 
   openNote(noteId: string): void {
-    this.api.getKnowledgeNote(this.projectId, noteId).subscribe((note) => {
-      if (note) this.kbSelectedNote.set(note);
-    });
+    this.noteRequest?.unsubscribe();
+    this.noteRequest = this.api.getKnowledgeNote(this.projectId, noteId)
+      .pipe(takeUntilDestroyed(this.destroyRef))
+      .subscribe(note => {
+        if (note) this.kbSelectedNote.set(note);
+      });
+  }
+
+  closeNote(): void {
+    this.noteRequest?.unsubscribe();
+    this.kbSelectedNote.set(null);
   }
 
   /**
@@ -4213,7 +4227,7 @@ export class ProjectDetailPageComponent implements OnInit, OnDestroy {
     if (!confirm(this.transloco.translate('projectDetail.knowledge.deleteConfirm', {noteId}))) return;
     this.api.deleteKnowledgeNote(this.projectId, noteId).subscribe((res) => {
       if (res) {
-        this.kbSelectedNote.set(null);
+        this.closeNote();
         this.loadKBNotes();
         this.loadKBSummary();
       }
