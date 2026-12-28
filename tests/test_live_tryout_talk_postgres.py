@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from uuid import uuid4
 from types import SimpleNamespace
 
 import aiohttp
@@ -62,7 +63,7 @@ async def talks(lab, monkeypatch):  # noqa: F811
     openai = FakeGptLive(api_key=KEY)
     await openai.start()
     endpoint = await lab.db.create_system_llm_endpoint(
-        f"openai-{id(openai)}", openai.api_base, KEY, "y-5T"
+        f"openai-{uuid4()}", openai.api_base, KEY, "y-5T"
     )
     await _catalog(
         lab.desk,
