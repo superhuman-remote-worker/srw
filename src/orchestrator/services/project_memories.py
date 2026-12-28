@@ -7,12 +7,14 @@ the memory routes, and making, renaming, copying and deleting one.
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
+from contextlib import AsyncExitStack
 from typing import Any
 
 import asyncpg
 from fastapi import HTTPException
 
 import shared.personal_memory as lines
+from orchestrator.database.repositories.agent_memories import MemoryInUse
 from orchestrator.services import memories
 from orchestrator.services.gitea import repo_web_url
 from orchestrator.services.memories import Access, Memory, MemoryDependencies
@@ -167,9 +169,19 @@ async def create(
 
 
 async def rename(memory: Memory, name: str, deps: MemoryDependencies) -> Memory:
+    """Another name, also in the Project's document where an officer names it:
+    the next apply would look for the old one."""
+    from orchestrator.services.manifest_officers import officer_edit
+
     name = _clean(name)
+    users = await deps.store.memory_users(memory.id)
     try:
-        row = await deps.store.rename_memory(memory.id, name)
+        async with AsyncExitStack() as edits:
+            for officer in users["officers"]:
+                await edits.enter_async_context(
+                    officer_edit(deps.store, memory.project_id, officer)
+                )
+            row = await deps.store.rename_memory(memory.id, name)
     except asyncpg.UniqueViolationError as error:
         other = await memories.named(memory.project_id, name, deps)
         raise _name_taken(other or memory) from error
@@ -181,22 +193,29 @@ async def rename(memory: Memory, name: str, deps: MemoryDependencies) -> Memory:
 async def delete(memory: Memory, deps: MemoryDependencies) -> None:
     """Empty it, and remove its file. Refused while an officer or an
     automation has it: its next run would start without what it knows."""
-    users = await deps.store.memory_users(memory.id)
+    try:
+        deleted = await deps.store.delete_memory(memory.id)
+    except MemoryInUse as error:
+        users = await deps.store.memory_users(memory.id)
+        raise _in_use(memory, users) from error
+    if not deleted:
+        raise not_found()
+
+
+def _in_use(memory: Memory, users: dict[str, list[str]]) -> HTTPException:
     names = [f"the officer {name}" for name in users["officers"]] + [
         f"the automation {name}" for name in users["automations"]
     ]
-    if names:
-        raise HTTPException(
-            409,
-            {
-                "code": "memory_in_use",
-                "message": f"{memory.name!r} is the memory of {', '.join(names)}. "
-                "Remove it there, or give it another memory, first.",
-                **users,
-            },
-        )
-    if not await deps.store.delete_memory(memory.id):
-        raise not_found()
+    return HTTPException(
+        409,
+        {
+            "code": "memory_in_use",
+            "message": f"{memory.name!r} is the memory of "
+            f"{', '.join(names) or 'an automation'}. "
+            "Remove it there, or give it another memory, first.",
+            **users,
+        },
+    )
 
 
 def not_found() -> HTTPException:

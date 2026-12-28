@@ -73977,7 +73977,8 @@ class PostgresDB:
         ``next_run_at``): it runs when it is started. ``event_filter`` is
         accepted here so an event dispatcher can land without a schema change.
         """
-        async with self.acquire() as conn:
+        async with self.acquire() as conn, conn.transaction():
+            await require_memory(conn, memory_id, project_id)
             row = await conn.fetchrow(
                 """
                 INSERT INTO automations (
@@ -74124,7 +74125,16 @@ class PostgresDB:
 
         sets.append("updated_at = now()")
         params.append(UUID(automation_id))
-        async with self.acquire() as conn:
+        async with self.acquire() as conn, conn.transaction():
+            if fields.get("memory_id"):
+                await require_memory(
+                    conn,
+                    fields["memory_id"],
+                    await conn.fetchval(
+                        "SELECT project_id FROM automations WHERE id = $1",
+                        UUID(automation_id),
+                    ),
+                )
             row = await conn.fetchrow(
                 f"UPDATE automations SET {', '.join(sets)} WHERE id = ${len(params)} RETURNING *",
                 *params,

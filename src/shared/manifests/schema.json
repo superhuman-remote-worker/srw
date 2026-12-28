@@ -962,7 +962,7 @@
       "properties": {
         "state": {"enum": ["Active", "Held"]},
         "memory": {
-          "description": "The memory of the officer, by name or ID. Omit it for one of its own, named like the officer, made when the officer is set up; null for none.",
+          "description": "The memory of the officer, by name or ID; null for none. A new officer without it gets one of its own, named like the officer. An officer that exists keeps the memory it has when it is omitted, also when an earlier version of the document named one.",
           "oneOf": [
             {"type": "null"},
             {"type": "string", "minLength": 1, "maxLength": 200}

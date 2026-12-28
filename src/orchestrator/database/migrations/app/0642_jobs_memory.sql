@@ -1,11 +1,12 @@
 -- migration:     0642_jobs_memory.sql
 -- description:   The memory a job was started with
 --                (knowledge-base/knowledge/features/memory_connector.md §4.3).
---                Written when the job is made and never changed. Unfinished
---                jobs of an officer get the officer's memory, so that a job
---                that is under way keeps it.
+--                Written when the job is made and never changed. Jobs of an
+--                officer that can still run get the officer's memory: those
+--                under way, and those that failed or were cancelled, which a
+--                person may resume.
 -- depends-on:    0641_threads_memory.sql
--- expected:      < 1s, nullable column; touches only unfinished officer jobs.
+-- expected:      < 1s, nullable column; touches only officer jobs that are not completed.
 -- locks:         ACCESS EXCLUSIVE on jobs briefly.
 -- transactional: yes
 
@@ -23,6 +24,6 @@ SET memory_id = a.memory_id
 FROM automations a
 WHERE a.id = j.automation_id AND a.memory_id IS NOT NULL AND j.memory_id IS NULL
   AND j.officer_role IS NOT NULL
-  AND j.status NOT IN ('completed', 'failed', 'cancelled');
+  AND j.status <> 'completed';
 
 COMMIT;

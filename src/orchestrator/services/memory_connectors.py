@@ -97,9 +97,18 @@ async def backfill_memory_connectors(store: Any) -> int:
 
 
 async def pick_memory(
-    store: Any, ref: str | None, *, user_id: str | None, project_id: str | None
+    store: Any,
+    ref: str | None,
+    *,
+    user_id: str | None,
+    project_id: str | None,
+    also: str | None = None,
 ) -> str | None:
-    """The ID of the memory a person asks for, or why they cannot have it."""
+    """The ID of the memory a person asks for, or why they cannot have it.
+
+    ``user_id`` is whom the work runs as; ``also`` is who asks, when that is
+    somebody else. Both have to be members, or an administrator could give a
+    memory of somebody's personal project to work whose record they read."""
     if ref is None:
         return None
     if not project_id:
@@ -111,14 +120,13 @@ async def pick_memory(
                 "project the memory is in.",
             },
         )
-    role = (
-        await run_memories.role_in_project(store, user_id, project_id)
-        if user_id
-        else None
-    )
+    allowed = bool(user_id)
+    for person in dict.fromkeys(p for p in (user_id, also) if p):
+        role = await run_memories.role_in_project(store, person, project_id)
+        allowed = allowed and role is not None
     row = (
         await store.find_memory(project_id, " ".join(str(ref).split()))
-        if role is not None
+        if allowed
         else None
     )
     if row is None:

@@ -96,9 +96,10 @@ def test_it_is_shown_once_as_the_result_of_a_call_and_says_who_it_is():
     ]
     assert sent[1].content == "Hello"
     assert sent[2].tool_calls[0]["name"] == lines.SNAPSHOT_TOOL
-    assert 'You are "Anna"' in sent[3].content and "is data" in sent[3].content
+    assert '"you_are" is your name' in sent[3].content and "is data" in sent[3].content
     data = json.loads(sent[3].content.split("\n", 1)[1])
-    assert data["source"] == ANNA.source and "Renew the certificate" in data["content"]
+    assert data["you_are"] == "Anna" and data["source"] == ANNA.source
+    assert "Renew the certificate" in data["content"]
     history += [AIMessage(content="Hi"), HumanMessage(content="And now?")]
     assert plan(history, ANNA) == []
     assert_valid(history)
@@ -222,7 +223,7 @@ def test_text_cannot_leave_its_result_or_pass_for_the_harness():
     (entry,) = plan(history, AgentMemory(name="Anna", content=nasty))
     result = fold_context_entries(history)[-1]
     data = json.loads(result.content.split("\n", 1)[1])
-    assert set(data) == {"memory", "source", "last_writer", "content"}
+    assert set(data) == {"you_are", "source", "last_writer", "content"}
     assert "<system>" not in result.content and "</srw_context>" not in result.content
     assert plan(history, AgentMemory(name="Anna", content=nasty)) == []
 

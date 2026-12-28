@@ -664,10 +664,10 @@ async def delete_officer_rows(
     )
     if delete_memory:
         for memory_id in {row["memory_id"] for row in deleted if row["memory_id"]}:
-            if not await conn.fetchval(
-                "SELECT true FROM automations WHERE memory_id = $1 LIMIT 1", memory_id
-            ):
+            try:
                 await agent_memories.delete_memory(conn, memory_id)
+            except agent_memories.MemoryInUse:
+                pass
     return len(deleted)
 
 

@@ -15,6 +15,7 @@ from fastapi import HTTPException
 from pydantic import ValidationError
 
 from orchestrator.database.repositories import officers as store
+from orchestrator.database.repositories.agent_memories import require_memory
 from orchestrator.security.access import require_token_scopes
 from orchestrator.services.manifest_store import ManifestStore
 from orchestrator.services.project_connectors import entry_datasource_id
@@ -163,7 +164,18 @@ async def edit_automation(db, row, automation_id, **fields):
     """The automation editor and the officer editor publish the same revision."""
     if not row.get("officer"):
         return await db.update_automation(automation_id, **fields)
-    async with officer_edit(db, row["project_id"], row["officer"]):
+    async with officer_edit(db, row["project_id"], row["officer"]) as conn:
+        if "memory_id" in fields:
+            # An officer is one, whichever of its halves is edited.
+            memory_id = fields.pop("memory_id")
+            await require_memory(conn, memory_id, row["project_id"])
+            await conn.execute(
+                "UPDATE automations SET memory_id = $3, updated_at = now() "
+                "WHERE project_id = $1 AND officer = $2",
+                UUID(str(row["project_id"])),
+                row["officer"],
+                UUID(str(memory_id)) if memory_id else None,
+            )
         updated = await db.update_automation(automation_id, **fields)
         if updated is None:
             raise HTTPException(404, "Automation not found")

@@ -1085,7 +1085,12 @@ async def test_officer_manifest_vault_tracks_the_applied_version_and_rolls_back(
     from types import SimpleNamespace
     import logging
     from tests._forge_fake import ForgeFake
-    from orchestrator.services import memories, personal_memory, project_provisioning
+    from orchestrator.services import (
+        memories,
+        personal_memory,
+        project_memories,
+        project_provisioning,
+    )
     from shared.personal_memory import Operation
 
     owner, _ = await db.create_user_with_default_project("Officer admin")
@@ -1136,9 +1141,17 @@ async def test_officer_manifest_vault_tracks_the_applied_version_and_rolls_back(
     await memories.edit(
         access, [Operation("add", text="remember")], deps=deps, writer="user"
     )
+    # A rename goes into the document, or the next apply would look for a name
+    # that is gone, or find somebody else under it.
+    named = await project_memories.rename(memory, "Ben", deps)
+    current = await ManifestStore(db).by_id(applied["uid"])
+    assert current["document"]["spec"]["officers"]["assistant"]["memory"] == "Ben"
+    await project_memories.rename(named, "assistant", deps)
+    current = await ManifestStore(db).by_id(applied["uid"])
+    assert "memory" not in current["document"]["spec"]["officers"]["assistant"]
     name = f"project-{pid[:8]}-knowledge"
-    doc = deepcopy(applied["resource"])
-    expected = {resource_key(doc): applied["resourceVersion"]}
+    doc = deepcopy(current["document"])
+    expected = {resource_key(doc): current["resource_version"]}
     doc["spec"]["officers"] = {
         "broken": {"wake": {"schedule": {"cron": "* * * * * *"}}}
     }

@@ -630,7 +630,7 @@ async def test_the_migration_carries_every_kind_of_old_row_over(pg):
                 shared,
                 north["worker"],
             )
-            for status in ("processing", "completed")
+            for status in ("processing", "failed", "cancelled", "completed")
         }
 
         await run_migrations(pool, MIGRATIONS)
@@ -672,7 +672,9 @@ async def test_the_migration_carries_every_kind_of_old_row_over(pg):
 
         assert await picked("threads", talk) == north["worker"]
         assert await picked("threads", plain) is None
-        assert await picked("jobs", jobs["processing"]) == north["worker"]
+        # A person may resume one that failed or was cancelled.
+        for status in ("processing", "failed", "cancelled"):
+            assert await picked("jobs", jobs[status]) == north["worker"], status
         assert await picked("jobs", jobs["completed"]) is None
 
         # What the version before saves while this one starts comes over too.

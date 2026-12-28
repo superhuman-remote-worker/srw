@@ -226,7 +226,8 @@ def test_a_session_with_two_memories_is_sent_as_the_product_sends_it():
     assert "Alma Reuter" in user["content"] and "Permit" not in user["content"]
     assert call["tool_calls"][0]["function"]["name"] == "memory_snapshot"
     assert (
-        result["role"] == "tool" and f'You are "{identity.NAME}"' in (result["content"])
+        result["role"] == "tool"
+        and f'"you_are": "{identity.NAME}"' in result["content"]
     )
     add = next(
         t["function"]

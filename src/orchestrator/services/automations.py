@@ -85,6 +85,7 @@ def classify_fire_error(exc: BaseException) -> tuple[str, str]:
       every other cron automation of the installation; Run now lets it
       surface as the server error it is.
     """
+    from orchestrator.database.repositories.agent_memories import MemoryNotInProject
     from orchestrator.services.datasource_policy import DatasourceUnavailableError
     from orchestrator.services.datasource_policy_errors import (
         DatasourceMaterializationAuthorizationError,
@@ -104,6 +105,8 @@ def classify_fire_error(exc: BaseException) -> tuple[str, str]:
         # own, so the cron tick's claim connection is healthy: recorded as a
         # failure, the run would be lost.
         return "retry", ""
+    if isinstance(exc, MemoryNotInProject):
+        return "refused", "Its memory was deleted; give it another one, or none."
     if isinstance(
         exc, (DatasourceUnavailableError, DatasourceMaterializationAuthorizationError)
     ):

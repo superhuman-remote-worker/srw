@@ -34,6 +34,7 @@ from orchestrator.services import (
     project_memories,
     run_memories,
 )
+from orchestrator.routers.project_memories import require_memory_manager
 from orchestrator.services.officer_setup import OfficerSpec
 from orchestrator.services.project_provisioning import ProjectProvisioningDependencies
 
@@ -121,8 +122,13 @@ async def talk_to_officer(
     officer = await officer_setup.get_officer(dependencies.store, project_id, name)
     if officer is None:
         raise HTTPException(404, NO_SUCH_OFFICER)
+    role = await run_memories.role_in_project(
+        dependencies.store, str(user["id"]), project_id
+    )
     return await dependencies.create_thread(
-        officer_setup.talk_request(officer), request, user=user
+        officer_setup.talk_request(officer, with_memory=role is not None),
+        request,
+        user=user,
     )
 
 
@@ -182,7 +188,12 @@ async def delete_project_officer(
     automation that is deleted, and so does its memory, for another officer or
     a session to go on with. ``memory=delete`` deletes it too, unless
     something else has it."""
-    await dependencies.require_project_owner(request, dependencies.store, project_id)
+    user, _project = await dependencies.require_project_owner(
+        request, dependencies.store, project_id
+    )
+    if memory == "delete":
+        # Asked for by itself, this is the delete of a memory, with its rules.
+        await require_memory_manager(dependencies.store, user, project_id)
     if not await officer_setup.delete_officer(
         dependencies.store,
         project_id,

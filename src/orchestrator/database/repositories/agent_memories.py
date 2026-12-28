@@ -12,6 +12,7 @@ from collections.abc import Callable
 from contextlib import AbstractAsyncContextManager
 from typing import Any
 from uuid import UUID
+from shared.personal_memory import MemoryNotInProject
 
 _COLUMNS = (
     "id, project_id, user_id, name, path, content, blob_sha, commit_sha, "
@@ -85,10 +86,6 @@ async def find_memory(conn: Any, project_id: str, ref: str) -> dict[str, Any] | 
     )
 
 
-class MemoryNotInProject(ValueError):
-    """Work names a memory that its project does not have (any more)."""
-
-
 async def require_memory(conn: Any, memory_id: Any, project_id: Any) -> None:
     """In the transaction that writes the work: its memory is one of its
     project's, and is not deleted before the work is there."""
@@ -98,7 +95,7 @@ async def require_memory(conn: Any, memory_id: Any, project_id: Any) -> None:
         """
         SELECT true FROM agent_memories
          WHERE id = $1 AND project_id = $2 AND deleted_at IS NULL AND user_id IS NULL
-           FOR KEY SHARE
+           FOR SHARE
         """,
         UUID(str(memory_id)),
         UUID(str(project_id)),
@@ -106,9 +103,41 @@ async def require_memory(conn: Any, memory_id: Any, project_id: Any) -> None:
         raise MemoryNotInProject("The project has no such memory (any more)")
 
 
+class MemoryInUse(ValueError):
+    """An officer or an automation has the memory."""
+
+
+async def drop_older_copy(conn: Any, memory_id: str) -> None:
+    """The text this memory was copied from (0640), once the copy moves on: a
+    line that is removed here has to be gone there too. Goes with those
+    tables."""
+    mid = UUID(str(memory_id))
+    await conn.execute("DELETE FROM officer_memories WHERE worker_id = $1", mid)
+    await conn.execute(
+        "DELETE FROM user_memories WHERE user_id = "
+        "(SELECT user_id FROM agent_memories WHERE id = $1)",
+        mid,
+    )
+
+
 async def delete_memory(conn: Any, memory_id: str) -> bool:
     """Empty the row and queue its file for removal; the name stays. False
-    when there was nothing to delete."""
+    when there was nothing to delete, ``MemoryInUse`` while its jobs would
+    start without what it knows.
+
+    Runs in the caller's transaction. The lock comes first: whoever gives the
+    memory to an automation holds a share of it (:func:`require_memory`) and is
+    seen by the question that follows."""
+    mid = UUID(str(memory_id))
+    if not await conn.fetchval(
+        "SELECT true FROM agent_memories WHERE id = $1 FOR UPDATE", mid
+    ):
+        return False
+    if await conn.fetchval(
+        "SELECT true FROM automations WHERE memory_id = $1 LIMIT 1", mid
+    ):
+        raise MemoryInUse(str(memory_id))
+    await drop_older_copy(conn, memory_id)
     return bool(
         await conn.fetchval(
             """
@@ -118,7 +147,7 @@ async def delete_memory(conn: Any, memory_id: str) -> bool:
              WHERE id = $1 AND deleted_at IS NULL AND user_id IS NULL
             RETURNING true
             """,
-            UUID(str(memory_id)),
+            mid,
         )
     )
 
@@ -218,7 +247,7 @@ class AgentMemoryRepository:
             )
 
     async def delete_memory(self, memory_id: str) -> bool:
-        async with self.acquire() as conn:
+        async with self.acquire() as conn, conn.transaction():
             return await delete_memory(conn, memory_id)
 
     async def write_memory(
@@ -238,8 +267,8 @@ class AgentMemoryRepository:
         A row whose blob id differs is left alone: the newer writer, or the
         next repair, has it right.
         """
-        async with self.acquire() as conn:
-            return bool(
+        async with self.acquire() as conn, conn.transaction():
+            written = bool(
                 await conn.fetchval(
                     """
                     UPDATE agent_memories
@@ -261,6 +290,9 @@ class AgentMemoryRepository:
                     last_writer,
                 )
             )
+            if written:
+                await drop_older_copy(conn, memory_id)
+            return written
 
     # -- a person's own memory -------------------------------------------------
 
@@ -413,6 +445,7 @@ class AgentMemoryRepository:
 
 __all__ = [
     "AgentMemoryRepository",
+    "MemoryInUse",
     "MemoryNotInProject",
     "delete_memory",
     "find_memory",

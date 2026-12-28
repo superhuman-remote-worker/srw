@@ -79,7 +79,7 @@ without it. Its scope follows the effective configuration:
 
 The project setting is under **Projects → choose a project → Settings**. A
 project job can also expose a project-memory override in **Agent Settings**.
-Memory has no general Cockpit browsing/editor surface, and no guide should
+Automatic memory has no general Cockpit browsing/editor surface, and no guide should
 promise that a later run will recall a particular sentence.
 
 ## Native project knowledge — explicit, browsable notes

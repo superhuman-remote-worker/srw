@@ -162,8 +162,12 @@ starts with one is told so.
 - **A person's own notes** go into that person's own sessions only. A job never
   gets them, because every member of a project can read a job's record. In a
   session with a memory of the project they are read, never written.
-- **An administrator** can read the memories of shared projects, but not those
-  of somebody's personal project.
+- **An administrator** can read the memories of shared projects. In somebody's
+  personal project the memory routes refuse them, and they cannot give such a
+  memory to an automation or an officer. They can still read every job's
+  record, and with it what a job got from its memory.
+- **A name is data too.** Whoever makes a memory chooses its name, so the model
+  gets it beside the text and not in SRW's own words.
 
 ## Workspace boundaries
 

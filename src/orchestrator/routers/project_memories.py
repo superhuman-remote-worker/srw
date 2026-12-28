@@ -31,6 +31,7 @@ from orchestrator.services.personal_memory import PersonalMemoryDependencies
 router = APIRouter(prefix="/api/projects/{project_id}/memories")
 
 MCP_REFUSED = "Memories are not available through the MCP server."
+OWNERS_ONLY = "Only a project owner may do this."
 
 
 @dataclass(frozen=True)
@@ -84,6 +85,29 @@ class _Caller:
         return self.role == "owner"
 
 
+async def _role(store: Any, user: dict[str, Any], project_id: str) -> str:
+    """The caller's role for the project's memories, or why they have none.
+
+    With the rights of this request, not of the account: a token without the
+    ``admin`` scope and "view as user" act as an ordinary member."""
+    if user.get("auth_method") == "mcp":
+        raise HTTPException(403, MCP_REFUSED)
+    role = await run_memories.role_in_project(
+        store, str(user["id"]), project_id, is_admin=bool(user.get("is_admin"))
+    )
+    if role is None:
+        raise HTTPException(403, "These memories belong to somebody else.")
+    return role
+
+
+async def require_memory_manager(
+    store: Any, user: dict[str, Any], project_id: str
+) -> None:
+    """Who may delete a memory of the project, however they ask for it."""
+    if await _role(store, user, project_id) != "owner":
+        raise HTTPException(403, OWNERS_ONLY)
+
+
 async def _caller(
     request: Request,
     project_id: str,
@@ -98,16 +122,9 @@ async def _caller(
         project_id,
         allow_archived=not (writing or managing),
     )
-    if user.get("auth_method") == "mcp":
-        raise HTTPException(403, MCP_REFUSED)
-    role = await run_memories.role_in_project(
-        dependencies.store, str(user["id"]), project_id
-    )
-    if role is None:
-        raise HTTPException(403, "These memories belong to somebody else.")
-    caller = _Caller(str(user["id"]), role)
+    caller = _Caller(str(user["id"]), await _role(dependencies.store, user, project_id))
     if managing and not caller.manages:
-        raise HTTPException(403, "Only a project owner may do this.")
+        raise HTTPException(403, OWNERS_ONLY)
     if writing and not caller.writes:
         raise HTTPException(403, "You can only read the memories of this project.")
     return caller

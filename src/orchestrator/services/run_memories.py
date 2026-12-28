@@ -56,19 +56,30 @@ class RunMemories:
         return next((access for access in self.all if access.writable), None)
 
 
-async def role_in_project(db: Any, user_id: str, project_id: str) -> str | None:
+async def role_in_project(
+    db: Any,
+    user_id: str,
+    project_id: str,
+    *,
+    is_admin: bool | None = None,
+    own_officer: bool = False,
+) -> str | None:
     """The person's role for memories of the project, as it is now.
 
     A personal project is its owner's alone: an administrator does not see
-    what a person's own agents remember (personal_memory.md §11 D5)."""
+    what a person's own agents remember (personal_memory.md §11 D5).
+    ``is_admin`` is the right of the request, where there is one.
+    ``own_officer`` is for a job of an officer that this person set up and
+    whose jobs run as them: there an administrator has the role of an owner
+    everywhere, or an officer they look after would lose its memory."""
     user = await db.get_user(str(user_id))
     if not user or not user.get("is_approved"):
         return None
-    if user.get("is_admin"):
+    if user.get("is_admin") if is_admin is None else is_admin:
         project = await db.get_project(str(project_id))
         if not project:
             return None
-        if not project.get("is_default"):
+        if own_officer or not project.get("is_default"):
             return "owner"
     return await db.get_user_role_in_project(str(project_id), str(user_id))
 
@@ -196,7 +207,12 @@ async def for_job(actor: Any, deps: PersonalMemoryDependencies) -> RunMemories:
     job = await current_job(db, actor)
     if job is None or not job["memory_id"]:
         return RunMemories()
-    role = await role_in_project(db, actor.user_id, actor.project_id)
+    role = await role_in_project(
+        db,
+        actor.user_id,
+        actor.project_id,
+        own_officer=job["officer_role"] is not None,
+    )
     if role not in WRITING_ROLES:
         role = None
     elif job["automation_id"]:

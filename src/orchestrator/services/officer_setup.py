@@ -40,7 +40,7 @@ from orchestrator.security.config_redaction import (
     redact_public_config_override,
     restore_hidden_config_values,
 )
-from orchestrator.services import memories, officer_loop
+from orchestrator.services import memories, memory_connectors, officer_loop
 from orchestrator.services.automation_templates import (
     NETWORK_TIER_KEY,
     validated_template,
@@ -461,6 +461,16 @@ async def write_officer(
             connectors=worker_connectors,
         ),
     }
+    if spec.memory is not None and not _has_memory(existing, spec.memory):
+        # Whose jobs will have it, and who gives it to them. A client that
+        # sends the officer back with the memory it has gives nobody anything.
+        await memory_connectors.pick_memory(
+            db,
+            spec.memory,
+            user_id=str(owner["id"]),
+            also=str(caller["id"]),
+            project_id=project_id,
+        )
     try:
         async with db.acquire() as conn:
             async with conn.transaction():
@@ -491,6 +501,16 @@ async def write_officer(
     return officer
 
 
+def _has_memory(rows: list[dict[str, Any]], ref: str) -> bool:
+    """Whether the officer has the memory ``ref`` names already."""
+    ref = " ".join(ref.split()).lower()
+    return any(
+        ref in (str(row.get("memory_id")), str(row.get("memory_name") or "").lower())
+        for row in rows
+        if row.get("memory_id")
+    )
+
+
 async def _memory_fields(
     conn: Any,
     spec: OfficerSpec,
@@ -518,6 +538,8 @@ async def _memory_fields(
                     "message": f"This project has no memory {spec.memory!r}.",
                 },
             )
+        # Held until the officer has it: a delete at the same time waits.
+        await agent_memories.require_memory(conn, row["id"], project_id)
         return {"memory_id": row["id"]}
     kept = next(
         (row["memory_id"] for row in rows.values() if row.get("memory_id")), None
@@ -672,8 +694,13 @@ async def _add_warnings(
     return officers
 
 
-def talk_request(officer: dict[str, Any]) -> ThreadCreateRequest:
-    """Use the worker's selections without running its task or inheriting its authority."""
+def talk_request(
+    officer: dict[str, Any], *, with_memory: bool = True
+) -> ThreadCreateRequest:
+    """Use the worker's selections without running its task or inheriting its authority.
+
+    ``with_memory`` is off for somebody who may talk to the officer and not see
+    what it remembers: an administrator in somebody's personal project."""
     worker = officer.get("worker")
     if not worker:
         raise HTTPException(409, "This officer has no worker.")
@@ -693,7 +720,7 @@ def talk_request(officer: dict[str, Any]) -> ThreadCreateRequest:
         expert=worker["expert_id"] or worker["expert"],
         model=(config.get("llm") or {}).get("model"),
         network_tier=worker["network_tier"],
-        memory=officer.get("memory_id"),
+        memory=officer.get("memory_id") if with_memory else None,
         **args,
     )
     body._trusted_seed = TrustedThreadSeed(

@@ -22,6 +22,7 @@ import logging
 import unicodedata
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from collections.abc import Mapping
 from typing import Any, Callable, Literal
 
 import asyncpg
@@ -64,7 +65,7 @@ from orchestrator.services.config_overrides import (
 )
 from orchestrator.schemas.inline_expert import InlineExpertSelection
 from orchestrator.services.default_experts import ExpertSelectionError
-from orchestrator.services.memory_connectors import pick_memory
+from orchestrator.services.memory_connectors import pick_memory, refuse_for_agents
 from orchestrator.services.run_memories import shown
 from orchestrator.services.live.direct import MAX_OFFER_CHARS
 from orchestrator.services.live.instructions import MAX_BRIEFING_CHARS
@@ -625,6 +626,15 @@ async def _read(
 # ---------------------------------------------------------------------------
 
 
+def _refuse_agent(caller: Mapping[str, Any], memory: Any) -> None:
+    """An agent neither makes, changes nor starts an automation that has a
+    memory: with its own words in the prompt it would set somebody else to work
+    (memory_connector.md §11 D2). SRW's agents reach these routes the way the
+    MCP server does; the MCP server has no tool for them."""
+    if memory and caller.get("auth_method") == "mcp":
+        refuse_for_agents(str(memory))
+
+
 @router.post("", status_code=status.HTTP_201_CREATED)
 async def create_automation(
     request: Request,
@@ -641,6 +651,7 @@ async def create_automation(
     dispatcher tick after create can fire it without an extra round-trip.
     """
     caller = await require_approved_user(request, dependencies.store)
+    _refuse_agent(caller, body.memory)
     live = body.trigger_type == "live"
     scheduled = body.trigger_type == "cron"
     if live and body.cron_expr is not None:
@@ -858,21 +869,20 @@ async def update_automation(
         dependencies.store, automation_id, caller, request, min_project_role="editor"
     )
     await _officer_row_bar(request, dependencies.store, row, caller)
+    _refuse_agent(caller, row.get("memory_id") or body.memory)
 
     fields = body.model_dump(exclude_unset=True)
     if not fields:
         return await _read(dependencies, row)
     if "memory" in fields:
-        if row.get("officer"):
-            raise HTTPException(
-                422,
-                "An officer has one memory for both of its halves. Set it on the "
-                "officer.",
-            )
+        # On an officer's half this is the memory of the officer, for both.
         fields["memory_id"] = await pick_memory(
             dependencies.store,
             fields.pop("memory"),
+            # Its jobs run as the owner. Whoever edits it needs the right too:
+            # an administrator has none in somebody's personal project.
             user_id=str(row["owner_id"]),
+            also=str(caller["id"]),
             project_id=str(row["project_id"]) if row.get("project_id") else None,
         )
     live = row.get("trigger_type") == "live"
@@ -1317,6 +1327,7 @@ async def run_now(
     row = await _resolve_automation_or_404(
         dependencies.store, automation_id, caller, request, min_project_role="editor"
     )
+    _refuse_agent(caller, row.get("memory_id"))
     if row.get("trigger_type") == "live":
         raise HTTPException(
             409, "A live automation fires on an incoming session on its connector"
@@ -1465,6 +1476,7 @@ async def resume_automation(
         dependencies.store, automation_id, caller, request, min_project_role="editor"
     )
     await _officer_row_bar(request, dependencies.store, row, caller)
+    _refuse_agent(caller, row.get("memory_id"))
     if row.get("trigger_type") == "live":
         connector_id = str(row.get("trigger_connector_id") or "")
         await _require_stored_line(dependencies.store, row)
