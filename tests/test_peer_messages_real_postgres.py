@@ -13,6 +13,7 @@ import httpx
 import pytest
 import pytest_asyncio
 
+from agent.database.postgres_db import PostgresDB as AgentDB
 from orchestrator.routers import session_runtime_peers as route
 from orchestrator.services import peer_messages
 from orchestrator.services.thread_rewind import _unsettled_reason
@@ -540,8 +541,24 @@ async def test_a_renewal_survives_a_database_without_the_table(post, monkeypatch
 async def test_a_renewal_carries_what_waits_for_the_job(post):
     one, other = await post.job(), await post.job()
     await post.write(one, other)
+    waiting = await post.inbox(other)
+    assert waiting
     async with post.db.acquire() as conn:
-        assert await worker_queue._peer_messages(conn, other) == await post.inbox(other)
+        assert await worker_queue._peer_messages(conn, other) == waiting
+
+
+async def test_so_does_the_renewal_of_an_executor(post, pg):
+    """An executor hands over its own database object, not a connection."""
+    one, other = await post.job(), await post.job()
+    await post.write(one, other)
+    executor = AgentDB(pg["dsn"])
+    await executor.connect()
+    try:
+        waiting = await post.inbox(other)
+        assert waiting
+        assert await worker_queue._peer_messages(executor, other) == waiting
+    finally:
+        await executor.close()
 
 
 class TestWhetherItIsAnAnswer:

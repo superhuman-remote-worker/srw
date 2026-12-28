@@ -19,7 +19,7 @@ import json
 import logging
 import math
 import os
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, AsyncIterator
@@ -1183,12 +1183,14 @@ async def claim_worker_batch(
 async def _peer_messages(conn: Any, unit_id: UUID | str) -> list[dict[str, str]] | None:
     """The messages of other agents that wait for this job; None when they
     could not be read. No lease is lost over a message: the read has a savepoint
-    of its own, and an executor can start before the table exists."""
+    of its own, and an executor can start before the table exists. An executor
+    hands over its pool, where every read stands alone."""
+    apart = conn.transaction() if hasattr(conn, "transaction") else nullcontext()
     try:
-        async with conn.transaction():
+        async with apart:
             return await waiting_for_job(conn, unit_id)
     except Exception:
-        logger.debug("peer messages of a job not read", exc_info=True)
+        logger.warning("peer messages of job %s not read", unit_id, exc_info=True)
         return None
 
 
