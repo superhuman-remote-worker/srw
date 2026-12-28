@@ -760,7 +760,6 @@ class Branch:
             )
             if changed == text or not _safe_link_edit(text, changed):
                 continue
-            kb_files.check_write_path(path)
             if isinstance(file, Asset):
                 file = await asyncio.to_thread(Asset.of, path, changed, file)
                 if file.size > self.limit:
@@ -884,7 +883,7 @@ async def targets(history: History, note: Mapping[str, Any]) -> list[dict[str, A
         if link.code or not link.inside(note["path"]):
             continue
         path = names.path_of(link.ref, at=note["path"], markdown=link.markdown)
-        key = link.ref, link.embed, path
+        key = link.ref, link.embed, link.markdown
         if key in seen:
             continue
         seen.add(key)

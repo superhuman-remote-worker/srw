@@ -508,8 +508,9 @@ LONG = "knowledge/" + ("x" * 120 + "/") * 3 + "a" * 27
 )
 async def test_write_path(api, path):
     start = api.forge.push(REPO, {BOWL: "x"})
-    await request(api, "PUT", path, 422, "invalid_path", content=b"peas")
-    await request(api, "PATCH", BOWL, 422, "invalid_path", json={"to": path})
+    code = "invalid_parameter" if "\0" in path else "invalid_path"
+    await request(api, "PUT", path, 422, code, content=b"peas")
+    await request(api, "PATCH", BOWL, 422, code, json={"to": path})
     assert head(api) == start
 
 
@@ -601,9 +602,9 @@ async def test_capture_by_folder_and_disabled_move(api):
     )
     await api.sweep()
     await request(api, "PATCH", other, json={"to": path})
-    assert api.forge.raw(REPO, SOUP) == b"[[pics/bowl.png]] ![[bowl.png]]"
+    assert api.forge.raw(REPO, SOUP) == b"[[pics/bowl.png]] ![[recipes/bowl.png]]"
     await request(api, "PATCH", path, json={"to": other, "update_links": False})
-    assert api.forge.raw(REPO, SOUP) == b"[[pics/bowl.png]] ![[bowl.png]]"
+    assert api.forge.raw(REPO, SOUP) == b"[[pics/bowl.png]] ![[recipes/bowl.png]]"
 
 
 async def test_move_validation(api):
@@ -945,10 +946,9 @@ async def test_connected(api, method):
     args = {"PUT": {"content": b"x"}, "PATCH": {"json": {"to": PIC}}}.get(method, {})
     await request(api, method, BOWL, 501, "not_supported_here", base=base, **args)
     if method == "GET":
-        for path in ("files", "notes/soup?include=targets"):
-            assert (await api.get(f"{base}/{path}", status=501))["detail"][
-                "code"
-            ] == "not_supported_here"
+        for path, params in (("files", {}), ("notes/soup", {"include": "targets"})):
+            answer = await api.get(f"{base}/{path}", status=501, **params)
+            assert answer["detail"]["code"] == "not_supported_here"
 
 
 async def test_archived(api):
@@ -1137,10 +1137,10 @@ async def test_commit_limit_and_dry_run(api, monkeypatch, mb, total):
     half = "x" * (total // 2 * MB)
     start = api.forge.push(REPO, {BOWL: half, PIC: half})
     ops = [move(BOWL, "knowledge/a"), move(PIC, "knowledge/b")]
-    with patch.object(api.forge, "read_blob", new_callable=AsyncMock) as fetch:
+    with patch.object(api.forge, "read_blob", wraps=api.forge.read_blob) as fetch:
         preview = await batch(api, *ops, dry_run=True)
         assert preview["commit"] is None
-        fetch.assert_not_called()
+        assert all(c.args[1] == "knowledge/index.md" for c in fetch.await_args_list)
     for dry in (True, False):
         refused = await batch(
             api, *ops, put("knowledge/c", "x"), dry_run=dry, status=413

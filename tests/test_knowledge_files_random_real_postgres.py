@@ -215,16 +215,21 @@ class Book:
                     if k.removesuffix(".md").endswith(suffix)
                 ]
                 return Hit(choices[0], 4) if len(choices) == 1 else Hit(None)
-            if not ref.lower().endswith(".md"):
-                return Hit(None)
         name = fold(path.basename(ref)).removesuffix(".md")
-        if options := self.names.get(name):
+        options = self.names.get(name)
+        # A Markdown link shows what it leads to: without ".md" it is no note.
+        plain = link.markdown and not ref.lower().endswith(".md")
+        if options and plain:
+            options = [p for p in options if not p.lower().endswith(".md")]
+        if options:
             folder = path.dirname(source) + "/"
 
             def rank(p):
                 return (not p.startswith(folder), len(p), fold(p))
 
             return Hit(min(options, key=rank), 3)
+        if plain:
+            return Hit(None)
         for p, n in self.ids.items():
             if fold(n) == name:
                 return Hit(p, 2)

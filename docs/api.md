@@ -1589,8 +1589,9 @@ ignores case and treats equivalent Unicode spellings alike.
    SRW tries a path relative to the file containing the link, then a path
    from the repository root (`knowledge/…` or `/knowledge/…`), then one
    from the knowledge folder. A path in `[[…]]` can also be the last part
-   of just one file's path. If a Markdown path ending in `.md` misses,
-   SRW tries the file name alone. A path that leads outside the knowledge
+   of just one file's path. If a Markdown path misses, SRW tries
+   the file name alone. Without `.md` at the end it finds only files that
+   are not notes. A path that leads outside the knowledge
    folder is never looked up by name or changed. For example, `../docs/pie.md`
    in `knowledge/party.md` stays as written when you move `knowledge/pie.md`.
 2. **File name.** Leave off `.md`. Other dots are part of the name, so
