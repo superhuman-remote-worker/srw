@@ -23,6 +23,8 @@ from agent.tools.image_generation.adapters import (
     call_openai_images,
     gemini_image_config,
     openai_size,
+    subscription_prompt,
+    subscription_ratio,
 )
 
 
@@ -94,6 +96,37 @@ def test_generation_sends_json_and_reads_b64_and_usage():
         "input_text_tokens": 50,
         "input_image_tokens": 0,
         "output_image_tokens": 400,
+    }
+
+
+def test_what_the_reply_says_about_the_call_is_kept():
+    # The subscription backend names what it really did (openai/codex#28723:
+    # "gpt-image-2-codex", size and quality "auto"), whatever was asked.
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "data": [{"b64_json": B64}],
+                "model": "gpt-image-2-codex",
+                "size": "auto",
+                "quality": "auto",
+                "output_format": "png",
+                "created": 1,
+            },
+        )
+
+    result = _run(
+        call_openai_images(
+            SECTION,
+            ImageRequest(prompt="a fox", quality="high"),
+            client=_client(handler),
+        )
+    )
+    assert result.reported == {
+        "model": "gpt-image-2-codex",
+        "size": "auto",
+        "quality": "auto",
+        "output_format": "png",
     }
 
 
@@ -325,3 +358,72 @@ def test_gemini_image_config():
     assert gemini_image_config("portrait") == {"aspectRatio": "2:3"}
     assert gemini_image_config("4096x4096") == {"aspectRatio": "1:1", "imageSize": "4K"}
     assert gemini_image_config("") == {}
+
+
+@pytest.mark.parametrize(
+    "size, expected",
+    [
+        ("1024x1536", (2, 3)),
+        ("1536x1024", (3, 2)),
+        ("1920x1080", (16, 9)),
+        ("1080x1920", (9, 16)),
+        ("2560x1080", (21, 9)),
+        ("1000x1250", (4, 5)),
+        ("1024x1024", (1, 1)),
+        ("1024\u00d7768", (4, 3)),
+        ("16:9", (16, 9)),
+        ("3:4", (3, 4)),
+        ("portrait", (2, 3)),
+        ("Landscape", (3, 2)),
+        ("square", (1, 1)),
+        ("", None),
+        ("auto", None),
+        ("big please", None),
+        ("0x100", None),
+    ],
+)
+def test_a_size_maps_to_the_nearest_subscription_shape(size, expected):
+    assert subscription_ratio(size) == expected
+
+
+def test_the_subscription_prompt_names_the_shape_at_the_end():
+    shaped = subscription_prompt("A red fox in snow.  ", "1024x1536")
+    assert shaped.text == (
+        "A red fox in snow.\n\nImage format: vertical portrait, 2:3 aspect ratio."
+    )
+    assert shaped.ratio == (2, 3) and shaped.added
+    assert subscription_prompt("A train", "16:9").text.endswith(
+        "Image format: horizontal landscape, 16:9 aspect ratio."
+    )
+    assert subscription_prompt("A redwood", "21:9").text.endswith(
+        "wide horizontal panorama, 21:9 aspect ratio."
+    )
+    assert subscription_prompt("A tower", "9:16").text.endswith(
+        "tall vertical portrait, 9:16 aspect ratio."
+    )
+    assert subscription_prompt("A pond", "square").text.endswith(
+        "Image format: square, 1:1 aspect ratio."
+    )
+
+
+@pytest.mark.parametrize(
+    "prompt",
+    [
+        "A fox, 16:9 cinematic frame",
+        "A poster at 1920x1080 pixels",
+        "A poster, 1920 \u00d7 1080",
+        "A portrait with a tall aspect ratio",
+        "Aspect-ratio 4:5, a cat",
+    ],
+)
+def test_a_prompt_that_names_its_own_shape_keeps_it(prompt):
+    shaped = subscription_prompt(prompt, "1536x1024")
+    assert shaped.text == prompt
+    assert shaped.ratio == (3, 2) and not shaped.added
+
+
+def test_a_clock_time_is_not_a_shape_and_no_size_adds_nothing():
+    assert subscription_prompt("A clock at 10:30", "1:1").added
+    plain = subscription_prompt("A fox", "")
+    assert plain.text == "A fox" and plain.ratio is None and not plain.added
+    assert not subscription_prompt("A fox", "auto").added
