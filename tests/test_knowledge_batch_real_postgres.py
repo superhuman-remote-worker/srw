@@ -176,7 +176,7 @@ async def test_a_new_file_name_can_capture_another_notes_links(api):
     assert "recipes/pie" in api.forge.text(REPO, menu)
 
 
-@pytest.mark.parametrize("who", [ANNA, BEN])
+@pytest.mark.parametrize("who", [ANNA, BEN], ids=["owner", "editor"])
 async def test_link_edits_cannot_change_protected_fields(api, who):
     api.people.roles[HOME, BEN] = "editor"
     files = {
