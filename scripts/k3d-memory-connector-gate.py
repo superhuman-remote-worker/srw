@@ -909,7 +909,8 @@ class NamedMemoryGate(base.SessionGate):
         self.check(
             f"later: {label}'s run is the same one and knows what it knew",
             row == f"{self.memories[key]} true",
-            f"{status} {row}",
+            f"{status} {row} "
+            + self.psql(f"SELECT freeze_data FROM jobs WHERE id = {lit(job)};")[:600],
         )
         self.check(
             f"later: {label}'s run writes the same memory",
@@ -1033,6 +1034,8 @@ class NamedMemoryGate(base.SessionGate):
         marks = ("later east", "talk east", "outside 1", "outside 2")
         for name in marks[1:]:
             self.marker(name)
+        # An officer may look at the jobs of its project: their texts hold these.
+        marks += ("later anna", "later ben")
         self.ran("east, planning", job, "east", may=marks)
         # While it works: two from outside, and one that a talk plans.
         for number in (1, 2):
