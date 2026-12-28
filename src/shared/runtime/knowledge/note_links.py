@@ -8,10 +8,12 @@ import unicodedata
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
+from functools import cache
 from urllib.parse import quote, unquote
 
 import yaml
 
+from shared.runtime.knowledge.note_changes import RESERVED_FIELDS
 from shared.runtime.knowledge.note_header import _Loader, split_note, storable_text
 
 
@@ -34,6 +36,24 @@ def _decoded(ref: str, markdown: bool) -> str:
     return unquote(ref) if markdown else ref
 
 
+_STRENGTH = {"alias": 1, "id": 2, "name": 3, "relative": 4, "root": 4, "repo": 4}
+
+
+def _base(target: str) -> str:
+    if _fold(target.lstrip("/")).startswith("knowledge/"):
+        return "repo"
+    return "root" if target.startswith("/") else "relative"
+
+
+def _inside(target: str, at: str) -> bool:
+    if ".." not in target or not at.startswith("knowledge/"):
+        return True
+    base = _base(target)
+    folder = {"relative": posixpath.dirname(at), "repo": "", "root": "knowledge"}[base]
+    path = posixpath.normpath(posixpath.join(folder, target.lstrip("/")))
+    return _fold(path).startswith("knowledge/")
+
+
 class Names:
     """The files of the knowledge folder and what they are called."""
 
@@ -43,7 +63,7 @@ class Names:
         self._files: dict[str, list[str]] = defaultdict(list)
         self._ids: dict[str, list[str]] = defaultdict(list)
         self._aliases: dict[str, set[str]] = defaultdict(set)
-        for path in sorted(set(files), key=lambda p: (len(p), _fold(p), p)):
+        for path in sorted(set(files), key=lambda p: (len(_fold(p)), _fold(p), p)):
             key = _fold(path)
             self._paths[key].append(path)
             self._files[_stem(posixpath.basename(key))].append(path)
@@ -64,8 +84,8 @@ class Names:
         target = _decoded(ref, markdown)
         folder = posixpath.dirname(at)
         if markdown or "/" in target:
-            # Try an actual path before the shorter spellings. Exact case
-            # distinguishes two files Git can hold even on a case-blind client.
+            if not _inside(target, at):
+                return None, ""
             rooted = target.lstrip("/")
             options = []
             if not target.startswith("/"):
@@ -81,7 +101,7 @@ class Names:
                 for choice in choices:
                     found = self._paths.get(_fold(choice))
                     if found:
-                        return (choice if choice in found else found[0]), style
+                        return found[0], style
             if not markdown:
                 key = _fold(rooted)
                 for suffix in (key, key + ".md"):
@@ -97,11 +117,9 @@ class Names:
             files = [p for p in files if not p.lower().endswith(".md")]
         if files:
             local = _fold(folder) + "/"
-            candidates = [p for p in files if _fold(p).startswith(local)] or files
-            for path in candidates:
-                if _stem(posixpath.basename(path)) == name:
-                    return path, "name"
-            return candidates[0], "name"
+            return next(
+                (p for p in files if _fold(p).startswith(local)), files[0]
+            ), "name"
 
         if not markdown or target.lower().endswith(".md"):
             ids = self._ids.get(key)
@@ -118,7 +136,9 @@ class Names:
         if style == "relative":
             name = posixpath.relpath(path, posixpath.dirname(at))
             if (
-                original.startswith("./") or (not link.markdown and "/" not in name)
+                original.startswith("./")
+                or (not link.markdown and "/" not in name)
+                or (link.markdown and ":" in name.partition("/")[0])
             ) and not name.startswith("../"):
                 name = "./" + name
         elif style == "repo":
@@ -133,7 +153,8 @@ class Names:
             name = "/" + name
         # A shorter spelling may itself be captured, even a path from
         # knowledge/ if there is another such path below this note.
-        for candidate in (name, root, path, "/" + path):
+        candidates = (name,) if link.markdown else (name, root, path, "/" + path)
+        for candidate in candidates:
             if not original.lower().endswith(".md"):
                 candidate = _stem(candidate)
             if link.markdown:
@@ -169,8 +190,12 @@ class Link:
     def key(self) -> str:
         return storable_text(_fold(self.slug))
 
+    def inside(self, at: str) -> bool:
+        return _inside(_decoded(self.ref, self.markdown), at)
+
     @property
-    def note(self) -> bool:
+    def looks_like_note(self) -> bool:
+        """Only a hint when no file has answered to this name."""
         name = _decoded(self.ref, self.markdown)
         return name.lower().endswith(".md") or (
             not self.markdown and not posixpath.splitext(name)[1]
@@ -181,18 +206,21 @@ class Link:
 # destinations. Angle destinations allow brackets but never another '<'.
 _LINK = re.compile(
     r"\[\[(?P<wiki>[^\[\]\r\n]++)\]\]"
-    r"|\[[^\[\]]*+\]\([ \t]*+(?:"
+    r"|\[(?P<label>(?:[^\[\]]++|\[[^\[\]]*+\])*+)\]\([ \t\r\n]*+(?:"
     r"<(?P<angle>[^<>\r\n]++)>(?:#[^\s()\[]*+)?"
     r"|(?P<bare>(?:https?://(?:[^/@\s\[\]()]+@)?\[[^\[\]\s()]++\])?"
     r"(?:[^\s()\[]++|\([^()\[]*+\))*+)"
     r'|(?P<loose>[^()\[\r\n"]++)'
-    r')(?:[ \t]*+(?<=[ \t])"[^"\r\n]*+")?[ \t]*+\)',
+    r')(?:[ \t\r\n]*+(?<=[ \t\r\n])"[^"\r\n]*+")?[ \t\r\n]*+\)',
     re.IGNORECASE,
 )
 _SCHEME = re.compile(r"[a-zA-Z][a-zA-Z0-9+.\-]*:(?!\s)")
-_FENCE = re.compile(r"(?:[ \t]*>[ \t]*)*+[ \t]*(`{3,}|~{3,})(.*)")
+_FENCE = re.compile(
+    r"(?:[ \t]*>[ \t]*)*+[ \t]*(?:(?:[-*+]|\d{1,9}[.)])[ \t]+)?(`{3,}|~{3,})(.*)"
+)
 _BLOCK_START = re.compile(r"[ \t]*(?:[-*+][ \t]|\d{1,9}[.)][ \t]|#{1,6}[ \t]|\|)")
-_TICKS = re.compile(r"`+")
+_TICKS = re.compile(r"\\[\\`]|`+")
+_ESCAPED_BRACKET = re.compile(r"\\[\\\[\]]")
 
 
 def _external(ref: str) -> bool:
@@ -202,7 +230,7 @@ def _external(ref: str) -> bool:
 def _inline_code(body: str, start: int, end: int, mask: bytearray) -> None:
     # Pair runs by width once. Trying every opener against all later
     # backticks is quadratic when none has a partner.
-    runs = list(_TICKS.finditer(body, start, end))
+    runs = [m for m in _TICKS.finditer(body, start, end) if body[m.start()] != "\\"]
     closer = [None] * len(runs)
     by_width = {}
     for i in reversed(range(len(runs))):
@@ -256,16 +284,26 @@ def _target(raw: str, start: int, markdown: bool, **options: bool) -> Link | Non
     return Link(ref, markdown, start, start + len(ref), **options)
 
 
+def _matches(body: str) -> Iterator[re.Match[str]]:
+    # Keep offsets in the original text. A linked picture has two
+    # destinations, in the label and after it, in that order.
+    scan = _ESCAPED_BRACKET.sub("  ", body) if "\\" in body else body
+    for match in _LINK.finditer(scan):
+        if match["label"] and "[" in match["label"]:
+            yield from _LINK.finditer(scan, *match.span("label"))
+        yield match
+
+
 def body_links(body: str, *, related: bool = False) -> list[Link]:
     """Keep examples in the graph, but mark them for lint and edits."""
     mask = _code(body)
     result = []
     matched = False
-    for match in _LINK.finditer(body):
+    for match in _matches(body):
         matched = True
         kind = match.lastgroup
         link = _target(
-            match[kind],
+            body[slice(*match.span(kind))],
             match.start(kind),
             kind != "wiki",
             angle=kind == "angle",
@@ -282,10 +320,10 @@ def body_links(body: str, *, related: bool = False) -> list[Link]:
 
 
 def external_urls(body: str) -> Iterator[str]:
-    for match in _LINK.finditer(body):
+    for match in _matches(body):
         if match["wiki"] or (match.start() and body[match.start() - 1] == "!"):
             continue
-        target = match[match.lastgroup].strip()
+        target = body[slice(*match.span(match.lastgroup))].strip()
         if target.startswith(("http://", "https://")):
             yield target
 
@@ -301,7 +339,36 @@ class _Value:
     related: bool
 
 
-def _values(header: str) -> Iterator[_Value]:
+def _shared_values(root: yaml.Node, structure: list) -> set[yaml.Node]:
+    """Protect shared values and keep the keys and types for comparison."""
+    shared = set()
+    indices = {}
+
+    def record(node: yaml.Node, key: bool = False) -> None:
+        if node in indices:
+            shared.add(node)
+            structure.append(indices[node])
+            return
+        indices[node] = len(indices)
+        if isinstance(node, yaml.ScalarNode):
+            structure.append(
+                (node.tag, node.value if key or not node.tag.endswith(":str") else None)
+            )
+        else:
+            structure.append((node.tag, len(node.value)))
+            if isinstance(node, yaml.MappingNode):
+                for name, value in node.value:
+                    record(name, True)
+                    record(value)
+            else:
+                for item in node.value:
+                    record(item)
+
+    record(root)
+    return shared
+
+
+def _values(header: str, structure: list | None = None) -> Iterator[_Value]:
     if not header:
         return
     try:
@@ -310,7 +377,7 @@ def _values(header: str) -> Iterator[_Value]:
         return
     if not isinstance(root, yaml.MappingNode):
         return
-    seen = set()
+    seen = _shared_values(root, structure) if structure is not None else set()
 
     def visit(node: yaml.Node, related: bool) -> Iterator[_Value]:
         if node in seen:  # an anchor can have arbitrarily many aliases
@@ -333,7 +400,14 @@ def _values(header: str) -> Iterator[_Value]:
                 yield from visit(item, False)
 
     for key, value in root.value:
-        yield from visit(value, key.value == "related")
+        related = key.value == "related"
+        if structure is not None and not related:
+            if (
+                not isinstance(key, yaml.ScalarNode)
+                or key.value.strip().lower() in RESERVED_FIELDS
+            ):
+                continue
+        yield from visit(value, related)
 
 
 def link_targets(text: str) -> list[Link]:
@@ -365,17 +439,24 @@ def _escape(name: str, style: str | None) -> str:
     return name
 
 
+_YAML_CHAR = re.compile(r"\\(?:x[\da-fA-F]{2}|u[\da-fA-F]{4}|U[\da-fA-F]{8}|.)|.")
+
+
 def _edit_header(header: str, replacement: Callable[[Link], str | None]) -> str:
     changes = []
     expected = []
-    for value in _values(header):
+    structure = []
+    for value in _values(header, structure):
         expected.append(value.text)
         links = body_links(value.text, related=value.related)
         if not links:
             continue
         start = value.start
         raw = header[start : value.end]
-        if raw.startswith(("&", "!")):
+        if anchor := re.match(r"&[\w-]+\s+", raw):
+            start += anchor.end()
+            raw = raw[anchor.end() :]
+        if raw.startswith("!"):
             continue
         if value.style in ("'", '"'):
             raw = raw[1:-1]
@@ -386,13 +467,27 @@ def _edit_header(header: str, replacement: Callable[[Link], str | None]) -> str:
             start += first
         # A folded line or an escaped quote can shift every subsequent
         # position. Match the same links in the file and in the YAML value.
-        written = links if raw == value.text else body_links(raw, related=value.related)
+        offsets = None
+        if value.style == '"' and "\\" in raw and "\n" not in raw:
+            offsets = [m.start() for m in _YAML_CHAR.finditer(raw)] + [len(raw)]
+            if len(offsets) != len(value.text) + 1:
+                continue
+        written = (
+            links
+            if offsets or raw == value.text
+            else body_links(raw, related=value.related)
+        )
         if len(links) != len(written):
             continue
         edits = []
         for link, span in zip(links, written):
+            left, right = (
+                (offsets[span.start], offsets[span.end])
+                if offsets
+                else (span.start, span.end)
+            )
             name = replacement(link)
-            if name is None or "\n" in raw[span.start : span.end]:
+            if name is None or "\n" in raw[left:right]:
                 continue
             encoded = _escape(name, value.style)
             if value.style in (None, "[]"):
@@ -416,14 +511,15 @@ def _edit_header(header: str, replacement: Callable[[Link], str | None]) -> str:
                     encoded = "'" + _escape(name, "'") + "'"
                 elif unsafe:
                     continue
-            changes.append((start + span.start, start + span.end, encoded))
+            changes.append((start + left, start + right, encoded))
             edits.append((link.start, link.end, name))
         expected[-1] = _splice(value.text, edits)
 
     if not changes:
         return header
     changed = _splice(header, changes)
-    if [v.text for v in _values(changed)] != expected:
+    after = []
+    if [v.text for v in _values(changed, after)] != expected or structure != after:
         return header
     return changed
 
@@ -437,22 +533,25 @@ def repoint(
     after: Names,
     moved: Mapping[str, str],
 ) -> str:
-    """Only change a spelling that would lose or change its file."""
+    """Keep the original file and the strength of the link to it."""
 
-    def replacement(link: Link) -> str | None:
-        if link.code:
-            return None
-        old, style = before._lookup(link.ref, at, link.markdown)
+    @cache
+    def spelling(ref: str, markdown: bool, angle: bool) -> str | None:
+        old, style = before._lookup(ref, at, markdown)
         if old is None:
             return None
         wanted = moved.get(old, old)
-        new, via = after._lookup(link.ref, now_at, link.markdown)
-        if wanted == new and not (
-            (style not in ("id", "alias") and via == "id")
-            or (style in ("relative", "repo", "root") and via == "name")
-        ):
-            return None
-        return after._spelling(link, now_at, wanted, style)
+        new, via = after._lookup(ref, now_at, markdown)
+        # Markdown readers have just one starting point and no fallback.
+        # Repair a broken relative path when either end moves.
+        base = _base(unquote(ref)) if markdown else style
+        if new == wanted and _STRENGTH[via] >= _STRENGTH[style]:
+            if not markdown or via == base or (old == wanted and at == now_at):
+                return None
+        return after._spelling(Link(ref, markdown, angle=angle), now_at, wanted, base)
+
+    def replacement(link: Link) -> str | None:
+        return None if link.code else spelling(link.ref, link.markdown, link.angle)
 
     parts = split_note(text)
     header = _edit_header(parts.header, replacement)

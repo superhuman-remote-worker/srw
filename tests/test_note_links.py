@@ -49,7 +49,7 @@ def move(text, moved, *, at=HERE, extra=()):
         ("CAFÉ", False, "drinks/cafe\u0301.md"),
         ("STRASSE", False, "Straße.md"),
         ("./Cake.md", True, "party/Cake.md"),
-        ("cake", False, "party/cake.md"),
+        ("cake", False, "party/Cake.md"),
         ("Суп", False, "еда/суп.md"),
         ("pie%20plate.png", True, "art/pie plate.png"),
         ("pie plate.png", False, "art/pie plate.png"),
@@ -200,7 +200,7 @@ more: "[[soup]]"
         result = move(text, {SOUP: "knowledge/" + name + ".md"})
         assert parse_note(result)[0] == {
             "related": [name, "other"],
-            "description": f"See [[{name}]]",
+            "description": "See [[soup]]",
             "more": f"[[{name}]]",
         }
 
@@ -361,7 +361,7 @@ def test_random_moves_keep_every_destination_and_every_other_character():
 def test_unquoted_lists_folded_names_and_escaped_quotes():
     text = (
         "---\nrelated: >-\n  soup\n"
-        "title: 'Cook''s [[soup]]'\n"
+        "dish: 'Cook''s [[soup]]'\n"
         'other: "Use [[soup\\\\|dish]]"\n---\n'
     )
     assert move(text, {SOUP: NEW}) == text.replace("soup", "Pea soup")
@@ -385,3 +385,95 @@ def test_ambiguous_path_suffix_is_not_a_wikilink_to_an_unrelated_file():
     names = Names(files, [])
     assert names.path_of("hot/pie", at=HERE, markdown=False) is None
     assert names.path_of("hot/pie.md", at=HERE, markdown=True) == files[-1]
+
+
+def test_shared_values_and_reserved_fields_cannot_change_through_links():
+    text = """---
+related: &dish [soup]
+tags: *dish
+id: '[[soup]]'
+title: '[[soup]]'
+aliases: ['[[soup]]']
+ideas: {first: &link '[[soup]]', second: *link, last: &only '[[soup]]'}
+---
+"""
+    assert move(text, {SOUP: "knowledge/ready.md"}) == text.replace(
+        "last: &only '[[soup]]'", "last: &only '[[ready]]'"
+    )
+
+
+def test_a_change_of_yaml_type_keeps_the_whole_header():
+    text = "---\ndish: [[soup]]\nrelated: [soup]\n---\n"
+    assert move(text, {SOUP: "knowledge/true.md"}) is text
+
+
+def test_a_quoted_yaml_escape_is_kept_around_the_new_target():
+    text = '---\ndish: "\\u005b\\u005bsoup]]"\n---\n'
+    assert move(text, {SOUP: NEW}) == text.replace("soup", "Pea soup")
+
+
+@pytest.mark.parametrize("name", ["Soup", "Cafe\u0301"])
+def test_shorter_path_wins_even_against_an_exact_name(name):
+    import unicodedata
+
+    ref = unicodedata.normalize("NFC", name.lower())
+    shorter = f"knowledge/a/{name}.md"
+    names = Names([shorter, f"knowledge/long/{ref}.md"], [])
+    assert names.path_of(ref, at=HERE, markdown=False) == shorter
+
+
+def test_paths_out_of_the_knowledge_folder_get_no_fallback():
+    text = "[a](../../docs/soup.md) [b](%2e%2e/../soup.md) [[../../soup]]"
+    assert move(text, {SOUP: NEW}) is text
+    assert all(not link.inside(HERE) for link in link_targets(text))
+
+
+def test_relative_destinations_do_not_fall_back_to_the_knowledge_root():
+    text = "[a](soup.md) [b](./soup.md)"
+    assert move(text, {SOUP: "knowledge/soup.md"}, at="knowledge/recipes/menu.md") == (
+        "[a](../soup.md) [b](../soup.md)"
+    )
+
+
+def test_moving_a_file_repairs_relative_paths_even_when_the_filename_stays():
+    assert move("[a](./soup.md)", {SOUP: "knowledge/soup.md"}) == "[a](../soup.md)"
+    assert (
+        move("[b](soup.md)", {SOUP: "knowledge/party/Tea: warm.md"})
+        == "[b](./Tea:%20warm.md)"
+    )
+
+
+def test_id_then_alias_is_a_weaker_match():
+    assert (
+        repoint(
+            "[[dish]]",
+            at=HERE,
+            now_at=HERE,
+            before=Names([SOUP], [Named(SOUP, "dish")]),
+            after=Names([SOUP], [Named(SOUP, "soup", ("dish",))]),
+            moved={},
+        )
+        == "[[soup]]"
+    )
+
+
+@pytest.mark.parametrize("opening", ["- ~~~md", "1. ```md"])
+def test_list_fence_and_escaped_markdown(opening):
+    text = f"{opening}\n   [[soup]]\n   {opening[-5:-2]}\n\n"
+    text += r"\` then `[[soup]]` \[[soup]] \[x](soup.md) "
+    assert move(text + "[[soup]]", {SOUP: NEW}) == text + "[[Pea soup]]"
+
+
+def test_labels_with_brackets_and_multiline_destinations():
+    text = '[a [b] c](\nsoup.md\n) [a \\] b](soup.md\n "Dish") [![b](soup.md)](soup.md)'
+    assert move(text, {SOUP: NEW}) == text.replace("soup.md", "../food/Pea%20soup.md")
+
+
+def test_repeated_links_among_many_equal_filenames():
+    extra = [Named(f"knowledge/alternatives/{i}/soup.md", str(i)) for i in range(2400)]
+    start = time.process_time()
+    assert (
+        move("[[soup]]  " * 100_000, {SOUP: NEW}, extra=extra)
+        == "[[Pea soup]]  " * 100_000
+    )
+    assert time.process_time() - start < 1

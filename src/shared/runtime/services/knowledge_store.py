@@ -50,6 +50,7 @@ from shared.backlog_tags import strip_machine_tags
 from shared.runtime.knowledge.note_header import as_list
 from shared.runtime.knowledge.note_links import Link, Named, Names
 from shared.runtime.services.knowledge_queries import (
+    LINK_TARGET_SQL,
     NOTE_COLUMNS,
     SHOWN_NOTE_TYPE_SQL,
     NoteFilter,
@@ -409,17 +410,11 @@ class GrepMatch:
     after: List[str]
 
 
-def _open_target(ref: str) -> str:
-    # A target is indexed with its KB UUID in a B-tree. Leave room in the
-    # index tuple even for incompressible text. target_ref keeps all of it.
-    return ref.encode("utf-8")[:2400].decode("utf-8", errors="ignore")
-
-
 def _link_rows(
     source_note_row: uuid.UUID,
     kb_id: uuid.UUID,
     source_id: str,
-    targets: Sequence[Link | str],
+    targets: Iterable[Link | str],
     rel_type: str,
 ) -> list[tuple[Any, ...]]:
     source_id = str(source_id)[:NOTE_ID_MAX]
@@ -428,15 +423,17 @@ def _link_rows(
     for target in targets:
         if isinstance(target, str):
             target = Link(target, False)
-        if not target.note or (target.ref, target.markdown) in seen:
+        # A dotted wiki name may turn out to be a note, even on a later write.
+        spelling = (target.ref, target.markdown)
+        if spelling in seen or (target.markdown and not target.looks_like_note):
             continue
-        seen.add((target.ref, target.markdown))
+        seen.add(spelling)
         rows.append(
             (
                 source_note_row,
                 kb_id,
                 source_id,
-                _open_target(target.ref),
+                target.ref[:NOTE_ID_MAX],
                 rel_type,
                 target.ref,
                 target.markdown,
@@ -468,7 +465,7 @@ def _link_names(
             if source not in by_id:
                 continue
             path = names.path_of(ref, at=by_id[source].path, markdown=markdown)
-            resolved = ids[path] if path else _open_target(ref)
+            resolved = ids[path] if path else ref[:NOTE_ID_MAX]
             if resolved != target:
                 result.append((row_id, resolved))
         return result
@@ -1855,7 +1852,9 @@ class KnowledgeStore:
                 source_note_row=note_row,
                 kb_id=kb_id,
                 source_id=fields["note_id"],
-                targets=links,
+                targets=(
+                    link for link in links if isinstance(link, str) or link.inside(path)
+                ),
                 conn=conn,
             )
         return StoredNote(stored=True, blob_sha=blob_sha, embedded=embedded)
@@ -2024,14 +2023,20 @@ class KnowledgeStore:
                 return total
 
     async def delete_kb_note(
-        self, kb_id: uuid.UUID, path: str, *, expected: Any = ANY_VERSION
+        self,
+        kb_id: uuid.UUID,
+        path: str,
+        *,
+        expected: Any = ANY_VERSION,
+        defer_links: bool = False,
     ) -> bool:
         """Remove a note by ``(kb_id, path)``; its chunks cascade away.
 
         The reindexer calls this for notes that vanished from the git tree. The
         ``ON DELETE CASCADE`` on ``knowledge_chunks.note_row`` reaps the chunk rows.
         With ``expected`` only a row that still holds that version goes; one
-        that was written since stays. Returns True if a row was deleted.
+        that was written since stays. Only the sweep defers link resolution
+        until it has applied all deletions. Returns True if a row was deleted.
         """
         guard, args = "", [kb_id, path]
         if expected is not ANY_VERSION:
@@ -2045,6 +2050,8 @@ class KnowledgeStore:
             """,
             *args,
         )
+        if result is not None and not defer_links:
+            await self.resolve_note_links(kb_id, {path})
         return result is not None
 
     async def reconcile_orphans(
@@ -2106,7 +2113,7 @@ class KnowledgeStore:
         source_note_row: uuid.UUID,
         kb_id: uuid.UUID,
         source_id: str,
-        targets: Sequence[Link | str],
+        targets: Iterable[Link | str],
         rel_type: str = "references",
         conn: Any = None,
     ) -> int:
@@ -2157,9 +2164,9 @@ class KnowledgeStore:
             # Include open links: deleting one of two holders of an alias
             # can make that alias unique. Its old owner is already gone.
             links = await conn.fetch(
-                """SELECT id, source_id, target_id, target_ref, target_markdown
+                """SELECT id, source_id, target_id, COALESCE(target_ref, target_id), target_markdown
                    FROM knowledge_links
-                   WHERE kb_id = $1 AND target_ref IS NOT NULL
+                   WHERE kb_id = $1
                      AND ($2::text[] IS NULL OR source_id = ANY($2)
                           OR target_id = ANY($2) OR target_key = ANY($3::text[])
                           OR target_key IS NULL
@@ -2174,7 +2181,8 @@ class KnowledgeStore:
             changes = await asyncio.to_thread(resolve, links)
             if changes:
                 await conn.execute(
-                    """UPDATE knowledge_links AS l SET target_id = v.target
+                    """UPDATE knowledge_links AS l
+                       SET target_ref = COALESCE(l.target_ref, l.target_id), target_id = v.target
                        FROM unnest($1::uuid[], $2::text[]) AS v(id, target)
                        WHERE l.id = v.id AND l.target_id <> v.target""",
                     *zip(*changes),
@@ -2292,7 +2300,7 @@ class KnowledgeStore:
                   AND note_type = ANY($2::text[])
             ),
             reach AS (
-                SELECT note_id::varchar AS note_id FROM roots
+                SELECT note_id FROM roots
                 UNION
                 SELECT kl.target_id
                 FROM knowledge_links kl
@@ -2412,17 +2420,22 @@ class KnowledgeStore:
         reconstruct a note's related field.
         """
         rows = await self.db.fetch(
-            """
-            SELECT DISTINCT source_id, target_id
-            FROM knowledge_links
-            WHERE kb_id = $1
-            ORDER BY source_id, target_id
+            f"""
+            SELECT DISTINCT l.source_id, {LINK_TARGET_SQL} AS target_id
+            FROM knowledge_links l
+            LEFT JOIN knowledge_index t ON t.kb_id = l.kb_id
+                AND t.note_id = l.target_id AND t.path IS NOT NULL
+            WHERE l.kb_id = $1
+            ORDER BY l.source_id, target_id
             """,
             kb_id,
         )
         links: Dict[str, List[str]] = {}
         for row in rows:
-            links.setdefault(str(row["source_id"]), []).append(str(row["target_id"]))
+            if row["target_id"] is not None:
+                links.setdefault(str(row["source_id"]), []).append(
+                    str(row["target_id"])
+                )
         return links
 
     async def get_inbound_links(

@@ -120,7 +120,7 @@ def _internal_link_targets(body: str) -> List[str]:
         link.slug
         for markdown in (True, False)
         for link in links
-        if link.markdown == markdown and link.note
+        if link.markdown == markdown and link.looks_like_note
     ]
 
 
@@ -132,7 +132,9 @@ def frontmatter_link_targets(fm: Optional[Dict[str, Any]]) -> List[str]:
             item = item[0]
         if isinstance(item, str):
             targets.extend(
-                link.slug for link in body_links(item, related=True) if link.note
+                link.slug
+                for link in body_links(item, related=True)
+                if link.looks_like_note
             )
     return targets
 
@@ -185,7 +187,7 @@ def lint_kb(notes: List[Dict[str, str]]) -> LintReport:
                 "body": body,
                 "parse_error": parse_error,
                 "id": note_id,
-                "links": [link for link in links if link.note],
+                "links": [link for link in links if link.inside(path)],
             }
         )
 
@@ -199,7 +201,7 @@ def lint_kb(notes: List[Dict[str, str]]) -> LintReport:
             if target:
                 inbound.add(target)
                 p["out"] = True
-            elif not link.code:
+            elif not link.code and link.looks_like_note:
                 p["dead"].append(link)
 
     for p in parsed:

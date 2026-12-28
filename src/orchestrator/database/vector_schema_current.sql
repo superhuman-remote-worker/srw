@@ -1006,7 +1006,7 @@ CREATE TABLE public.knowledge_links (
     source_note_row uuid NOT NULL,
     kb_id uuid NOT NULL,
     source_id character varying(100) NOT NULL,
-    target_id character varying NOT NULL,
+    target_id character varying(100) NOT NULL,
     rel_type text DEFAULT 'references'::text NOT NULL,
     created_at timestamp with time zone DEFAULT now(),
     target_ref text,

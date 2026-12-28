@@ -904,7 +904,9 @@ class TestDeleteKbNote:
         store, mock_db, _ = _make_store()
         mock_db.fetchval.return_value = uuid.uuid4()
         kb = uuid.uuid4()
+        store.resolve_note_links = AsyncMock()
         assert await store.delete_kb_note(kb, "knowledge/n.md") is True
+        store.resolve_note_links.assert_awaited_once_with(kb, {"knowledge/n.md"})
         query, *params = mock_db.fetchval.call_args[0]
         assert "DELETE FROM knowledge_index" in query
         assert "kb_id = $1" in query
@@ -1005,8 +1007,7 @@ class TestReplaceNoteLinks:
         assert n == 1
         [insert] = _inserted_rows(mock_db, "knowledge_links")
         assert len(insert[2]) == NOTE_ID_MAX
-        assert long_target.startswith(insert[3])
-        assert len(insert[3].encode()) <= 2400
+        assert insert[3] == long_target[:NOTE_ID_MAX]
         assert insert[5] == long_target
 
     @pytest.mark.asyncio
@@ -1021,7 +1022,7 @@ class TestReplaceNoteLinks:
             targets=targets,
         )
         assert n == 2
-        assert [row[3] for row in _inserted_rows(mock_db, "knowledge_links")] == targets
+        assert [row[5] for row in _inserted_rows(mock_db, "knowledge_links")] == targets
 
     @pytest.mark.asyncio
     async def test_target_at_the_bound_is_untouched(self):

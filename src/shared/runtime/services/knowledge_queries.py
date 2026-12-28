@@ -41,6 +41,13 @@ NOTE_COLUMNS = """
     ki.embedding_version, ki.embed_attempts, ki.embed_after, ki.embed_error
 """
 
+# Keep possible attachment names for later resolution, but only show them
+# when a note actually answers to that name.
+LINK_TARGET_SQL = """CASE
+    WHEN t.id IS NOT NULL OR l.target_ref IS NULL THEN l.target_id
+    WHEN l.target_key LIKE '%.%' AND lower(right(l.target_ref, 3)) <> '.md' THEN NULL
+    ELSE l.target_ref END"""
+
 #: The longest pattern of a line search.
 PATTERN_MAX = 256
 #: How long PostgreSQL may work on one line search.
@@ -217,21 +224,22 @@ async def read_links(
     links = {note["id"]: NoteLinks() for note in notes}
     row_of = {note["note_id"]: note["id"] for note in notes}
     for row in await db.fetch(
-        """
-        SELECT DISTINCT l.source_note_row AS source, l.target_id, t.title, t.id
+        f"""
+        SELECT DISTINCT l.source_note_row AS source, {LINK_TARGET_SQL} AS target_id, t.title, t.id
         FROM knowledge_links l
         LEFT JOIN knowledge_index t ON t.kb_id = l.kb_id
              AND t.note_id = l.target_id AND t.path IS NOT NULL
         WHERE l.kb_id = $1 AND l.source_note_row = ANY($2::uuid[])
           AND t.id IS DISTINCT FROM l.source_note_row
-        ORDER BY l.target_id
+        ORDER BY target_id
         """,
         kb_id,
         list(links),
     ):
         found = links[row["source"]]
         if row["id"] is None:
-            found.unresolved.append(row["target_id"])
+            if row["target_id"] is not None:
+                found.unresolved.append(row["target_id"])
         else:
             found.outgoing.append((row["target_id"], row["title"]))
     for row in await db.fetch(

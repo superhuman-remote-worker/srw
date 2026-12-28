@@ -1157,6 +1157,7 @@ async def _reindex_kb_unlocked(
     )
     if (
         wm is not None
+        and wm.status == "ready"
         and wm.indexed_commit == head
         and wm.pipeline_version == current_version
         and headers_read
@@ -1482,7 +1483,9 @@ async def _reindex_snapshot(
         if path not in indexed_map:
             return
         try:
-            if await store.delete_kb_note(kb_id, path, expected=indexed_map[path]):
+            if await store.delete_kb_note(
+                kb_id, path, expected=indexed_map[path], defer_links=True
+            ):
                 deleted += 1
         except Exception as exc:
             logger.warning("kb_reindex[%s]: delete error on %s: %s", kb_id, path, exc)
@@ -1620,13 +1623,12 @@ async def _reindex_snapshot(
 
     # A writer may have stored every changed blob already, or a previous
     # run may have stopped between storing the files and resolving links.
-    if upserted or deleted or previous_indexed_commit != head:
-        try:
-            await store.resolve_note_links(kb_id)
-        except Exception as exc:
-            logger.warning("kb_reindex[%s]: resolving links failed: %s", kb_id, exc)
-            errors += 1
-            note_errors.append(f"links: {exc}")
+    try:
+        await store.resolve_note_links(kb_id)
+    except Exception as exc:
+        logger.warning("kb_reindex[%s]: resolving links failed: %s", kb_id, exc)
+        errors += 1
+        note_errors.append(f"links: {exc}")
 
     covered = head if errors == 0 and not moved else previous_indexed_commit
     if errors == 0:

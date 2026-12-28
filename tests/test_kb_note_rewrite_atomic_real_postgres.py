@@ -180,7 +180,7 @@ async def test_inline_writes_reconsider_the_names_that_changed(pool):
         "party/menu.md",
         '---\nrelated: [starter]\nabout: "[[Winter soup]]"\n---\n'
         '[[soup#Serve|Soup]] [[dinner]] [pie](../Apple%20pie.md#cut "Serve") '
-        "[[photo.png]] ![picture](photo.jpg) `[[example]]`",
+        "[doc](../../docs/soup.md) [[photo.png]] ![picture](photo.jpg) `[[example]]`",
     )
     await write(
         "recipes/soup.md", "---\nid: dinner\naliases: [starter, Winter soup]\n---\n"
@@ -193,10 +193,14 @@ async def test_inline_writes_reconsider_the_names_that_changed(pool):
         "starter": "dinner",
         "../Apple%20pie.md": "pudding",
         "example": "example",
+        "photo.png": "photo.png",
     }
     await write("party/soup.md", "---\nid: lunch\naliases: starter\n---\n")
     assert (await targets())["soup"] == "lunch"
     assert (await targets())["starter"] == "starter"  # ambiguous
+    assert await store.delete_kb_note(kb, "knowledge/party/soup.md")
+    assert (await targets())["starter"] == "dinner"
+    await write("party/soup.md", "---\nid: lunch\naliases: starter\n---\n")
     await write("party/soup.md", "---\nid: snack\n---\n")
     assert (await targets())["starter"] == "dinner"
     assert (await targets())["soup"] == "snack"
@@ -205,10 +209,9 @@ async def test_inline_writes_reconsider_the_names_that_changed(pool):
     await write("dinner.md", "---\nid: special\n---\n")
     assert (await targets())["dinner"] == "special"
 
-    for path, slug in [("party/soup.md", "snack"), ("dinner.md", "special")]:
-        assert await drop_note_rows(
-            store=store, project_id=str(kb), slug=slug, path="knowledge/" + path
-        )
+    assert await store.delete_kb_note(kb, "knowledge/party/soup.md")
+    assert (await targets())["soup"] == "dinner"
+    assert await store.delete_kb_note(kb, "knowledge/dinner.md")
     assert (await targets())["soup"] == (await targets())["dinner"] == "dinner"
     menu = await pool.fetchrow(
         "SELECT id, note_id FROM knowledge_index WHERE kb_id=$1 AND note_id='menu'", kb
@@ -239,7 +242,7 @@ async def test_a_push_can_move_a_note_without_touching_its_sources(pool):
         "knowledge/soup.md": "---\nid: dinner\n---\n",
     }
 
-    async def sweep(head):
+    async def sweep(head, *, force_full=False, status="completed"):
         forge.get_branch_head_sha.return_value = head
         forge.list_tree.return_value = [
             {"type": "blob", "path": path, "sha": git_blob_sha(text.encode())}
@@ -252,11 +255,18 @@ async def test_a_push_can_move_a_note_without_touching_its_sources(pool):
             embedding_service=None,
             kb_id=kb,
             repo_name="recipes",
+            force_full=force_full,
         )
-        assert result["status"] == "completed", result
+        assert result["status"] == status, result
         return result
 
     await sweep("one")
+    resolve = store.resolve_note_links
+    store.resolve_note_links = AsyncMock(side_effect=RuntimeError("busy"))
+    await sweep("one", force_full=True, status="partial")
+    store.resolve_note_links = resolve
+    await sweep("one")
+    assert await store.resolve_note_links(kb) == 0
     # Rows written by an older agent have only an id.
     await pool.execute(
         """INSERT INTO knowledge_links(source_note_row,kb_id,source_id,target_id)
@@ -284,7 +294,14 @@ async def test_a_push_can_move_a_note_without_touching_its_sources(pool):
     files["knowledge/dinner.md"] = "---\nid: dessert\n---\n"
     await sweep("three")
     assert (await targets())["dinner"] == "dessert"
-    assert (await targets())[None] == "dinner"
+    assert None not in await targets()
+    assert (
+        await pool.fetchval(
+            "SELECT count(*) FROM knowledge_links WHERE kb_id=$1 AND target_id='dessert'",
+            kb,
+        )
+        == 2
+    )
     assert await store.resolve_note_links(kb) == 0
     assert [n["id"] for n in await store.get_inbound_links(kb, "dinner")] == ["menu"]
     del files["knowledge/lunch.md"]
@@ -313,6 +330,15 @@ async def test_long_open_paths_and_two_link_styles_with_the_same_spelling(pool):
     assert await store.resolve_note_links(kb, {"a"}) == 2
     links = (await read_links(pool, kb, [{"id": menu, "note_id": "a"}]))[menu]
     assert links.unresolved == [long_path]
+    assert long_path in (await store.list_link_targets(kb))["a"]
+    assert (
+        await pool.fetchval(
+            "SELECT target_id FROM knowledge_links WHERE kb_id=$1 AND target_ref=$2",
+            kb,
+            long_path,
+        )
+        == long_path[:100]
+    )
     assert dict(links.outgoing) == {"plain": "plain", "side": "side"}
     await store.upsert_kb_note(
         kb, "food", "knowledge/" + long_path, "Menu", "learning", "text", None, None
@@ -331,7 +357,7 @@ async def test_a_rename_with_edited_links_has_no_open_edge(pool):
     store = KnowledgeStore(db=pool, embedding_service=None)
     kb = uuid.uuid4()
     source = await _note(store, kb)
-    old, new = "knowledge/food/soup.md", "knowledge/food/Pea soup.md"
+    old, new = "knowledge/food/soup.md", "knowledge/food/v1.2.md"
     text = "---\nrelated: [soup]\n---\n[[soup]] [soup](food/soup.md)"
 
     async def put(path, text):
@@ -343,6 +369,13 @@ async def test_a_rename_with_edited_links_has_no_open_edge(pool):
         links = (await read_links(pool, kb, [{"id": source, "note_id": "a"}]))[source]
         assert links.outgoing == [("lunch", "Lunch")]
         assert links.unresolved == []
+        assert (
+            await pool.fetchval(
+                "SELECT count(*) FROM knowledge_links WHERE kb_id=$1 AND target_id='lunch'",
+                kb,
+            )
+            == 2
+        )
 
     await put(old, text)
     changed = repoint(

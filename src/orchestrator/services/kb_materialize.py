@@ -986,8 +986,8 @@ async def store_committed_note(
     index: the commit has already happened and a note nobody can find is far
     worse than one whose author is unknown.
 
-    Never raises. Every failure degrades to "committed but not yet indexed",
-    which the next sweep heals.
+    A failure leaves the remaining work for the next sweep. When the text
+    landed but its links still need resolving, the answer says links_pending.
     """
     try:
         kb_id = uuid.UUID(str(project_id))
@@ -1061,8 +1061,6 @@ async def store_committed_note(
             if newest is None:
                 break
             (text, blob_sha), expected = newest, outcome.blob_sha
-        if outcome.status == "indexed":
-            await store.resolve_note_links(kb_id, {path, outcome.note_id, *movable})
     except Exception as e:  # noqa: BLE001 — non-fatal by contract
         logger.error(
             "kb-materialize: inline index of %s failed — deferred:%s: %r — "
@@ -1097,7 +1095,13 @@ async def store_committed_note(
         embedding = "off"
     else:
         embedding = "ready" if outcome.embedded else "pending"
-    return {"indexed": True, "index_reason": None, "embedding": embedding}
+    result = {"indexed": True, "index_reason": None, "embedding": embedding}
+    try:
+        await store.resolve_note_links(kb_id, {path, outcome.note_id, *movable})
+    except Exception:
+        logger.warning("kb-materialize: links of %s await sweep", path, exc_info=True)
+        result["links_pending"] = True
+    return result
 
 
 async def _materialize_note_canonical(
@@ -1963,15 +1967,6 @@ async def drop_note_rows(*, store: Any, project_id: str, slug: str, path: str) -
         logger.debug(
             "kb-materialize: legacy row cleanup skipped for %s/%s", project_id, slug
         )
-    if dropped:
-        try:
-            await store.resolve_note_links(project_uuid, {path, slug})
-        except Exception:
-            logger.warning(
-                "kb-materialize: links after deleting %s await sweep",
-                path,
-                exc_info=True,
-            )
     return dropped
 
 
