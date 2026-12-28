@@ -177,6 +177,40 @@ class TestASessionWithAMemory:
         told = scheduled_jobs.TOLD_ITSELF.format(work="session")
         assert told in json.dumps(context) or told in job["description"]
 
+    async def test_a_model_changed_on_the_way_goes_along_without_its_route(
+        self,
+        world,  # noqa: F811
+    ):
+        # As thread_config_update stores a model that was picked in a session.
+        route = {
+            "provider": "openai",
+            "base_url": "https://models.example.test/v1",
+            "served_model": None,
+            "extra_headers": None,
+            "client_protocol": "openai-chat",
+            "model_max_context_tokens": 524288,
+        }
+        thread = await _session(
+            world,
+            memory=await _memory(world),
+            config_override={
+                "llm": {
+                    "model": "some-model",
+                    "temperature": 0.2,
+                    **route,
+                    "summarization": {"model": "small", **route, "base_url": None},
+                }
+            },
+        )
+        row = await _stored(world, await _by_itself(world, thread))
+        assert row["request"]["config_override"] == {
+            "llm": {
+                "model": "some-model",
+                "temperature": 0.2,
+                "summarization": {"model": "small"},
+            }
+        }
+
     async def test_a_backend_that_a_person_chose_goes_along(self, world):  # noqa: F811
         thread = await _session(
             world,

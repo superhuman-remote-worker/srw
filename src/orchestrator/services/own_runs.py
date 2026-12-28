@@ -28,6 +28,7 @@ from orchestrator.database.repositories.job_creators import lock_creator
 from orchestrator.schemas.job_create import JobCreate
 from orchestrator.security.config_redaction import redact_config_override
 from orchestrator.services import officer_line
+from orchestrator.services.dispatch_credentials import clear_section_route
 from orchestrator.services.job_admission_scope import (
     JobAdmissionActor,
     JobAdmissionOrigin,
@@ -166,7 +167,8 @@ class _Planner:
             chosen["expert"] = self.expert_id
         elif self.config_name and self.config_name not in _BASE_CONFIGS:
             chosen["expert"] = self.config_name.removeprefix("experts/")
-        settings, _ = take_out_hidden_values(redact_config_override(self.settings))
+        settings = _without_routes(redact_config_override(self.settings))
+        settings, _ = take_out_hidden_values(settings)
         settings = {
             key: value
             for key, value in settings.items()
@@ -179,6 +181,24 @@ class _Planner:
         if settings:
             chosen["config_override"] = settings
         return chosen
+
+
+def _without_routes(value: Any) -> Any:
+    """A model that was changed in a running session is stored with the route SRW
+    looked up for it (``base_url``, also when empty). The next run looks it up
+    again, and a job request may not name one."""
+    if isinstance(value, list):
+        return [_without_routes(item) for item in value]
+    if not isinstance(value, dict):
+        return value
+    section = {key: _without_routes(item) for key, item in value.items()}
+    if "base_url" in section:
+        model = section.get("model")
+        clear_section_route(section)
+        section.pop("model_max_context_tokens", None)
+        if model:
+            section["model"] = model
+    return section
 
 
 def _text(value: Any) -> str | None:
