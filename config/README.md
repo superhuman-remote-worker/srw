@@ -735,7 +735,7 @@ tools:
 | `evaluation` | Critic verdicts: approve a job or return it with feedback | `approve_job_verdict`, `return_job_with_feedback` |
 | `communication` | Message people by email | `send_message` |
 | `delegation` | Built-in subagents (see [Delegation](#delegation)) | `delegate_agent`, `wait_agent`, `message_agent`, `stop_agent`, `list_agents` |
-| `peers` | See the other running agents of the same project. An expert that names `list_peers` also appears in the lists of the others. Off unless an expert names it | `list_peers` |
+| `peers` | See the other running agents of the same project and message them. An expert that names `list_peers` also appears in the lists of the others, and one that names `message_peer` can be written to. Off unless an expert names them ([security model](../docs/security-model.md#messages-between-agents)) | `list_peers`, `message_peer` |
 | `canvas` | Dynamic Canvas presentation (sessions) | `get_canvas`, `set_canvas`, `clear_canvas` |
 | `orchestrator` | Projects, repositories and session context | `get_session_context`, `get_current_project`, `list_project_jobs`, `list_project_repositories`, `get_default_project_repository`, `checkout_project_repository` |
 | `job_control` | Create, steer and review jobs | `accept_job_diff`, `acknowledge_job_message`, `approve_job`, `assign_job`, `cancel_job`, `create_job`, `delete_job`, `escalate_job_message`, `pause_job`, `promote_job`, `reject_job_diff`, `reply_to_job_message`, `resume_job_with_feedback`, `schedule_job`, `send_message_to_job`, `steer_job` |

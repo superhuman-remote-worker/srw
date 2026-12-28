@@ -109,8 +109,9 @@ The details are in [When a voice fails](api.md#when-a-voice-fails).
 
 ## What it does not do
 
-- One talk is one job. Talks do not know of each other, and there is one person on
-  each line: no meetings yet.
+- One talk is one job, and there is one person on each line: no meetings yet. Talks
+  know of each other only when their expert names the tools for it
+  ([Messages between agents](security-model.md#messages-between-agents)).
 - A talk that broke off cannot be joined again. Start a new one.
 - The voice itself has no tools. It hands every lookup to the agent.
 
