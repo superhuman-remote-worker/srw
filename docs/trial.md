@@ -40,12 +40,14 @@ and data.
 
 ## Start the trial
 
-Check the **Docker trial** section of the
-[GitHub Release](https://github.com/superhuman-remote-worker/srw/releases)
-for published images and their digests. Use `vX.Y.Z` for the connected trial
-or [transfer the preloaded image](#preload-images-for-offline-use) for an
-offline host. Replace `vX.Y.Z` below with the release tag. If a release
-has the small profile but no image, [build it from the chart](#build-the-image).
+Open the **Docker trial** section of the
+[GitHub Release](https://github.com/superhuman-remote-worker/srw/releases).
+For a connected host, replace `vX.Y.Z` with the release tag. To run the
+exact image tested for that release, replace the entire image name with
+the **Connected** reference, including its `@sha256:…` digest.
+For an offline host, [transfer the preloaded image](#preload-images-for-offline-use).
+If your variant is missing, [build it from the chart](#build-the-image)
+on releases that include the small profile.
 
 ```bash
 docker run -d --name srw --privileged --stop-timeout 60 \
@@ -60,16 +62,24 @@ minimal workspace and its network check in the background during setup.
 If a download fails, Kubernetes retries when the workspace starts.
 K3s can evict pods when free disk space drops below 3 GiB.
 
+## First login
+
+For either image, wait until Docker reports **healthy**.
+
 ```bash
 docker ps --filter name=srw
 docker logs srw 2>&1 | grep 'SRW trial'
+```
+
+Then read the generated password.
+
+```bash
 docker exec srw srw-password
 ```
 
-Wait for **healthy**. Open <https://localhost:8443>, accept the local
-self-signed certificate for this address and sign in as **srwadmin** with
-the initial password from the last command. The hostname and port are part
-of the identity provider's redirect URLs. The password command reads the
+Open <https://localhost:8443>, accept the self-signed certificate for this
+address and sign in as **srwadmin** with that password. The hostname and
+port are part of the identity provider's redirect URLs. The command reads the
 original value even after you change it in Keycloak. Protect the volume
 and access to Docker like administrator credentials.
 
@@ -150,9 +160,10 @@ directory for the chart, scripts, notices and image inventory. See
 [trial publication](versioning.md#trial-image-publication) for how
 maintainers test and publish the two variants.
 
-For a development build, use a matching `srw-dev` package from the
-`develop` workflow that includes the small profile. Set `version` to that
-workflow's chart version.
+For a development build, set `version` to the chart version from the
+`develop` workflow. If the run only packaged the chart for testing,
+[download the chart artifact](development.md#docker-trial) and skip
+`helm pull`.
 
 ```bash
 helm pull oci://ghcr.io/superhuman-remote-worker/charts/srw-dev --version "$version"
@@ -162,13 +173,17 @@ python3 scripts/build-trial.py "srw-dev-$version.tgz" --tag "srw-trial:dev-$vers
 ## Preload images for offline use
 
 On a connected Linux amd64 machine, choose **one** of these sources.
-If the release lists an offline image, pull it and give it a local tag.
+If the release lists an **Offline** image, pull it and give it a local tag.
+Set `version` without the leading `v`. To pin the download, replace the
+value of `image` with the full **Offline** reference from the release,
+including its digest.
 
 ```bash
 version=X.Y.Z
 image="ghcr.io/superhuman-remote-worker/srw-trial:offline-v$version"
-docker pull "$image"
-docker tag "$image" "srw-trial:offline-$version"
+docker pull "$image" &&
+  id=$(docker image inspect --format '{{.Id}}' "$image") &&
+  docker tag "$id" "srw-trial:offline-$version"
 ```
 
 Alternatively, start with the [matching release package](#build-the-image)
@@ -183,21 +198,27 @@ python3 scripts/build-trial.py "superhuman-remote-worker-$version.tgz" \
 Save the local tag and compute a checksum on the connected machine.
 
 ```bash
-docker save -o srw-trial.tar "srw-trial:offline-$version"
-sha256sum srw-trial.tar > srw-trial.tar.sha256
+docker save -o srw-trial.tar "srw-trial:offline-$version" &&
+  sha256sum srw-trial.tar > srw-trial.tar.sha256
 ```
 
-Transfer both files to the target, then run these commands there.
+Transfer both files to the offline host. Set the same version there,
+verify the archive and start the trial using only the local image.
 
 ```bash
-sha256sum -c srw-trial.tar.sha256
-docker load -i srw-trial.tar
+version=X.Y.Z
+sha256sum -c srw-trial.tar.sha256 &&
+  docker load -i srw-trial.tar &&
+  docker run -d --name srw --pull=never --privileged --stop-timeout 60 \
+    -p 127.0.0.1:8443:30443 \
+    -v srw-data:/var/lib/rancher/k3s \
+    "srw-trial:offline-$version"
 ```
 
-Use the loaded tag with `--pull=never` before the image name in the run
-command. The preloaded image imports the matching K3s air-gap bundle,
-chart workloads and default on-demand images before starting pods. The
-runtime image list is available via `docker exec srw cat /opt/srw/images.txt`.
+Continue with [first login](#first-login). The preloaded image imports
+the matching K3s air-gap bundle, chart workloads and default on-demand
+images before starting pods. The runtime image list is available via
+`docker exec srw cat /opt/srw/images.txt`.
 For the K3s base, air-gap checksum and bundled manifest digests, run
 `docker exec srw cat /opt/srw/distribution/inventory.txt`.
 The bundled registry configuration disables external fallback. Custom

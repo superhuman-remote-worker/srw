@@ -225,17 +225,29 @@ open **Settings → Secrets and variables → Actions → Variables**.
 With a variable unset, CI still builds and tests that variant. Only its
 inventory is uploaded. To suspend publication while reviewing changes to
 bundled software, remove the corresponding variable before the next run.
+If a test fails, [reproduce it with the chart from that run](development.md#docker-trial).
 
 A separate publisher checks the archive checksums, Docker image IDs and
-chart checksum before pushing. It verifies the registry digests and lists
-the published references in the GitHub Release. GHCR
-[defaults new packages to private](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry#pushing-container-images).
-On first publication, [set the package visibility](https://docs.github.com/en/packages/learn-github-packages/configuring-a-packages-access-control-and-visibility)
-of `srw-trial` to public for anonymous pulls. Both tags share the same
-package visibility. Verify a pull on a machine without GHCR credentials.
+chart checksum before pushing. It verifies the registry digests. The
+GitHub Release lists only the published variants under **Docker trial**,
+each with a full `tag@sha256:…` reference. If neither variant was published,
+the section is omitted.
 
 For a failed upload, rerun failed jobs while the image artifacts are available
 (three days). If they expire before tagging, rerun the full workflow.
+
+#### Verify the first publication
+
+The publisher warns if it cannot read the manifest anonymously. This
+warning does not fail the release. GHCR
+[defaults new packages to private](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry#pushing-container-images).
+On first publication, [set the package visibility](https://docs.github.com/en/packages/learn-github-packages/configuring-a-packages-access-control-and-visibility)
+of `srw-trial` to public for anonymous pulls. Both tags share the same
+package visibility. On a machine without GHCR credentials, run
+`docker pull` with each full reference from the release notes. Follow the
+[startup](trial.md#start-the-trial) or
+[offline transfer](trial.md#preload-images-for-offline-use) instructions
+to try the published image.
 
 ### Marking operator-action commits
 

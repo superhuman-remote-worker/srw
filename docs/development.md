@@ -585,6 +585,35 @@ helm lint helm/ -f helm/ci/customer-external-values.yaml
 Chart values, templates, and Fleet/deployment overlays are the source of truth;
 do not treat a manual cluster patch as the completed fix.
 
+### Docker trial
+
+To reproduce a failed trial check, use a trusted Linux amd64 host with
+rootful Docker. Check out the commit tested by Actions and download the
+chart from that run's **Artifacts** section. Extract the ZIP and keep the
+chart itself as a `.tgz` file.
+
+| Workflow | Chart artifact | Available for |
+| --- | --- | --- |
+| `develop` | `srw-dev-trial-chart` | 3 days |
+| `main` release | `srw-release-chart` | 7 days |
+
+[Build the image](trial.md#build-the-image) from that package. Add
+`--preloaded` for the offline variant. Install the
+[smoke test dependencies](trial.md#verify-a-local-build), then run the
+same check as CI from the repository root. Set `chart` to the downloaded
+file and `image` to the local tag you built.
+
+```bash
+variant=connected  # or offline
+scripts/release/trial.sh test "$variant" "$image" "$chart" "dist/trial-$variant"
+```
+
+The check compares the embedded chart with the downloaded package before
+starting the browser test. It writes the bundled image inventory to
+`dist/trial-$variant/inventory.txt`. See
+[trial image publication](versioning.md#trial-image-publication) for the
+release checks and distribution settings.
+
 ### Cross-component smoke test
 
 For changes crossing orchestrator, agent, and workspace boundaries, repeat the
