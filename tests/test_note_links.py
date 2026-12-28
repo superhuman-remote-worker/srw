@@ -10,7 +10,6 @@ import pytest
 from shared.runtime.knowledge.note_header import parse_note
 from shared.runtime.knowledge.note_links import Named, Names, link_targets, repoint
 
-
 HERE = "knowledge/party/menu.md"
 SOUP = "knowledge/recipes/soup.md"
 NEW = "knowledge/food/Pea soup.md"
@@ -537,3 +536,36 @@ def test_a_markdown_file_link_keeps_its_new_extension():
         )
         == "[Read](index.md#page=3)"
     )
+
+
+def test_markdown_escapes_and_alternate_titles():
+    for ref, name in [
+        (r"bowl\(new\).png", "bowl(new).png"),
+        (r"cup\[1\].png", "cup[1].png"),
+        (r"cup\#1.png", "cup#1.png"),
+        ("bowl.png", "bowl.png"),
+    ]:
+        path = "knowledge/party/" + name
+        for title in ("", " 'bowl'", " (caption)"):
+            text = f"![Dish]({ref}#Salt{title})"
+            assert link_targets(text)[0].ref == ref
+            assert (
+                move(
+                    text, {path: "knowledge/party/new.png"}, extra=[Named(path, "bowl")]
+                )
+                == f"![Dish](new.png#Salt{title})"
+            )
+
+
+def test_unambiguous_indented_code_only():
+    link = "[[soup]]"
+    changed = move(link, {SOUP: NEW})
+    assert changed != link
+    for indent in ("    ", "\t", "  \t"):
+        for prefix in ("", "Soup\n\n"):
+            text = prefix + indent + link + "\n" + indent + link
+            assert move(text, {SOUP: NEW}) == text
+        for prefix in ("Soup\n", "- Soup\n\n", "1. Soup\n\n", "> Soup\n\n", "> "):
+            assert (
+                move(prefix + indent + link, {SOUP: NEW}) == prefix + indent + changed
+            )

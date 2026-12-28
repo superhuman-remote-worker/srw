@@ -16,9 +16,9 @@ import re
 import secrets
 import shlex
 import tempfile
-from pathlib import Path
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Optional
 from urllib.parse import quote, unquote, urlparse
 from uuid import UUID
@@ -32,6 +32,7 @@ from shared.runtime.services.forge import (
     FileRead,
     FilesCommit,
     commit_page,
+    file_content,
     stream_file_json,
 )
 
@@ -1153,7 +1154,8 @@ class GiteaClient:
     ) -> FilesCommit:
         """Commit files together, each with the version it replaces.
 
-        ``files`` are ``{"path", "operation", "content_b64", "sha"}`` with the
+        Give raw bytes in content or a base64 string in content_b64.
+        Each file has a path, an optional sha and the
         operation ``create``, ``update`` or ``delete``. All of them land in one
         commit or none does. Unlike :meth:`change_files` the forge's answer is
         kept. A path that would not stay in the repository raises
@@ -1168,7 +1170,7 @@ class GiteaClient:
                 "operation": file["operation"],
                 "path": file["path"],
                 **(
-                    {"content": file["content_b64"]}
+                    {"content": file_content(file)}
                     if file["operation"] != "delete"
                     else {}
                 ),

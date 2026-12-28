@@ -2,12 +2,14 @@
 
 import base64
 import json
+import threading
 from pathlib import Path
 
 import httpx
 import pytest
 
 from shared.runtime.services.forge import (
+    BlobRead,
     ForgeError,
     ForgeRepo,
     GitHubClient,
@@ -687,6 +689,23 @@ async def test_github_says_whether_it_has_a_commit(monkeypatch, status, there):
 
 
 @pytest.mark.asyncio
+async def test_large_blob_is_verified_off_the_event_loop(monkeypatch):
+    data = b"x" * (2 * 1024 * 1024)
+    version = git_blob_sha(data)
+    loop_thread = threading.get_ident()
+
+    def verify(blob):
+        assert threading.get_ident() != loop_thread
+        return git_blob_sha(blob)
+
+    monkeypatch.setattr("shared.runtime.services.forge.git_blob_sha", verify)
+    result = await BlobRead.from_response(
+        httpx.Response(200, content=data), version, len(data)
+    )
+    assert result.status == "found" and result.data == data
+
+
+@pytest.mark.asyncio
 async def test_github_raw_blob_checks_the_version_and_limit(monkeypatch):
     data = b"\x00\xff\xfe"
     version = git_blob_sha(data)
@@ -727,9 +746,10 @@ async def test_github_raw_blob_checks_the_version_and_limit(monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("raw", [True, False])
 @pytest.mark.parametrize("reuse_only", [False, True])
 async def test_github_uploads_blobs_before_one_tree_and_reuses_existing_ids(
-    monkeypatch, reuse_only
+    monkeypatch, reuse_only, raw
 ):
     binary = b"\x00\xff"
     large = b"x" * (1024 * 1024 + 1)
@@ -745,14 +765,23 @@ async def test_github_uploads_blobs_before_one_tree_and_reuses_existing_ids(
         return base64.b64encode(data).decode()
 
     if not reuse_only:
-        for path, data in [("garden", binary), ("soup", large), ("note.md", small)]:
-            file = {"path": path, "operation": "create", "content_b64": encoded(data)}
+        for path, data in [
+            ("garden", binary),
+            ("soup", large),
+            ("note.md", small),
+            ("menu.md", ("café" * 6000).encode()),
+        ]:
+            file = {"path": path, "operation": "create"}
+            if raw:
+                file["content"] = data
+            else:
+                file["content_b64"] = encoded(data)
             entry = {"path": path, "type": "blob", "mode": "100644"}
             if path == "garden":
                 file.update(operation="update", sha=previous)
                 entry["mode"] = old["mode"]
-            if path == "note.md":
-                entry["content"] = small.decode()
+            if path.endswith(".md"):
+                entry["content"] = data.decode()
             else:
                 uploads.append(data)
                 entry["sha"] = git_blob_sha(data)
@@ -824,3 +853,26 @@ async def test_github_stops_before_publishing_a_failed_batch(monkeypatch, stale)
         files[1].update(operation="update", sha="gone")
     result = await _github_client().commit_files("vault", "main", files, "Soup")
     assert result.status == ("refused" if stale else "unknown")
+
+
+@pytest.mark.asyncio
+async def test_single_github_upload_streams_raw_content(monkeypatch):
+    data = bytes(range(256)) * 4097
+
+    class Receiver(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request):
+            assert request.method == "PUT"
+            blocks = [block async for block in request.stream]
+            assert max(map(len, blocks)) <= 64 * 1024
+            body = json.loads(b"".join(blocks))
+            assert base64.b64decode(body["content"], validate=True) == data
+            return httpx.Response(201, json={"commit": {"sha": "written"}})
+
+    monkeypatch.setattr("shared.runtime.services.forge._transport", Receiver())
+    result = await _github_client().commit_files(
+        "vault",
+        "main",
+        [{"path": "bowl.png", "operation": "create", "content": data}],
+        "Bowl",
+    )
+    assert result.commit_sha == "written"

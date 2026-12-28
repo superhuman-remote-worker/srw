@@ -39,8 +39,15 @@ def commit_too_large() -> KnowledgeApiError:
 
 
 def write_cost(size: int) -> int:
-    """Allow for the bytes and their base64 encoding."""
-    return (size * 12 + 4) // 5 if size > MB else 0
+    """The payload and room for the current and outgoing encoding blocks."""
+    return size + 384 * 1024 if size > MB else 0
+
+
+class NeedCapacity(Exception):
+    """Leave the branch before waiting for a larger reservation."""
+
+    def __init__(self, size: int):
+        self.size = size
 
 
 class FileBudget:
@@ -50,9 +57,14 @@ class FileBudget:
         self.capacity = self.available = capacity
         self._waiting: deque[tuple[int, asyncio.Future]] = deque()
 
+    def try_acquire(self, amount: int) -> bool:
+        if self._waiting or amount > self.available:
+            return False
+        self.available -= amount
+        return True
+
     async def acquire(self, amount: int) -> None:
-        if not self._waiting and amount <= self.available:
-            self.available -= amount
+        if self.try_acquire(amount):
             return
         ready = asyncio.get_running_loop().create_future()
         entry = (amount, ready)
@@ -192,7 +204,7 @@ async def spool(
 
 
 class Transfer:
-    """A batch reads and encodes one large blob at a time."""
+    """One reservation for the body, planner and outgoing files."""
 
     def __init__(self, receive: Receive):
         self.receive = receive
@@ -202,6 +214,7 @@ class Transfer:
         self.held = 0
         self.body_size = 0
         self.waited = 0.0
+        self.planning = False
         self.writing = False
         self.disconnected = False
         self.started: float | None = None
@@ -225,6 +238,12 @@ class Transfer:
         if not self.watcher:
             self.started = start
             self.watcher = asyncio.create_task(self._watch())
+        if self.planning:
+            if not budget.try_acquire(amount - self.held):
+                raise NeedCapacity(size)
+            self.budget = budget
+            self.held = amount
+            return
         try:
             async with asyncio.timeout(WAIT_SECONDS - self.waited):
                 await budget.acquire(amount - self.held)
@@ -234,6 +253,22 @@ class Transfer:
             raise storage_unavailable("Too many large files. Try again soon") from None
         finally:
             self.waited += loop.time() - start
+
+    @contextmanager
+    def on_branch(self) -> Iterator[None]:
+        self.planning = True
+        try:
+            yield
+        finally:
+            self.planning = False
+
+    async def wait_for_plan(self, budget: FileBudget, amount: int) -> None:
+        # The discarded plan no longer owns any text. Keep the JSON and its fields.
+        retained = min(2 * self.body_size, self.held)
+        if retained < self.held:
+            budget.release(self.held - retained)
+            self.held = retained
+        await self.reserve(budget, amount)
 
     @contextmanager
     def write(self) -> Iterator[None]:

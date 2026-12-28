@@ -190,11 +190,12 @@ async def refuse_taken(
         )
 
 
-def _vacant(branch: Branch, path: str) -> None:
+def _vacant(branch: Branch, path: str, *, moving: str | None = None) -> None:
     if branch.occupied(path):
         raise _refuse(
             409, "path_exists", f"There is a file at {path} already", path=path
         )
+    branch.check_spelling(path, moving=moving)
 
 
 def _slug(title: str) -> str:
@@ -229,6 +230,8 @@ class Create:
     async def _place(self, branch: Branch, desk: Desk) -> tuple[str, str]:
         """An id nobody has and a path nobody uses."""
         path = check_note_path(self.path) if self.path else None
+        if path and path not in branch.files:
+            branch.check_spelling(path)
         if self.id or path:
             note_id = self.id or path.rsplit("/", 1)[-1].removesuffix(".md")
             _check_id(note_id)
@@ -296,7 +299,7 @@ class Change:
         moving = path != before.path
         if moving:
             check_note_path(path, moving=True)
-            _vacant(branch, path)
+            _vacant(branch, path, moving=before.path)
         elif self.update_links is not None:
             raise _refuse(422, "invalid_parameter", "update_links needs a move")
         text = self.applied(before.text, desk.now)
@@ -503,7 +506,7 @@ class PutFile:
                 desk.batch or not isinstance(before, File) or before.text != self.text
             ):
                 raise version_required("the file")
-        _check_guard(self.guard, branch.versions.get(path))
+        _check_guard(self.guard, branch.version_at(path))
         header = _header(self.text)
         note_id = note_id_at(path, header)
         if path in branch.notes:
@@ -532,13 +535,13 @@ class DeleteFile:
 
     async def plan(self, branch: Branch, desk: Desk) -> Step:
         path = kb_files.check_path(self.path)
-        before = await branch.blob(path)
+        before = await branch.blob(path, deleting=True)
         if before is None:
             raise kb_files.missing(path)
         if isinstance(before, Asset):
             _file_guard(self.guard, branch, path, before)
         else:
-            _check_guard(self.guard, branch.versions.get(path))
+            _check_guard(self.guard, branch.version_at(path))
         note_id = branch.notes[path].id if path in branch.notes else None
         return Step(note_id, path, None, before)
 
@@ -603,24 +606,27 @@ class MoveFile:
                 )
             if branch.paths.get(note.id) != path:
                 raise _refuse(409, "id_exists", "Another note has this id", path=path)
+            if not moving:
+                _check_guard(self.guard, branch.version_at(path))
+                return Step(note.id, path, before, before)
             return await Change(
                 note.id,
                 self.guard,
                 path=self.to,
-                update_links=self.update_links if moving else None,
+                update_links=self.update_links,
             ).plan(branch, desk)
         _file_guard(self.guard, branch, path, before)
         if moving:
             if before.size > branch.limit:
                 raise kb_files.too_large(branch.limit)
+            own_path = None if path in branch.displaced else path
             if (
                 self.to not in branch.later_moves
                 or self.to not in branch.files
                 or self.to in branch.displaced
+                or not isinstance(await branch.blob(self.to), Asset)
             ):
-                _vacant(branch, self.to)
-            elif not isinstance(await branch.blob(self.to), Asset):
-                _vacant(branch, self.to)
+                _vacant(branch, self.to, moving=own_path)
         after = (
             replace(before, path=self.to, update_links=self.update_links)
             if moving
@@ -780,10 +786,10 @@ async def make_plan(command: Command | Batch, desk: Desk, branch: Branch) -> Pla
             continue
         if isinstance(step.before, Asset):
             previous = branch.versions.get(step.before.origin.path)
-        elif isinstance(step.after, Asset):
+        elif isinstance(step.after, Asset) or isinstance(item, Create):
             previous = None
         elif isinstance(item, (PutFile, DeleteFile)):
-            previous = branch.versions.get(item.path)
+            previous = branch.version_at(item.path)
         else:
             previous = branch.version(step.note_id)
         branch.apply(item.op, step, previous)

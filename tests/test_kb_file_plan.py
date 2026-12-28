@@ -130,10 +130,11 @@ async def test_commit_limit_counts_destinations_once():
     assert caught.value.detail["errors"][0]["code"] == "file_too_large"
 
 
-async def test_batch_budget_covers_encoded_files_and_the_current_source():
+async def test_batch_budget_covers_raw_files_and_stream_buffers():
     result = await plan(MoveFile(A, C), MoveFile(B, A), sizes={A: 3 * MB, B: 6 * MB})
-    assert result.write_cost() == 8 * MB + kb_files.write_cost(3 * MB)
-    assert kb_files.write_cost(10 * MB) == 24 * MB
+    assert result.write_cost("gitea") == kb_files.write_cost(9 * MB)
+    assert result.write_cost("github") == 0
+    assert kb_files.write_cost(10 * MB) == 10 * MB + 384 * 1024
     small = await plan(MoveFile(A, C), sizes={A: MB, B: 1})
     assert small.write_cost() == 0
 
@@ -176,3 +177,67 @@ async def test_a_single_batch_is_capped_and_small_transfers_stay_free():
         await asyncio.wait_for(transfer.reserve(budget, 400 * MB), 1)
         assert budget.available == 0
     assert budget.available == budget.capacity
+
+
+async def test_same_path_move_preserves_displaced_source():
+    result = await plan(MoveFile(A, B), MoveFile(B, B), MoveFile(B, C))
+    assert result.results[1]["already_applied"]
+    assert {c.path: c.after.version for c in result.changes if c.after} == {
+        B: VA,
+        C: VB,
+    }
+    deleted = await plan(
+        MoveFile(A, B), MoveFile(B, B), MoveFile(B, C), DeleteFile(C, Guard(VB))
+    )
+    assert deleted.results[0]["version"] == VA
+
+
+async def test_link_candidates_drop_original_text_and_budget_edits():
+    desk, tree = branch()
+    texts = {
+        f"knowledge/pot-{i}.md": "x" * 970000 + ("[A](a.png)" if i else "")
+        for i in range(19)
+    }
+    tree.versions.update({p: git_blob_sha(t.encode()) for p, t in texts.items()})
+    tree.files.update(texts)
+    tree.note_paths = set(texts)
+    tree.snapshot.sizes.update({p: len(t) for p, t in texts.items()})
+
+    async def read(head, paths):
+        return {p: texts[p] for p in paths}
+
+    tree.history.texts = read
+    result = await make_plan(Batch([MoveFile(A, C)], True), desk, tree)
+    assert len(result.links) == 18
+    for p in texts:
+        assert not hasattr(tree.originals.get(p), "text")
+    assert (
+        max(call.args[0] for call in desk.dependencies.hold.await_args_list)
+        >= 18 * 970000
+    )
+
+
+async def test_commit_payload_passes_raw_bytes():
+    desk, tree = branch()
+    result = await make_plan(Batch([PutFile(C, b"\xff")], False), desk, tree)
+    payload = await _payload(result.changes[0], tree.history, tree.head)
+    assert payload["content"] == b"\xff" and "content_b64" not in payload
+
+
+async def test_displaced_item_does_not_own_the_path_for_a_case_change():
+    with pytest.raises(KnowledgeApiError) as caught:
+        await plan(MoveFile(A, B), MoveFile(B, "knowledge/B.png"))
+    assert caught.value.detail["errors"][0]["code"] == "path_exists"
+
+
+async def test_move_cannot_add_a_note_id_to_an_image():
+    desk, tree = branch()
+    path = "knowledge/image.md"
+    image = "GIF89a[A](a.png)"
+    tree.versions[path] = git_blob_sha(image.encode())
+    tree.files.add(path)
+    tree.note_paths = {path}
+    tree.history.texts.return_value = {path: image}
+    with pytest.raises(KnowledgeApiError) as caught:
+        await make_plan(Batch([MoveFile(path, "knowledge/food.md")], True), desk, tree)
+    assert caught.value.detail["errors"][0]["code"] == "invalid_text"

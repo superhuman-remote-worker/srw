@@ -8,14 +8,16 @@ A per-repository token is the universal credential here — every forge
 supports one, unlike GitHub Apps which are GitHub-only.
 """
 
+import asyncio
 import base64
 import binascii
+import codecs
 import hashlib
 import io
 import json
 import logging
 import os
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
 from dataclasses import dataclass, field
 from typing import Any, Optional
 from urllib.parse import quote, urlparse
@@ -208,7 +210,7 @@ class BlobRead:
                 if data.tell() + len(chunk) > max_bytes:
                     return cls("too_large")
                 data.write(chunk)
-            return cls.verified(data.getvalue(), version)
+            return await asyncio.to_thread(cls.verified, data.getvalue(), version)
 
 
 @dataclass(frozen=True)
@@ -294,16 +296,30 @@ class FilesCommit:
     detail: str = ""
 
 
-async def stream_file_json(body: dict) -> AsyncIterator[bytes]:
-    """Keep the base64 strings in place while sending a file or a batch."""
+def file_content(file: Mapping[str, Any]) -> bytes | str:
+    """Raw bytes for streaming, or base64 supplied by a caller."""
+    return file["content"] if "content" in file else file["content_b64"]
+
+
+def _text_blocks(data: bytes) -> Iterator[str]:
+    """GitHub tree entries carry UTF-8 text. A character can span two blocks."""
+    decoder = codecs.getincrementaldecoder("utf-8")()
+    for start in range(0, len(data), 8192):
+        yield decoder.decode(data[start : start + 8192])
+    yield decoder.decode(b"", final=True)
+
+
+async def stream_file_json(body: dict, *, inline: bool = False) -> AsyncIterator[bytes]:
+    """Encode one block at a time. Only the last block may have base64 padding."""
     fields = body.copy()
-    if "files" in fields:
-        files = fields.pop("files")
-        yield json.dumps(fields)[:-1].encode() + b',"files":['
+    if "files" in fields or "tree" in fields:
+        name = "files" if "files" in fields else "tree"
+        files = fields.pop(name)
+        yield json.dumps(fields)[:-1].encode() + b',"' + name.encode() + b'":['
         for index, file in enumerate(files):
             if index:
                 yield b","
-            async for block in stream_file_json(file):
+            async for block in stream_file_json(file, inline=name == "tree"):
                 yield block
         yield b"]}"
         return
@@ -313,27 +329,47 @@ async def stream_file_json(body: dict) -> AsyncIterator[bytes]:
         yield json.dumps(fields).encode()
         return
     yield json.dumps(fields)[:-1].encode() + b',"content":"'
-    block_size = 64 * 1024
-    for start in range(0, len(content), block_size):
-        block = content[start : start + block_size]
-        yield json.dumps(block)[1:-1].encode()
+    if inline:
+        for text in _text_blocks(content):
+            yield json.dumps(text)[1:-1].encode()
+    elif isinstance(content, bytes):
+        data = memoryview(content)
+        block_size = 48 * 1024
+        for start in range(0, len(data), block_size):
+            block = data[start : start + block_size]
+            if len(data) <= block_size:
+                yield base64.b64encode(block)
+            else:
+                yield await asyncio.to_thread(base64.b64encode, block)
+    else:
+        block_size = 64 * 1024
+        for start in range(0, len(content), block_size):
+            block = content[start : start + block_size]
+            yield json.dumps(block)[1:-1].encode()
     yield b'"}'
 
 
 _INLINE_BYTES = 1024 * 1024
 
 
-def _inline_text(encoded: str) -> str | None:
+def _inline_text(encoded: str | bytes) -> bytes | None:
     """Only decode files small enough to go in GitHub's tree."""
     if len(encoded) > 4 * ((_INLINE_BYTES + 2) // 3):
         return None
-    data = base64.b64decode(encoded, validate=True)
+    data = (
+        encoded
+        if isinstance(encoded, bytes)
+        else base64.b64decode(encoded, validate=True)
+    )
     if len(data) > _INLINE_BYTES:
         return None
-    try:
-        return data.decode()
-    except UnicodeDecodeError:
-        return None
+    if not data.isascii():
+        try:
+            for _ in _text_blocks(data):
+                pass
+        except UnicodeDecodeError:
+            return None
+    return data
 
 
 class GitHubClient:
@@ -517,7 +553,7 @@ class GitHubClient:
         if file.get("sha"):
             body["sha"] = file["sha"]
         if file["operation"] != "delete":
-            body["content"] = file["content_b64"]
+            body["content"] = file_content(file)
         try:
             async with httpx.AsyncClient(timeout=30.0, transport=_transport) as client:
                 response = await client.request(
@@ -595,9 +631,10 @@ class GitHubClient:
                             return FilesCommit("refused", detail="missing blob id")
                         entry["sha"] = file["blob"]
                     else:
-                        text = _inline_text(file["content_b64"])
+                        content = file_content(file)
+                        text = _inline_text(content)
                         if text is None:
-                            uploads.append((entry, file["content_b64"]))
+                            uploads.append((entry, content))
                         else:
                             entry["content"] = text
                     changes.append(entry)
@@ -615,7 +652,11 @@ class GitHubClient:
                         return FilesCommit("unknown", detail="missing blob id")
                     entry["sha"] = blob
                 response = await client.post(
-                    f"{git}/trees", json={"base_tree": base["sha"], "tree": changes}
+                    f"{git}/trees",
+                    headers={"Content-Type": "application/json"},
+                    content=stream_file_json(
+                        {"base_tree": base["sha"], "tree": changes}
+                    ),
                 )
                 response.raise_for_status()
                 tree = response.json()["sha"]
