@@ -21,6 +21,10 @@ its answers said.
             automation passes its memory on; the job a session starts is nobody
   officers  two officers with one expert keep apart; a talk writes the officer's
             memory; removing an officer keeps it, and it can be taken up again
+  later     an agent plans its own next run (schedule_job with as_me): a session as
+            Anna and a job as Ben go on later with what they know; nobody is told
+            that there is no self; an officer does what it planned, what a talk
+            planned and what was asked for from outside one after another
   cli       the built srw makes a memory, starts a job with it and reads it back
   crowd     many saves at once into one memory and into many, and how long an
             unrelated request takes meanwhile
@@ -55,7 +59,7 @@ base = importlib.util.module_from_spec(_SPEC)
 sys.modules[_SPEC.name] = base
 _SPEC.loader.exec_module(base)
 
-PARTS = ("access", "sessions", "jobs", "officers", "cli", "crowd")
+PARTS = ("access", "sessions", "jobs", "officers", "later", "cli", "crowd")
 _GATE_ID = re.compile(r"^nmg-[0-9a-f]{8}$")
 SCOPES = ("admin", "memory:read", "memory:write")
 #: No run may still be on its way in one of these.
@@ -178,11 +182,14 @@ class NamedMemoryGate(base.SessionGate):
         answer = self.api(who, "GET", f"{self.of(project)}/{self.memories[key]}")
         return (answer["body"] or {}).get("content") or ""
 
-    def start(self, title: str, who: str, project: str, memory: str | None) -> str:
+    def start(
+        self, title: str, who: str, project: str, memory: str | None, **more
+    ) -> str:
         body = {
             "title": f"{self.gate_id} {title}",
             "project_id": self.projects.get(project, project),
             "model": self.args.model,
+            **more,
         }
         if memory is not None:
             body["memory"] = memory
@@ -240,8 +247,8 @@ class NamedMemoryGate(base.SessionGate):
             self.set_up()
             if "access" in parts:
                 self.access()
-            work = [p for p in ("sessions", "jobs", "officers", "cli") if p in parts]
-            with ThreadPoolExecutor(4) as pool:
+            work = [p for p in PARTS if p in parts and p not in ("access", "crowd")]
+            with ThreadPoolExecutor(5) as pool:
                 for part, done in [(p, pool.submit(getattr(self, p))) for p in work]:
                     try:
                         done.result()
@@ -856,6 +863,246 @@ class NamedMemoryGate(base.SessionGate):
             f"{gone['status']} {after['status']}",
         )
 
+    # -- later, as oneself -------------------------------------------------
+
+    def planned(self, where: str) -> list[dict]:
+        """The planned jobs of the first project that ``where`` picks."""
+        out = self.psql(
+            "SELECT json_build_object('id', id, 'state', state, 'memory', "
+            "request->>'memory', 'job', job_id, 'why', status_text, 'automation', "
+            "automation_id, 'origin', origin) FROM scheduled_jobs WHERE project_id = "
+            f"{lit(self.projects['one'])} AND {where} ORDER BY start_at, created_at;"
+        )
+        return [json.loads(line) for line in out.splitlines() if line.strip()]
+
+    def its_job(self, where: str) -> str:
+        """The job that the planned one has become."""
+        deadline = time.time() + 240
+        while time.time() < deadline:
+            rows = self.planned(where)
+            if rows and rows[0]["state"] != "planned":
+                break
+            time.sleep(5)
+        job = str(rows[0]["job"] or "") if rows else ""
+        if job:
+            self.started.append(job)
+        return job
+
+    def goes_on(self, label: str, key: str, name: str, where: str) -> None:
+        """The run it planned has the memory, knows it and writes it."""
+        rows = self.planned(where)
+        if not self.check(
+            f"later: {label} plans one run, as itself",
+            len(rows) == 1 and rows[0]["memory"] == self.memories[key],
+            str(rows),
+        ):
+            return
+        job = self.its_job(where)
+        if not self.check(f"later: {label}'s run starts", bool(job), str(rows)):
+            return
+        self.ran(f"the later run of {label}", job, key, name, may=("stock",))
+        status = self.ended(job)
+        row = self.psql(
+            f"SELECT memory_id::text || ' ' || (position({lit(self.markers[key])} in "
+            f"freeze_data::text) > 0) FROM jobs WHERE id = {lit(job)};"
+        ).strip()
+        self.check(
+            f"later: {label}'s run is the same one and knows what it knew",
+            row == f"{self.memories[key]} true",
+            f"{status} {row}",
+        )
+        self.check(
+            f"later: {label}'s run writes the same memory",
+            f"Later {self.markers[name]}" in self.text("one", key),
+            status,
+        )
+
+    def ask_for_later(self, name: str) -> str:
+        return (
+            "Use schedule_job once to plan that you yourself go on with this in one "
+            "minute (start_in 1m), with your memory. The task of that run is exactly: "
+            f'"Save the line \"Later {self.marker(name)}\" to your memory with '
+            "memory_add. Then call job_complete with the check number from your memory "
+            'in the summary. Use no other tools or files."'
+        )
+
+    def later(self) -> None:
+        tool = {"tools": {"job_control": ["schedule_job", "cancel_job"]}}
+
+        def as_anna():
+            thread = self.start(
+                "later as Anna", "owner", "one", "Anna", config_override=tool
+            )
+            self.ran(
+                "the session that plans as Anna",
+                thread,
+                "anna",
+                "owner",
+                may=("later anna",),
+            )
+            self.say(
+                thread, self.ask_for_later("later anna") + " Then say done.", "owner"
+            )
+            self.goes_on(
+                "a session as Anna",
+                "anna",
+                "later anna",
+                f"planned_by_thread_id = {lit(thread)}",
+            )
+
+        def as_ben():
+            body = self.jobs_body(
+                self.ask_for_later("later ben") + " Then finish at once with "
+                "job_complete. Use no other tools.",
+                memory="Ben",
+            )
+            body["config_override"].update(tool)
+            job = self.job(body)
+            self.ran(
+                "the job that plans as Ben", job, "ben", may=("later ben", "stock")
+            )
+            self.ended(job)
+            self.goes_on(
+                "a job as Ben", "ben", "later ben", f"planned_by_job_id = {lit(job)}"
+            )
+
+        def as_nobody():
+            thread = self.start(
+                "later as nobody", "owner", "one", None, config_override=tool
+            )
+            self.ran("the session that is nobody and plans", thread, "owner")
+            seq = self.say(
+                thread,
+                "Call schedule_job exactly once with as_me true, start_in 2h and the "
+                'description "Say hello". Tell me word for word what it answered. Do not '
+                "try again.",
+                "owner",
+            )
+            said = self.answer(thread, seq)
+            self.check(
+                "later: nobody is told that there is no self to start again",
+                "without a memory" in said
+                and not self.planned(f"planned_by_thread_id = {lit(thread)}"),
+                said[:200],
+            )
+
+        with ThreadPoolExecutor(4) as pool:
+            work = (as_anna, as_ben, as_nobody, self.officer_later)
+            for done in [pool.submit(f) for f in work]:
+                done.result()
+
+    def officer_later(self) -> None:
+        """An officer plans a run, a talk plans one, two come from outside."""
+        url = f"/api/projects/{self.projects['one']}/officers/east"
+        month = time.gmtime().tm_mon % 12 + 1
+        model = {"llm": {"model": self.args.model}}
+        wake = {"cron": f"0 0 1 {month} *", "timezone": "UTC"}
+        made = self.api(
+            "owner",
+            "PUT",
+            url,
+            {
+                "state": "Active",
+                "wake": {"schedule": wake, "config": model},
+                "worker": {"expert": "centurion", "config": model, "connectors": {}},
+            },
+        )
+        if not self.check(
+            "later: an officer is set up", made["status"] == 200, str(made)[:300]
+        ):
+            return
+        worker = made["body"]["worker"]["automation_id"]
+        self.memories["east"] = str(made["body"]["memory_id"])
+        self.write("owner", "one", "east", f"The check number is {self.marker('east')}")
+        run_now = f"/api/automations/{worker}/run-now"
+        its_own = f"automation_id = {lit(worker)} AND origin = 'officer'"
+        first = self.api(
+            "owner",
+            "POST",
+            run_now,
+            {
+                "prompt": "This is a short test. "
+                + self.ask_for_later("later east")
+                + " Then finish at once with job_complete. Use no other tools."
+            },
+        )
+        job = str(((first["body"] or {}).get("job") or {}).get("id") or "")
+        self.started.append(job)
+        marks = ("later east", "talk east", "outside 1", "outside 2")
+        for name in marks[1:]:
+            self.marker(name)
+        self.ran("east, planning", job, "east", may=marks)
+        # While it works: two from outside, and one that a talk plans.
+        for number in (1, 2):
+            text = f"Finish at once with job_complete. Summary: outside {self.markers[f'outside {number}']}."
+            asked = self.api("owner", "POST", run_now, {"prompt": text})
+            self.check(
+                f"later: request {number} to a busy officer waits in line",
+                asked["status"] == 202 and asked["body"].get("queued") is True,
+                f"{asked['status']} {str(asked['body'])[:160]}",
+            )
+        talk = self.api("owner", "POST", f"{url}/talk", {})
+        thread = str((talk["body"] or {}).get("thread_id") or "")
+        self.threads.append(("owner", thread))
+        self.ran("the talk that plans", thread, "east", "owner", may=marks)
+        self.say(
+            thread,
+            "Plan a run of your own in one minute with schedule_job, as yourself. Its "
+            'task: "Finish at once with job_complete. Summary: '
+            f"talk {self.markers['talk east']}\". Then say done.",
+            "owner",
+        )
+        by_talk = f"automation_id = {lit(worker)} AND origin = 'session'"
+        self.check(
+            "later: a talk plans a run of the officer",
+            len(self.planned(by_talk)) == 1,
+            str(self.planned(by_talk)),
+        )
+        self.ended(job)
+        rows = self.planned(its_own)
+        self.check("later: the officer plans its own run", len(rows) == 1, str(rows))
+        deadline = time.time() + self.args.job_timeout
+        everything = f"automation_id = {lit(worker)}"
+        together = 0
+        while time.time() < deadline:
+            busy = int(
+                self.psql(
+                    f"SELECT count(*) FROM jobs WHERE automation_id = {lit(worker)} "
+                    "AND status IN (" + ", ".join(map(lit, UNFINISHED)) + ");"
+                )
+            )
+            together = max(together, busy)
+            if not busy and all(
+                r["state"] != "planned" for r in self.planned(everything)
+            ):
+                break
+            time.sleep(4)
+        rows = self.planned(everything)
+        self.started += [r["job"] for r in rows if r["job"]]
+        self.check(
+            "later: all of them ran, one at a time",
+            together == 1
+            and len(rows) == 4
+            and all(r["state"] == "started" for r in rows),
+            f"together {together}, {rows}",
+        )
+        for row in rows:
+            if row["job"]:
+                self.ran(f"east's run {row['job'][:8]}", row["job"], "east", may=marks)
+        order = self.psql(
+            "SELECT string_agg(s.origin, ' ' ORDER BY j.created_at) = "
+            "string_agg(s.origin, ' ' ORDER BY s.start_at, s.created_at) "
+            "FROM scheduled_jobs s JOIN jobs j ON j.id = s.job_id "
+            f"WHERE s.automation_id = {lit(worker)};"
+        ).strip()
+        self.check(
+            "later: whichever waited longest started first", order == "t", order
+        )
+        self.check(
+            "later: the officer's planned run writes its memory",
+            f"Later {self.markers['later east']}" in self.text("one", "east"),
+        )
+
     # -- the command line --------------------------------------------------
 
     def cli(self) -> None:
@@ -1078,7 +1325,7 @@ class NamedMemoryGate(base.SessionGate):
                 if step:
                     self.calls({"parallel": step})
             for project in self.projects.values():
-                for officer in ("north", "south"):
+                for officer in ("north", "south", "east"):
                     self.api(
                         "owner", "DELETE", f"/api/projects/{project}/officers/{officer}"
                     )
