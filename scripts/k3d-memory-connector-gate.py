@@ -900,7 +900,9 @@ class NamedMemoryGate(base.SessionGate):
         job = self.its_job(where)
         if not self.check(f"later: {label}'s run starts", bool(job), str(rows)):
             return
-        self.ran(f"the later run of {label}", job, key, name, may=("stock",))
+        # What the part beside this one saves into the same memory.
+        beside = {"anna": "release", "ben": "stock"}[key]
+        self.ran(f"the later run of {label}", job, key, name, may=(beside,))
         status = self.ended(job)
         row = self.psql(
             f"SELECT memory_id::text || ' ' || (position({lit(self.markers[key])} in "
@@ -943,7 +945,7 @@ class NamedMemoryGate(base.SessionGate):
                 thread,
                 "anna",
                 "owner",
-                may=("later anna",),
+                may=("later anna", "release"),
             )
             self.say(
                 thread, self.ask_for_later("later anna") + " Then say done.", "owner"
