@@ -1317,8 +1317,8 @@ class Gate:
                 and disposition.startswith("attachment;")
                 and f"filename*=UTF-8''soup.{ext}" in disposition
                 and headers.get("x-content-type-options") == "nosniff"
-                and headers.get("content-security-policy")
-                == "default-src 'none'; sandbox"
+                and "default-src 'none'; sandbox"
+                in headers.get_list("content-security-policy")
                 and headers.get("referrer-policy") == "no-referrer"
                 and headers.get("cache-control") == "private, no-cache",
                 headers,
