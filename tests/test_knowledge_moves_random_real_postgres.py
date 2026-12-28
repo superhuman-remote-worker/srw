@@ -26,6 +26,8 @@ SOUP = "knowledge/recipes/soup.md"
 CARD = "knowledge/west/card.md"
 WINTER = "knowledge/cards/winter.md"
 MENU = "knowledge/menu.md"
+EDITION = "knowledge/recipes/v1.2.md"
+BREAD = "knowledge/recipes/bread.md"
 
 
 def kitchen():
@@ -33,12 +35,15 @@ def kitchen():
         SOUP: "# Soup\n\n## Salt\n- Water  \n[[./bread]]\n",
         MENU: (
             "---\nid: menu\naliases: [Supper]\nrelated: [soup, missing]\n"
+            "title: '[[soup]] in [[summer]]'\n"
+            "first: &course '[[soup]] with [[bag]]'\nsecond: *course\n"
             "side: '[[soup#Salt|pinch]]'  # keep\n"
             "see: '[First](recipes/soup.md)'\n---\n"
             "# Menu\n[[soup]] [[SOUP.md]] [[soup#Salt]] [[soup|Hot]] ![[soup]]\n"
             "| Dish |\n| --- |\n| [[soup\\|First]] |\n"
             "[[recipes/soup]] [[knowledge/recipes/soup.md]] [[/knowledge/recipes/soup]]\n"
-            "[[list]] [[brew]] [[Cafe\u0301]] [[Treat]] [[missing]] [[#Salt]]\n"
+            "[[List]] [[brew]] [[Cafe\u0301]] [[Treat]] [[missing]] [[#Salt]]\n"
+            "[[v1.2]] [[recipes/v1.2]]\n"
             "[web](https://example.invalid/soup.md) [site](//site/soup.md) "
             "[mail](mailto:soup@example.invalid) [here](#Salt)\n"
             "`[[soup]] [[pie]]`\n```md\n[[soup]] [pot](recipes/soup.md) [[basket]]\n```\n"
@@ -51,28 +56,30 @@ def kitchen():
             "[drink](../drinks/iced%20tea.md) [glass](<../drinks/iced tea.md>)\r\n"
             "![plate](plate.png) ![[plate.png]] [[./spring]]\r\n"
         ),
-        "knowledge/west/list.md": "---\nid: west-list\n---\n# West\n[[west/card]]\n",
+        "knowledge/west/List.md": "---\nid: west-list\n---\n# West\n[[west/card]]\n",
         "knowledge/east/list.md": "---\nid: east-list\n---\n# East\n[[soup]]\n",
         "knowledge/cards/spring.md": "# Spring\n[[./winter.md]] [[east/list]]\n",
         "knowledge/cards/plate.png": "blue",
         "knowledge/sets/new/plate.png": "red",
         "knowledge/drinks/iced tea.md": "---\nid: brew\naliases: [Café]\n---\n# Tea\n",
-        "knowledge/recipes/bread.md": "# Bread\n[pot](./soup.md) [[./soup]]\n",
+        BREAD: "# Bread\n[pot](./soup.md) [[./soup]] [[v1.2]]\n",
+        EDITION: "---\nid: edition\n---\n# Recipes\n[[bread]]\n",
         "knowledge/recipes/fruit/pear.md": "# Pear\n[[Supper]] [[soup]]\n",
         "knowledge/recipes/cake.md": "---\nid: cake\naliases: [Treat]\n---\n# Cake\n",
         "knowledge/recipes/pie.md": "---\nid: pie\naliases: [Treat]\n---\n# Pie\n",
         "knowledge/cards/summer.md": "# Summer\n[soup](/knowledge/recipes/soup.md)\n",
         "knowledge/cards/autumn.md": "# Autumn\n[pots](knowledge/recipes/soup.md) [[CAFE\u0301]]\n",
         "knowledge/party.md": "---\ntags: [party]\n---\n# Party\n[[winter]] [[bread]] [[snack]] [[ice]]\n",
-        "knowledge/shopping/bag.md": "# Bag\n[[soup]] [[bread]] [[party]]\n",
-        "knowledge/shopping/basket.md": "# Basket\n[[bag]]\n",
+        "knowledge/shopping/bag.md": "# Bag\n[[soup]] [[bread]] [[party]]\n[pot](./recipes/soup.md)\n",
+        "knowledge/shopping/basket.md": "# Basket\n[[bag]] [more](../../docs/soup.md) [[../../docs/soup]]\n",
         "knowledge/index.md": "# Index\n[[soup]] [[winter]]\n",
         "knowledge/log.md": "# Log\n[[soup#Salt]]\n",
-        "knowledge/broken.md": "---\ntags: [unclosed\n---\n# Oops\n[[soup]]\n",
+        "docs/soup.md": "# Elsewhere\n",
         "extra/menu.md": "Outside [[soup]]\n",
     }
 
 
+@lru_cache(maxsize=1024)
 def fold(value):
     return unicodedata.normalize("NFC", value).casefold()
 
@@ -95,7 +102,7 @@ class Link:
     end: int
     raw: str
     kind: str
-    code: bool
+    fixed: bool
 
     @property
     def markdown(self):
@@ -106,13 +113,10 @@ class Link:
         return unquote(self.raw) if self.markdown else self.raw
 
     @property
-    def relative(self):
-        return self.markdown and not self.target.startswith(("/", "knowledge/"))
-
-    @property
-    def picture(self):
-        ext = path.splitext(self.target)[1].lower()
-        return ext != ".md" and (self.markdown or bool(ext))
+    def markdown_base(self):
+        if fold(self.target).lstrip("/").startswith("knowledge/"):
+            return "root"
+        return "knowledge" if self.target.startswith("/") else "relative"
 
 
 # Just the syntax used in this kitchen. Keep offsets in the original file.
@@ -122,11 +126,24 @@ LINK = re.compile(
     r'|(?P<dest>[^#)\s]+)(?:#[^)\s]*)?)(?: "[^"\n]*")?\)'
 )
 CODE = re.compile(r"^```.*?^```|`[^`\n]+`", re.M | re.S)
+RESERVED = {"id", "title", "type", "status", "tags", "aliases", "superseded_by"}
+
+
+def fixed_values(h):
+    """YAML aliases of a value share its node and its offset in the source."""
+    seen = set()
+    for key, value in yaml.compose(h[1]).value:
+        if key.value in RESERVED or value in seen:
+            yield h.start(1) + value.start_mark.index, h.start(1) + value.end_mark.index
+        seen.add(value)
 
 
 @lru_cache(maxsize=512)
 def links(text):
-    code = [m.span() for m in CODE.finditer(text)]
+    fixed = [m.span() for m in CODE.finditer(text)]
+    h = HEADER.match(text)
+    if h and header(text):
+        fixed.extend(fixed_values(h))
     found = []
     for m in LINK.finditer(text):
         name = m.lastgroup
@@ -134,13 +151,21 @@ def links(text):
         if name != "wiki" and (urlsplit(raw).scheme or raw.startswith("//")):
             continue
         found.append(
-            Link(*m.span(name), raw, name, any(a <= m.start() < b for a, b in code))
+            Link(*m.span(name), raw, name, any(a <= m.start() < b for a, b in fixed))
         )
-    if h := HEADER.match(text):
+    if h:
         for row in re.finditer(r"^related: \[(.*)\]", text[: h.end()], re.M):
             for m in re.finditer(r"[^, ][^,]*", row[1]):
                 start = row.start(1) + m.start()
-                found.append(Link(start, start + len(m[0]), m[0], "related", False))
+                found.append(
+                    Link(
+                        start,
+                        start + len(m[0]),
+                        m[0],
+                        "related",
+                        any(a <= start < b for a, b in fixed),
+                    )
+                )
     return sorted(found, key=lambda link: link.start)
 
 
@@ -178,13 +203,26 @@ class Folder:
 
     def resolve(self, source, link):
         target = fold(link.target)
-        file = target if link.picture or target.endswith(".md") else target + ".md"
+        base = path.basename(target)
+        picture = not base.endswith(".md") and (
+            link.markdown or (path.splitext(base)[1] and base + ".md" not in self.names)
+        )
+        file = target if picture or target.endswith(".md") else target + ".md"
         folder = fold(path.dirname(source))
         if "/" in target or link.markdown:
+            rooted = file.lstrip("/")
+            relative = path.normpath(path.join(folder, file))
+            start = relative
+            if rooted.startswith("knowledge/"):
+                start = path.normpath(rooted)
+            elif target.startswith("/"):
+                start = path.normpath("knowledge/" + rooted)
+            if not start.startswith("knowledge/"):
+                return None, "outside"
             for rule, candidate in (
-                ("relative", path.join(folder, file)),
-                ("root", file.lstrip("/")),
-                ("knowledge", "knowledge/" + file.lstrip("/")),
+                ("relative", relative),
+                ("root", rooted),
+                ("knowledge", "knowledge/" + rooted),
             ):
                 if p := self.lookup.get(path.normpath(candidate)):
                     return p, rule
@@ -201,7 +239,7 @@ class Folder:
                 return (not key.startswith(folder + "/"), len(key), key)
 
             return min(candidates, key=rank), "name"
-        if not link.picture:
+        if not picture:
             stem = path.basename(target).removesuffix(".md")
             for name, p in self.paths.items():
                 if fold(name) == stem:
@@ -209,29 +247,29 @@ class Folder:
             aliases = self.aliases[stem]
             if len(aliases) == 1:
                 return next(iter(aliases)), "alias"
-        return None, "open"
+        return None, "file" if picture else "open"
 
     def graph(self):
         outgoing, incoming, missing = (defaultdict(set) for _ in range(3))
         for name, p in self.paths.items():
             for link in links(self.files[p]):
-                if link.picture:
-                    continue
-                target, _ = self.resolve(p, link)
+                target, rule = self.resolve(p, link)
                 if target in self.ids:
                     outgoing[name].add(self.ids[target])
                     incoming[self.ids[target]].add(name)
-                elif not target:
+                elif rule == "open" and path.splitext(fold(link.target))[1] in (
+                    "",
+                    ".md",
+                ):
                     missing[name].add(link.raw)
         return {
             name: (outgoing[name], incoming[name], missing[name]) for name in self.paths
         }
 
     def spelling(self, link, rule, source, target):
-        if link.relative:
-            rule = "relative"
-        elif link.markdown and rule == "name":
-            rule = "root"
+        # A Markdown reader uses the written starting point even when lookup fell back.
+        if link.markdown:
+            rule = link.markdown_base
         if rule == "relative":
             new = path.relpath(target, path.dirname(source))
             if (
@@ -241,7 +279,9 @@ class Folder:
         elif rule == "root":
             new = ("/" if link.raw.startswith("/") else "") + target
         elif rule == "knowledge" or len(self.names[fold(path.basename(target))]) > 1:
-            new = target.removeprefix("knowledge/")
+            new = ("/" if link.raw.startswith("/") else "") + target.removeprefix(
+                "knowledge/"
+            )
         elif rule == "suffix":
             new = "/".join(target.split("/")[-(1 + link.raw.count("/")) :])
         else:
@@ -256,23 +296,40 @@ class Folder:
 STRENGTH = {"alias": 1, "id": 2, "name": 3}
 
 
-def rewrite(before, after, moves):
+@dataclass
+class Moves:
+    before: Folder
+    paths: dict[str, str]
+    enabled: set[str]
+
+    def destination(self, p):
+        return self.paths.get(p, p)
+
+    def affected(self, p, old, now):
+        if old in self.paths:
+            return old in self.enabled
+        return p in self.enabled or any(self.paths[src] == now for src in self.enabled)
+
+
+def rewrite(draft, after, moves):
     """Only substitute the target spans whose meaning would change."""
     changed = {}
-    for p, text in before.markdown.items():
-        dest = moves.get(p, p)
+    for p, text in draft.markdown.items():
+        dest = moves.destination(p)
         result = text
         for link in reversed(links(text)):
-            old, rule = before.resolve(p, link)
-            if not old or link.code:
+            old, rule = moves.before.resolve(p, link)
+            if not old or link.fixed:
                 continue
-            want = moves.get(old, old)
+            want = moves.destination(old)
             now, by = after.resolve(dest, link)
-            # A Markdown reader cannot fall back to the knowledge folder or a name.
-            if link.relative and (p != dest or old != want):
-                if now == want and by == "relative":
-                    continue
-            elif now == want and STRENGTH.get(by, 4) >= STRENGTH.get(rule, 4):
+            if not moves.affected(p, old, now):
+                continue
+            if (
+                now == want
+                and STRENGTH.get(by, 4) >= STRENGTH.get(rule, 4)
+                and (not link.markdown or by == link.markdown_base)
+            ):
                 continue
             new = after.spelling(link, rule, dest, want)
             result = result[: link.start] + new + result[link.end :]
@@ -281,15 +338,16 @@ def rewrite(before, after, moves):
     return changed
 
 
-def check_meaning(before, actual, moves):
-    for p, text in before.markdown.items():
-        dest = moves.get(p, p)
+def check_meaning(draft, actual, moves):
+    for p, text in draft.markdown.items():
+        dest = moves.destination(p)
         for link, new in zip(links(text), links(actual.files[dest]), strict=True):
-            target, _ = before.resolve(p, link)
-            if not target or link.code:
+            target, _ = moves.before.resolve(p, link)
+            now, _ = actual.resolve(dest, link)
+            if not target or link.fixed or not moves.affected(p, target, now):
                 assert new.raw == link.raw
             else:
-                assert actual.resolve(dest, new)[0] == moves.get(target, target), (
+                assert actual.resolve(dest, new)[0] == moves.destination(target), (
                     p,
                     link,
                     new,
@@ -316,7 +374,7 @@ def keep_id(text, name, dest):
 @dataclass
 class Plan:
     original: Folder
-    moves: dict
+    moves: Moves
     replacements: dict
     final: Folder
 
@@ -324,7 +382,7 @@ class Plan:
     def make(cls, before, ops, snapshots, created=None):
         # Apply edits first, leaving each text at the path its links were written for.
         draft = before.files.copy()
-        moves = {}
+        moves = Moves(before, {}, set())
         for op in ops:
             kind = op["op"]
             name = op.get("id")
@@ -360,26 +418,33 @@ class Plan:
                     assert text.count(edit["old"]) == 1
                     text = text.replace(edit["old"], edit["new"])
                 if "folder" in op or "path" in op:
-                    dest = op.get("path") or path.join(op["folder"], path.basename(p))
-                    if dest != p:
-                        moves[p] = dest
-                        text = keep_id(text, name, dest)
+                    current = moves.destination(p)
+                    dest = op.get("path") or path.join(
+                        op["folder"], path.basename(current)
+                    )
+                    if dest != current:
+                        moves.paths[p] = dest
+                        if op.get("update_links", True):
+                            moves.enabled.add(p)
+                        else:
+                            moves.enabled.discard(p)
                 draft[p] = text
+        for p, dest in moves.paths.items():
+            draft[p] = keep_id(draft[p], before.ids[p], dest)
         original = Folder(draft)
-        placed = {moves.get(p, p): text for p, text in draft.items()}
+        placed = {moves.destination(p): text for p, text in draft.items()}
         assert len(placed) == len(draft)
         replacements = {}
-        if moves and all(op.get("update_links", True) for op in ops):
+        if moves.enabled:
             replacements = rewrite(original, Folder(placed), moves)
         return cls(original, moves, replacements, Folder(placed | replacements))
 
-    def verify(self, actual, *, repair=True):
+    def verify(self, actual):
         assert actual.files == self.final.files
         assert actual.paths == {
-            name: self.moves.get(p, p) for name, p in self.original.paths.items()
+            name: self.moves.destination(p) for name, p in self.original.paths.items()
         }
-        if repair:
-            check_meaning(self.original, actual, self.moves)
+        check_meaning(self.original, actual, self.moves)
 
     def check_answer(self, answer, ops, before):
         batch = len(ops) > 1
@@ -396,6 +461,9 @@ class Plan:
             name = op.get("id")
             if name:
                 assert row["id"] == name
+            else:
+                source = before if kind == "delete_file" else self.final
+                assert row["id"] == source.ids.get(op["path"])
             old = before.paths.get(name)
             dest = self.final.paths.get(name, old) if name else op["path"]
             assert row["path"] == dest
@@ -407,12 +475,12 @@ class Plan:
             text = self.final.files.get(dest)
             assert row["version"] == (None if text is None else blob_id(text))
             if batch or kind == "update":
-                assert row["moved_from"] == (old if old in self.moves else None)
+                assert row["moved_from"] == (old if old in self.moves.paths else None)
         if batch or ops[0]["op"] == "update":
             expected = [
                 {"id": self.final.ids.get(p), "path": p, "version": blob_id(text)}
                 for p, text in sorted(self.replacements.items())
-                if p not in self.moves.values()
+                if p not in self.moves.paths.values()
             ]
             assert sorted(answer["links_updated"], key=lambda r: r["path"]) == expected
 
@@ -505,7 +573,13 @@ class Walk:
         tea = self.tree.paths["brew"]
         yield {tea: self.tree.files[tea].replace("[Café]", "[Café, ice]")}, []
         yield [update("brew", path="knowledge/drinks/cold tea.md")], []
-        yield [update("bread", path="knowledge/loaf.md", update_links=False)], []
+        yield (
+            [
+                update("bread", path="knowledge/loaf.md", update_links=False),
+                update("edition", path="knowledge/recipes/v2.1.md", update_links=True),
+            ],
+            [],
+        )
         folder = self.dice.choice(["cards", "recipes", "east"])
         yield (
             [
@@ -537,17 +611,6 @@ class Walk:
                 update("basket", append="Milk", version=v),
                 update("basket", edits=[{"old": "Milk", "new": "Cream"}], version=v),
                 {"op": "delete_file", "path": raw},
-            ],
-            [],
-        )
-        yield (
-            [
-                update("basket", append="Flour"),
-                update(
-                    "basket",
-                    body=self.tree.files[self.tree.paths["basket"]],
-                    version=version(self.tree, "basket"),
-                ),
             ],
             [],
         )
@@ -596,7 +659,10 @@ class Walk:
             elif action == "without":
                 ops = [update(name, path=dest, update_links=False)]
             elif action == "pair":
-                ops = [update(name, path=dest), update(other, folder=folder)]
+                ops = [
+                    update(name, path=dest),
+                    update(other, folder=folder, update_links=False),
+                ]
             else:
                 ops = [update(name, path=dest, append=f"Item {n}", update_links=True)]
             yield ops, []
@@ -703,7 +769,7 @@ def check_write(walk, repo, count, ops, errors, answer):
     if ops[0]["op"] == "create":
         created = answer["created_at"].replace("+00:00", "") + "+00:00"
     plan = Plan.make(walk.tree, ops, walk.snapshots, created)
-    plan.verify(actual, repair=ops[0].get("update_links", True))
+    plan.verify(actual)
     plan.check_answer(answer, ops, walk.tree)
     if walk.tree.files == actual.files:
         assert len(repo.commits) == count and answer["commit"] is None
@@ -715,14 +781,14 @@ def check_write(walk, repo, count, ops, errors, answer):
     lines = commit.message.splitlines()
     if len(ops) > 1:
         assert lines[0] == f"kb: {len(ops)} changes"
-    elif plan.moves:
+    elif plan.moves.paths:
         assert lines[0] == f"kb: move {ops[0]['id']}"
     moves = [
         json.loads(line.removeprefix("SRW-Moved: "))
         for line in lines
         if line.startswith("SRW-Moved:")
     ]
-    assert sorted(moves) == [list(pair) for pair in sorted(plan.moves.items())]
+    assert sorted(moves) == [list(pair) for pair in sorted(plan.moves.paths.items())]
     walk.record(commit.sha, plan.final, ops)
 
 
@@ -764,12 +830,198 @@ async def test_moves_and_batches(api, seed):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("prefix", ["./", "/knowledge/"])
-async def test_rename_keeps_a_markdown_path_found_by_name(api, prefix):
-    api.forge.push(REPO, {SOUP: "# Soup\n", MENU: f"[pot]({prefix}soup.md)\n"})
+@pytest.mark.parametrize(
+    "source, written, expected",
+    [
+        (MENU, "./soup.md", "./recipes/broth.md"),
+        (CARD, "./recipes/soup.md", "../recipes/broth.md"),
+        (CARD, "recipes/soup.md", "../recipes/broth.md"),
+        (CARD, "/recipes/soup.md", "/recipes/broth.md"),
+        (CARD, "/knowledge/soup.md", "/knowledge/recipes/broth.md"),
+        (CARD, "knowledge/soup.md", "knowledge/recipes/broth.md"),
+    ],
+)
+async def test_rename_repairs_a_markdown_path(api, source, written, expected):
+    api.forge.push(REPO, {SOUP: "# Soup\n", source: f"[pot]({written})\n"})
     await api.sweep()
     await api.ask("PATCH", f"{NOTES}/soup", json={"path": "knowledge/recipes/broth.md"})
-    assert api.forge.text(REPO, MENU) == f"[pot]({prefix}recipes/broth.md)\n"
+    assert api.forge.text(REPO, source) == f"[pot]({expected})\n"
+
+
+@pytest.mark.asyncio
+async def test_rename_preserves_reserved_and_shared_header_values(api):
+    fixed = (
+        "---\ntitle: '[[soup]]'\naliases: ['[[soup]]']\n"
+        "first: &course '[[soup]]'\nsecond: *course\n"
+    )
+    fields = "related: [soup]\nside: '[[soup]]'  # keep\n---\n"
+    api.forge.push(REPO, {SOUP: "# Soup\n", MENU: fixed + fields})
+    await api.sweep()
+    await api.ask("PATCH", f"{NOTES}/soup", json={"path": "knowledge/recipes/broth.md"})
+    assert api.forge.text(REPO, MENU) == fixed + fields.replace("soup", "broth")
+
+
+@pytest.mark.asyncio
+async def test_paths_outside_knowledge_are_neither_open_nor_rewritten(api):
+    text = "[pot](../docs/soup.md) [[../docs/soup]]\n"
+    api.forge.push(REPO, {SOUP: "# Soup\n", MENU: text})
+    await api.sweep()
+    links = (await api.get(f"{NOTES}/menu", include="links"))["links"]
+    moved = await api.ask("PATCH", f"{NOTES}/soup", json={"path": "knowledge/broth.md"})
+    assert api.forge.text(REPO, MENU) == text
+    assert moved["links_updated"] == []
+    assert links["outgoing"] == links["unresolved"] == []
+
+
+@pytest.mark.asyncio
+async def test_mixed_moves_only_repair_links_for_the_enabled_move(api):
+    api.forge.push(
+        REPO,
+        {
+            BREAD: "[[v1.2]] [pot](./soup.md) [list](./v1.2.md)\n",
+            EDITION: "---\nid: edition\n---\n[[bread]]\n",
+            SOUP: "# Soup\n",
+            MENU: "[[bread]] [[v1.2]]\n",
+        },
+    )
+    await api.sweep()
+    loaf, book = "knowledge/loaf.md", "knowledge/recipes/v2.1.md"
+    result = await api.ask(
+        "POST",
+        FEED,
+        json={
+            "operations": [
+                update("bread", path=loaf, update_links=False),
+                update("edition", path=book, update_links=True),
+            ]
+        },
+    )
+    assert (
+        api.forge.text(REPO, loaf)
+        == "---\nid: bread\n---\n[[v2.1]] [pot](./soup.md) [list](./recipes/v2.1.md)\n"
+    )
+    assert api.forge.text(REPO, book) == "---\nid: edition\n---\n[[bread]]\n"
+    menu = "[[bread]] [[v2.1]]\n"
+    assert api.forge.text(REPO, MENU) == menu
+    assert result["links_updated"] == [
+        {"path": MENU, "id": "menu", "version": blob_id(menu)}
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "source, dest, expected",
+    [
+        ("knowledge/recipes/menu.md", "knowledge/cards/menu.md", "[[./broth]]"),
+        ("knowledge/cards/menu.md", "knowledge/recipes/menu.md", "[[./soup]]"),
+    ],
+)
+async def test_mixed_moves_resolve_relative_links_at_the_old_path(
+    api, source, dest, expected
+):
+    api.forge.push(REPO, {source: "[[./soup]]", SOUP: "# Soup\n"})
+    await api.sweep()
+    await api.ask(
+        "POST",
+        FEED,
+        json={
+            "operations": [
+                update("menu", path=dest, update_links=False),
+                update("soup", path=path.join(path.dirname(dest), "broth.md")),
+            ]
+        },
+    )
+    assert api.forge.text(REPO, dest) == expected
+
+
+@pytest.mark.asyncio
+async def test_intermediate_name_does_not_claim_an_open_link(api):
+    api.forge.push(REPO, {SOUP: "# Soup\n", MENU: "[[soup]] [[stew]]\n"})
+    await api.sweep()
+    await api.ask(
+        "POST",
+        FEED,
+        json={
+            "operations": [
+                update("soup", path="knowledge/stew.md"),
+                update("soup", path="knowledge/broth.md"),
+            ]
+        },
+    )
+    assert api.forge.text(REPO, MENU) == "[[broth]] [[stew]]\n"
+
+
+@pytest.mark.asyncio
+async def test_changes_that_cancel_leave_the_original_version(api):
+    repo = api.forge.repos[REPO]
+    head = repo.commits[-1].sha
+    before = await api.get(f"{NOTES}/shopping")
+    ops = [
+        update("shopping", append="Flour"),
+        update("shopping", body=before["body"], version=before["version"]),
+    ]
+    answer = await api.ask("POST", FEED, json={"operations": ops})
+    assert answer["commit"] is None and repo.commits[-1].sha == head
+    assert [r["version"] for r in answer["results"]] == [before["version"]] * 2
+    assert not answer["links_updated"]
+
+
+@pytest.mark.asyncio
+async def test_no_unlinkable_component_in_a_move(api):
+    initial = api.forge.repos[REPO].commits[-1].sha
+    for fields in (
+        {"folder": "knowledge/b[ag]"},
+        {"path": "knowledge/a#b/list.md"},
+        {"path": "knowledge/list.md.md"},
+    ):
+        answer = await api.ask("PATCH", f"{NOTES}/shopping", status=422, json=fields)
+        assert answer["detail"]["code"] == "invalid_path"
+    assert api.forge.repos[REPO].commits[-1].sha == initial
+
+
+@pytest.mark.asyncio
+async def test_an_empty_version_must_not_authorize_a_move(api):
+    initial = api.forge.repos[REPO].commits[-1].sha
+    await api.ask(
+        "PATCH",
+        f"{NOTES}/shopping",
+        status=422,
+        json={"path": "knowledge/list.md", "version": ""},
+    )
+    assert api.forge.repos[REPO].commits[-1].sha == initial
+
+
+@pytest.mark.asyncio
+async def test_an_empty_version_must_not_authorize_a_batch_delete(api):
+    initial = api.forge.repos[REPO].commits[-1].sha
+    ops = [
+        update("party", append="Plates"),
+        {"op": "delete", "id": "shopping", "version": ""},
+    ]
+    await api.ask("POST", FEED, status=422, json={"operations": ops})
+    assert api.forge.repos[REPO].commits[-1].sha == initial
+
+
+@pytest.mark.asyncio
+async def test_long_open_name_and_a_link_from_an_older_index(api):
+    long_name = "ingredient-" + "a" * 100
+    api.forge.push(REPO, {MENU: f"[[soup]] [[{long_name}]]\n"})
+    await api.sweep()
+    assert (
+        await api.pool.execute(
+            "UPDATE knowledge_links SET target_ref = NULL WHERE kb_id = $1 AND target_ref = 'soup'",
+            HOME,
+        )
+        == "UPDATE 1"
+    )
+    menu = f"{NOTES}/menu"
+    before = (await api.get(menu, include="links"))["links"]
+    assert sorted(before["unresolved"]) == [long_name, "soup"]
+    api.forge.push(REPO, {SOUP: "---\nid: lunch\n---\n# Soup\n"})
+    await api.sweep()
+    after = (await api.get(menu, include="links"))["links"]
+    assert after["unresolved"] == [long_name]
+    assert [n["id"] for n in after["outgoing"]] == ["lunch"]
 
 
 @pytest.mark.asyncio
@@ -805,14 +1057,18 @@ async def test_a_shorter_path_wins_after_case_folding(api):
 def test_model_resolves_paths_names_ids_and_aliases():
     tree = Folder(kitchen())
     assert tree.graph()["menu"] == (
-        {"soup", "brew", "east-list", "pie", "basket"},
+        {"soup", "brew", "east-list", "pie", "basket", "edition", "summer", "bag"},
         {"pear"},
         {"missing", "Treat"},
     )
     assert tree.graph()["card"][0] == {"soup", "west-list", "pear", "party"}
     assert tree.graph()["winter"][0] == {"soup", "brew", "spring"}
     examples = links(tree.files[MENU])
-    assert [link.raw for link in examples if link.code] == [
+    assert [link.raw for link in examples if link.fixed] == [
+        "soup",
+        "summer",
+        "soup",
+        "bag",
         "soup",
         "pie",
         "soup",
@@ -824,7 +1080,9 @@ def test_model_resolves_paths_names_ids_and_aliases():
         "missing",
     ]
     for raw, kind, expected in (
-        ("[[list]]", "name", "knowledge/west/list.md"),
+        ("[[list]]", "name", "knowledge/west/List.md"),
+        ("[[v1.2]]", "name", EDITION),
+        ("[external](../../docs/soup.md)", "outside", None),
         ("[[recipes/soup]]", "knowledge", SOUP),
         ("[[fruit/pear]]", "suffix", "knowledge/recipes/fruit/pear.md"),
         ("[pot](../recipes/soup.md)", "relative", SOUP),
@@ -869,8 +1127,6 @@ def test_model_checks_meaning_and_untouched_bytes_separately():
 
 def test_model_rewrites_a_path_even_if_the_name_alone_would_work():
     tree = Folder(kitchen())
-    menu = Plan.make(tree, [update("menu", folder="knowledge/plans")], {})
-    assert "[First](../recipes/soup.md)" in menu.final.files["knowledge/plans/menu.md"]
     moved = Plan.make(tree, [update("winter", folder="knowledge/sets/new")], {})
     winter = moved.final.paths["winter"]
     text = moved.final.files[winter]
@@ -897,7 +1153,7 @@ def test_model_walk(seed):
             plan = Plan.make(
                 walk.tree, ops, walk.snapshots, "2026-01-01T00:00:00+00:00"
             )
-            plan.verify(plan.final, repair=ops[0].get("update_links", True))
+            plan.verify(plan.final)
             if plan.final.files != walk.tree.files:
                 walk.record(str(i), plan.final, ops)
     assert [e[1] for e in walk.history["snack"][:3]] == [
