@@ -14,13 +14,17 @@ from fastapi import Request
 from orchestrator.schemas.knowledge_bases import (
     NoteChangeRequest,
     NoteCreate,
+    NoteRestore,
 )
 from orchestrator.security.knowledge_access import KnowledgeApiError
+from orchestrator.services.kb_changes import FeedMemory
+from orchestrator.services.kb_history import commit_id
 from orchestrator.services.kb_note_commands import (
     MAX_NOTE_BYTES,
     Change,
     Create,
     Guard,
+    Restore,
     TextEdit,
     version_required,
 )
@@ -142,11 +146,27 @@ def change(note_id: str, body: NoteChangeRequest, if_match: Optional[str]) -> Ch
     )
 
 
+def restore(
+    note_id: str, body: NoteRestore, if_match: str | None, memory: FeedMemory
+) -> Restore:
+    named = guard(if_match, body.version)
+    if body.id is not None and named.version is not None:
+        raise _invalid("A copy takes no version")
+    return Restore(
+        note_id,
+        memory,
+        commit_id(body.commit) if body.commit is not None else None,
+        named,
+        body.id,
+        body.path,
+    )
+
+
 def digest(
     route: str,
     kb_id: UUID,
     note_id: Optional[str],
-    body: NoteCreate | NoteChangeRequest,
+    body: NoteCreate | NoteChangeRequest | NoteRestore,
     if_match: Optional[str] = None,
 ) -> str:
     """What makes two requests the same: everything but the key. Fields the
@@ -173,4 +193,4 @@ async def text_of(request: Request) -> str:
         raise _invalid("A note is UTF-8 text", "invalid_text") from error
 
 
-__all__ = ["change", "creation", "digest", "guard", "text_of"]
+__all__ = ["change", "creation", "digest", "guard", "restore", "text_of"]

@@ -166,6 +166,7 @@ async def test_get_commits_uses_repo_commits_endpoint():
         {
             "sha": "abc123",
             "message": "feat: thing",
+            "parents": [],
             "author": "dev",
             "date": "2026-07-03T00:00:00Z",
         }

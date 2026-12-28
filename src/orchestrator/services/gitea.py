@@ -10,7 +10,6 @@ defaults and the system continues without workspace delivery.
 
 import asyncio
 import base64
-import binascii
 import logging
 import os
 import re
@@ -28,7 +27,7 @@ import httpx
 
 from shared.commit_turns import CommitTurns
 from shared.repo_path_safety import REPO_NAME_RE, check_repo_path_shape
-from shared.runtime.services.forge import FilesCommit
+from shared.runtime.services.forge import FileRead, FilesCommit, commit_page
 
 logger = logging.getLogger(__name__)
 
@@ -240,23 +239,6 @@ def repo_web_url(repo_name: Optional[str]) -> Optional[str]:
     except GiteaPathError:
         return None
     return f"{base}/{owner}/{repo}"
-
-
-@dataclass(frozen=True)
-class FileRead:
-    """One file read from a repository, with what the forge said about it.
-
-    ``status`` is ``found``, ``missing`` (the forge answered 404),
-    ``unreadable`` (not a file, not UTF-8 text, or above 10 MiB) or ``unavailable`` (no
-    answer, a timeout, any other status). The existing read helpers return
-    None for all four; personal memory must tell them apart, because a
-    missing file with a non-empty mirror is "unavailable", never "empty".
-    """
-
-    status: str
-    text: str = ""
-    blob_sha: Optional[str] = None
-    last_commit_sha: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -1479,40 +1461,7 @@ class GiteaClient:
         except httpx.HTTPError as e:
             logger.warning(f"read_text_file failed for {repo_name}:{path}: {e}")
             return FileRead("unavailable")
-        if resp.status_code == 404:
-            return FileRead("missing")
-        if resp.status_code != 200:
-            logger.warning(
-                f"read_text_file for {repo_name}:{path} answered {resp.status_code}"
-            )
-            return FileRead("unavailable")
-        try:
-            body = resp.json()
-        except ValueError:
-            return FileRead("unavailable")
-        if not isinstance(body, dict) or body.get("type") != "file":
-            return FileRead("unreadable")
-        blob_sha = str(body.get("sha") or "") or None
-        last_commit = str(body.get("last_commit_sha") or "") or None
-        encoded = body.get("content")
-        if (
-            body.get("encoding") != "base64"
-            or not isinstance(encoded, str)
-            # Above 10 MiB Gitea sends the size and no content.
-            or (not encoded and body.get("size"))
-        ):
-            return FileRead(
-                "unreadable", blob_sha=blob_sha, last_commit_sha=last_commit
-            )
-        try:
-            text = base64.b64decode(encoded).decode("utf-8")
-        except (binascii.Error, UnicodeDecodeError):
-            return FileRead(
-                "unreadable", blob_sha=blob_sha, last_commit_sha=last_commit
-            )
-        return FileRead(
-            "found", text=text, blob_sha=blob_sha, last_commit_sha=last_commit
-        )
+        return FileRead.from_response(resp)
 
     async def commit_text_file(
         self,
@@ -1775,13 +1724,12 @@ class GiteaClient:
             repo_name: Repository name
             sha: Branch, tag, or commit SHA to list from
             page: Page number (1-indexed)
-            limit: Max commits per page
-            path: Only the commits that changed this file
+            limit: Max commits per page without a path
+            path: Only the commits that changed this file, in pages of 50
             files: Also list the files each commit changed
 
         Returns:
-            List of commit dicts with sha, message, author, date (with ``files``
-            also committed_at and files), or None on failure.
+            Commits with parent ids, [] for no matches, None on failure.
         """
         if not self._initialized:
             return None
@@ -1797,7 +1745,7 @@ class GiteaClient:
                 params={
                     "sha": sha,
                     "page": page,
-                    "limit": limit,
+                    "limit": 50 if path else limit,
                     # Skip per-commit diff stats / signature checks — callers
                     # only read sha, message, author, date.
                     "stat": "false",
@@ -1807,7 +1755,7 @@ class GiteaClient:
                 },
             )
             if resp.status_code == 404:
-                return None
+                return [] if path else None
             if resp.status_code != 200:
                 logger.warning(
                     f"Failed to list commits for {repo_name} "
@@ -1815,26 +1763,8 @@ class GiteaClient:
                 )
                 return None
 
-            commits = resp.json()
-            return [
-                {
-                    "sha": c["sha"],
-                    "message": c.get("commit", {}).get("message", ""),
-                    "author": c.get("commit", {}).get("author", {}).get("name", ""),
-                    "date": c.get("commit", {}).get("author", {}).get("date", ""),
-                    **(
-                        {
-                            "committed_at": c.get("commit", {})
-                            .get("committer", {})
-                            .get("date", ""),
-                            "files": [f["filename"] for f in c.get("files") or []],
-                        }
-                        if files
-                        else {}
-                    ),
-                }
-                for c in commits
-            ]
+            # Gitea 1.22 skips 50 per page but sends up to page * 50.
+            return commit_page(resp.json(), path=path, files=files)
 
         except Exception as e:
             logger.warning(f"Failed to list commits for {repo_name}: {e}")

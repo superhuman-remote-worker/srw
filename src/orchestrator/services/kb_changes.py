@@ -38,6 +38,7 @@ from orchestrator.services.kb_reindex import (
     note_fields,
 )
 from shared.runtime.knowledge.gardener import parse_note_md
+from shared.runtime.services.forge import FileRead
 
 #: The longest an application may have its question held open.
 MAX_WAIT_SECONDS = 30
@@ -53,8 +54,8 @@ MARK_SECONDS = 1.0
 CATCH_UP_SECONDS = 15.0
 #: From this many files on one archive is read instead of single files.
 _ARCHIVE_FROM = 25
-_READERS = 8
-_COMMIT = re.compile(r"[0-9a-f]{40,64}")
+READERS = 8
+COMMIT = re.compile(r"[0-9a-f]{40,64}")
 
 
 # =============================================================================
@@ -121,6 +122,24 @@ _NO_FILES = Files({}, frozenset())
 # =============================================================================
 
 
+def encode_cursor(*parts: Any) -> str:
+    return (
+        base64.urlsafe_b64encode(json.dumps(parts, ensure_ascii=False).encode())
+        .decode()
+        .rstrip("=")
+    )
+
+
+def decode_cursor(cursor: str) -> list:
+    padded = cursor + "=" * (-len(cursor) % 4)
+    parts = json.loads(
+        base64.b64decode(padded.encode("ascii"), altchars=b"-_", validate=True)
+    )
+    if not isinstance(parts, list):
+        raise ValueError("Expected a list")
+    return parts
+
+
 @dataclass(frozen=True)
 class Position:
     """Where an application stands: at a commit, or inside a long answer."""
@@ -133,23 +152,20 @@ class Position:
 
     def cursor(self) -> str:
         page = [] if self.until is None else [self.until, self.after]
-        text = json.dumps([self.since, *page])
-        return base64.urlsafe_b64encode(text.encode()).decode().rstrip("=")
+        return encode_cursor(self.since, *page)
 
     @classmethod
     def read(cls, cursor: str) -> Position:
         try:
-            padded = cursor + "=" * (-len(cursor) % 4)
-            parts = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")))
-            since, *page = parts
+            since, *page = decode_cursor(cursor)
             if page:
                 until, after = page
-                if _COMMIT.fullmatch(until) and isinstance(after, str):
-                    if since is None or _COMMIT.fullmatch(since):
+                if COMMIT.fullmatch(until) and isinstance(after, str):
+                    if since is None or COMMIT.fullmatch(since):
                         return cls(since, until, after)
-            elif _COMMIT.fullmatch(since):
+            elif COMMIT.fullmatch(since):
                 return cls(since)
-        except (ValueError, TypeError):
+        except (ValueError, TypeError, RecursionError):
             pass
         raise KnowledgeApiError(
             422,
@@ -181,7 +197,9 @@ class _View:
 
 
 @dataclass(frozen=True)
-class _Feed:
+class Git:
+    """Immutable reads shared by the change feed and note history."""
+
     kb: KnowledgeBase
     ref: Any
     client: Any
@@ -231,6 +249,13 @@ class _Feed:
 
         return await self.memory.files.get((*self.repository, commit), read)
 
+    async def file(self, commit: str, path: str) -> FileRead:
+        """A missing file at a known commit can mean a deletion."""
+        file = await self.client.read_text_file(self.ref.repo, path, ref=commit)
+        if file.status == "unavailable":
+            raise reads.storage_unavailable()
+        return file
+
     async def texts(self, commit: str, paths: Iterable[str]) -> dict[str, str | None]:
         """The files' text at that commit; None for one that is no text."""
         paths = list(paths)
@@ -244,11 +269,11 @@ class _Feed:
                     raise await self._gone_or_silent(commit)
                 return {path: await snapshot.get_file(path) for path in paths}
 
-        places = asyncio.Semaphore(_READERS)
+        places = asyncio.Semaphore(READERS)
 
         async def one(path: str) -> str | None:
             async with places:
-                file = await read(self.ref.repo, path, ref=commit)
+                file = await self.file(commit, path)
             if file.status in ("found", "unreadable"):
                 return file.text if file.status == "found" else None
             raise await self._gone_or_silent(commit)
@@ -256,6 +281,8 @@ class _Feed:
         found = await asyncio.gather(*(one(path) for path in paths))
         return dict(zip(paths, found, strict=True))
 
+
+class _Feed(Git):
     # -- the index --------------------------------------------------------------
 
     async def mark(self) -> tuple[Any, ...]:
@@ -364,7 +391,7 @@ class _Feed:
             return {}
         ids = {}
         for path, text in (await self.texts(since, paths)).items():
-            if note := _read_note(path, text)[0]:
+            if note := identify(path, text)[0]:
                 ids[path] = note[0]
         return ids
 
@@ -404,7 +431,7 @@ class _Feed:
             entries[path] = entry("changed", path, True, id=note_id, title=title)
         unknown = notes - entries.keys()
         for path, text in (await self.texts(until, unknown)).items():
-            note, error = _read_note(path, text)
+            note, error = identify(path, text)
             if note is None:
                 entries[path] = entry("unreadable", path, True, error=error)
             else:
@@ -437,9 +464,7 @@ class _Feed:
         return [entries[path] for path in sorted(entries)]
 
 
-def _read_note(
-    path: str, text: str | None
-) -> tuple[tuple[str, str] | None, str | None]:
+def identify(path: str, text: str | None) -> tuple[tuple[str, str] | None, str | None]:
     """A file's id and title, or why it is no note."""
     if text is None:
         return None, "it is not UTF-8 text, or too large to read"
@@ -515,7 +540,14 @@ async def list_changes(
 
 
 __all__ = [
+    "COMMIT",
     "FeedMemory",
+    "Files",
+    "Git",
+    "READERS",
+    "decode_cursor",
+    "encode_cursor",
+    "identify",
     "MAX_WAIT_SECONDS",
     "PAGE_DEFAULT",
     "PAGE_MAX",

@@ -22,11 +22,12 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import json
 import logging
 import re
 import secrets
 import unicodedata
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Optional
@@ -34,12 +35,15 @@ from typing import Any, Optional
 from orchestrator.security.knowledge_access import KnowledgeApiError, KnowledgeBase
 from orchestrator.services import kb_materialize, kb_write_requests
 from orchestrator.services import knowledge_bases as reads
+from orchestrator.services.kb_changes import FeedMemory
+from orchestrator.services.kb_history import History, State
 from orchestrator.services.kb_reindex import (
     note_fields,
     parse_note_md,
 )
 from orchestrator.services.kb_write_requests import WriteRequest
 from shared.backlog_tags import OFFICER_ONLY_TAGS, normalize_tags
+from shared.repo_path_safety import check_repo_path_shape
 from shared.runtime.knowledge.note_changes import (
     NoteChange,
     apply_note_change,
@@ -55,6 +59,7 @@ from shared.runtime.knowledge.note_header import (
     HeaderError,
     as_list,
     body_line,
+    edit_header,
     header_json,
     load_header,
     split_note,
@@ -136,6 +141,8 @@ class Plan:
     text: Optional[str]
     #: The file before; None: there was none.
     before: Optional[File] = None
+    restored_from: str | None = None
+    moved_from: str | None = None
 
     @property
     def operation(self) -> str:
@@ -157,19 +164,19 @@ class Plan:
 class Branch:
     """The branch at one commit: its files, read when they are asked for."""
 
-    def __init__(self, tree: list[dict[str, Any]], read: Callable[[str], Any]):
+    def __init__(self, tree: list[dict[str, Any]], client: Any, ref: Any):
         self.files = {
             str(entry["path"]): str(entry.get("sha") or "")
             for entry in tree
             if entry.get("type") == "blob"
             and str(entry.get("path") or "").startswith(_ROOT)
         }
-        self._read = read
+        self.client, self.ref = client, ref
 
     async def file(self, path: str) -> Optional[File]:
         if path not in self.files:
             return None
-        text = await self._read(path)
+        text = await kb_materialize.read_file(self.client, self.ref, path)
         version = self.files[path]
         if text is None:
             raise _Moved
@@ -205,6 +212,10 @@ def _is_note_path(path: str) -> bool:
 
 def check_note_path(path: str) -> str:
     """The path of a note, or a refusal: it stays in the knowledge folder."""
+    try:
+        check_repo_path_shape(path, what="Note path")
+    except ValueError as error:
+        raise _refuse(422, "invalid_path", str(error)) from error
     parts = path.split("/")
     if (
         parts[0] != reads.ROOT
@@ -295,6 +306,16 @@ class _VersionChanged(Exception):
     """The note is not what the caller read; the answer brings what it is."""
 
 
+def _check_id(note_id: str) -> None:
+    error = kb_materialize.slug_error(note_id)
+    if error or note_id != note_id.strip() or len(note_id) > NOTE_ID_MAX:
+        raise _refuse(
+            422,
+            "invalid_id",
+            error or f"An id has at most {NOTE_ID_MAX} signs and no spaces",
+        )
+
+
 async def refuse_taken(
     note_id: str, branch: Branch, desk: "Desk", *, besides: Optional[str] = None
 ) -> None:
@@ -351,12 +372,7 @@ class Create:
         path = check_note_path(self.path) if self.path else None
         if self.id or path:
             note_id = self.id or path.rsplit("/", 1)[-1].removesuffix(".md")
-            if (error := kb_materialize.slug_error(note_id)) or (
-                len(note_id) > NOTE_ID_MAX
-            ):
-                raise _refuse(
-                    422, "invalid_id", error or f"An id has at most {NOTE_ID_MAX} signs"
-                )
+            _check_id(note_id)
             await refuse_taken(note_id, branch, desk)
         else:
             note_id = await self._free_id(branch, desk)
@@ -454,6 +470,87 @@ class Change:
 
 
 @dataclass(frozen=True)
+class Restore:
+    """Keep the source fixed while replanning the destination on every attempt."""
+
+    note_id: str
+    memory: FeedMemory
+    commit: str | None = None
+    guard: Guard = Guard()
+    id: str | None = None
+    path: str | None = None
+
+    needs = "write"
+    archived_too = False
+
+    async def plan(self, branch: Branch, desk: "Desk") -> Plan:
+        history = History(
+            desk.kb, branch.ref, branch.client, desk.dependencies, self.memory
+        )
+        if desk.source is None:
+            desk.source = (
+                await history.at(self.note_id, self.commit)
+                if self.commit
+                else await history.before_deletion(self.note_id)
+            )
+        source = desk.source
+        text = source.readable()
+        target = self.note_id if self.id is None else self.id
+        if self.id is not None:
+            _check_id(target)
+        current = await history.find(target, branch.ref.branch, branch.files)
+        before = None
+        moved_from = None
+        if self.id is not None:
+            if current:
+                raise _refuse(
+                    409,
+                    "id_exists",
+                    f"There is a note '{target}' already",
+                    note=await desk.note_or_none(target),
+                )
+            path = (
+                self.path
+                if self.path is not None
+                else f"{source.path.rsplit('/', 1)[0]}/{target}.md"
+            )
+        elif current:
+            if self.commit is None or self.path is not None:
+                raise _refuse(
+                    422,
+                    "invalid_parameter",
+                    "For an existing note give a commit and leave out path",
+                )
+            before = await branch.file(current)
+            if self.guard.version is None:
+                raise version_required("the whole text")
+            _check_guard(self.guard, before)
+            path = current
+        else:
+            _check_guard(self.guard, None)
+            path = self.path if self.path is not None else source.path
+            last_path = await history.trace(target) or source.path
+            if path != last_path:
+                moved_from = last_path
+        check_note_path(path)
+        if before is None and path in branch.files:
+            raise _refuse(
+                409, "path_exists", f"There is a file at {path} already", path=path
+            )
+        if _note_id(path, _header(text)) != target:
+            try:
+                text = edit_header(text, set={"id": target})
+            except HeaderError as error:
+                raise _refuse(
+                    422, "invalid_header", str(error), path=source.path
+                ) from error
+        title = note_fields(path, *parse_note_md(text))["title"]
+        return Plan(
+            target, path, title, text, before, self.commit or source.sha, moved_from
+        )
+
+
+@dataclass(frozen=True)
 class Delete:
     """Take a note out. Its text stays in the repository's history."""
 
@@ -529,7 +626,7 @@ class DeleteFile:
         return Plan(note_id, path, note_id, None, before)
 
 
-Command = Create | Change | Delete | PutFile | DeleteFile
+Command = Create | Change | Delete | PutFile | DeleteFile | Restore
 
 
 def version_required(what: str) -> KnowledgeApiError:
@@ -575,6 +672,7 @@ class Desk:
 
     kb: KnowledgeBase
     dependencies: reads.KnowledgeBaseDependencies
+    source: State | None = None
 
     @property
     def db(self) -> Any:
@@ -611,6 +709,8 @@ def commit_message(
 
     Lines the caller wrote in the form of ours are taken out."""
     verb = {"create": "add", "update": "change", "delete": "delete"}[plan.operation]
+    if plan.restored_from:
+        verb = "restore"
     lines = [
         line.rstrip()
         for line in (message or "").splitlines()
@@ -620,6 +720,10 @@ def commit_message(
     trailers = (
         f"SRW-Request: {request.id}\nSRW-User: {actor.user_id}\nSRW-Via: {actor.via}"
     )
+    if plan.restored_from:
+        trailers += f"\nSRW-Restored: {plan.restored_from}"
+    if plan.moved_from:
+        trailers += f"\nSRW-Moved: {json.dumps([plan.moved_from, plan.path])}"
     return f"{text[:2000]}\n\n{trailers}"
 
 
@@ -658,9 +762,6 @@ async def _commit(
     change already would do it twice.
     """
 
-    async def read(path: str) -> Optional[str]:
-        return await kb_materialize.read_file(client, ref, path)
-
     def landed_plan(files: Mapping[str, str]) -> Plan:
         """Of those that were sent, the one whose text is there."""
         return next((p for p in sent if files.get(p.path) == p.version), sent[-1])
@@ -674,7 +775,7 @@ async def _commit(
         tree = await client.list_tree(ref.repo, ref.branch)
         if tree is None:
             break
-        branch = Branch(tree, read)
+        branch = Branch(tree, client, ref)
         if sent and (landed := await _find_commit(client, ref, request)):
             return landed_plan(branch.files), landed
         try:
@@ -915,15 +1016,18 @@ async def _version_changed(command: Command, desk: Desk) -> KnowledgeApiError:
     path = getattr(command, "path", None)
     tree = await client.list_tree(ref.repo, ref.branch)
     if tree is not None:
-
-        async def read(path: str) -> Optional[str]:
-            return await kb_materialize.read_file(client, ref, path)
-
-        branch = Branch(tree, read)
+        branch = Branch(tree, client, ref)
         try:
-            file = await (
-                branch.file(path) if path else desk.find(branch, command.note_id)
-            )
+            if isinstance(command, Restore):
+                history = History(
+                    desk.kb, ref, client, desk.dependencies, command.memory
+                )
+                current = await history.find(command.note_id, ref.branch, branch.files)
+                file = await branch.file(current) if current else None
+            else:
+                file = await (
+                    branch.file(path) if path else desk.find(branch, command.note_id)
+                )
         except (_Moved, KnowledgeApiError):
             file = None
         if file is not None and _readable(file):
@@ -932,6 +1036,10 @@ async def _version_changed(command: Command, desk: Desk) -> KnowledgeApiError:
             if row is None or row["blob_sha"] != file.version:
                 await _store_text(desk, file.path, file.text)
             note = await desk.note_or_none(note_id)
+            if not note or note["version"] != file.version or note["path"] != file.path:
+                note = _note_from_file(
+                    desk.kb, Plan(note_id, file.path, note_id, file.text)
+                )
     return _refuse(
         412,
         "version_changed",
@@ -951,6 +1059,7 @@ __all__ = [
     "DeleteFile",
     "Guard",
     "PutFile",
+    "Restore",
     "TextEdit",
     "check_note_path",
     "run",
