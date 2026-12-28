@@ -643,6 +643,29 @@ class TestUpdateNote:
         mock_db.execute_query.return_value = []
         assert kg.update_note("proj-1", "nonexistent") is False
 
+    def test_retitle_and_retype_keep_the_same_node(self):
+        kg, db = _make_kg()
+        db.execute_query.return_value = [{"n.id": "soup"}]
+        assert kg.update_note(
+            "garden", "soup", title="Bowl", note_type="plan", content="Add water."
+        )
+        query, fields = db.execute_write.call_args.args
+        assert "n.title = $title" in query and "n.type = $type" in query
+        assert fields["nid"] == "soup"
+        assert (fields["title"], fields["type"], fields["content"]) == (
+            "Bowl",
+            "plan",
+            "Add water.",
+        )
+
+    def test_delete_is_scoped_to_one_note_in_one_project(self):
+        kg, db = _make_kg()
+        kg.delete_note("garden", "soup")
+        db.execute_write.assert_called_once_with(
+            "MATCH (n:Note {project_id: $pid, id: $nid}) DETACH DELETE n",
+            {"pid": "garden", "nid": "soup"},
+        )
+
     def test_always_updates_modified(self):
         kg, mock_db = _make_kg()
         mock_db.execute_query.return_value = [{"n.id": "n1"}]

@@ -327,11 +327,13 @@ def install(app: FastAPI) -> None:
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
-        # Canvas uses strong state/content ETags as mutation preconditions. The
-        # local Cockpit dev server (4200) calls the orchestrator (8085)
-        # cross-origin, so both non-secret response headers must be readable by
-        # HttpClient there. Production remains same-origin behind the BFF.
-        expose_headers=["ETag", "X-Canvas-Content-ETag", "X-Canvas-Mutation-Changed"],
+        expose_headers=[
+            "ETag",
+            "Retry-After",
+            "Content-Disposition",
+            "X-Canvas-Content-ETag",
+            "X-Canvas-Mutation-Changed",
+        ],
     )
 
     app.add_exception_handler(RequestValidationError, request_validation_handler)

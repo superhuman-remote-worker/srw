@@ -52,12 +52,12 @@ class TestFormatKnowledgeNotes:
         return {
             "notes": [
                 {
-                    "note_id": "n1",
+                    "id": "n1",
                     "title": "A note",
-                    "note_type": "insight",
+                    "type": "insight",
                     "status": "active",
-                    "confidence": confidence,
-                    "content_preview": "preview",
+                    "properties": {"confidence": confidence},
+                    "preview": "preview",
                 }
             ],
             "total": 1,
@@ -92,21 +92,44 @@ class TestDerivedNoteType:
 
     @pytest.mark.parametrize(
         "flag,shown",
-        [({"note_type_derived": True}, "issue, derived"), ({}, "issue")],
+        [({"type_derived": True}, "issue, derived"), ({}, "issue")],
     )
     def test_every_answer_marks_it(self, flag, shown):
-        note = {"note_id": "n1", "title": "A note", "note_type": "issue", **flag}
-        page = {"notes": [note], "total": 1, "query": "q"}
+        note = {
+            "id": "n1",
+            "title": "A note",
+            "type": "issue",
+            "status": "active",
+            **flag,
+        }
+        page = {
+            "notes": [note],
+            "total": 1,
+            "query": "q",
+            "hits": [{"note": note, "score": 0.1}],
+        }
         assert f"[{shown}] A note" in format_knowledge_notes(page)
         assert f"[{shown}] A note" in format_knowledge_search(page)
         assert f"[{shown}] A note" in format_knowledge_summary(
-            "p", {"total": 1, "recent": [note]}
+            "p",
+            {
+                "notes": 1,
+                "recent": [note],
+                "index": {
+                    "state": "ok",
+                    "embedding": "off",
+                    "embedded": 0,
+                    "pending": 1,
+                    "failed": 0,
+                    "skipped": [],
+                },
+            },
         )
         assert f"Type: {shown}\n" in format_knowledge_note_detail(note)
 
 
 def test_a_search_by_words_only_says_so():
-    page = {"notes": [{"note_id": "n1", "title": "A note"}], "query": "q"}
+    page = {"hits": [], "query": "q"}
     assert "words only" in format_knowledge_search({**page, "mode": "words"})
     assert "words only" not in format_knowledge_search({**page, "mode": "hybrid"})
 
@@ -114,12 +137,12 @@ def test_a_search_by_words_only_says_so():
 class TestFormatKnowledgeNoteDetail:
     def _detail(self, confidence):
         return {
-            "note_id": "n1",
+            "id": "n1",
             "title": "A note",
-            "note_type": "insight",
+            "type": "insight",
             "status": "active",
-            "confidence": confidence,
-            "content": "body",
+            "properties": {"confidence": confidence},
+            "body": "body",
         }
 
     @pytest.mark.parametrize(
@@ -140,72 +163,33 @@ class TestFormatKnowledgeNoteDetail:
 
 
 class TestFormatKnowledgeNoteDetailLinks:
-    def _detail(self, relationships, total=None):
-        data = TestFormatKnowledgeNoteDetail()._detail("high")
-        data["relationships"] = relationships
-        if total is not None:
-            data["relationships_total"] = total
-        return data
+    def _detail(self, **links):
+        return {**TestFormatKnowledgeNoteDetail()._detail("high"), "links": links}
 
     def test_links_are_printed_with_their_direction(self):
-        rels = [
-            {
-                "type": "references",
-                "direction": "outgoing",
-                "target": "b",
-                "target_title": "Bravo",
-                "target_type": "learning",
-            },
-            {
-                "type": "references",
-                "direction": "incoming",
-                "target": "c",
-                "target_title": "Charlie",
-                "target_type": "learning",
-            },
-            {
-                "type": "references",
-                "direction": "both",
-                "target": "d",
-                "target_title": "Delta",
-                "target_type": "learning",
-            },
-        ]
-        out = format_knowledge_note_detail(self._detail(rels, 3))
+        both = {"id": "bowl", "title": "Bowl"}
+        out = format_knowledge_note_detail(
+            self._detail(
+                outgoing=[{"id": "soup", "title": "Soup"}, both],
+                incoming=[{"id": "pot", "title": None}, both],
+                unresolved=["spoon"],
+            )
+        )
         assert "--- Linked notes (3) ---" in out
-        assert "  → Bravo (b)" in out
-        assert "  ← Charlie (c)" in out
-        assert "  ↔ Delta (d)" in out
-
-    def test_an_entry_without_direction_is_printed(self):
-        rels = [{"type": "SUPPORTS", "target": "n2", "target_title": "T"}]
-        out = format_knowledge_note_detail(self._detail(rels))
-        assert "--- Linked notes (1) ---" in out
-        assert "  → T (n2)" in out
-
-    def test_an_entry_without_a_title_prints_its_id(self):
-        rels = [{"type": "references", "direction": "incoming", "target": "n2"}]
-        out = format_knowledge_note_detail(self._detail(rels))
-        assert "  ← n2 (n2)" in out
+        assert "  → Soup (soup)" in out
+        assert "  ← pot (pot)" in out
+        assert "  ↔ Bowl (bowl)" in out
+        assert "Unresolved links: spoon" in out
 
     def test_only_twenty_are_printed_and_the_rest_counted(self):
-        rels = [
-            {
-                "type": "references",
-                "direction": "outgoing",
-                "target": f"t{i:02d}",
-                "target_title": f"T{i:02d}",
-            }
-            for i in range(30)
-        ]
-        out = format_knowledge_note_detail(self._detail(rels, 120))
+        targets = [{"id": f"t{i:02d}", "title": f"T{i:02d}"} for i in range(120)]
+        out = format_knowledge_note_detail(self._detail(outgoing=targets))
         assert sum(1 for line in out.splitlines() if line.startswith("  → ")) == 20
         assert "--- Linked notes (120) ---" in out
         assert "  ... and 100 more" in out
 
     def test_no_links_no_section(self):
-        out = format_knowledge_note_detail(self._detail([], 0))
-        assert "Linked notes" not in out
+        assert "Linked notes" not in format_knowledge_note_detail(self._detail())
 
 
 class TestFormatFrozenJob:

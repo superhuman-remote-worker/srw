@@ -7,10 +7,9 @@ Covers:
     POST   /api/projects/{id}/knowledge/search
     PATCH  /api/projects/{id}/knowledge/{note_id}
     DELETE /api/projects/{id}/knowledge/{note_id}
-    POST   /api/projects/{id}/knowledge/export
 
 Reads (summary, list, note, search) require viewer-or-higher project
-membership; reindex, export, PATCH and DELETE require editor; a PATCH that adds
+membership; reindex, PATCH and DELETE require editor; a PATCH that adds
 or removes an officer-only tag (``ready``, ``parallel-safe``) or targets a
 charter note requires the owner or an admin (G1/G1b, D9). Tests focus on the
 gate itself: cross-user 403, missing-project 404, member-passes-and-hits-the-
@@ -189,19 +188,6 @@ class TestKnowledgeGateNegativePaths:
         assert exc.value.status_code == 403
 
     @pytest.mark.asyncio
-    async def test_export_cross_user_403(
-        self, user_b, project_a, fake_db, fake_request
-    ):
-        from orchestrator.routers.knowledge import export_knowledge
-
-        with _patch_caller(user_b):
-            with pytest.raises(HTTPException) as exc:
-                await export_knowledge(
-                    fake_request, str(project_a["id"]), dependencies=_deps(fake_db)
-                )
-        assert exc.value.status_code == 403
-
-    @pytest.mark.asyncio
     async def test_missing_project_404(self, user_a, fake_db, fake_request):
         """The gate raises 404 before any knowledge query runs."""
         from orchestrator.routers.knowledge import get_knowledge_summary
@@ -298,57 +284,51 @@ class TestKnowledgeGatePositivePaths:
         assert exc.value.status_code == 500
 
     @pytest.mark.asyncio
-    async def test_patch_note_member_passes_gate(
-        self, user_a, project_a, fake_db, fake_request
+    @pytest.mark.parametrize("role", ["owner", "editor", "admin"])
+    async def test_project_writes_carry_the_members_role(
+        self, user_a, user_admin, project_a, fake_db, fake_request, role
     ):
-        from orchestrator.routers.knowledge import update_knowledge_note
+        from orchestrator.routers.knowledge import (
+            update_knowledge_note,
+            delete_knowledge_note,
+        )
         from orchestrator.schemas.knowledge import KnowledgeNoteUpdate
+        from orchestrator.services import kb_note_commands
 
-        deps = _deps(fake_db, vector_db=_make_dud_vector_db())
-        with _patch_caller(user_a):
-            with pytest.raises(HTTPException) as exc:
-                await update_knowledge_note(
-                    fake_request,
-                    str(project_a["id"]),
-                    "note-1",
-                    KnowledgeNoteUpdate(status="resolved"),
-                    dependencies=deps,
-                )
-        assert exc.value.status_code == 500
-
-    @pytest.mark.asyncio
-    async def test_delete_note_member_passes_gate(
-        self, user_a, project_a, fake_db, fake_request
-    ):
-        from orchestrator.routers.knowledge import delete_knowledge_note
-
-        deps = _deps(fake_db, vector_db=_make_dud_vector_db())
-        with _patch_caller(user_a):
-            with pytest.raises(HTTPException) as exc:
-                await delete_knowledge_note(
-                    fake_request, str(project_a["id"]), "note-1", dependencies=deps
-                )
-        # The gate passed (not 403); the mutation then failed downstream. Since
-        # kb_gardening G2 the delete goes through the ledgered materialize op
-        # first, whose failure surfaces as 502 (intent store unavailable here).
-        assert exc.value.status_code in (500, 502)
-
-    @pytest.mark.asyncio
-    async def test_export_member_passes_gate(
-        self, user_a, project_a, fake_db, fake_request
-    ):
-        """Export checks Neo4j availability *after* the gate. Without
-        the graph attached it returns 503 — that confirms the gate let
-        us through."""
-        from orchestrator.routers.knowledge import export_knowledge
-
-        deps = _deps(fake_db, graph=SimpleNamespace(get=lambda: None))
-        with _patch_caller(user_a):
-            with pytest.raises(HTTPException) as exc:
-                await export_knowledge(
-                    fake_request, str(project_a["id"]), dependencies=deps
-                )
-        assert exc.value.status_code == 503
+        caller = user_admin if role == "admin" else user_a
+        _as_member(fake_db, None if role == "admin" else role)
+        vector = AsyncMock()
+        vector.fetchval.return_value = None
+        deps = _deps(fake_db, vector_db=vector)
+        with (
+            _patch_caller(caller),
+            patch.object(kb_note_commands, "run", new_callable=AsyncMock) as run,
+        ):
+            run.return_value = {"index": {"text": "ready"}, "path": "knowledge/soup.md"}
+            args = (fake_request, str(project_a["id"]), "soup")
+            await update_knowledge_note(
+                *args,
+                KnowledgeNoteUpdate(
+                    status="resolved", add_tags=["herbs"], remove_tags=["hot"]
+                ),
+                dependencies=deps,
+            )
+            await delete_knowledge_note(*args, dependencies=deps)
+        patch_call, delete_call = run.await_args_list
+        assert patch_call.args[0] == kb_note_commands.Change(
+            "soup",
+            fields={"status": "resolved"},
+            tags_add=("herbs",),
+            tags_remove=("hot",),
+        )
+        assert delete_call.args[0] == kb_note_commands.Delete("soup")
+        for recorded in (patch_call, delete_call):
+            assert recorded.args[1].role == ("owner" if role == "admin" else role)
+            assert recorded.kwargs["actor"].user_id == str(caller["id"])
+        assert fake_db.get_user_role_in_project.await_count == (
+            0 if role == "admin" else 2
+        )
+        assert "role" not in project_a
 
 
 def _as_member(fake_db, role: str) -> None:
@@ -360,12 +340,11 @@ class TestKnowledgeRoleTiers:
     """A viewer reads; an editor mutates; dispatch tags need the owner."""
 
     @pytest.mark.asyncio
-    async def test_viewer_cannot_delete_reindex_export_or_patch(
+    async def test_viewer_cannot_delete_reindex_or_patch(
         self, user_b, project_a, fake_db, fake_request
     ):
         from orchestrator.routers.knowledge import (
             delete_knowledge_note,
-            export_knowledge,
             reindex_knowledge,
             update_knowledge_note,
         )
@@ -377,7 +356,6 @@ class TestKnowledgeRoleTiers:
         calls = [
             lambda: delete_knowledge_note(fake_request, pid, "n", dependencies=deps),
             lambda: reindex_knowledge(fake_request, pid, dependencies=deps),
-            lambda: export_knowledge(fake_request, pid, dependencies=deps),
             lambda: update_knowledge_note(
                 fake_request,
                 pid,
@@ -411,64 +389,6 @@ class TestKnowledgeRoleTiers:
                     dependencies=deps,
                 )
         assert exc.value.status_code == 500  # past the gate
-
-    @pytest.mark.asyncio
-    async def test_editor_passes_the_gate_for_a_status_change(
-        self, user_b, project_a, fake_db, fake_request
-    ):
-        from orchestrator.routers.knowledge import update_knowledge_note
-        from orchestrator.schemas.knowledge import KnowledgeNoteUpdate
-
-        _as_member(fake_db, "editor")
-        deps = _deps(fake_db, vector_db=_make_dud_vector_db())
-        with _patch_caller(user_b):
-            with pytest.raises(HTTPException) as exc:
-                await update_knowledge_note(
-                    fake_request,
-                    str(project_a["id"]),
-                    "n",
-                    KnowledgeNoteUpdate(status="resolved"),
-                    dependencies=deps,
-                )
-        assert exc.value.status_code == 500  # past the gate
-
-    @pytest.mark.asyncio
-    async def test_editor_cannot_arm_ready(
-        self, user_b, project_a, fake_db, fake_request
-    ):
-        from orchestrator.routers.knowledge import update_knowledge_note
-        from orchestrator.schemas.knowledge import KnowledgeNoteUpdate
-
-        _as_member(fake_db, "editor")
-        deps = _deps(fake_db, vector_db=_make_dud_vector_db())
-        with _patch_caller(user_b):
-            with pytest.raises(HTTPException) as exc:
-                await update_knowledge_note(
-                    fake_request,
-                    str(project_a["id"]),
-                    "n",
-                    KnowledgeNoteUpdate(add_tags=["ready"]),
-                    dependencies=deps,
-                )
-        assert exc.value.status_code == 403
-        assert "ready" in exc.value.detail
-
-    @pytest.mark.asyncio
-    async def test_owner_may_arm_ready(self, user_a, project_a, fake_db, fake_request):
-        from orchestrator.routers.knowledge import update_knowledge_note
-        from orchestrator.schemas.knowledge import KnowledgeNoteUpdate
-
-        deps = _deps(fake_db, vector_db=_make_dud_vector_db())
-        with _patch_caller(user_a):  # user_a owns project_a
-            with pytest.raises(HTTPException) as exc:
-                await update_knowledge_note(
-                    fake_request,
-                    str(project_a["id"]),
-                    "n",
-                    KnowledgeNoteUpdate(add_tags=["ready"]),
-                    dependencies=deps,
-                )
-        assert exc.value.status_code == 500  # past both checks
 
 
 class TestInternalServiceGate:

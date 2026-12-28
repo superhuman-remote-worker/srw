@@ -1336,6 +1336,53 @@ Reading needs `knowledge:read`, everything that changes something
 and the owner may change them. Connected knowledge bases can only be read. One
 you cannot reach answers `404`, as if it did not exist.
 
+### Try a change and undo it
+
+Use Bash, curl and jq. Set `SRW` to the server address without a trailing
+slash, `KB` to the project ID and `TOKEN` to a token with `knowledge:read`
+and `knowledge:write`. Use a test project where the ID `soup` is free.
+This creates a note and leaves it in the project with its original text.
+
+```bash
+set -euo pipefail
+api="$SRW/api/knowledge"
+notes="$api/bases/$KB/notes"
+note="$notes/soup"
+headers=(-H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json")
+
+created=$(curl -fsS "${headers[@]}" "$notes" \
+  -d '{"id":"soup","title":"Soup","body":"Chop the carrots.\nAdd water.\n"}')
+first=$(jq -er '.version' <<< "$created")
+
+changed=$(curl -fsS "${headers[@]}" -X PATCH "$note" -H "If-Match: \"$first\"" \
+  -d '{"edits":[{"old":"Add water.","new":"Add stock.","whole_line":true}]}')
+current=$(jq -er '.version' <<< "$changed")
+
+# Try to replace the text using the first version. Expect a conflict.
+curl -sS "${headers[@]}" -X PATCH "$note" -w '\n%{http_code}' \
+  -d "{\"version\":\"$first\",\"body\":\"Add herbs.\"}" |
+  jq -ers 'select(.[1] == 412 and .[0].detail.code == "version_changed") |
+           .[0].detail.note.body'
+
+curl -fsS "${headers[@]}" "$api/search" \
+  -d "{\"bases\":[\"$KB\"],\"query\":\"stock\",\"mode\":\"words\"}" |
+  jq -er '.hits[] | select(.note.id == "soup") | .snippet'
+
+history=$(curl -fsS "${headers[@]}" "$note/versions")
+jq -r '.versions[] | [.at, .change] | @tsv' <<< "$history"
+original=$(jq -er --arg first "$first" \
+  'first(.versions[] | select(.version == $first) | .commit)' <<< "$history")
+
+curl -fsS "${headers[@]}" "$note/restore" \
+  -d "{\"commit\":\"$original\",\"version\":\"$current\"}" |
+  jq -er '.body'
+```
+
+The first replacement changes just the second line. The next request
+gets `412` because `first` is out of date. The last request brings back
+“Add water.” It checks `current` so it will stop if someone edited the
+note again.
+
 ### A note
 
 ```json

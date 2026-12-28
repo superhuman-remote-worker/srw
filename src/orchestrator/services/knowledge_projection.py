@@ -48,11 +48,15 @@ class KnowledgeGraphHandle:
         self._graph: Any | None = None
         self._reported_not_configured = False
 
+    @property
+    def enabled(self) -> bool:
+        return self._graph is not None or bool(os.getenv("NEO4J_URL", "").strip())
+
     def get(self) -> Any | None:
         """Lazily initialise and return the KnowledgeGraphDB singleton."""
         if self._graph is not None:
             return self._graph
-        if not os.getenv("NEO4J_URL", "").strip():
+        if not self.enabled:
             if not self._reported_not_configured:
                 self._reported_not_configured = True
                 self._logger.info(
