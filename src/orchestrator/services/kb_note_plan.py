@@ -9,6 +9,7 @@ import unicodedata
 from collections import Counter
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Any
 from urllib.parse import unquote
 
@@ -17,7 +18,14 @@ from orchestrator.services import knowledge_bases as reads
 from orchestrator.services.kb_changes import Files
 from orchestrator.services.kb_history import History
 from orchestrator.services.kb_reindex import note_fields, parse_note_md
-from shared.runtime.knowledge.note_header import HeaderError, as_list, edit_header
+from shared.runtime.knowledge.note_header import (
+    HeaderError,
+    as_list,
+    edit_header,
+    header_json,
+    load_header,
+    split_note,
+)
 from shared.runtime.knowledge.note_links import Named, Names, repoint
 from shared.runtime.services.forge import git_blob_sha
 from shared.runtime.services.knowledge_store import NOTE_ID_MAX
@@ -46,15 +54,40 @@ def keep_id(text: str, path: str, note_id: str) -> str:
         raise KnowledgeApiError(422, "invalid_header", str(error), path=path) from error
 
 
-def check_size(text: str) -> None:
+def check_size(text: str, *, link_path: str | None = None) -> None:
     size = len(text.encode("utf-8"))
     if size > MAX_NOTE_BYTES:
-        raise KnowledgeApiError(
-            413,
-            "note_too_large",
+        message = (
             f"A note holds at most {MAX_NOTE_BYTES // 1000} KB, this one would "
-            f"have {size // 1000 + 1}",
+            f"have {size // 1000 + 1}"
         )
+        if link_path:
+            raise KnowledgeApiError(
+                413,
+                "note_too_large",
+                message + ". With update_links: false only the note moves",
+                path=link_path,
+            )
+        raise KnowledgeApiError(413, "note_too_large", message)
+
+
+def _safe_link_edit(before: str, after: str) -> bool:
+    """A link may share a YAML value with a field that controls the note."""
+    old, new = split_note(before).header, split_note(after).header
+    if old == new:
+        return True
+
+    def protected(header: str) -> dict[str, Any] | None:
+        fields = load_header(header)
+        keys = ("id", "type", "status", "tags", "ready_at")
+        return header_json({k: fields[k] for k in keys if k in fields})
+
+    try:
+        left, right = protected(old), protected(new)
+    except HeaderError:
+        return False
+    # Python considers True and 1 equal, even inside a list of tags.
+    return left is not None and json.dumps(left) == json.dumps(right)
 
 
 @dataclass(frozen=True)
@@ -66,11 +99,13 @@ class Source:
 
 @dataclass
 class Desk:
-    """A restore keeps its source even if the destination must be planned again."""
+    """Keep the request's choices even when the branch must be read again."""
 
     kb: KnowledgeBase
     dependencies: reads.KnowledgeBaseDependencies
     batch: bool
+    now: datetime
+    generated_ids: dict[str, str]
     sources: dict[tuple[str, str | None], Source] = field(default_factory=dict)
     wanted: dict[str, set[str]] = field(default_factory=dict)
 
@@ -139,14 +174,14 @@ class FileChange:
 @dataclass(frozen=True)
 class Plan:
     changes: list[FileChange]
-    moves: dict[str, str]
+    moves: dict[str, tuple[str, str]]
     restores: dict[str, str]
     results: list[dict[str, Any]]
     links: list[dict[str, Any]]
     # Also needed when a single write changed nothing and the index is behind.
     note: File | None
 
-    def outcome(self, batch: bool, commit: str | None = None) -> dict[str, Any]:
+    def outcome(self, batch: bool) -> dict[str, Any]:
         versions = {r["path"]: r["version"] for r in self.results if r["version"]}
         versions.update(
             {
@@ -155,7 +190,7 @@ class Plan:
                 if is_note_path(c.path)
             }
         )
-        common = {"commit": commit, "links_updated": self.links, "versions": versions}
+        common = {"commit": None, "links_updated": self.links, "versions": versions}
         if batch:
             return {**common, "results": self.results}
         result = self.results[0]
@@ -418,7 +453,13 @@ class Branch:
                 paths.add(path)
         return paths | ((self.indexed - seen) & self.files)
 
-    async def _links(self, moves: dict[str, str]) -> list[dict[str, Any]]:
+    async def _links(self, by_id: dict[str, tuple[str, str]]) -> list[dict[str, Any]]:
+        # A restore can share its old path with the note that lives there now.
+        moves = {
+            old: new
+            for note_id, (old, new) in by_id.items()
+            if self.rewrites.get(note_id) and self.initial.get(note_id) == old
+        }
         if not moves:
             return []
         before = Names(
@@ -443,12 +484,12 @@ class Branch:
                 after=after,
                 moved=moves,
             )
-            if changed == file.text:
+            if changed == file.text or not _safe_link_edit(file.text, changed):
                 continue
-            check_size(changed)
+            check_size(changed, link_path=path)
             self.edited[path] = file = File.of(path, changed)
-            if path not in origins:
-                note = self.notes.get(path)
+            note = self.notes.get(path)
+            if not note or self.origins.get(note.id, path) == path:
                 links.append(
                     {
                         "path": path,
@@ -476,14 +517,8 @@ class Branch:
                 or note_id in self.restored
                 or old not in self.start
             ):
-                moves[old] = path
-        links = await self._links(
-            {
-                old: new
-                for old, new in moves.items()
-                if self.rewrites.get(self.notes[new].id)
-            }
-        )
+                moves[note_id] = old, path
+        links = await self._links(moves)
         changes = []
         for path, after in self.edited.items():
             before = self.originals.get(path)

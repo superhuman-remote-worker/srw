@@ -8,7 +8,14 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
-from orchestrator.services import kb_materialize, kb_note_commands, knowledge_bases
+from orchestrator.services import (
+    kb_materialize,
+    kb_note_commands,
+    kb_note_plan,
+    knowledge_bases,
+)
+from shared.runtime.services.forge import FilesCommit
+from shared.runtime.services.knowledge_store import KnowledgeStore
 from tests._forge_fake import blob_id
 from tests._kb_api import (  # noqa: F401 - postgres and stage are fixtures
     ANNA,
@@ -169,6 +176,56 @@ async def test_a_new_file_name_can_capture_another_notes_links(api):
     assert "recipes/pie" in api.forge.text(REPO, menu)
 
 
+@pytest.mark.parametrize("who", [ANNA, BEN])
+async def test_link_edits_cannot_change_protected_fields(api, who):
+    api.people.roles[HOME, BEN] = "editor"
+    files = {
+        f"knowledge/card-{i}.md": f"---\n{field}\n---\n[[shopping]]"
+        for i, field in enumerate(
+            (
+                "id: list",
+                "id: 1",
+                "type: charter",
+                "status: archived",
+                "tags: [ready]",
+                "ready_at: today",
+            )
+        )
+    }
+    api.forge.push(REPO, files)
+
+    def unsafe(text, *, now_at, **_):
+        if "id: 1\n" in text:
+            return text.replace("id: 1", "id: true")
+        return "[[cart]]" if now_at in files else text
+
+    with patch.object(kb_note_plan, "repoint", unsafe):
+        result = await move(api, who=who, path=CART)
+    assert result["links_updated"] == []
+    assert {p: api.forge.text(REPO, p) for p in files} == files
+
+
+async def test_links_updated_omits_all_moved_notes(api):
+    party = "knowledge/party.md"
+    menu = "knowledge/menu.md"
+    done = await batch(
+        api,
+        update("party", path=party, update_links=False),
+        update(path=CART),
+        {
+            "op": "create",
+            "title": "Menu",
+            "id": "menu",
+            "path": SHOP,
+            "body": "[[shopping]]",
+        },
+        update("menu", path=menu),
+    )
+    assert "[[cart]]" in api.forge.text(REPO, party)
+    assert "[[cart]]" in api.forge.text(REPO, menu)
+    assert done["links_updated"] == []
+
+
 async def test_moving_without_links_changes_only_the_id_line(api):
     done = await move(api, path=CART, update_links=False)
     assert done["links_updated"] == []
@@ -190,6 +247,8 @@ async def test_move_refusals(api):
         ({"folder": "knowledge/../x"}, 422, "invalid_path"),
         ({"path": "knowledge/index.md"}, 422, "invalid_path"),
         ({"path": "knowledge/photo.png"}, 422, "invalid_path"),
+        ({"path": "knowledge/cart.md.md"}, 422, "invalid_path"),
+        *(({"folder": f"knowledge/ba{c}d"}, 422, "invalid_path") for c in "[]#^|"),
         ({"path": CART, "append": "x" * 1_000_000}, 413, "note_too_large"),
         *(({"path": f"knowledge/ba{c}d.md"}, 422, "invalid_path") for c in "[]#^|"),
     ):
@@ -200,8 +259,12 @@ async def test_move_refusals(api):
 
 async def test_growth_of_a_link_and_the_file_limit(api):
     api.forge.write_outside(REPO, PARTY, "x" * 999_988 + "[[shopping]]")
-    result = await move(api, status=413, path="knowledge/groceries.md")
+    path = "knowledge/groceries.md"
+    result = await move(api, status=413, path=path)
     assert result["detail"]["code"] == "note_too_large"
+    assert result["detail"]["path"] == PARTY
+    assert "update_links: false" in result["detail"]["message"]
+    assert await batch(api, update(path=path), status=413) == result
     api.forge.push(REPO, {f"knowledge/n{i}.md": "[[shopping]]" for i in range(498)})
     result = await move(api, status=422, path=CART)
     assert result["detail"]["code"] == "too_many_files"
@@ -211,6 +274,27 @@ async def test_growth_of_a_link_and_the_file_limit(api):
     )
     assert not api.forge.commit_calls
     await move(api, path=CART, update_links=False)
+
+
+async def test_a_body_cannot_give_a_headerless_note_a_different_id(api):
+    api.forge.write_outside(REPO, SHOP, "# Shopping")
+    result = await move(api, version="*", body="---\nid: party\n---\nMilk", status=422)
+    assert result["detail"]["code"] == "id_fixed"
+    assert not api.forge.commit_calls
+
+
+@pytest.mark.parametrize(
+    "paths", [(CART, CART + "/fruit.md"), (CART + "/fruit.md", CART)]
+)
+async def test_put_file_cannot_use_a_file_as_a_directory(api, paths):
+    result = await batch(
+        api,
+        *({"op": "put_file", "path": p, "text": "Milk"} for p in paths),
+        dry_run=True,
+        status=422,
+    )
+    (error,) = result["detail"]["errors"]
+    assert (error["index"], error["code"]) == (1, "path_exists")
 
 
 async def test_order_and_original_versions_in_one_commit(api):
@@ -514,6 +598,69 @@ async def test_repeat_after_lost_answer_and_unreadable_log(api, newer):
     assert (party["version"] != done["results"][1]["version"]) == newer
 
 
+async def test_generated_ids_belong_to_the_request_and_operation(api):
+    ops = [{"op": "create", "title": title} for title in ("米", "米", "Old")]
+    api.forge.script("down", "collide")
+    with patch.object(kb_note_commands, "_ATTEMPTS", 1):
+        await batch(api, *ops, idempotency_key="list", status=503)
+    api.forge.write_outside(REPO, "knowledge/old.md", None)
+    done = await batch(api, *ops, idempotency_key="list")
+    paths = [r["path"] for r in done["results"]]
+    assert len(set(paths)) == 3
+    for call in api.forge.commit_calls:
+        assert [c[1] for c in call["changes"]] == paths
+        assert call["changes"] == api.forge.commit_calls[0]["changes"]
+
+
+@pytest.mark.parametrize("lost_log", [False, True])
+async def test_a_late_commit_uses_the_plan_that_landed(api, lost_log):
+    commit = api.forge.commit_files
+    first = []
+    menu = "knowledge/menu.md"
+
+    async def delayed(*args):
+        if not first:
+            first.append(args)
+            api.forge.write_outside(REPO, menu, "[[shopping]]")
+            return FilesCommit("unanswered")
+        await commit(*first[0])
+        if lost_log:
+            raise TimeoutError
+        return await commit(*args)
+
+    with patch.object(api.forge, "commit_files", delayed):
+        done = await batch(
+            api,
+            update(path=CART),
+            idempotency_key="late",
+            status=503 if lost_log else 200,
+        )
+    again = await batch(api, update(path=CART), idempotency_key="late")
+    assert again["repeated"] and again["commit"] == head(api)
+    if not lost_log:
+        assert again == {**done, "repeated": True}
+    assert [r["path"] for r in again["links_updated"]] == [PARTY]
+    assert api.forge.text(REPO, menu) == "[[shopping]]"
+    assert not await api.pool.fetchval(
+        "SELECT 1 FROM knowledge_index WHERE path=$1 AND blob_sha=$2",
+        menu,
+        blob_id("[[cart]]"),
+    )
+
+
+async def test_unknown_commit_with_the_request_line_is_not_a_match(api):
+    async def different(repo, branch, files, message):
+        api.forge.push(repo, {SHOP: "Other"}, message=message)
+        return FilesCommit("refused")
+
+    with patch.object(api.forge, "commit_files", different):
+        for _ in range(2):
+            error = await batch(
+                api, update(append="Milk"), idempotency_key="milk", status=503
+            )
+            assert "may have been written" in error["detail"]["message"]
+
+
 async def test_intervening_change_with_guard_and_forge_down_on_send(api):
     api.forge.before_commit = lambda: api.forge.write_outside(REPO, SHOP, "# Now")
     result = await batch(
@@ -646,6 +793,65 @@ async def test_temporary_name_does_not_change_the_file(api):
     assert done["results"][0]["version"] == blob_id(FILES[SHOP])
 
 
+@pytest.mark.parametrize("restore_first", [False, True])
+async def test_a_restore_and_a_move_can_share_an_origin(api, restore_first):
+    await batch(api, {"op": "delete", "id": "shopping"})
+    await batch(
+        api, {"op": "put_file", "path": SHOP, "text": "---\nid: list\n---\nMilk"}
+    )
+    ops = [
+        update("list", path=CART),
+        {"op": "restore", "id": "shopping", "path": "knowledge/old-list.md"},
+    ]
+    await batch(api, *(reversed(ops) if restore_first else ops))
+    assert "[[cart]]" in api.forge.text(REPO, PARTY)
+    for note, changes in (
+        ("list", ["moved", "created"]),
+        ("shopping", ["restored", "deleted", "created"]),
+    ):
+        versions = (await api.get(f"{NOTES}/{note}/versions"))["versions"]
+        assert [v["change"] for v in versions] == changes
+        assert versions[0]["moved_from"] == SHOP
+
+
+@pytest.mark.parametrize("lost", [False, True])
+async def test_delete_resolves_a_shared_alias_immediately(api, lost):
+    api.forge.push(
+        REPO,
+        {
+            SHOP: "---\nid: list\naliases: [buy]\n---\nMilk",
+            CART: "---\naliases: [buy]\n---\nFruit",
+            PARTY: "[[shopping]] [[buy]]",
+        },
+    )
+    await api.sweep()
+    if lost:
+        api.forge.script("lose_answer")
+        assert (await api.ask("DELETE", f"{NOTES}/list"))["deleted"]
+    else:
+        done = await batch(api, {"op": "delete", "id": "list"})
+        assert not done["pending"]
+    assert dict(
+        await api.pool.fetch(
+            "SELECT target_ref, target_id FROM knowledge_links WHERE source_id='party'"
+        )
+    ) == {"shopping": "shopping", "buy": "cart"}
+
+
+async def test_matching_blobs_do_not_hide_unresolved_links(api):
+    store = kb_materialize.store_committed_note
+
+    async def unresolved(**kwargs):
+        return {**await store(**kwargs), "links_pending": kwargs["path"] == CART}
+
+    with patch.object(kb_materialize, "store_committed_note", unresolved):
+        done = await batch(api, update(path=CART), idempotency_key="cart")
+    assert done["pending"]
+    with patch.object(KnowledgeStore, "resolve_note_links", side_effect=RuntimeError):
+        assert (await batch(api, update(path=CART), idempotency_key="cart"))["pending"]
+    assert not (await batch(api, update(path=CART), idempotency_key="cart"))["pending"]
+
+
 async def test_restore_sees_an_earlier_deletion_and_can_copy_it(api):
     done = await batch(
         api,
@@ -678,8 +884,15 @@ async def test_refused_parameters_also_block_the_proposed_id_and_path(api):
         update("tea", append="More"),
         update("shopping", folder="knowledge/market", tags=["a"], tags_add=["b"]),
         {"op": "delete_file", "path": "knowledge/market/shopping.md"},
-        {"op": "restore", "id": "party", "as_id": "list", "version": "*"},
+        {
+            "op": "restore",
+            "id": "party",
+            "as_id": "list",
+            "version": "*",
+            "commit": head(api),
+        },
         update("list", body="More"),
+        {"op": "delete_file", "path": "knowledge/family/list.md"},
         update("old", edits=[{"old": "missing", "new": "new"}]),
         status=422,
     )
@@ -687,7 +900,7 @@ async def test_refused_parameters_also_block_the_proposed_id_and_path(api):
         (0, "invalid_parameter"),
         (2, "invalid_parameter"),
         (4, "invalid_parameter"),
-        (6, "edit_no_match"),
+        (7, "edit_no_match"),
     ]
 
 

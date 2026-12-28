@@ -6,8 +6,8 @@ import re
 import secrets
 import unicodedata
 from collections.abc import Mapping
-from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from dataclasses import dataclass, field, replace
+from datetime import datetime
 from typing import Any, Optional
 
 from orchestrator.security.knowledge_access import KnowledgeApiError, KnowledgeBase
@@ -52,10 +52,6 @@ _ROOT = f"{reads.ROOT}/"
 _SEGMENT = re.compile(r"[^\x00-\x1f\x7f/\\]{1,120}")
 
 
-def _now() -> datetime:
-    return datetime.now(timezone.utc)
-
-
 @dataclass(frozen=True)
 class Guard:
     """The version the caller read: a blob id, ``*`` for "whatever is there",
@@ -72,7 +68,7 @@ def _refuse(status: int, code: str, message: str, **more: Any) -> KnowledgeApiEr
     return KnowledgeApiError(status, code, message, **more)
 
 
-def check_note_path(path: str) -> str:
+def check_note_path(path: str, *, moving: bool = False) -> str:
     """The path of a note, or a refusal: it stays in the knowledge folder."""
     try:
         check_repo_path_shape(path, what="Note path")
@@ -99,6 +95,12 @@ def check_note_path(path: str) -> str:
             422,
             "invalid_path",
             "A note's file ends with .md and is not called index.md or log.md",
+        )
+    if moving and (any(c in path for c in "[]#^|") or path.lower().endswith(".md.md")):
+        raise _refuse(
+            422,
+            "invalid_path",
+            "A move needs a path without [ ] # ^ | and a name that does not end in .md.md",
         )
     return path
 
@@ -129,6 +131,10 @@ def check_result(kb: KnowledgeBase, step: Step) -> None:
     except HeaderError:
         before = {}  # A raw file write can repair or delete an unreadable note.
     after = _header(step.text) if step.text is not None else {}
+    if after.get("id") and note_id_at(step.path, after) != step.note_id:
+        raise _refuse(
+            422, "id_fixed", f"This note is '{step.note_id}', and an id stays"
+        )
     was, is_now = _owner_matters(before), _owner_matters(after)
     if (
         "ready" in was[1]
@@ -209,7 +215,7 @@ class Create:
 
     async def plan(self, branch: Branch, desk: Desk) -> Step:
         note_id, path = await self._place(branch, desk)
-        created = _now().replace(microsecond=0).isoformat()
+        created = desk.now.replace(microsecond=0).isoformat()
         header = {"id": note_id, "title": self.title, "created": created}
         try:
             text = new_note(self.body, {**header, **self.fields})
@@ -286,17 +292,11 @@ class Change:
         path = self.destination(before.path)
         moving = path != before.path
         if moving:
-            check_note_path(path)
-            if any(c in path.rsplit("/", 1)[-1] for c in "[]#^|"):
-                raise _refuse(
-                    422,
-                    "invalid_path",
-                    "A link cannot name a file containing [ ] # ^ |",
-                )
+            check_note_path(path, moving=True)
             _vacant(branch, path)
         elif self.update_links is not None:
             raise _refuse(422, "invalid_parameter", "update_links needs a move")
-        text = self.applied(before.text)
+        text = self.applied(before.text, desk.now)
         if moving or self.note_id in branch.origins:
             check_size(keep_id(text, path, self.note_id))
         return Step(
@@ -313,7 +313,7 @@ class Change:
             return f"{self.folder.rstrip('/')}/{path.rsplit('/', 1)[-1]}"
         return path if self.path is None else self.path
 
-    def applied(self, text: str) -> str:
+    def applied(self, text: str, now: datetime) -> str:
         try:
             parts = split_note(text)
             body = parts.body if self.body is None else self.body
@@ -339,6 +339,7 @@ class Change:
                 text,
                 NoteChange(fields=self.fields, tags_add=add, tags_remove=remove),
                 base=changed,
+                now=now,
             )
         except EditError as error:
             raise _refuse(422, error.code, str(error)) from error
@@ -359,6 +360,11 @@ class Restore:
 
     op = "restore"
     archived_too = False
+
+    def copy_path(self, source: str) -> str:
+        if self.path is not None:
+            return self.path
+        return f"{source.rsplit('/', 1)[0]}/{self.id}.md"
 
     async def _source(self, branch: Branch, desk: Desk, history: History) -> Source:
         key = (self.note_id, self.commit)
@@ -409,11 +415,7 @@ class Restore:
                     f"There is a note '{target}' already",
                     note=None if desk.batch else await desk.note_or_none(target),
                 )
-            path = (
-                self.path
-                if self.path is not None
-                else f"{source.path.rsplit('/', 1)[0]}/{target}.md"
-            )
+            path = self.copy_path(source.path)
         elif current:
             if self.commit is None or self.path is not None:
                 raise _refuse(
@@ -434,7 +436,7 @@ class Restore:
                 last_path = await history.last_path(target, branch.head, source.path)
             if path != last_path:
                 moved_from = last_path
-        check_note_path(path)
+        check_note_path(path, moving=moved_from is not None)
         if before is None:
             _vacant(branch, path)
         text = keep_id(source.text, path, target)
@@ -473,7 +475,9 @@ class PutFile:
     async def plan(self, branch: Branch, desk: Desk) -> Step:
         path = check_note_path(self.path)
         before = await branch.file(path)
-        if before is not None:
+        if before is None:
+            _vacant(branch, path)
+        else:
             if self.only_new:
                 raise _refuse(412, "version_changed", "This file exists already")
             if self.guard.version is None and (desk.batch or before.text != self.text):
@@ -573,6 +577,8 @@ def _targets(command: Command, branch: Branch) -> tuple[set[str], set[str]]:
             ids.add(command.note_id)
         if isinstance(command, Restore) and command.id:
             ids.add(command.id)
+            if source := branch.paths.get(command.note_id):
+                paths.add(command.copy_path(source))
         if not isinstance(command, Delete) and command.path:
             paths.add(command.path)
         if isinstance(command, Change) and command.note_id in branch.paths:
@@ -598,6 +604,8 @@ async def make_plan(command: Command | Batch, desk: Desk, branch: Branch) -> Pla
     failed_ids, failed_paths = set(), set()
     errors = []
     for index, item in enumerate(commands):
+        if isinstance(item, Create) and str(index) in desk.generated_ids:
+            item = replace(item, id=desk.generated_ids[str(index)])
         target = item.target if isinstance(item, Refusal) else item
         step = None
         if errors:
@@ -610,6 +618,8 @@ async def make_plan(command: Command | Batch, desk: Desk, branch: Branch) -> Pla
             if desk.batch:
                 check_archive(desk.kb, item)
             step = await item.plan(branch, desk)
+            if isinstance(item, Create) and not item.id and not item.path:
+                desk.generated_ids[str(index)] = step.note_id
             if step.note_id in failed_ids or step.path in failed_paths:
                 continue
             check_result(desk.kb, step)

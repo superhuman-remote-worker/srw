@@ -127,7 +127,7 @@ def commit_message(
     for path, sha in plan.restores.items():
         value = json.dumps([path, sha]) if batch else sha
         trailers.append(f"SRW-Restored: {value}")
-    for old, new in plan.moves.items():
+    for old, new in plan.moves.values():
         trailers.append(f"SRW-Moved: {json.dumps([old, new])}")
     return "\n".join([text[:2000], "", *trailers])
 
@@ -137,9 +137,14 @@ class _Unsure(Exception):
 
 
 async def _find_commit(
-    client: Any, ref: Any, request: WriteRequest, since: str | None
-) -> Optional[str]:
-    """Look back to the branch tip from before the first send, despite clock skew."""
+    history: History,
+    request: WriteRequest,
+    since: str | None,
+    outcomes: Mapping[str, dict[str, Any]],
+    sent: Mapping[str, Plan],
+) -> tuple[Plan | None, dict[str, Any]] | None:
+    """The trailer identifies the request. The changed blobs identify the attempt."""
+    client, ref = history.client, history.ref
     line = f"SRW-Request: {request.id}"
     head = await client.get_branch_head_sha(ref.repo, ref.branch)
     if not head:
@@ -155,7 +160,23 @@ async def _find_commit(
             if commit["sha"] == since:
                 return None
             if line in commit["message"].splitlines():
-                return commit["sha"]
+                if len(commit["parents"]) != 1:
+                    raise _Unsure
+                try:
+                    before = (await history.files(commit["parents"][0])).versions
+                    after = (await history.files(commit["sha"])).versions
+                except KnowledgeApiError as error:
+                    raise _Unsure from error
+                key = kb_write_requests.request_digest(
+                    {
+                        path: (before.get(path), after.get(path))
+                        for path in before.keys() | after.keys()
+                        if before.get(path) != after.get(path)
+                    }
+                )
+                if key not in outcomes:
+                    raise _Unsure
+                return sent.get(key), {**outcomes[key], "commit": commit["sha"]}
         if len(commits) < _COMMIT_PAGE:
             return None
         page += 1
@@ -179,7 +200,7 @@ async def _before_delete(plan: Plan, desk: Desk, history: History) -> None:
         if (
             not change.old_id
             or change.old_id == change.note_id
-            or change.path in plan.moves
+            or change.old_id in plan.moves
         ):
             continue
         if not await kb_materialize.index_before_delete(
@@ -203,11 +224,13 @@ async def _commit(
     actor: Actor,
     request: WriteRequest,
     message: Optional[str],
-) -> tuple[Plan | None, str | None]:
+) -> tuple[Plan | None, dict[str, Any]]:
     """Check for a late commit after reading the next tree, before applying edits again."""
     client, ref = history.client, history.ref
-    since = (request.planned or {}).get("since")
-    sent = []
+    saved = request.planned or {}
+    since = saved.get("since")
+    outcomes = saved.get("attempts", {})
+    sent = {}
     unanswered = False
     for attempt in range(_ATTEMPTS):
         if attempt:
@@ -216,30 +239,37 @@ async def _commit(
         head = await history.head()
         files = await history.files(head)
         if (sent or request.planned) and (
-            landed := await _find_commit(client, ref, request, since)
+            landed := await _find_commit(history, request, since, outcomes, sent)
         ):
-            if not sent:
-                return None, landed
-            versions = (await history.files(landed)).versions
-            for plan in sent:
-                if all(
-                    versions.get(c.path) == (c.after.version if c.after else None)
-                    for c in plan.changes
-                ):
-                    return plan, landed
-            raise _Unsure
+            return landed
         branch = Branch(history, head, files)
         plan = await make_plan(command, desk, branch)
+        outcome = plan.outcome(desk.batch)
         if not plan.changes or (isinstance(command, Batch) and command.dry_run):
-            return plan, None
+            return plan, outcome
         await _before_delete(plan, desk, history)
         since = since or head
+        key = kb_write_requests.request_digest(
+            {
+                c.path: (
+                    c.before.version if c.before else None,
+                    c.after.version if c.after else None,
+                )
+                for c in plan.changes
+            }
+        )
+        outcomes[key] = outcome
+        sent[key] = plan
         await kb_write_requests.note_plan(
             desk.dependencies.store,
             request,
-            {**plan.outcome(desk.batch), "since": since},
+            {
+                "since": since,
+                "now": desk.now.isoformat(),
+                "generated_ids": desk.generated_ids,
+                "attempts": outcomes,
+            },
         )
-        sent.append(plan)
         done = await client.commit_files(
             ref.repo,
             ref.branch,
@@ -247,10 +277,10 @@ async def _commit(
             commit_message(plan, actor, request, message, batch=desk.batch),
         )
         if done.status == "committed" and done.commit_sha:
-            return plan, done.commit_sha
+            return plan, {**outcome, "commit": done.commit_sha}
         unanswered |= done.status in ("unanswered", "committed")
-        if landed := await _find_commit(client, ref, request, since):
-            return plan, landed
+        if landed := await _find_commit(history, request, since, outcomes, sent):
+            return landed
         logger.info(
             "kb-write: commit in %s not taken (%s), attempt %d",
             desk.kb.id,
@@ -281,22 +311,22 @@ async def _pending(desk: Desk, versions: Mapping[str, str | None]) -> bool:
     return any(indexed.get(p) != sha for p, sha in versions.items())
 
 
-async def _catch_up(desk: Desk) -> None:
+async def _catch_up(desk: Desk) -> bool:
     """A sweep belongs to the application and can finish after this request."""
     while True:
         task = reads.look_at_git(desk.kb, dependencies=desk.dependencies)
         result = await asyncio.shield(task)
         if result.get("status") != "already-indexing":
-            return
+            return result.get("status") not in ("completed", "up-to-date")
         await asyncio.sleep(0.25)
 
 
-async def _store(plan: Plan, desk: Desk) -> None:
+async def _store(plan: Plan, desk: Desk) -> bool:
     """Release old paths before storing the notes that take their place."""
     if len(plan.changes) > 25:
-        await _catch_up(desk)
-        return
+        return await _catch_up(desk)
     store = KnowledgeStore(db=desk.db, embedding_service=None)
+    deleted = False
     for change in plan.changes:
         if not change.before:
             continue
@@ -309,26 +339,32 @@ async def _store(plan: Plan, desk: Desk) -> None:
             )
         if not change.old_id or change.old_id == change.note_id:
             continue
-        if change.path in plan.moves and not change.after:
+        if change.old_id in plan.moves and not change.after:
             # The store can adopt the old row and keep its vectors.
             continue
-        await store.delete_kb_note(
+        deleted |= await store.delete_kb_note(
             desk.kb.id, change.path, expected=change.before.version
         )
         await store.delete_pathless_note(desk.kb.id, change.old_id)
-    destinations = set(plan.moves.values())
+    destinations = {new for _, new in plan.moves.values()}
+    pending = False
     for change in sorted(plan.changes, key=lambda c: c.path not in destinations):
         if change.after and change.note_id:
-            await _store_text(desk, change.path, change.after.text, change.before)
+            pending |= await _store_text(
+                desk, change.path, change.after.text, change.before
+            )
+    if deleted:
+        await store.resolve_note_links(desk.kb.id)
     if not plan.changes and plan.note and not desk.batch:
-        await _store_text(desk, plan.note.path, plan.note.text, plan.note)
+        return await _store_text(desk, plan.note.path, plan.note.text, plan.note)
+    return pending
 
 
 async def _store_text(
     desk: Desk, path: str, text: str, before: Optional[File] = None
-) -> None:
+) -> bool:
     dependencies = desk.dependencies
-    await kb_materialize.store_committed_note(
+    result = await kb_materialize.store_committed_note(
         postgres_db=dependencies.store,
         gitea_client=dependencies.gitea_client,
         store=KnowledgeStore(db=desk.db, embedding_service=None),
@@ -340,6 +376,7 @@ async def _store_text(
         previous_version=before.version if before else None,
     )
     dependencies.knowledge_index.wake_embedder()
+    return not result["indexed"] or result.get("links_pending", False)
 
 
 def _note_from_file(kb: KnowledgeBase, file: File) -> dict[str, Any]:
@@ -372,7 +409,6 @@ async def run(
     dependencies: reads.KnowledgeBaseDependencies,
 ) -> dict[str, Any]:
     """The same deadline covers waiting, planning, committing and indexing."""
-    desk = Desk(kb, dependencies, isinstance(command, Batch))
     dry = isinstance(command, Batch) and command.dry_run
     deadline = asyncio.get_running_loop().time() + DEADLINE_SECONDS
     request = None
@@ -383,6 +419,14 @@ async def run(
                 caller_id=actor.user_id,
                 key=None if dry else idempotency_key,
                 digest=digest,
+            )
+            saved = request.planned or {}
+            desk = Desk(
+                kb,
+                dependencies,
+                isinstance(command, Batch),
+                datetime.fromisoformat(saved["now"]) if "now" in saved else _now(),
+                saved.get("generated_ids", {}),
             )
             if request.finished is not None:
                 return await _answer_again(desk, request.finished, deadline)
@@ -433,20 +477,21 @@ async def _run(
             raise reads.storage_unavailable(
                 "Too many changes are waiting here. Try again soon"
             )
-        plan, commit = await _commit(
+        plan, outcome = await _commit(
             command, desk, history, actor=actor, request=request, message=message
         )
-        if plan is None:
-            outcome = {**request.planned, "commit": commit}
-            await kb_write_requests.finish(dependencies.store, request, outcome)
-            return await _answer_again(desk, outcome, deadline)
-        outcome = plan.outcome(desk.batch, commit)
         if isinstance(command, Batch) and command.dry_run:
             return _batch_answer(outcome, dry_run=True)
-        await kb_write_requests.finish(dependencies.store, request, outcome)
+        if not desk.batch:
+            await kb_write_requests.finish(dependencies.store, request, outcome)
+            if plan is None:
+                return await _answer_again(desk, outcome, deadline)
         pending = await _index(desk, outcome, deadline, plan)
-    if desk.batch:
-        return _batch_answer(outcome, pending=pending)
+        if desk.batch:
+            await kb_write_requests.finish(
+                dependencies.store, request, {**outcome, "pending": pending}
+            )
+            return _batch_answer(outcome, repeated=plan is None, pending=pending)
     return await _answer(desk, outcome, plan.note)
 
 
@@ -459,12 +504,18 @@ async def _index(
     try:
         async with budget:
             if plan is not None:
-                await _store(plan, desk)
+                if await _store(plan, desk):
+                    return True
             elif not await _pending(desk, versions):
+                # After a lost answer only Git has confirmed the change.
+                if outcome.get("pending", desk.batch):
+                    store = KnowledgeStore(db=desk.db, embedding_service=None)
+                    await store.resolve_note_links(desk.kb.id)
                 return False
             else:
                 # Another writer may already have superseded the committed versions.
-                await _catch_up(desk)
+                if await _catch_up(desk):
+                    return True
                 ref, client = await reads.repository(desk.kb, desk.dependencies)
                 history = History(desk.kb, ref, client, desk.dependencies, FeedMemory())
                 current = await history.files(await history.head())
