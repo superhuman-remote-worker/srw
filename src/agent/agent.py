@@ -1374,10 +1374,8 @@ class UniversalAgent:
                         job_id,
                     )
                 delivered_reply_keys = values.get("delivered_reply_keys") or []
-                if (
-                    stateless_worker
-                    and self._tool_context is not None
-                    and isinstance(delivered_reply_keys, list)
+                if self._tool_context is not None and isinstance(
+                    delivered_reply_keys, list
                 ):
                     self._tool_context._delivered_reply_keys = {
                         str(key) for key in delivered_reply_keys if key is not None

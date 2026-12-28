@@ -453,7 +453,8 @@ def bind_router_dependencies(app: FastAPI, resources: ApplicationResources) -> N
     )
     app.state.session_runtime_peers_dependencies_factory = lambda: (
         session_runtime_peers_routes.SessionRuntimePeersDependencies(
-            store=resources.postgres_db
+            store=resources.postgres_db,
+            messages_per_hour=resources.settings.peer_messages_per_hour,
         )
     )
     app.state.bench_dependencies_factory = lambda: jobs_composition.bench_dependencies(

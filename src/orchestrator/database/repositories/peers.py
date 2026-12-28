@@ -34,6 +34,7 @@ from orchestrator.database.repositories.legion import (
 from orchestrator.services.workspace_sleep_gate import live_talk_sql
 
 LIST_TOOL = "list_peers"
+MESSAGE_TOOL = "message_peer"
 
 #: Job statuses in which a job is at work, or will go on by itself.
 RUNNING_JOB_STATUSES = (
@@ -58,6 +59,7 @@ class Peer:
     """One running session or job, as facts. Texts in it (names, titles, the
     place a page gave itself) were written by people and agents.
 
+    ``can_be_written``: it has :data:`MESSAGE_TOOL`, so it can answer.
     ``automation_id``: what started the job, or whom a talk with an officer is
     held with. ``talked_to``: the job has or had a talk, whoever is on it now.
     ``on_call``: somebody talks to it now; ``line`` and ``call_since`` are
@@ -84,13 +86,14 @@ class Peer:
     call_since: datetime | None = None
     started_by_session: str | None = None
     started_by_job: str | None = None
+    can_be_written: bool = False
 
 
-def _takes_part_sql(spec: str) -> str:
-    """The run's stored tool list names :data:`LIST_TOOL`, in any group."""
+def _has_tool_sql(spec: str, tool: str = LIST_TOOL) -> str:
+    """The run's stored tool list names this tool, in any group."""
     return (
         f"COALESCE(jsonb_path_exists({spec}.resolved #> '{{{_AGENT_PATH},tools}}', "
-        f"'$.*[*] ? (@ == \"{LIST_TOOL}\")'), false)"
+        f"'$.*[*] ? (@ == \"{tool}\")'), false)"
     )
 
 
@@ -112,6 +115,7 @@ def _jobs_sql(where: str, *, taking_part: bool) -> str:
         )
         SELECT c.*, m.name AS memory_name, a.officer,
                spec.resolved #>> '{{{_AGENT_PATH},display_name}}' AS expert,
+               {_has_tool_sql("spec", MESSAGE_TOOL)} AS can_be_written,
                talk.transport, talk.since AS call_since,
                COALESCE(talk.place, talk.connector, a.name) AS line
           FROM candidates c
@@ -129,7 +133,7 @@ def _jobs_sql(where: str, *, taking_part: bool) -> str:
                  ORDER BY l.created_at DESC, l.id DESC
                  LIMIT 1
                ) talk ON c.on_call
-         WHERE {_takes_part_sql("spec") if taking_part else "true"}
+         WHERE {_has_tool_sql("spec") if taking_part else "true"}
          ORDER BY c.on_call DESC, {job_rank_sql("c")}, c.created_at DESC, c.id
     """
 
@@ -157,6 +161,7 @@ def _job(row: Any) -> Peer:
         call_since=row["call_since"],
         started_by_session=text_id(row["created_by_thread_id"]),
         started_by_job=text_id(row["creator_job_id"]),
+        can_be_written=row["can_be_written"],
     )
 
 
@@ -203,14 +208,15 @@ async def fetch_sessions(
              WHERE t.id = ANY($1::uuid[]) AND t.kind = 'session'
         )
         SELECT c.*, m.name AS memory_name, a.officer,
-               spec.resolved #>> '{{{_AGENT_PATH},display_name}}' AS expert
+               spec.resolved #>> '{{{_AGENT_PATH},display_name}}' AS expert,
+               {_has_tool_sql("spec", MESSAGE_TOOL)} AS can_be_written
           FROM candidates c
           LEFT JOIN srw_execution_specs spec
             ON spec.work_kind = 'Session' AND spec.work_id = c.id
           LEFT JOIN agent_memories m
             ON m.id = c.memory_id AND m.user_id IS NULL AND m.deleted_at IS NULL
           LEFT JOIN automations a ON a.id::text = c.automation_id
-         WHERE {_takes_part_sql("spec") if taking_part else "true"}
+         WHERE {_has_tool_sql("spec") if taking_part else "true"}
         """,
         [UUID(value) for value in ids],
     )
@@ -228,6 +234,7 @@ async def fetch_sessions(
             created_at=row["created_at"],
             automation_id=row["automation_id"],
             officer=row["officer"],
+            can_be_written=row["can_be_written"],
         )
         for row in rows
     }

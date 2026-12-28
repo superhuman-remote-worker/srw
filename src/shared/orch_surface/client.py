@@ -802,6 +802,24 @@ class AsyncCockpitClient:
         response.raise_for_status()
         return str(response.json()["text"])
 
+    async def message_peer(self, to: str, message: str) -> str:
+        """Message one of them; the text says whether it was sent. The message
+        carries its ID, so asking once more after a lost answer sends once.
+        When that fails too, nobody knows, whatever the second failure was."""
+        path = "/api/session-runtime/peers/messages"
+        body = {"id": str(uuid4()), "to": to, "message": message}
+        try:
+            response = await self._mutation_request("POST", path, json=body)
+        except MutationOutcomeUnknown as lost:
+            await asyncio.sleep(1)
+            try:
+                response = await self._mutation_request("POST", path, json=body)
+                response.raise_for_status()
+            except httpx.HTTPError:
+                raise lost from None
+        response.raise_for_status()
+        return str(response.json()["text"])
+
     # =========================================================================
     # Native manifests and canonical resources
     # =========================================================================

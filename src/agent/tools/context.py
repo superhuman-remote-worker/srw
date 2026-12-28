@@ -391,6 +391,8 @@ class ToolContext:
         # audited_tools. Replaces the tactical->strategic boundary as the
         # drain point, which stops firing often enough as phases grow.
     )
+    # Messages of other agents that are in the conversation and not confirmed yet.
+    _unconfirmed_peer_keys: Set[str] = field(default_factory=set, init=False)
     _delivered_reply_keys: Set[str] = field(
         default_factory=set
     )  # Content keys of queued replies already appended to the conversation.

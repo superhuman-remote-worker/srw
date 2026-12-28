@@ -188,6 +188,9 @@ def test_importing_the_package_has_no_side_effects():
         ({}, "auto_assign_enabled", True),
         ({"AUTO_ASSIGN_ENABLED": "false"}, "auto_assign_enabled", False),
         ({"AUTO_ASSIGN_ENABLED": "YES"}, "auto_assign_enabled", True),
+        ({}, "peer_messages_per_hour", 20),
+        ({"PEER_MESSAGES_PER_HOUR": "0"}, "peer_messages_per_hour", 0),
+        ({"PEER_MESSAGES_PER_HOUR": "often"}, "peer_messages_per_hour", 20),
         ({}, "stateless_session_enabled", False),
         ({"STATELESS_SESSION_ENABLED": "1"}, "stateless_session_enabled", True),
         ({"STATELESS_WORKER_ENABLED": "true"}, "stateless_worker_enabled", True),
@@ -258,6 +261,7 @@ def test_deployment_settings_keep_their_environment_contract(
 ):
     for key in (
         "AUTO_ASSIGN_ENABLED",
+        "PEER_MESSAGES_PER_HOUR",
         "STATELESS_SESSION_ENABLED",
         "STATELESS_WORKER_ENABLED",
         "STATELESS_WORKER_DEFAULT_ENABLED",

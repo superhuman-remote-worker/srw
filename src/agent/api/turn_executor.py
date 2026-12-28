@@ -3505,6 +3505,7 @@ class StatelessTurnExecutor:
             job_id,
             list(renewal.pending_guidance),
             list(renewal.queued_replies),
+            renewal.peer_messages,
         )
         if renewal.preempted:
             if not self._worker_preempted.is_set():
@@ -3521,6 +3522,7 @@ class StatelessTurnExecutor:
         job_id: str,
         pending_guidance: Any,
         queued_replies: Any,
+        peer_messages: Any = None,
     ) -> None:
         try:
             import agent.api.dual_app as dual_app
@@ -3536,6 +3538,9 @@ class StatelessTurnExecutor:
                 job_id,
                 queued_replies,
                 "Queued replies",
+            )
+            dual_app._replace_inbox(
+                dual_app._peer_inbox, job_id, peer_messages, "Peer messages"
             )
         except Exception:
             logger.debug("Worker steering inbox refresh failed", exc_info=True)
@@ -6606,6 +6611,7 @@ class StatelessTurnExecutor:
 
             dual_app._guidance_inbox.clear()
             dual_app._reply_inbox.clear()
+            dual_app._peer_inbox.clear()
         except Exception:
             pass
 

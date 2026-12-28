@@ -423,7 +423,9 @@ def load_tools_for_phase(
     return load_tools(filtered_names, context)
 
 
-#: Added to ``list_agents`` for an agent that also has ``list_peers``.
+#: Added to ``message_agent`` and ``list_agents`` for an agent that also has
+#: the tools for the other running agents.
+MESSAGE_AGENT_POINTER = " Not for other running agents: message_peer."
 LIST_AGENTS_POINTER = (
     " Only your own subagents are here: other running agents, such as a second "
     "phone call, are in list_peers."
@@ -989,10 +991,14 @@ def load_tools(tool_names: List[str], context: ToolContext) -> List[Any]:
         )
 
     # Two lists of agents: the wrong one says "nobody" about the other phone call.
-    if {"list_agents", "list_peers"} <= loaded_names:
-        for tool in all_tools:
-            if tool.name == "list_agents":
-                tool.description += LIST_AGENTS_POINTER
+    for name, other, pointer in (
+        ("list_agents", "list_peers", LIST_AGENTS_POINTER),
+        ("message_agent", "message_peer", MESSAGE_AGENT_POINTER),
+    ):
+        if {name, other} <= loaded_names:
+            for tool in all_tools:
+                if tool.name == name:
+                    tool.description += pointer
 
     # Every runtime (worker, session rebuilds, subagent children, the worktree
     # reader) loads here, so this one wrap refuses the agent pod's own web

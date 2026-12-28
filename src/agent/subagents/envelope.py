@@ -47,7 +47,10 @@ EVIDENCE_NOTE = (
 # Harness control markers (A.3) plus any nested report tag. Case-insensitive;
 # the inner text is kept, only the delimiters change to ⟦ ⟧ so the parent
 # still sees what the child wrote without the harness reading it as its own.
-_BRACKET_MARKERS = r"PHASE_TRANSITION|SUPERVISOR GUIDANCE|JOB_FINISHED|phase:[^\]\n]*"
+_BRACKET_MARKERS = (
+    r"PHASE_TRANSITION|SUPERVISOR GUIDANCE|JOB_FINISHED|"
+    r"MESSAGE FROM ANOTHER AGENT|MESSAGE NOT READ|phase:[^\]\n]*"
+)
 _TAG_MARKERS = (
     r"phase_model|expert_workflow|user_persona|available_skills|"
     r"instruction_hierarchy|subagent_report"

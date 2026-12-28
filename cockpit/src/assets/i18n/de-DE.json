@@ -73,6 +73,7 @@
       "stop_agent": "Subagent stoppen",
       "list_agents": "Subagents auflisten",
       "list_peers": "Andere Agenten anzeigen",
+      "message_peer": "Anderem Agenten schreiben",
       "job_complete": "Job abschließen",
       "mark_complete": "Als erledigt markieren",
       "set_canvas": "In Canvas präsentieren",
@@ -3167,6 +3168,7 @@
         "control_pending": "Eine Sitzungsänderung wird noch angewendet.",
         "pending_input_delivery": "Neue Sitzungseingaben werden noch abgeschlossen.",
         "pending_scheduled_wake": "Eine geplante Aktualisierung steht noch aus.",
+        "pending_peer_message": "Eine Nachricht eines anderen Agenten ist noch unterwegs.",
         "pending_child": "Eine delegierte Aufgabe meldet noch Ergebnisse zurück.",
         "pending_job_wake": "Ein Auftragsergebnis wird noch zugestellt.",
         "active_job": "Ein delegierter Auftrag läuft noch.",
@@ -3226,6 +3228,8 @@
       "resumeSession": "Sitzung fortsetzen",
       "resuming": "Wird fortgesetzt...",
       "resumeFailed": "Sitzung konnte nicht fortgesetzt werden",
+      "peerMessage": "Nachricht von {{from}}",
+      "peerUnread": "{{from}} hat diese Nachricht nicht gelesen",
       "subagentRecovery": {
         "resumed": "Fortgesetzt, nachdem der Agentenprozess ersetzt wurde",
         "finished": "{{done}} von {{total}} Subagenten beendet",
@@ -3705,6 +3709,7 @@
       "stop_agent": "Stoppt Subagent",
       "list_agents": "Listet Subagents auf",
       "list_peers": "Sucht andere Agenten",
+      "message_peer": "Schreibt einem anderen Agenten",
       "mark_complete": "Markiert als abgeschlossen",
       "job_complete": "Schließt Auftrag ab"
     },
@@ -6150,6 +6155,7 @@
     },
     "iter": "Iter. {{n}}",
     "human": "Benutzer",
+    "event": "Ereignis",
     "assistant": "Assistent",
     "reasoning": "Reasoning",
     "context": "Injizierter Kontext",
@@ -6478,7 +6484,7 @@
       },
       "peers": {
         "label": "Andere Agenten",
-        "description": "Kann sehen, welche anderen Agenten im selben Projekt laufen. Sie sehen auch diesen Agenten"
+        "description": "Kann sehen, welche anderen Agenten im selben Projekt laufen, und ihnen schreiben. Sie sehen auch diesen Agenten"
       },
       "email": {
         "label": "E-Mail",

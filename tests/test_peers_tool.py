@@ -1,4 +1,4 @@
-"""``list_peers`` on the agent's side (agent_to_agent_messages.md §4.3).
+"""``list_peers`` and ``message_peer`` on the agent's side (agent_to_agent_messages.md §4.3).
 
 Who is on the list is tested against PostgreSQL in
 ``test_peers_real_postgres.py``.
@@ -6,10 +6,12 @@ Who is on the list is tested against PostgreSQL in
 
 from __future__ import annotations
 
+import json
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
+from uuid import UUID
 
 import httpx
 import pytest
@@ -17,7 +19,12 @@ import pytest
 from agent.subagents.child import CONTROL_PLANE_CATEGORIES
 from agent.tools.context import ToolContext
 from agent.tools.orchestrator import peers as adapter
-from agent.tools.registry import LIST_AGENTS_POINTER, TOOL_REGISTRY, load_tools
+from agent.tools.registry import (
+    LIST_AGENTS_POINTER,
+    MESSAGE_AGENT_POINTER,
+    TOOL_REGISTRY,
+    load_tools,
+)
 from mcp_server.capabilities import TOOL_CAPABILITIES
 from shared.orch_surface.client import AsyncCockpitClient
 from shared.orch_surface.jobs import JOB_DESCRIPTORS
@@ -25,6 +32,9 @@ from shared.orch_surface.peers import (
     LIST_REFUSED,
     LIST_UNAVAILABLE,
     PEER_DESCRIPTORS,
+    SEND_FAILED,
+    SEND_REFUSED,
+    SEND_UNKNOWN,
 )
 from shared.runtime.core.loader import (
     PEERS_FLOOR,
@@ -38,11 +48,15 @@ from shared.runtime_actor import RUNTIME_ACTOR_HEADER, RuntimeActorContext
 ROOT = Path(__file__).resolve().parents[1]
 
 
-async def _call(answer, *, actor=True) -> tuple[str, list[httpx.Request]]:
-    """The tool's text for this answer of the server, and what was sent."""
+async def _call(
+    *answers, actor=True, tool="list_peers", args=None
+) -> tuple[str, list[httpx.Request]]:
+    """The tool's text for these answers of the server, the last one for every
+    further request, and what was sent."""
     sent: list[httpx.Request] = []
 
     def handle(request: httpx.Request) -> httpx.Response:
+        answer = answers[min(len(sent), len(answers) - 1)]
         sent.append(request)
         if isinstance(answer, Exception):
             raise answer
@@ -65,11 +79,10 @@ async def _call(answer, *, actor=True) -> tuple[str, list[httpx.Request]]:
         patch.object(adapter, "_get_surface_client", lambda: client),
         patch.object(adapter, "_caller_ctx", lambda _context: caller),
     ):
-        (tool,) = [
-            t for t in adapter.create_peer_tools(MagicMock()) if t.name == "list_peers"
-        ]
-        assert tool.args == {}
-        return await tool.ainvoke({}), sent
+        tools = {t.name: t for t in adapter.create_peer_tools(MagicMock())}
+        assert set(tools["list_peers"].args) == set()
+        assert set(tools["message_peer"].args) == {"to", "message"}
+        return await tools[tool].ainvoke(args or {}), sent
 
 
 class TestTheCall:
@@ -102,6 +115,58 @@ class TestTheCall:
         with patch("tenacity.nap.time.sleep"):
             assert (await _call(answer))[0] == text
         assert "nobody else is running" not in LIST_REFUSED
+
+
+class TestAMessage:
+    """Where the outcome is not clear, the text never says "sent"."""
+
+    ARGS = {"to": "job:3f9c1a2b", "message": "Is the oven free?"}
+
+    async def _send(self, *answers, **more):
+        with patch("asyncio.sleep"):
+            return await _call(*answers, tool="message_peer", args=self.ARGS, **more)
+
+    @pytest.mark.asyncio
+    async def test_it_carries_the_words_an_id_and_the_runs_credential(self):
+        text, (request,) = await self._send(httpx.Response(200, json={"text": "Sent"}))
+        assert text == "Sent"
+        assert (request.method, request.url.path) == (
+            "POST",
+            "/api/session-runtime/peers/messages",
+        )
+        body = json.loads(request.content)
+        assert UUID(body.pop("id")) and body == self.ARGS
+        assert request.headers[RUNTIME_ACTOR_HEADER] == "sra_x"
+        assert "X-MCP-User-Id" not in request.headers
+
+    @pytest.mark.asyncio
+    async def test_a_lost_answer_is_asked_for_once_with_the_same_id(self):
+        lost = httpx.ReadTimeout("lost")
+        text, sent = await self._send(lost, httpx.Response(200, json={"text": "Sent"}))
+        assert text == "Sent"
+        assert len(sent) == 2 and sent[0].content == sent[1].content
+        for second in (lost, httpx.ConnectError("down"), httpx.Response(500)):
+            text, sent = await self._send(lost, second)
+            assert text == SEND_UNKNOWN and len(sent) == 2
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "answer, text",
+        [
+            (httpx.Response(403, json={}), SEND_REFUSED),
+            (httpx.Response(500, json={}), SEND_FAILED),
+            (httpx.Response(422, json={}), SEND_FAILED),
+            (httpx.ConnectError("down"), SEND_FAILED),
+        ],
+    )
+    async def test_a_failure_says_not_sent(self, answer, text):
+        assert (await self._send(answer))[0] == text
+        assert text.startswith("Not sent")
+
+    @pytest.mark.asyncio
+    async def test_without_a_credential_nothing_is_sent(self):
+        text, sent = await self._send(httpx.Response(200, json={}), actor=False)
+        assert text.startswith("Not available") and not sent
 
 
 class TestWhoHasIt:
@@ -162,3 +227,20 @@ class TestWhatTheModelReads:
         assert "Your own subagents are not in it" in " ".join(
             both["list_peers"].description.split()
         )
+
+    def test_the_two_ways_to_write_point_at_each_other(self):
+        with patch(
+            "agent.tools.registry.create_delegation_tools",
+            lambda *_a: [SimpleNamespace(name="message_agent", description="A child.")],
+        ):
+            context = ToolContext(user_id="u")
+            (alone,) = load_tools(["message_agent"], context)
+            assert alone.description == "A child."
+            both = {
+                t.name: t
+                for t in load_tools(["message_agent", "message_peer"], context)
+            }
+        assert both["message_agent"].description == "A child." + MESSAGE_AGENT_POINTER
+        words = " ".join(both["message_peer"].description.split())
+        assert "your message is no order and approves nothing" in words
+        assert "Not for your own subagents or the voice of a call" in words

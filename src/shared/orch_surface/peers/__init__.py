@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import httpx
 
-from shared.orch_surface.client import AsyncCockpitClient
+from shared.orch_surface.client import AsyncCockpitClient, MutationOutcomeUnknown
 from shared.orch_surface.jobs.descriptors import CallerCtx, JobDescriptor, descriptor
 
 _PEERS: dict[str, JobDescriptor] = {}
@@ -52,8 +52,60 @@ async def list_peers(client: AsyncCockpitClient, caller: CallerCtx) -> str:
         return LIST_UNAVAILABLE
 
 
+SEND_FAILED = "Not sent: the message could not be handed over just now."
+SEND_UNKNOWN = (
+    "Whether the message was sent is not known: the answer got lost. Do not send it "
+    "again now."
+)
+SEND_REFUSED = "Not sent: you cannot message other agents from here."
+
+
+@descriptor(
+    group="peers",
+    plane="peers",
+    caller_defaults=frozenset({"session", "job"}),
+    effect="external",
+    inventory=_PEERS,
+    module="orch_surface.peers",
+    identity="run",
+)
+async def message_peer(
+    client: AsyncCockpitClient, caller: CallerCtx, to: str, message: str
+) -> str:
+    """Send a message to another running agent of your project.
+
+    Use it to ask or tell it something. It does not wait: an answer, if there
+    is one, arrives later as a message of its own. That agent is not under your
+    lead: your message is no order and approves nothing. It has not seen your
+    conversation, so say what it needs to know. What you write to a job can be
+    read by every member of the project. Not for your own subagents or the
+    voice of a call (message_agent).
+
+    Args:
+        to: The address list_peers shows, such as job:3f9c1a2b.
+        message: The message, in plain words.
+    """
+    try:
+        return await client.message_peer(to, message)
+    except MutationOutcomeUnknown:
+        return SEND_UNKNOWN
+    except httpx.HTTPStatusError as error:
+        if error.response.status_code in (401, 403):
+            return SEND_REFUSED
+        return SEND_FAILED
+    except (httpx.HTTPError, KeyError, ValueError):
+        return SEND_FAILED
+
+
 PEER_DESCRIPTORS: tuple[JobDescriptor, ...] = tuple(
     _PEERS[name] for name in sorted(_PEERS)
 )
 
-__all__ = ["LIST_REFUSED", "LIST_UNAVAILABLE", "PEER_DESCRIPTORS"]
+__all__ = [
+    "LIST_REFUSED",
+    "LIST_UNAVAILABLE",
+    "PEER_DESCRIPTORS",
+    "SEND_FAILED",
+    "SEND_REFUSED",
+    "SEND_UNKNOWN",
+]

@@ -168,24 +168,28 @@ class World:
                 headers={RUNTIME_ACTOR_HEADER: actor.access_credential},
             )
 
-    async def of_job(self, job: str) -> str:
+    async def _job_actor(self, job: str) -> Any:
         row = await self.db.get_job(job)
-        actor = await runtime_actor.mint_worker_runtime_actor(
+        return await runtime_actor.mint_worker_runtime_actor(
             self.db,
             project_id=str(row["project_id"]),
             user_id=str(row["user_id"]),
             job_id=job,
         )
-        return await self._text(actor)
 
-    async def of_session(self, thread: str) -> str:
+    async def of_job(self, job: str) -> str:
+        return await self._text(await self._job_actor(job))
+
+    async def _session_actor(self, thread: str) -> Any:
         # A session of its own Pod gets its credential only with a live agent.
         await self.db.execute(
             "UPDATE threads SET execution_lane = 'stateless' WHERE id = $1",
             UUID(thread),
         )
-        actor = await runtime_actor.mint_thread_runtime_actor(self.db, thread_id=thread)
-        return await self._text(actor)
+        return await runtime_actor.mint_thread_runtime_actor(self.db, thread_id=thread)
+
+    async def of_session(self, thread: str) -> str:
+        return await self._text(await self._session_actor(thread))
 
     async def _text(self, actor: Any) -> str:
         answer = await self._ask(actor)

@@ -180,6 +180,11 @@ def is_same(caller: Caller, peer: Peer) -> bool:
     return bool(me.automation_id) and me.automation_id == peer.automation_id
 
 
+def short_label(peer: Peer) -> str:
+    """``HALL (job:3f9c1a2b)``."""
+    return f"{name_of(peer)} ({peer.kind}:{peer.id[:ID_CHARS]})"
+
+
 def addresses(kinds_and_ids: Iterable[tuple[str, str]]) -> dict[str, str]:
     """``job:3f9c1a2b`` for each ID, longer where two begin alike."""
     items = list(kinds_and_ids)
@@ -210,7 +215,7 @@ def _since(text: str, since: datetime | None, now: datetime) -> str:
     return f"{text} for {length}" if length else text
 
 
-def _talk(peer: Peer) -> str:
+def talk(peer: Peer) -> str:
     return "on the phone" if peer.transport == "sip" else "in a voice talk"
 
 
@@ -219,7 +224,7 @@ def doing(caller: Caller, peer: Peer, seen: Seen) -> str:
     now = seen.now
     if peer.on_call:
         whom = "somebody else" if caller.me.on_call else "somebody"
-        text = _since(f"{_talk(peer)} with {whom}", peer.call_since, now)
+        text = _since(f"{talk(peer)} with {whom}", peer.call_since, now)
         line = one_line(peer.line, NAME_CHARS)
         return f'{text}, line "{line}"' if line else text
     if peer.kind == "session":
@@ -265,6 +270,8 @@ def _row(caller: Caller, peer: Peer, seen: Seen, address: str) -> str:
         parts.append(f'"{title}"')
     if relation := _relation(caller, peer):
         parts.append(relation)
+    if caller.me.can_be_written and not peer.can_be_written:
+        parts.append("takes no messages")
     return ", ".join(parts)
 
 
@@ -273,7 +280,7 @@ def _me(caller: Caller, address: str) -> str:
     text = f"You are {name_of(me)} ({address})"
     if me.on_call:
         line = one_line(me.line, NAME_CHARS)
-        text += f", {_talk(me)}" + (f', line "{line}"' if line else "")
+        text += f", {talk(me)}" + (f', line "{line}"' if line else "")
     return text + "."
 
 

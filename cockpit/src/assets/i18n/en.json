@@ -73,6 +73,7 @@
       "stop_agent": "Stop subagent",
       "list_agents": "List subagents",
       "list_peers": "List other agents",
+      "message_peer": "Message another agent",
       "job_complete": "Complete job",
       "mark_complete": "Mark complete",
       "set_canvas": "Present in Canvas",
@@ -3167,6 +3168,7 @@
         "control_pending": "A session change is still being applied.",
         "pending_input_delivery": "New session input is still being settled.",
         "pending_scheduled_wake": "A scheduled update is still pending.",
+        "pending_peer_message": "A message from another agent is still on its way.",
         "pending_child": "A delegated task is still reporting back.",
         "pending_job_wake": "A job result is still being delivered.",
         "active_job": "A delegated job is still running.",
@@ -3226,6 +3228,8 @@
       "resumeSession": "Resume Session",
       "resuming": "Resuming...",
       "resumeFailed": "Failed to resume session",
+      "peerMessage": "Message from {{from}}",
+      "peerUnread": "{{from}} did not read this message",
       "subagentRecovery": {
         "resumed": "Resumed after the agent process was replaced",
         "finished": "{{done}} of {{total}} subagents finished",
@@ -3705,6 +3709,7 @@
       "stop_agent": "Stopping subagent",
       "list_agents": "Listing subagents",
       "list_peers": "Looking for other agents",
+      "message_peer": "Messaging another agent",
       "mark_complete": "Marking complete",
       "job_complete": "Completing job"
     },
@@ -6150,6 +6155,7 @@
     },
     "iter": "iter {{n}}",
     "human": "Human",
+    "event": "Event",
     "assistant": "Assistant",
     "reasoning": "Reasoning",
     "context": "Injected context",
@@ -6487,7 +6493,7 @@
       },
       "peers": {
         "label": "Other Agents",
-        "description": "Ability to see the other agents running in the same project. They see this agent too"
+        "description": "Ability to see the other agents running in the same project and to message them. They see this agent too"
       },
       "email": {
         "label": "Email",

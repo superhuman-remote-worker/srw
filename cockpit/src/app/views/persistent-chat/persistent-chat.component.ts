@@ -229,6 +229,7 @@ const TOOL_LABELS: Record<string, string> = {
     stop_agent: 'Stopping subagent',
     list_agents: 'Listing subagents',
     list_peers: 'Looking for other agents',
+    message_peer: 'Messaging another agent',
 
     // Job lifecycle
     mark_complete: 'Marking complete',
@@ -1740,6 +1741,16 @@ export function draftDefaultsRetryShown(isDraftSession: boolean, defaultsError: 
                       @if (r.retired) {
                         · {{ 'chat.system.subagentRecovery.retired' | transloco:{count: r.retired} }}
                       }
+                    </span>
+                  </div>
+                } @else if (turn.peerMessage; as peer) {
+                  <!-- Another running agent wrote. The rules the model gets
+                       around the message stay on hover. -->
+                  <div class="system-message" data-testid="peer-message" [attr.title]="turn.content">
+                    <app-icon size="sm" class="system-icon">forum</app-icon>
+                    <span class="peer-message">
+                      <span>{{ (peer.kind === 'unread' ? 'chat.system.peerUnread' : 'chat.system.peerMessage') | transloco: {from: peer.from} }}</span>
+                      <span class="peer-message-text">{{ peer.text }}</span>
                     </span>
                   </div>
                 } @else {
