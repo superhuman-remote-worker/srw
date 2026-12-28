@@ -464,38 +464,9 @@ func verifyRecord(body []byte) error {
 	return nil
 }
 
-// writeFileAtomically writes a file beside its destination and renames it
-// into place, so the destination is either the old file or all of the new
-// one.
 func writeFileAtomically(destination string, data []byte) error {
-	failed := func(err error) error {
-		return exit.New(exit.Failed, "cannot write %s: %v", destination, unwrapPath(err))
-	}
-	file, err := os.CreateTemp(filepath.Dir(destination), "."+filepath.Base(destination)+".*")
-	if err != nil {
-		return failed(err)
-	}
-	temporary := file.Name()
-	defer os.Remove(temporary)
-	if _, err := file.Write(data); err != nil {
-		file.Close()
-		return failed(err)
-	}
-	if err := file.Chmod(0o644); err != nil {
-		file.Close()
-		return failed(err)
-	}
-	if err := file.Sync(); err != nil {
-		file.Close()
-		return failed(err)
-	}
-	if err := file.Close(); err != nil {
-		return failed(err)
-	}
-	if err := os.Rename(temporary, destination); err != nil {
-		return failed(err)
-	}
-	return nil
+	_, err := copyFileAtomically(destination, bytes.NewReader(data), true, 0o644)
+	return err
 }
 
 // exportState is the cursor file of a project's export: what it was started

@@ -54,6 +54,11 @@ first, especially on shared Fedora hosts or when volumes must use a separate dis
   `install.sh` creates or validates this before Helm; manual installs must supply it.
 - **A `dockerconfigjson` pull secret** if you're pulling private GHCR images. Public images need no credentials.
 
+For knowledge base uploads, set `orchestrator.knowledgeFileMaxMb` to 1–100 MB
+(default 25, with 1 MB = 1,048,576 bytes). Allow request bodies at least that
+large at every reverse proxy in front of SRW. The nginx default is 1 MB.
+Each version of a file stays in the Git repository at full size.
+
 Optional but recommended:
 - **External Secrets Operator** + a backing store (Vault, AWS Secrets Manager, etc.) — see `externalSecrets.*`
 - **An OIDC IdP** if you don't want the bundled Keycloak (Azure AD, Google Workspace, Okta, etc.)
