@@ -791,6 +791,18 @@ class AsyncCockpitClient:
         await self.close()
 
     # =========================================================================
+    # The running session or job itself (``/api/session-runtime``)
+    # =========================================================================
+
+    @_create_retry_decorator()
+    async def list_peers(self) -> str:
+        """The other running agents of this run's project, as text. Only with
+        the run's credential (``identity="run"``)."""
+        response = await self._client.get("/api/session-runtime/peers")
+        response.raise_for_status()
+        return str(response.json()["text"])
+
+    # =========================================================================
     # Native manifests and canonical resources
     # =========================================================================
 

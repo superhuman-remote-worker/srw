@@ -13,16 +13,23 @@ from shared.orch_surface.client import AsyncCockpitClient
 from shared.permission_modes import TOOL_EFFECTS
 from shared.runtime_actor import RuntimeActorContext
 
-JobGroup = Literal["job_control", "job_inspection"]
+JobGroup = Literal["job_control", "job_inspection", "peers"]
 #: officer_supervision_surface §3 capability taxonomy. ``job_inspection`` stays
 #: the Cockpit umbrella/display group; caller DEFAULTS are evaluated at this
 #: finer plane boundary: bounded orchestrator actions (job_control),
 #: control-plane truth (job_observability), declared bounded disposition
 #: material (job_evidence), and the object plane (job_workspace) which the
 #: background officer never receives by default.
-JobPlane = Literal["job_control", "job_observability", "job_evidence", "job_workspace"]
+JobPlane = Literal[
+    "job_control", "job_observability", "job_evidence", "job_workspace", "peers"
+]
 CallerKind = Literal["mcp", "session", "officer", "job"]
 GrantKind = Literal["explicit"]
+#: Whose authority a call carries. ``caller``: the user and the scope the
+#: adapter knows. ``run``: the credential of the running session or job and
+#: nothing else, for the ``/api/session-runtime`` routes, which take the
+#: caller from it and refuse a request that names a user.
+Identity = Literal["caller", "run"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -131,10 +138,12 @@ class JobDescriptor:
     short_description: str
     description: str
     public_signature: inspect.Signature
+    module: str = "orchestrator.jobs"
+    identity: Identity = "caller"
 
     def registry_metadata(self) -> dict[str, Any]:
         metadata: dict[str, Any] = {
-            "module": "orchestrator.jobs",
+            "module": self.module,
             "function": self.name,
             "description": self.description,
             "short_description": self.short_description,
@@ -164,12 +173,20 @@ def descriptor(
     grant: GrantKind | None = None,
     gate: str | None = None,
     phases: tuple[str, ...] = ("strategic", "tactical"),
+    inventory: dict[str, JobDescriptor] | None = None,
+    module: str = "orchestrator.jobs",
+    identity: Identity = "caller",
 ) -> Callable[[JobHandler], JobHandler]:
-    """Declare one job operation from its signature, docstring, and metadata."""
+    """Declare one operation from its signature, docstring, and metadata.
+
+    ``inventory`` is where it is listed: the job operations by default, which
+    MCP registers whole. A family that is not for MCP keeps its own.
+    """
+    listed = _DESCRIPTORS if inventory is None else inventory
 
     def decorate(handler: JobHandler) -> JobHandler:
         name = handler.__name__
-        if name in _DESCRIPTORS:
+        if name in listed:
             raise RuntimeError(f"Duplicate job descriptor: {name}")
         signature = inspect.signature(handler)
         parameters = list(signature.parameters.values())
@@ -187,7 +204,7 @@ def descriptor(
         if effect not in TOOL_EFFECTS:
             raise TypeError(f"{name}: effect must be one of {TOOL_EFFECTS}")
         public_signature = signature.replace(parameters=parameters[2:])
-        _DESCRIPTORS[name] = JobDescriptor(
+        listed[name] = JobDescriptor(
             name=name,
             handler=handler,
             group=group,
@@ -200,6 +217,8 @@ def descriptor(
             short_description=short_description,
             description=description,
             public_signature=public_signature,
+            module=module,
+            identity=identity,
         )
         return handler
 
@@ -253,6 +272,16 @@ def make_bound_handler(
     async def invoke(*args: Any, **kwargs: Any) -> str:
         client = client_provider()
         caller = caller_provider()
+        if item.identity == "run":
+            refreshed, reason = await client.ensure_runtime_actor(caller.runtime_actor)
+            if not refreshed:
+                return (
+                    f"Not available: this run could not identify itself ({reason}). "
+                    "That is no answer to what you wanted to know."
+                )
+            with client.invocation_scope(runtime_actor=caller.runtime_actor):
+                outcome = await item.handler(client, caller, *args, **kwargs)
+            return result_adapter(outcome) if result_adapter else outcome
         # Scope stamping is lane-deliberate (officer_supervision_surface E2):
         # * MCP stamps its token scope (pre-unification contract).
         # * The plain SESSION lane deliberately does NOT — stamping it

@@ -240,6 +240,13 @@ export const TOOL_DESCRIPTORS: Record<string, ToolDescriptor> = {
         params: [],
         result: {kind: 'json'},
     },
+    list_peers: {
+        title: 'List other agents',
+        icon: 'diversity_3',
+        category: 'peers',
+        params: [],
+        result: {kind: 'text'},
+    },
     // notify_user renders as a first-class officer→user bubble (see `notify`
     // on ToolCardView); this descriptor is the fallback surface only.
     notify_user: {title: 'Message the user', icon: 'campaign', category: 'communication', params: [{key: 'subject', label: 'Subject', kind: 'text'}, {key: 'message', label: 'Message', kind: 'text'}, {key: 'urgency', label: 'Urgency', kind: 'text'}], result: {kind: 'text'}, subtitle: (a) => pickArg(a, ['subject', 'message'])},

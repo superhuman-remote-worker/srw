@@ -72,6 +72,7 @@
       "message_agent": "Subagent Nachricht senden",
       "stop_agent": "Subagent stoppen",
       "list_agents": "Subagents auflisten",
+      "list_peers": "Andere Agenten anzeigen",
       "job_complete": "Job abschließen",
       "mark_complete": "Als erledigt markieren",
       "set_canvas": "In Canvas präsentieren",
@@ -3703,6 +3704,7 @@
       "message_agent": "Sendet Subagent eine Nachricht",
       "stop_agent": "Stoppt Subagent",
       "list_agents": "Listet Subagents auf",
+      "list_peers": "Sucht andere Agenten",
       "mark_complete": "Markiert als abgeschlossen",
       "job_complete": "Schließt Auftrag ab"
     },
@@ -3724,6 +3726,7 @@
       "cloud": "Cloud-Speicher",
       "communication": "Kommunikation",
       "delegation": "Arbeit delegieren",
+      "peers": "Andere Agenten",
       "orchestrator": "Flottenverwaltung",
       "agent_catalog": "Experten und Skills nachschlagen",
       "catalog_authoring": "Experten und Automatisierungen erstellen",
@@ -3744,6 +3747,7 @@
       "communication": "Nachrichten",
       "core": "Aufgaben",
       "delegation": "Delegationen",
+      "peers": "Agentenabfragen",
       "email": "E-Mail-Aktionen",
       "evaluation": "Evaluationen",
       "git": "Git-Aktionen",
@@ -3782,6 +3786,7 @@
       "communication": "Nachricht",
       "core": "Aufgabe",
       "delegation": "Delegation",
+      "peers": "Agentenabfrage",
       "email": "E-Mail-Aktion",
       "evaluation": "Evaluation",
       "git": "Git-Aktion",
@@ -6470,6 +6475,10 @@
       "delegation": {
         "label": "Delegation",
         "description": "Kann Subagenten im Vorder- oder Hintergrund starten und steuern"
+      },
+      "peers": {
+        "label": "Andere Agenten",
+        "description": "Kann sehen, welche anderen Agenten im selben Projekt laufen. Sie sehen auch diesen Agenten"
       },
       "email": {
         "label": "E-Mail",

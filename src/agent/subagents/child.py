@@ -59,6 +59,9 @@ logger = logging.getLogger(__name__)
 CONTROL_PLANE_CATEGORIES = frozenset(
     {
         "delegation",
+        # A child shares its parent's credential, so to the other agents it
+        # would be its parent.
+        "peers",
         "core",
         "communication",
         "loop",

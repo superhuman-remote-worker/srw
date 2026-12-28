@@ -30,6 +30,7 @@ export const JOB_TOOL_CATEGORIES: ToolCategoryMeta[] = [
   { key: 'shell', label: 'Shell', icon: 'terminal', description: 'Ability to run shell commands in a sandboxed terminal' },
   { key: 'communication', label: 'Communication', icon: 'mail', description: 'Ability to send email messages to you or your team' },
   { key: 'delegation', label: 'Delegation', icon: 'account_tree', description: 'Ability to spawn subagents that work in parallel' },
+  { key: 'peers', label: 'Other Agents', icon: 'diversity_3', description: 'Ability to see the other agents running in the same project. They see this agent too' },
 ];
 
 /** Session creation also shows SRW, knowledge, and git categories. */

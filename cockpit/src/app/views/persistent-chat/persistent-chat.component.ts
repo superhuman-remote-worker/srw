@@ -228,6 +228,7 @@ const TOOL_LABELS: Record<string, string> = {
     message_agent: 'Messaging subagent',
     stop_agent: 'Stopping subagent',
     list_agents: 'Listing subagents',
+    list_peers: 'Looking for other agents',
 
     // Job lifecycle
     mark_complete: 'Marking complete',
@@ -265,6 +266,7 @@ const CATEGORY_NOUNS_ONE: Record<string, string> = {
     cloud: 'cloud op',
     communication: 'message',
     delegation: 'delegation',
+    peers: 'agent lookup',
     orchestrator: 'fleet op',
     evaluation: 'eval',
     agent_catalog: 'catalog lookup',
@@ -302,6 +304,7 @@ const CATEGORY_NOUNS: Record<string, string> = {
     cloud: 'cloud ops',
     communication: 'messages',
     delegation: 'delegations',
+    peers: 'agent lookups',
     orchestrator: 'fleet ops',
     evaluation: 'evals',
     agent_catalog: 'catalog lookups',
@@ -344,6 +347,7 @@ const CATEGORY_LABELS: Record<string, string> = {
     cloud: 'Cloud storage',
     communication: 'Communication',
     delegation: 'Delegating work',
+    peers: 'Other agents',
     orchestrator: 'Fleet management',
     evaluation: 'Evaluation',
 };

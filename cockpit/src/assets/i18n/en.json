@@ -72,6 +72,7 @@
       "message_agent": "Message subagent",
       "stop_agent": "Stop subagent",
       "list_agents": "List subagents",
+      "list_peers": "List other agents",
       "job_complete": "Complete job",
       "mark_complete": "Mark complete",
       "set_canvas": "Present in Canvas",
@@ -3703,6 +3704,7 @@
       "message_agent": "Messaging subagent",
       "stop_agent": "Stopping subagent",
       "list_agents": "Listing subagents",
+      "list_peers": "Looking for other agents",
       "mark_complete": "Marking complete",
       "job_complete": "Completing job"
     },
@@ -3724,6 +3726,7 @@
       "cloud": "Cloud storage",
       "communication": "Communication",
       "delegation": "Delegating work",
+      "peers": "Other agents",
       "orchestrator": "Fleet management",
       "agent_catalog": "Looking up experts and skills",
       "catalog_authoring": "Authoring experts and automations",
@@ -3744,6 +3747,7 @@
       "communication": "messages",
       "core": "tasks",
       "delegation": "delegations",
+      "peers": "agent lookups",
       "email": "mail ops",
       "evaluation": "evals",
       "git": "git ops",
@@ -3782,6 +3786,7 @@
       "communication": "message",
       "core": "task",
       "delegation": "delegation",
+      "peers": "agent lookup",
       "email": "mail op",
       "evaluation": "eval",
       "git": "git op",
@@ -6479,6 +6484,10 @@
       "delegation": {
         "label": "Delegation",
         "description": "Ability to spawn and control foreground or background subagents"
+      },
+      "peers": {
+        "label": "Other Agents",
+        "description": "Ability to see the other agents running in the same project. They see this agent too"
       },
       "email": {
         "label": "Email",
