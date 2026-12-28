@@ -5921,7 +5921,10 @@ def create_audited_tool_node(
         # budgets, so the batch runs without the SSH-wedge watchdog — and a
         # co-batched workspace call must not ride along unbounded. Those
         # calls are rejected per call (same merge as the phase gate) and
-        # re-issued by the model in the next turn.
+        # re-issued by the model in the next turn. A call to another agent
+        # rides along: it touches no workspace and has a deadline of its own,
+        # and behind a ``then_wait`` it would leave minutes after the caller
+        # heard that it was passed on.
         delegation_idx = {
             i
             for i, tc in enumerate(tool_calls_info)
@@ -5935,6 +5938,11 @@ def create_audited_tool_node(
             delegation_idx = set()
         cobatched_idx: set = set()
         delegation_batch = bool(delegation_idx)
+        delegation_run_idx = delegation_idx | {
+            i
+            for i, tc in enumerate(tool_calls_info)
+            if i not in rejected_idx and _get_tool_category(tc["name"]) == "peers"
+        }
         delegation_spawn_count = sum(
             1 for i in delegation_idx if tool_calls_info[i]["name"] == "delegate_agent"
         )
@@ -5942,10 +5950,10 @@ def create_audited_tool_node(
             cobatched_idx = {
                 i
                 for i in range(len(tool_calls_info))
-                if i not in rejected_idx and i not in delegation_idx
+                if i not in rejected_idx and i not in delegation_run_idx
             }
             legal_calls = [
-                tc for i, tc in enumerate(tool_calls_info) if i in delegation_idx
+                tc for i, tc in enumerate(tool_calls_info) if i in delegation_run_idx
             ]
         rejected_idx_all = rejected_idx | cobatched_idx
         cobatched_calls = {id(tool_calls_info[i]) for i in cobatched_idx}
