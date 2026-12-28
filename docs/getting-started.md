@@ -19,6 +19,48 @@ The same Helm chart powers each installation.
 Each opens Cockpit, SRW's web app, where you add models and
 start work. That part is described at the end of this page.
 
+## Requirements
+
+For a [Docker trial](trial.md#host-sizing), start with **2 vCPU and 6 GiB
+RAM** on Linux amd64. Both trial images also ran on 4 GiB, with about
+250 MiB available at peak. Allow **25 GiB of free space** on Docker's
+storage filesystem, plus space for any downloaded archive and your data.
+
+For **Evaluation on k3s**, we recommend **4 vCPU and 8 GiB RAM**. This
+profile includes Nextcloud and keeps a spare worker ready. On the smaller
+3 vCPU, 7 GiB node, the job finished, but the spare worker had to wait
+32 seconds for the workspace to release resources.
+
+### Measured memory use
+
+| Setup | Host | Light jobs | Idle RAM | Peak RAM |
+|---|---|---:|---:|---:|
+| Docker trial | 2 vCPU, 4 GiB | 1 | 2.90 GiB | 3.57 GiB |
+| Preloaded Docker trial | 2 vCPU, 4 GiB | 1 | 3.03 GiB | 3.58 GiB |
+| Preloaded Docker trial | 2 vCPU, 6 GiB | 2 concurrent | 3.04 GiB | 4.28 GiB |
+| Evaluation v0.6.1 | 3 vCPU, 7 GiB | 1 | 3.75 GiB | 4.26 GiB |
+| Evaluation v0.6.1 | 4 vCPU, 8 GiB | 1 | 3.77 GiB | 4.45 GiB |
+
+We sampled memory every two seconds across each dedicated Linux VM,
+including the OS and cluster services. Idle RAM is the median after
+startup. Peak RAM is the highest sample during the jobs and worker
+replacement. Each run kept a chat open while the jobs wrote, read and
+delivered small files through Git. The VMs had no swap. A test endpoint
+supplied model replies and the browser ran on a separate machine.
+
+Kubernetes schedules pods using their resource requests. When the two
+Evaluation workers overlapped, the pods requested **3.23 vCPU and
+6.82 GiB RAM** even though the node used only 4.45 GiB at peak. Allow
+extra capacity for parallel work, builds, optional services and local
+model inference.
+
+### Production and development
+
+Start planning with **8 vCPU and 16 GiB RAM** for the Production platform
+or a [full k3d development cluster](local-kubernetes.md#prerequisites).
+Size production clusters for the workload and availability you need.
+Include memory for each running VM if you use KubeVirt.
+
 ## Install with the generated installer
 
 Open <https://superhuman-remote-worker.com/configure>. The page runs in your
@@ -62,32 +104,7 @@ The ZIP contains:
 - `runbook.md` — the same steps the page shows, from preparing the node to the
   first login.
 
-### Requirements
-
-Choose a size for the work you want to try. These tests used dedicated
-Linux VMs without swap, a browser on another machine and a test endpoint
-that supplied model replies. Each run kept a chat open while the jobs
-wrote, read and delivered small files through Git.
-
-| Setup | Host size | Idle RAM | Tested workload |
-|---|---|---:|---|
-| [Docker trial](trial.md#host-sizing) | 2 vCPU, 4 GiB | 2.9–3.0 GiB | One chat and one light job |
-| Preloaded Docker trial | 2 vCPU, 6 GiB | 3.0 GiB | One chat and two simultaneous light jobs |
-| Evaluation on k3s | 4 vCPU, 8 GiB recommended | 3.8 GiB | One chat and one light job with bundled Nextcloud |
-
-Idle RAM includes the OS and cluster services. The smallest node we
-tested with **Evaluation v0.6.1** had **3 vCPU and 7 GiB RAM**. The job
-finished, but Kubernetes had to wait for the workspace to release
-resources before it could start the spare worker.
-
-On the recommended node, Evaluation used about 4.45 GiB at peak.
-Kubernetes needed room for 3.23 vCPU and 6.82 GiB of pod requests
-while the workers overlapped. Allow extra capacity for parallel work,
-builds, optional services and local models.
-
-For **Production**, start planning with 8 vCPU and 16 GiB RAM for the
-platform. Size the cluster for your actual workload and availability
-requirements. Include memory for each running VM if you use KubeVirt.
+### Installer prerequisites
 
 - **An existing cluster:** Kubernetes 1.28 or newer, an ingress controller, a
   default StorageClass, and a CNI that enforces NetworkPolicy (Calico, Cilium,

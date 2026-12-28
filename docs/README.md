@@ -19,6 +19,7 @@ the site; edit it on GitHub and the site follows.
 
 | If you want to… | Read… |
 |---|---|
+| Check CPU, RAM and disk space before installing | [Hardware requirements](getting-started.md#requirements) |
 | Try SRW on a Linux workstation with Docker | [One-container trial](trial.md) |
 | Install SRW and run a first session and job | [Get started](getting-started.md) |
 | Understand experts, workspaces, connectors, sessions and jobs | [Concepts](concepts.md) |

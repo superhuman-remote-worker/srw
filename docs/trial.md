@@ -13,16 +13,17 @@ test data and trusted workloads. Keep the port bound to loopback.
 
 ## Host sizing
 
-The smallest machine we tested for chat and one light job had **2 vCPU
-and 4 GiB RAM**. Choose **2 vCPU and 6 GiB RAM** for two light jobs at
-once or more room for other processes. These are whole Linux VM sizes.
-Keep model inference on another machine or budget for it separately.
+Both the connected and preloaded trials ran a chat and one light job on
+**2 vCPU and 4 GiB RAM**. We recommend **2 vCPU and 6 GiB RAM** for more
+headroom. The preloaded trial ran two light jobs at once on that size.
+Reserve **25 GiB of free disk space** for either trial. Keep model
+inference on another machine or budget for it separately.
 
 | Trial on a dedicated Linux VM | Idle RAM | Peak RAM during jobs |
 | --- | ---: | ---: |
-| Connected, 2 vCPU, 4 GiB, one job | 2.9 GiB | 3.6 GiB |
-| Preloaded, 2 vCPU, 4 GiB, one job | 3.0 GiB | 3.6 GiB |
-| Preloaded, 2 vCPU, 6 GiB, two concurrent jobs | 3.0 GiB | 4.3 GiB |
+| Connected, 2 vCPU, 4 GiB, one job | 2.90 GiB | 3.57 GiB |
+| Preloaded, 2 vCPU, 4 GiB, one job | 3.03 GiB | 3.58 GiB |
+| Preloaded, 2 vCPU, 6 GiB, two concurrent jobs | 3.04 GiB | 4.28 GiB |
 
 All runs kept a chat workspace open after two messages. Each job wrote
 a small file, read it back and delivered it through Git. A test endpoint
@@ -31,8 +32,8 @@ supplied the model responses. We sampled total memory minus Linux
 The 4 GiB VMs had only about 250 MiB available at the busiest point.
 Large repositories, builds and additional sessions can need much more.
 
-Allow **25 GiB of free space** on Docker's storage filesystem for a
-first trial. After the jobs, disk use including the OS was about
+Check free space on Docker's storage filesystem. After the jobs,
+disk use including the OS was about
 16 GiB for the connected trial and 18 GiB for the preloaded trial.
 Leave additional space for the downloaded archive, growing workspaces
 and data.

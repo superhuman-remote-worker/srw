@@ -10,6 +10,7 @@
 [Website](https://superhuman-remote-worker.com/) ·
 [Documentation](https://docs.superhuman-remote-worker.com/) ·
 [Get started](docs/getting-started.md) ·
+[Hardware requirements](#hardware-requirements) ·
 [Helm install](helm/README.md)
 
 [![SRW — A complete agent platform, under your control. Travertine banner with a three-pillar Roman temple.](docs/assets/readme-hero.png)](https://superhuman-remote-worker.com/)
@@ -98,11 +99,28 @@ manage citations, delegate work to other agents, and
 
 ## Quick start
 
-On Linux amd64, [try SRW in one Docker container](docs/trial.md) with
-**2 vCPU and 4 GiB RAM** for one light job. We tested two simultaneous
-jobs with **2 vCPU and 6 GiB RAM**. Allow extra capacity for local models.
+### Hardware requirements
 
-The trial runs its own K3s node, serves Cockpit at <https://localhost:8443>
+You can [try SRW in one Docker container](docs/trial.md) on a Linux amd64
+machine with **2 vCPU, 4 GiB RAM and 25 GiB of free disk space**.
+
+| Setup | Smallest tested host | Recommended host | Idle RAM | Peak RAM |
+|---|---|---|---:|---:|
+| Docker trial | 2 vCPU, 4 GiB | **2 vCPU, 6 GiB** | 2.90 GiB | 3.57 GiB |
+| Preloaded Docker trial (offline) | 2 vCPU, 4 GiB | **2 vCPU, 6 GiB** | 3.03 GiB | 3.58 GiB |
+| Kubernetes Evaluation | 3 vCPU, 7 GiB | **4 vCPU, 8 GiB** | 3.75 GiB | 4.26 GiB |
+
+RAM figures cover the entire smallest tested host in each row. We measured
+idle use after startup and peak use with a chat open and one light job.
+The 6 GiB trial handled two jobs at once. The 8 GiB Evaluation node had
+room to start a spare worker while the first was still running.
+Budget separately for local model inference and larger workloads.
+See [measurements and production sizing](docs/getting-started.md#requirements).
+
+### Try SRW with Docker
+
+The [Docker trial](docs/trial.md#start-the-trial) runs its own K3s node,
+serves Cockpit at <https://localhost:8443>
 and generates an administrator login. It needs privileged Docker access on
 a trusted machine. A preloaded build can start without registry access.
 
@@ -119,9 +137,7 @@ k3s, or a cluster you already have.
    session and job.
 
 The bundled **Evaluation** profile includes Nextcloud and keeps an agent
-ready. We tested it on a single k3s node with **4 vCPU and 8 GiB RAM**.
-See [hardware requirements](docs/getting-started.md#requirements) for
-workload assumptions and production sizing.
+ready.
 
 One tool-capable model can serve both **chat** and **auxiliary**. Connect a
 supported subscription, add a provider key or point SRW to your own
