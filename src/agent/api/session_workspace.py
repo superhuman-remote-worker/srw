@@ -31,6 +31,7 @@ from agent.api.session_identity import (
     pinned_runtime_generation_advertised,
 )
 from agent.services.cloud_sync.protected_lower import is_protected_reader_transport
+from shared.personal_memory import GRANT_KEY as PERSONAL_MEMORY_GRANT_KEY
 from shared.session_subagent_batch import (
     SESSION_SUBAGENT_BATCH_SETTLE_CONTRACT_KEY,
     SESSION_SUBAGENT_FANOUT_KEY,
@@ -797,6 +798,7 @@ async def poll_workspace_ready(
                     SESSION_SUBAGENT_BATCH_SETTLE_CONTRACT_KEY
                 ),
                 SESSION_SUBAGENT_FANOUT_KEY: ws.get(SESSION_SUBAGENT_FANOUT_KEY),
+                PERSONAL_MEMORY_GRANT_KEY: ws.get(PERSONAL_MEMORY_GRANT_KEY),
                 "session_runtime_generation": ws.get("session_runtime_generation"),
                 # Server-derived provisioner authority must survive this
                 # normalization boundary. PersistentSession deliberately does
@@ -930,6 +932,7 @@ async def poll_workspace_ready(
                     SESSION_SUBAGENT_BATCH_SETTLE_CONTRACT_KEY
                 ),
                 SESSION_SUBAGENT_FANOUT_KEY: ws.get(SESSION_SUBAGENT_FANOUT_KEY),
+                PERSONAL_MEMORY_GRANT_KEY: ws.get(PERSONAL_MEMORY_GRANT_KEY),
                 "session_runtime_generation": ws.get("session_runtime_generation"),
                 "workspace_generation": workspace_generation,
                 "workspace_runtime_incarnation": workspace_runtime_incarnation,
