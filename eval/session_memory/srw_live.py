@@ -81,7 +81,7 @@ class Srw:
         digest = hashlib.sha256(token.encode()).hexdigest()
         self.user = psql(
             "INSERT INTO auth_tokens (user_id, name, token_hash, token_prefix, kind, scope, scopes, expires_at) "
-            f"SELECT id, '{self.run_id}', '{digest}', 'ak_gate', 'api', 'user', ARRAY['admin']::text[], "
+            f"SELECT id, '{self.run_id}', '{digest}', 'ak_gate', 'api', 'user', ARRAY['admin', 'memory:read', 'memory:write']::text[], "
             f"now() + interval '6 hours' FROM users WHERE email = '{admin}' RETURNING user_id;"
         ).splitlines()[0]
         self.http = httpx.Client(
@@ -96,6 +96,14 @@ class Srw:
         self.project = self.api(
             "POST", "/api/projects", json={"name": self.run_id, "user_id": self.user}
         )["id"]
+        # Every session of the run starts as this one (a project's memory).
+        self.memory = os.environ.get("SESSION_MEMORY_EVAL_AS")
+        if self.memory:
+            self.api(
+                "POST",
+                f"/api/projects/{self.project}/memories",
+                json={"name": self.memory},
+            )
         self.expert = str(
             self.api(
                 "POST",
@@ -184,6 +192,7 @@ class Srw:
                 "expert": self.expert,
                 "permission_mode": "autonomous",
                 "config_override": {"workspace": {"backend": "none"}},
+                **({"memory": self.memory} if self.memory else {}),
             },
         )
         thread = str(made.get("thread_id") or made.get("id") or made["thread"]["id"])

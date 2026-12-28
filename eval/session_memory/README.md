@@ -46,5 +46,9 @@ started again. `--grade-only` and `--judge-only` grade stored answers again.
 `SESSION_MEMORY_EVAL_OWN_PERSON=1` gives the run a person of its own, for a
 cluster with personal memory switched on; that person is locked at the end.
 
+`SESSION_MEMORY_EVAL_AS=Anna` starts every session of a run with one memory of
+the project, made for it. Compare with a run without: what the sessions learn
+should not get worse when they have a memory next to the project's notes.
+
 The cluster has to run this branch's agent image and orchestrator. More than
 about six sessions at once wait for each other and only make the times worse.
