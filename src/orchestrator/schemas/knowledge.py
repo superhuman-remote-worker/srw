@@ -66,6 +66,9 @@ class KnowledgeMaterializeRequest(BaseModel):
     job_id: str | None = Field(
         None, description="Writing job UUID, for per-job commit attribution"
     )
+    session_id: str | None = Field(
+        None, description="Writing session UUID, for commit attribution"
+    )
     expected_blob_sha: str | None = Field(
         None,
         description=(
@@ -106,6 +109,9 @@ class KnowledgeDeleteRequest(BaseModel):
     slug: str = Field(..., description="Note id — knowledge/<slug>.md in the KB repo")
     job_id: str | None = Field(
         None, description="Calling job UUID, for commit attribution"
+    )
+    session_id: str | None = Field(
+        None, description="Calling session UUID, for commit attribution"
     )
     reason: str | None = Field(
         None, description="Why — journaled in the commit message"

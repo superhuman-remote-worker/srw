@@ -1309,6 +1309,7 @@ class TestCloseBacklogTicket:
         gitea.change_files = AsyncMock(return_value=True)
         gitea.list_tree = _tree_of(gitea)
 
+        critic_job = str(uuid.uuid4())
         ok = await close_backlog_ticket(
             vector_db,
             gitea,
@@ -1316,9 +1317,13 @@ class TestCloseBacklogTicket:
             "feature-x",
             "resolved",
             postgres_db=_repo_db(),
+            job_id=critic_job,
         )
 
         assert ok is True
+        assert gitea.change_files.await_args.kwargs["message"] == (
+            f"kb: feature-x\n\nSRW-Via: agent\nSRW-Job: {critic_job}"
+        )
         written = gitea.change_files.await_args.args[2][0]["content_b64"]
         import base64
 

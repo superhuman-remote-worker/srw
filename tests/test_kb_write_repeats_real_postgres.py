@@ -29,6 +29,7 @@ pytest.importorskip("testcontainers.postgres")
 from orchestrator.database.migrate import run_migrations  # noqa: E402
 from orchestrator.database.postgres import PostgresDB  # noqa: E402
 from orchestrator.services import kb_materialize as km  # noqa: E402
+from orchestrator.services.kb_note_commands import Actor  # noqa: E402
 from orchestrator.services.kb_reindex import KbRepoRef, note_fields  # noqa: E402
 from shared.runtime.knowledge.gardener import parse_note_md  # noqa: E402
 from shared.runtime.knowledge.note_changes import NoteChange  # noqa: E402
@@ -200,7 +201,7 @@ class TestRefusedIsToldApartFromFailed:
         desk.forge.script("lose_answer")
         result = await desk.write(V1, mode="create")
         assert result["status"] == "committed"
-        assert desk.forge.log(REPO, PATH) == [f"kb: {SLUG}"]
+        assert desk.forge.log(REPO, PATH) == [f"kb: {SLUG}\n\nSRW-Via: system"]
 
     @pytest.mark.asyncio
     async def test_a_create_somebody_else_won_is_refused(self, desk):
@@ -269,11 +270,41 @@ class TestARepeatNeverReplacesNewerText:
     async def test_a_stuck_update_lands_when_nobody_changed_the_note(self, desk):
         desk.outside(V1)
         desk.forge.down = True
-        stuck = await desk.write(V2, mode="update", expected_blob_sha=blob_id(V1))
+        job = str(uuid.uuid4())
+        stuck = await desk.write(
+            V2, mode="update", expected_blob_sha=blob_id(V1), job_id=job
+        )
         assert stuck["retry_state"] == "retryable"
         desk.forge.down = False
         assert [r["status"] for r in await desk.sweep()] == ["committed"]
         assert desk.text() == V2
+        assert desk.forge.log(REPO, PATH)[0] == (
+            f"kb: {SLUG} (job {job[:8]})\n\nSRW-Via: agent\nSRW-Job: {job}"
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("session", [False, True])
+    async def test_a_repeated_change_uses_only_the_run_the_ledger_knows(
+        self, desk, session
+    ):
+        desk.outside(V1)
+        desk.forge.script(*["collide"] * 5)
+        run = str(uuid.uuid4())
+        await km.materialize_knowledge_change(
+            postgres_db=desk.ledger,
+            gitea_client=desk.forge,
+            project_id=desk.project,
+            slug=SLUG,
+            change=NoteChange(append="Pears"),
+            job_id=None if session else run,
+            session_id=run if session else None,
+        )
+        assert [r["status"] for r in await desk.sweep()] == ["committed"]
+        assert desk.forge.log(REPO, PATH)[0] == (
+            f"kb: {SLUG}\n\nSRW-Via: system"
+            if session
+            else f"kb: {SLUG} (job {run[:8]})\n\nSRW-Via: agent\nSRW-Job: {run}"
+        )
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -344,9 +375,13 @@ class TestARepeatNeverReplacesNewerText:
     async def test_a_stuck_delete_of_an_unchanged_note_is_done_later(self, desk):
         desk.outside(V1)
         desk.forge.script(*["collide"] * 5)
-        await desk.delete()
+        job = str(uuid.uuid4())
+        await desk.delete(job_id=job, reason="Duplicate list\nSRW-Via: api")
         assert [r["status"] for r in await desk.sweep()] == ["committed"]
         assert desk.text() is None
+        assert desk.forge.log(REPO, PATH)[0] == (
+            f"kb: delete {SLUG} (job {job[:8]})\n\nreason: Duplicate list\n\nSRW-Via: agent\nSRW-Job: {job}"
+        )
 
     @pytest.mark.asyncio
     async def test_a_delete_that_never_saw_the_note_removes_nothing_later(self, desk):
@@ -358,7 +393,8 @@ class TestARepeatNeverReplacesNewerText:
         assert desk.text() == V1
 
     @pytest.mark.asyncio
-    async def test_a_tag_change_is_applied_to_the_newest_text(self, desk):
+    @pytest.mark.parametrize("job_id", [None, "48f41704-89ae-4a46-9e20-304232332162"])
+    async def test_a_tag_change_is_applied_to_the_newest_text(self, desk, job_id):
         """Nobody's text is at stake here, so the repeat still does its work."""
         desk.outside(V1)
         desk.forge.script(*["collide"] * 5)
@@ -368,11 +404,15 @@ class TestARepeatNeverReplacesNewerText:
             project_id=desk.project,
             slug=SLUG,
             status="resolved",
+            actor=None if job_id else Actor(str(uuid.uuid4()), "cockpit"),
+            job_id=job_id,
         )
         desk.outside(V3)
         assert [r["status"] for r in await desk.sweep()] == ["committed"]
         assert "status: resolved" in desk.text()
         assert "Only apples" in desk.text()
+        trailers = f"SRW-Via: agent\nSRW-Job: {job_id}" if job_id else "SRW-Via: system"
+        assert desk.forge.log(REPO, PATH)[0] == f"kb: {SLUG}\n\n{trailers}"
 
 
 class TestARefusedTextCanBeSentAgain:

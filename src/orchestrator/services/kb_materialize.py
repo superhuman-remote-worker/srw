@@ -34,7 +34,7 @@ import re
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any, Callable, Mapping, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Callable, Mapping, Optional, Tuple
 
 from orchestrator.services.kb_forge import kb_client_for_repo
 from shared.backlog_tags import normalize_tags
@@ -53,6 +53,9 @@ from orchestrator.services.kb_reindex import (
 )
 from shared.runtime.services.knowledge_store import ANY_VERSION
 from shared.runtime.knowledge.chunker import embedding_version_for_service
+
+if TYPE_CHECKING:
+    from orchestrator.services.kb_note_commands import Actor
 
 logger = logging.getLogger(__name__)
 
@@ -119,17 +122,75 @@ def git_blob_sha(data: bytes) -> str:
     return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()  # noqa: S324
 
 
-def _commit_message(slug: str, job_id: Optional[str]) -> str:
-    """Commit text naming the note and the job that wrote it.
+#: Ledger operations that hold a change (JSON) instead of a whole file.
+METADATA_UPDATE = "metadata-update"
+CHANGE = "change"
 
-    §3's *"which job changed what note when"*: the subject carries the short
-    id for ``git log --oneline`` readability, the body the full UUID in a line
-    of the form every write has (``kb_note_commands``), for the history.
-    """
-    job = str(job_id or "").strip()
-    if not job:
-        return f"kb: {slug}"
-    return f"kb: {slug} (job {job[:8]})\n\nSRW-Via: agent\nSRW-Job: {job}"
+
+def _uuid(value: Any) -> str | None:
+    try:
+        return str(uuid.UUID(str(value))) if value else None
+    except ValueError:
+        return None
+
+
+def _delete_reason(reason: str | None) -> str | None:
+    """Keep the journal entry separate from SRW's own lines."""
+    lines = (
+        line
+        for line in str(reason or "").splitlines()
+        if not line.strip().lower().startswith("srw-")
+    )
+    return " ".join(" ".join(lines).split())[:500] or None
+
+
+@dataclass(frozen=True)
+class CommitAttribution:
+    """Only a job can also stamp the ledger and the index."""
+
+    trailers: str
+    job_id: str | None
+
+
+def commit_attribution(
+    *,
+    actor: Actor | None = None,
+    job_id: str | None = None,
+    session_id: str | None = None,
+) -> CommitAttribution:
+    """Keep external ids on their own lines, even in a repeated write."""
+    job = _uuid(job_id) if not session_id else None
+    session = _uuid(session_id)
+    user = _uuid(actor.user_id) if actor else None
+    via = "agent" if job_id or session_id else "system"
+    if actor and actor.via in {"cockpit", "api", "mcp"}:
+        via = actor.via
+
+    lines = []
+    if user:
+        lines.append(f"SRW-User: {user}")
+    lines.append(f"SRW-Via: {via}")
+    if job:
+        lines.append(f"SRW-Job: {job}")
+    if session:
+        lines.append(f"SRW-Session: {session}")
+    return CommitAttribution("\n".join(lines), job)
+
+
+def _commit_message(
+    slug: str,
+    writer: CommitAttribution,
+    *,
+    operation: str | None = None,
+    reason: str | None = None,
+) -> str:
+    """A ticket close keeps its short subject even when we know the job."""
+    subject = f"kb: {'delete ' if operation == 'delete' else ''}{slug}"
+    if writer.job_id and operation != METADATA_UPDATE:
+        subject += f" (job {writer.job_id[:8]})"
+    if reason and (text := _delete_reason(reason)):
+        subject += f"\n\nreason: {text}"
+    return f"{subject}\n\n{writer.trailers}"
 
 
 def _result(
@@ -338,7 +399,8 @@ async def _materialize_knowledge_note_once(
     project_id: str,
     slug: str,
     content: str,
-    job_id: Optional[str] = None,
+    writer: CommitAttribution,
+    intent_operation: str | None = None,
     resolved_repo: Any = None,
     repo_client: Any = None,
     expected_blob_sha: Optional[str] = None,
@@ -361,8 +423,8 @@ async def _materialize_knowledge_note_once(
         slug: Note id — the file stem the reindexer matches rows on.
         content: Fully rendered OKF markdown. Rendering stays with the caller;
             the orchestrator does not know OKF's note format.
-        job_id: Writing job, for per-job commit attribution (§3). Optional —
-            persistent sessions have no job.
+        writer: Attribution for all attempts at this write.
+        intent_operation: Metadata changes keep the plain note subject.
         expected_blob_sha: Compare-and-swap token (kb_gardening G3). The blob
             SHA the caller read before deciding to rewrite; when given, the
             write is refused with ``failed/precondition-failed`` if the tree
@@ -436,6 +498,7 @@ async def _materialize_knowledge_note_once(
         return _result(_STATUS_FAILED, reason="invalid-slug")
 
     slug = str(slug).strip()
+    message = _commit_message(slug, writer, operation=intent_operation)
     path = note_repo_path(slug)
 
     if plan is None and not str(content or "").strip():
@@ -598,7 +661,7 @@ async def _materialize_knowledge_note_once(
             payload["sha"] = blob_sha
         try:
             committed = await repo_client.change_files(
-                repo_name, branch, [payload], message=_commit_message(slug, job_id)
+                repo_name, branch, [payload], message=message
             )
         except Exception as e:  # noqa: BLE001 — non-fatal by contract
             logger.error(
@@ -617,7 +680,7 @@ async def _materialize_knowledge_note_once(
                 repo_name,
                 branch,
                 operation,
-                f", job {str(job_id)[:8]}" if job_id else "",
+                f", job {writer.job_id[:8]}" if writer.job_id else "",
             )
             return {
                 **_result(_STATUS_COMMITTED, operation=operation, **common),
@@ -645,10 +708,6 @@ async def _materialize_knowledge_note_once(
         **base,
     }
 
-
-#: Ledger operations that hold a change (JSON) instead of a whole file.
-METADATA_UPDATE = "metadata-update"
-CHANGE = "change"
 
 #: ``skipped`` reasons that still prove the desired state is on the branch:
 #: the identical bytes are already there (write), or the path is already gone
@@ -790,7 +849,7 @@ async def _attempt_content_intent(
     project_id: str,
     slug: str,
     content: str,
-    job_id: Optional[str],
+    writer: CommitAttribution,
     expected_blob_sha: Optional[str] = None,
     resolved_repo: Any = None,
     mode: Optional[str] = None,
@@ -821,7 +880,7 @@ async def _attempt_content_intent(
                 project_id=project_id,
                 slug=slug,
                 content=content,
-                job_id=job_id,
+                writer=writer,
                 expected_blob_sha=expected_blob_sha,
                 resolved_repo=resolved_repo,
                 mode=mode,
@@ -1032,7 +1091,7 @@ async def _materialize_note_canonical(
     project_id: str,
     slug: str,
     content: str,
-    job_id: Optional[str] = None,
+    writer: CommitAttribution,
     expected_blob_sha: Optional[str] = None,
     mode: Optional[str] = None,
 ) -> dict[str, Any]:
@@ -1084,7 +1143,7 @@ async def _materialize_note_canonical(
             note_id=str(slug),
             content=content_text,
             content_hash=content_hash,
-            job_id=job_id,
+            job_id=writer.job_id,
             expected_blob_sha=str(expected_blob_sha or "").strip() or None,
             write_mode=mode,
         )
@@ -1133,7 +1192,7 @@ async def _materialize_note_canonical(
         project_id=project_id,
         slug=slug,
         content=content_text,
-        job_id=job_id,
+        writer=writer,
         expected_blob_sha=expected_blob_sha,
         resolved_repo=resolved_repo,
         mode=mode,
@@ -1148,6 +1207,7 @@ async def materialize_knowledge_note(
     slug: str,
     content: str,
     job_id: Optional[str] = None,
+    session_id: str | None = None,
     store: Any = None,
     embedding_service: Any = None,
     retrieval_messages: Optional[list[str]] = None,
@@ -1171,13 +1231,14 @@ async def materialize_knowledge_note(
     ``mode`` (``"create"``/``"update"``/``None``) is the caller's intent; see
     :func:`_materialize_knowledge_note_once`.
     """
+    writer = commit_attribution(job_id=job_id, session_id=session_id)
     result = await _materialize_note_canonical(
         postgres_db=postgres_db,
         gitea_client=gitea_client,
         project_id=project_id,
         slug=slug,
         content=content,
-        job_id=job_id,
+        writer=writer,
         expected_blob_sha=expected_blob_sha,
         mode=mode,
     )
@@ -1191,7 +1252,7 @@ async def materialize_knowledge_note(
         slug=slug,
         content=str(content or ""),
         retrieval_messages=retrieval_messages,
-        job_id=job_id,
+        job_id=writer.job_id,
     )
 
 
@@ -1362,8 +1423,8 @@ async def _attempt_change_intent(
     project_id: str,
     slug: str,
     change: NoteChange,
+    writer: CommitAttribution,
     path_hint: Optional[str] = None,
-    job_id: Optional[str] = None,
     expected_blob_sha: Optional[str] = None,
     repeat: bool = False,
 ) -> dict[str, Any]:
@@ -1385,7 +1446,8 @@ async def _attempt_change_intent(
             project_id=project_id,
             slug=slug,
             content="",
-            job_id=job_id,
+            writer=writer,
+            intent_operation=intent.get("operation"),
             expected_blob_sha=expected_blob_sha,
             mode="update",
             path_hint=path_hint,
@@ -1434,8 +1496,8 @@ async def _materialize_change(
     slug: str,
     change: NoteChange,
     operation: str,
+    writer: CommitAttribution,
     path_hint: Optional[str] = None,
-    job_id: Optional[str] = None,
     expected_blob_sha: Optional[str] = None,
 ) -> dict[str, Any]:
     """Persist the change as an intent, then apply it to the canonical file."""
@@ -1452,7 +1514,7 @@ async def _materialize_change(
             note_id=slug,
             content=payload,
             content_hash=content_hash,
-            job_id=job_id,
+            job_id=writer.job_id,
             operation=operation,
             expected_blob_sha=expected,
             write_mode="update",
@@ -1502,7 +1564,7 @@ async def _materialize_change(
         slug=slug,
         change=change,
         path_hint=path_hint,
-        job_id=job_id,
+        writer=writer,
         expected_blob_sha=expected,
     )
 
@@ -1515,6 +1577,7 @@ async def materialize_knowledge_change(
     slug: str,
     change: NoteChange,
     job_id: Optional[str] = None,
+    session_id: str | None = None,
     expected_blob_sha: Optional[str] = None,
     path_hint: Optional[str] = None,
     store: Any = None,
@@ -1528,6 +1591,7 @@ async def materialize_knowledge_change(
     the old one: the version its author read. Same answer as
     :func:`materialize_knowledge_note`.
     """
+    writer = commit_attribution(job_id=job_id, session_id=session_id)
     result = await _materialize_change(
         postgres_db=postgres_db,
         gitea_client=gitea_client,
@@ -1536,7 +1600,7 @@ async def materialize_knowledge_change(
         change=change,
         operation=CHANGE,
         path_hint=path_hint,
-        job_id=job_id,
+        writer=writer,
         expected_blob_sha=expected_blob_sha,
     )
     return await _index_result(
@@ -1548,7 +1612,7 @@ async def materialize_knowledge_change(
         project_id=project_id,
         slug=slug,
         retrieval_messages=retrieval_messages,
-        job_id=job_id,
+        job_id=writer.job_id,
     )
 
 
@@ -1558,6 +1622,8 @@ async def materialize_knowledge_metadata_update(
     gitea_client: Any,
     project_id: str,
     slug: str,
+    actor: Actor | None = None,
+    job_id: str | None = None,
     status: str | None = None,
     add_tags: list[str] | None = None,
     remove_tags: list[str] | None = None,
@@ -1580,6 +1646,7 @@ async def materialize_knowledge_metadata_update(
             tags_remove=tuple(remove_tags or ()),
         ),
         operation=METADATA_UPDATE,
+        writer=commit_attribution(actor=actor, job_id=job_id),
         path_hint=path_hint,
     )
     result.pop("content", None)
@@ -1597,29 +1664,13 @@ async def materialize_knowledge_metadata_update(
 # =============================================================================
 
 
-def _delete_commit_message(
-    slug: str, job_id: Optional[str], reason: Optional[str]
-) -> str:
-    """Commit text for a file removal: subject names the note, body carries
-    the reason (the journal entry) and the full job id, like `_commit_message`."""
-    job = str(job_id or "").strip()
-    subject = f"kb: delete {slug}" + (f" (job {job[:8]})" if job else "")
-    body_lines = []
-    text = " ".join(str(reason or "").split())
-    if text:
-        body_lines.append(f"reason: {text[:500]}")
-    if job:
-        body_lines.append(f"SRW-Via: agent\nSRW-Job: {job}")
-    return subject + ("\n\n" + "\n".join(body_lines) if body_lines else "")
-
-
 async def _delete_note_once(
     *,
     postgres_db: Any,
     gitea_client: Any,
     project_id: str,
     slug: str,
-    job_id: Optional[str],
+    writer: CommitAttribution,
     reason: Optional[str],
     expected_blob_sha: Optional[str],
     path_hint: Optional[str] = None,
@@ -1658,6 +1709,7 @@ async def _delete_note_once(
         )
         return _result(_STATUS_FAILED, reason="invalid-slug")
     slug = str(slug).strip()
+    message = _commit_message(slug, writer, operation="delete", reason=reason)
     path = note_repo_path(slug)
 
     try:
@@ -1696,7 +1748,6 @@ async def _delete_note_once(
     common: dict[str, Any] = dict(
         repo=repo_name, branch=branch, path=path, operation="delete"
     )
-    message = _delete_commit_message(slug, job_id, reason)
     base: dict[str, Any] = {}
 
     for attempt in range(_COMMIT_ATTEMPTS):
@@ -1759,7 +1810,7 @@ async def _delete_note_once(
                 path,
                 repo_name,
                 branch,
-                f", job {str(job_id)[:8]}" if job_id else "",
+                f", job {writer.job_id[:8]}" if writer.job_id else "",
             )
             return _result(_STATUS_COMMITTED, **common)
         if verdict == "absent":
@@ -1778,7 +1829,7 @@ async def _attempt_delete_intent(
     intent: dict[str, Any],
     project_id: str,
     slug: str,
-    job_id: Optional[str],
+    writer: CommitAttribution,
     mutation: dict[str, Any],
     repeat: bool = False,
 ) -> dict[str, Any]:
@@ -1788,7 +1839,7 @@ async def _attempt_delete_intent(
             gitea_client=gitea_client,
             project_id=project_id,
             slug=slug,
-            job_id=job_id,
+            writer=writer,
             reason=mutation.get("reason"),
             expected_blob_sha=mutation.get("expected_blob_sha")
             or (intent.get("expected_blob_sha") if repeat else None),
@@ -1858,7 +1909,9 @@ async def materialize_knowledge_note_delete(
     gitea_client: Any,
     project_id: str,
     slug: str,
+    actor: Actor | None = None,
     job_id: Optional[str] = None,
+    session_id: str | None = None,
     reason: Optional[str] = None,
     expected_blob_sha: Optional[str] = None,
     store: Any = None,
@@ -1883,8 +1936,9 @@ async def materialize_knowledge_note_delete(
 
     Returns the write path's result shape plus ``row_deleted``.
     """
+    writer = commit_attribution(actor=actor, job_id=job_id, session_id=session_id)
     mutation: dict[str, Any] = {
-        "reason": " ".join(str(reason or "").split())[:500] or None,
+        "reason": _delete_reason(reason),
         "expected_blob_sha": str(expected_blob_sha or "").strip() or None,
     }
     if path_hint:
@@ -1897,7 +1951,7 @@ async def materialize_knowledge_note_delete(
             note_id=slug,
             content=payload,
             content_hash=content_hash,
-            job_id=job_id,
+            job_id=writer.job_id,
             operation="delete",
         )
     except Exception as exc:
@@ -1947,7 +2001,7 @@ async def materialize_knowledge_note_delete(
             intent=intent,
             project_id=project_id,
             slug=slug,
-            job_id=job_id,
+            writer=writer,
             mutation=json.loads(payload),
         )
 
@@ -1973,6 +2027,8 @@ async def retry_knowledge_materialization_intent(
     ends and the note stays as it is. A status or tag change is applied to
     whatever text the note has now.
     """
+    slug = str(intent["note_id"])
+    writer = commit_attribution(job_id=intent.get("job_id"))
     operation = str(intent.get("operation") or "")
     if operation == "delete":
         try:
@@ -1984,8 +2040,8 @@ async def retry_knowledge_materialization_intent(
             gitea_client=gitea_client,
             intent=intent,
             project_id=str(intent["project_id"]),
-            slug=str(intent["note_id"]),
-            job_id=str(intent["job_id"]) if intent.get("job_id") else None,
+            slug=slug,
+            writer=writer,
             mutation=mutation if isinstance(mutation, dict) else {},
             repeat=True,
         )
@@ -2002,10 +2058,10 @@ async def retry_knowledge_materialization_intent(
             gitea_client=gitea_client,
             intent=intent,
             project_id=str(intent["project_id"]),
-            slug=str(intent["note_id"]),
+            slug=slug,
             change=change,
             path_hint=asked.get("path"),
-            job_id=str(intent["job_id"]) if intent.get("job_id") else None,
+            writer=writer,
             expected_blob_sha=(
                 intent.get("expected_blob_sha") if change.touches_text else None
             ),
@@ -2016,9 +2072,9 @@ async def retry_knowledge_materialization_intent(
         gitea_client=gitea_client,
         intent=intent,
         project_id=str(intent["project_id"]),
-        slug=str(intent["note_id"]),
+        slug=slug,
         content=str(intent["content"]),
-        job_id=str(intent["job_id"]) if intent.get("job_id") else None,
+        writer=writer,
         expected_blob_sha=intent.get("expected_blob_sha"),
         mode=intent.get("write_mode"),
         repeat=True,

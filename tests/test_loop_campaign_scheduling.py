@@ -1522,6 +1522,7 @@ class TestDispositionClosesBacklogTicket:
         assert args[2] == pid  # project_id
         assert args[3] == "qa-finding-f5"  # _campaign()'s default initiative
         assert args[4] == "resolved"
+        assert close.await_args.kwargs["job_id"] == CRITIC_JOB_ID
 
     @pytest.mark.asyncio
     async def test_kill_closes_the_ticket_as_archived(self):

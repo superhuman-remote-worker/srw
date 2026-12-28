@@ -37,6 +37,7 @@ from shared.runtime.knowledge.note_changes import NoteChange
 from shared.runtime.services.knowledge_store import SHOWN_NOTE_TYPE_SQL, json_object
 
 if TYPE_CHECKING:  # pragma: no cover - import cycle-free typing only
+    from orchestrator.services.kb_note_commands import Actor
     from orchestrator.services.knowledge_index import KnowledgeIndexDependencies
 
 # The note view lists at most this many direct links; the answer's
@@ -370,6 +371,7 @@ async def materialize_knowledge_note(
             slug=body.slug,
             change=NoteChange.from_json(body.change.model_dump()),
             job_id=body.job_id,
+            session_id=body.session_id,
             expected_blob_sha=body.expected_blob_sha,
             path_hint=await _indexed_note_path(dependencies, project_id, body.slug),
             store=store,
@@ -385,6 +387,7 @@ async def materialize_knowledge_note(
         slug=body.slug,
         content=body.content,
         job_id=body.job_id,
+        session_id=body.session_id,
         store=store,
         embedding_service=svc,
         retrieval_messages=body.retrieval_messages,
@@ -517,6 +520,7 @@ async def update_knowledge_note(
     body: KnowledgeNoteUpdate,
     *,
     dependencies: KnowledgeOperationDependencies,
+    actor: Actor | None = None,
     owner_authority: Callable[[], Awaitable[bool]] | None = None,
 ) -> dict[str, Any]:
     """Update a knowledge note's status or tags (the router requires editor).
@@ -586,6 +590,7 @@ async def update_knowledge_note(
             gitea_client=dependencies.gitea_client,
             project_id=project_id,
             slug=note_id,
+            actor=actor,
             status=body.status,
             add_tags=body.add_tags,
             remove_tags=body.remove_tags,
@@ -809,7 +814,11 @@ async def _indexed_note_path(
 
 
 async def delete_knowledge_note(
-    project_id: str, note_id: str, *, dependencies: KnowledgeOperationDependencies
+    project_id: str,
+    note_id: str,
+    *,
+    actor: Actor,
+    dependencies: KnowledgeOperationDependencies,
 ) -> dict[str, Any]:
     """Purge a knowledge note: file-removal commit, then both index stores.
 
@@ -829,6 +838,7 @@ async def delete_knowledge_note(
             gitea_client=dependencies.gitea_client,
             project_id=project_id,
             slug=note_id,
+            actor=actor,
             reason="deleted from the cockpit",
             store=store,
             path_hint=path_hint,
@@ -896,6 +906,7 @@ async def delete_knowledge_note_internal(
         project_id=project_id,
         slug=body.slug,
         job_id=body.job_id,
+        session_id=body.session_id,
         reason=body.reason,
         expected_blob_sha=body.expected_blob_sha,
         store=store,
