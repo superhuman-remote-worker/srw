@@ -18,6 +18,7 @@ import re
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from typing import Any, Mapping, Optional, Sequence
+from urllib.parse import quote, unquote
 
 from shared.backlog_tags import READY_TAG, normalize_tags
 from shared.runtime.knowledge.note_header import (
@@ -115,7 +116,7 @@ _REL_LINE_RE = re.compile(r"\*\*([^*\n]+):\*\* (.+)")
 _REL_LINKS_RE = re.compile(
     r"\[[^\]\n]*\]\([^)\n]+?\.md\)(?:, \[[^\]\n]*\]\([^)\n]+?\.md\))*"
 )
-_REL_TARGET_RE = re.compile(r"\[[^\]\n]*\]\(([^)\n]+?)\.md\)")
+_REL_TARGET_RE = re.compile(r"\[([^\]\n]*)\]\(([^)\n]+?)\.md\)")
 
 
 def _relationship_line(line: str) -> Optional[list[dict[str, str]]]:
@@ -124,10 +125,14 @@ def _relationship_line(line: str) -> Optional[list[dict[str, str]]]:
     if not match or not _REL_LINKS_RE.fullmatch(match.group(2)):
         return None
     rel_type = match.group(1).strip()
-    return [
-        {"type": rel_type, "target": target}
-        for target in _REL_TARGET_RE.findall(match.group(2))
-    ]
+    links = []
+    for label, destination in _REL_TARGET_RE.findall(match.group(2)):
+        target = unquote(destination)
+        link = {"type": rel_type, "target": target}
+        if label != target:
+            link["label"] = label
+        links.append(link)
+    return links
 
 
 def split_relationships(content: str) -> tuple[str, list[dict[str, str]]]:
@@ -203,12 +208,13 @@ def relationship_lines(relationships: Sequence[Mapping[str, Any]]) -> list[str]:
         return []
     by_type: dict[str, list[str]] = {}
     for rel in relationships:
+        target = rel.get("target", "?")
+        label = rel.get("label", target)
         by_type.setdefault(rel.get("type") or "REFERENCES", []).append(
-            rel.get("target", "?")
+            f"[{label}]({quote(target)}.md)"
         )
     return [_RELATIONSHIPS_HEADING] + [
-        f"**{rel_type}:** {', '.join(f'[{t}]({t}.md)' for t in targets)}"
-        for rel_type, targets in by_type.items()
+        f"**{rel_type}:** {', '.join(links)}" for rel_type, links in by_type.items()
     ]
 
 

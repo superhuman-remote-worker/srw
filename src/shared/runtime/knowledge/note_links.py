@@ -39,36 +39,47 @@ def _decoded(ref: str, markdown: bool) -> str:
 _STRENGTH = {"alias": 1, "id": 2, "name": 3, "relative": 4, "root": 4, "repo": 4}
 
 
-def _base(target: str) -> str:
-    if _fold(target.lstrip("/")).startswith("knowledge/"):
+def _base(target: str, root: str) -> str:
+    if root and _fold(target.lstrip("/")).startswith(_fold(root) + "/"):
         return "repo"
     return "root" if target.startswith("/") else "relative"
 
 
-def _inside(target: str, at: str) -> bool:
-    if ".." not in target or not at.startswith("knowledge/"):
+def _inside(target: str, at: str, root: str) -> bool:
+    if ".." not in target or (root and not at.startswith(root + "/")):
         return True
-    base = _base(target)
-    folder = {"relative": posixpath.dirname(at), "repo": "", "root": "knowledge"}[base]
+    base = _base(target, root)
+    folder = {"relative": posixpath.dirname(at), "repo": "", "root": root}[base]
     path = posixpath.normpath(posixpath.join(folder, target.lstrip("/")))
-    return _fold(path).startswith("knowledge/")
+    if not root:
+        return path != ".." and not path.startswith("../")
+    return _fold(path).startswith(_fold(root) + "/")
 
 
 class Names:
     """The files of the knowledge folder and what they are called."""
 
-    def __init__(self, files: Iterable[str], notes: Iterable[Named]):
+    def __init__(
+        self,
+        files: Iterable[str],
+        notes: Iterable[Named],
+        *,
+        root: str | None = "knowledge",
+    ):
+        self.root = (root or "").strip("/")
+        self._prefix = self.root + "/" if self.root else ""
         self._paths: dict[str, list[str]] = defaultdict(list)
         self._ends: dict[str, list[str]] = defaultdict(list)
         self._files: dict[str, list[str]] = defaultdict(list)
         self._ids: dict[str, list[str]] = defaultdict(list)
         self._aliases: dict[str, set[str]] = defaultdict(set)
+        prefix = _fold(self._prefix)
         for path in sorted(set(files), key=lambda p: (len(_fold(p)), _fold(p), p)):
             key = _fold(path)
             self._paths[key].append(path)
             self._files[_stem(posixpath.basename(key))].append(path)
-            parts = key.split("/")
-            for i in range(1, len(parts) - 1):
+            parts = key.removeprefix(prefix).split("/")
+            for i in range(len(parts) - 1):
                 self._ends["/".join(parts[i:])].append(path)
         for note in notes:
             self._ids[_fold(note.id)].append(note.path)
@@ -84,15 +95,15 @@ class Names:
         target = _decoded(ref, markdown)
         folder = posixpath.dirname(at)
         if markdown or "/" in target:
-            if not _inside(target, at):
+            if not _inside(target, at, self.root):
                 return None, ""
             rooted = target.lstrip("/")
             options = []
             if not target.startswith("/"):
                 options.append(("relative", posixpath.join(folder, target)))
-            if _fold(rooted).startswith("knowledge/"):
+            if _base(target, self.root) == "repo":
                 options.append(("repo", rooted))
-            options.append(("root", "knowledge/" + rooted))
+            options.append(("root", self._prefix + rooted))
             for style, path in options:
                 path = posixpath.normpath(path)
                 choices = [path]
@@ -132,7 +143,7 @@ class Names:
 
     def _spelling(self, link: Link, at: str, path: str, style: str) -> str | None:
         original = _decoded(link.ref, link.markdown)
-        root = path.removeprefix("knowledge/")
+        root = path.removeprefix(self._prefix)
         if style == "relative":
             name = posixpath.relpath(path, posixpath.dirname(at))
             if (
@@ -190,8 +201,8 @@ class Link:
     def key(self) -> str:
         return storable_text(_fold(self.slug))
 
-    def inside(self, at: str) -> bool:
-        return _inside(_decoded(self.ref, self.markdown), at)
+    def inside(self, at: str, root: str = "knowledge") -> bool:
+        return _inside(_decoded(self.ref, self.markdown), at, root)
 
     @property
     def looks_like_note(self) -> bool:
@@ -544,7 +555,7 @@ def repoint(
         new, via = after._lookup(ref, now_at, markdown)
         # Markdown readers have just one starting point and no fallback.
         # Repair a broken relative path when either end moves.
-        base = _base(unquote(ref)) if markdown else style
+        base = _base(unquote(ref), before.root) if markdown else style
         if new == wanted and _STRENGTH[via] >= _STRENGTH[style]:
             if not markdown or via == base or (old == wanted and at == now_at):
                 return None

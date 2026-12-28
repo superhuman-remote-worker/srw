@@ -444,7 +444,7 @@ def _link_rows(
 
 
 def _link_names(
-    rows: Sequence[Any], changed: Iterable[str] | None
+    rows: Sequence[Any], changed: Iterable[str] | None, root_path: str
 ) -> tuple[Callable, list[str], list[str]]:
     """Build the lookup once and select references that could change."""
     by_id = {}
@@ -457,7 +457,7 @@ def _link_names(
             changed_names.add(note_id)
             keys.update(Link(name, False).key for name in (path, note_id, *aliases))
     ids = {n.path: n.id for n in by_id.values()}
-    names = Names(ids, by_id.values())
+    names = Names(ids, by_id.values(), root=root_path)
 
     def resolve(links: Sequence[Any]) -> list[tuple[uuid.UUID, str]]:
         result = []
@@ -1686,6 +1686,7 @@ class KnowledgeStore:
         body_line: Optional[int] = None,
         changed_at: Optional[datetime] = None,
         keep_vectors: bool = True,
+        root_path: str = "knowledge",
     ) -> StoredNote:
         """Store everything about one note that needs no embedding server.
 
@@ -1853,7 +1854,9 @@ class KnowledgeStore:
                 kb_id=kb_id,
                 source_id=fields["note_id"],
                 targets=(
-                    link for link in links if isinstance(link, str) or link.inside(path)
+                    link
+                    for link in links
+                    if isinstance(link, str) or link.inside(path, root_path)
                 ),
                 conn=conn,
             )
@@ -2145,7 +2148,11 @@ class KnowledgeStore:
         return len(rows)
 
     async def resolve_note_links(
-        self, kb_id: uuid.UUID, changed: Iterable[str] | None = None
+        self,
+        kb_id: uuid.UUID,
+        changed: Iterable[str] | None = None,
+        *,
+        root_path: str = "knowledge",
     ) -> int:
         """Reconsider changed names and their sources, or the whole graph."""
         async with self.db.acquire() as conn, conn.transaction():
@@ -2160,7 +2167,9 @@ class KnowledgeStore:
                    FROM knowledge_index WHERE kb_id = $1 AND path IS NOT NULL""",
                 kb_id,
             )
-            resolve, ids, keys = await asyncio.to_thread(_link_names, notes, changed)
+            resolve, ids, keys = await asyncio.to_thread(
+                _link_names, notes, changed, root_path
+            )
             # Include open links: deleting one of two holders of an alias
             # can make that alias unique. Its old owner is already gone.
             links = await conn.fetch(
