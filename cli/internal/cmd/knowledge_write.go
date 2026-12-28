@@ -7,7 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"path"
+	"regexp"
 	"strings"
 	"unicode/utf8"
 
@@ -29,12 +29,17 @@ type noteFields struct {
 }
 
 func (f *noteFields) register(command *cobra.Command) {
+	knowledgeKeyFlag(command)
 	flags := command.Flags()
 	flags.StringVar(&f.noteType, "type", "", "What kind of note it is, e.g. plan, decision or issue")
 	flags.StringVar(&f.status, "status", "", "active, resolved, superseded or archived")
 	flags.StringVar(&f.description, "description", "", "One sentence that says what is in the note")
 	flags.StringArrayVar(&f.properties, "set", nil, "A header field of your own, NAME=VALUE; NAME= removes it; can be repeated")
 	flags.StringVar(&f.message, "message", "", "Commit message")
+}
+
+func knowledgeKeyFlag(command *cobra.Command) {
+	command.Flags().String("idempotency-key", "", "Repeat the same change with this key to recover a lost answer (default: a new key per run)")
 }
 
 func (f *noteFields) into(command *cobra.Command, body map[string]any) error {
@@ -159,11 +164,11 @@ func (a *App) knowledgeEdit() *cobra.Command {
 				}
 				body["body"] = text
 			}
-			if version != "" {
+			if changed("version") {
 				body["version"] = version
 			}
 			if overwrite {
-				if file == "" || version != "" {
+				if file == "" || changed("version") {
 					return exit.Usagef("--overwrite goes with -f, and without --version")
 				}
 				body["version"] = "*"
@@ -221,8 +226,8 @@ func (a *App) knowledgeMove() *cobra.Command {
 		Use:   "mv KB NOTE PATH",
 		Short: "Move or rename a note and update its links",
 		Long: "Give the new file or end a folder with / to keep the file name. You can leave\n" +
-			"out knowledge/ and the .md ending. The note keeps its id. Links to and from\n" +
-			"the note are updated in the same commit unless you give --no-links.",
+			"out knowledge/ and the .md ending, even in a name like test.v2. The note keeps\n" +
+			"its id. Links are updated in the same commit unless you give --no-links.",
 		Example: "  srw kb mv Home shopping lists/\n" +
 			"  srw kb mv Home shopping lists/groceries --message 'Rename the shopping list'",
 		Args: exactArgs(3, "a knowledge base, a note's id and the new path"),
@@ -238,12 +243,8 @@ func (a *App) knowledgeMove() *cobra.Command {
 			if strings.HasSuffix(to, "/") {
 				body["folder"] = strings.TrimSuffix(to, "/")
 			} else {
-				switch path.Ext(to) {
-				case "":
+				if !strings.HasSuffix(to, ".md") {
 					to += ".md"
-				case ".md":
-				default:
-					return exit.Usagef("a note's file ends in .md; end a folder with /")
 				}
 				body["path"] = to
 			}
@@ -259,6 +260,7 @@ func (a *App) knowledgeMove() *cobra.Command {
 			return a.writeNote(command, args[0], args[1], routes.KnowledgeChange, body, "moved")
 		},
 	}
+	knowledgeKeyFlag(command)
 	flags := command.Flags()
 	flags.BoolVar(&noLinks, "no-links", false, "Leave all links as they are")
 	flags.StringVar(&message, "message", "", "Commit message")
@@ -277,6 +279,9 @@ func (a *App) knowledgeRemove() *cobra.Command {
 			"stays in the history of the knowledge base's repository.",
 		Args: exactArgs(2, "a knowledge base and a note's id"),
 		RunE: func(command *cobra.Command, args []string) error {
+			if command.Flags().Changed("version") && version == "" {
+				return exit.Usagef("--version needs the version you read")
+			}
 			if !yes {
 				if err := a.confirm(fmt.Sprintf("Delete the note %q in %s?", args[1], args[0])); err != nil {
 					return err
@@ -302,38 +307,71 @@ func (a *App) knowledgeRemove() *cobra.Command {
 }
 
 func (a *App) writeNote(command *cobra.Command, kb, note string, route routes.Route, body map[string]any, done string) error {
-	response, err := a.sendKnowledgeWrite(command.Context(), route, kb, note, body)
+	if body["version"] == "" {
+		return exit.Usagef("--version needs the version you read")
+	}
+	return a.writeKnowledge(command, route, kb, note, body, func(raw []byte) error {
+		return a.printWritten(raw, done)
+	})
+}
+
+var plainKey = regexp.MustCompile(`^[a-zA-Z0-9._-]+$`)
+
+// Keep the key until we have a usable answer, even when srw chose it.
+func (a *App) writeKnowledge(command *cobra.Command, route routes.Route, kb, note string, body map[string]any, print func([]byte) error) error {
+	ctx := command.Context()
+	if command.Flags().Changed("idempotency-key") {
+		body["idempotency_key"] = command.Flag("idempotency-key").Value.String()
+	}
+	key, _ := body["idempotency_key"].(string)
+	if body["idempotency_key"] != nil && (key == "" || utf8.RuneCountInString(key) > 200) {
+		return exit.Usagef("an idempotency key has 1 to 200 characters")
+	}
+	client, request, err := a.knowledgeRequest(ctx, route, kb, note)
 	if err != nil {
 		return err
 	}
-	return a.printWritten(response.Body, done)
-}
-
-// A lost answer can be requested again with the same key without doing the work twice.
-func (a *App) sendKnowledgeWrite(ctx context.Context, route routes.Route, kb, note string, body map[string]any) (*api.Response, error) {
-	client, request, err := a.knowledgeRequest(ctx, route, kb, note)
-	if err != nil {
-		return nil, err
-	}
-	request.Body = body
-	if body["dry_run"] == true {
-		request.Reads = true
-		return client.Send(ctx, request)
-	}
-	if body["idempotency_key"] == nil {
-		key, err := newIdempotencyKey()
+	request.Reads = body["dry_run"] == true
+	if !request.Reads && key == "" {
+		key, err = newIdempotencyKey()
 		if err != nil {
-			return nil, err
+			return err
 		}
 		body["idempotency_key"] = key
 	}
+	request.Body = body
+	response, err := a.sendKnowledgeWrite(ctx, client, request)
+	if err == nil {
+		err = print(response.Body)
+	}
+	var lost *exit.Error
+	if errors.As(err, &lost) && lost.Code == exit.Unknown {
+		key = client.Redact(key)
+		lost.IdempotencyKey = key
+		if !plainKey.MatchString(key) {
+			key = fmt.Sprintf("set to %q", key)
+		}
+		lost.WithHint("repeat the same command with the same input and --idempotency-key %s", key)
+	}
+	return err
+}
+
+// The server distinguishes a lost commit reply from an ordinary outage in the message.
+func (a *App) sendKnowledgeWrite(ctx context.Context, client *api.Client, request api.Request) (*api.Response, error) {
 	response, err := client.Send(ctx, request)
 	var lost *exit.Error
-	if err == nil || !errors.As(err, &lost) || lost.Code != exit.Unknown {
+	if request.Reads || !errors.As(err, &lost) {
+		return response, err
+	}
+	if lost.Status == http.StatusServiceUnavailable && lost.ErrCode == "storage_unavailable" &&
+		(strings.Contains(lost.Message, "may have been written") || strings.Contains(lost.Message, "idempotency key is still at work")) {
+		lost.Code = exit.Unknown
+	}
+	if lost.Code != exit.Unknown {
 		return response, err
 	}
 	if !a.errorsAsJSON() {
-		fmt.Fprintf(a.Err, "The answer did not arrive (%s). Asking again.\n", lost.Message)
+		fmt.Fprintln(a.Err, "The change may have been written. Asking again with the same key.")
 	}
 	for _, pause := range createPauses {
 		if err := a.sleep(ctx, pause); err != nil {
@@ -345,7 +383,6 @@ func (a *App) sendKnowledgeWrite(ctx context.Context, route routes.Route, kb, no
 			return response, err
 		}
 	}
-	lost.Hint = "the change may have been made; check the knowledge base before you try again"
 	return nil, lost
 }
 

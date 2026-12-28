@@ -152,6 +152,7 @@ func (a *App) knowledgeRestore() *cobra.Command {
 			return err
 		},
 	}
+	knowledgeKeyFlag(command)
 	flags := command.Flags()
 	flags.StringVar(&id, "id", "", "Create a new note with this id beside the original")
 	flags.StringVar(&path, "path", "", "Where to put a deleted or new note, e.g. knowledge/lists/shopping.md")

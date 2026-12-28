@@ -899,6 +899,52 @@ def test_knowledge_move_keeps_the_id_and_updates_links(
     assert note["links_updated"] == []
     assert srw(token, "kb", "get", project, "party").out == party
 
+    dotted = srw(token, "kb", "mv", project, "shopping", "test.v2", "-o", "json")
+    assert dotted.code == 0, dotted.err
+    assert json.loads(dotted.out)["path"] == "knowledge/test.v2.md"
+
+
+@pytest.mark.parametrize("batch", [False, True])
+def test_knowledge_append_survives_a_lost_commit_reply(
+    srw, installation, user, knowledge, monkeypatch, batch
+):
+    """Git accepts the change but cannot confirm it until the second request."""
+    project, _ = knowledge
+    token = installation.token(user, f"knowledge:write:{project}")
+    forge = installation.forge
+    commits = forge.get_commits
+    before = len(forge.commit_calls)
+
+    async def miss_first_lookup(*args, **kwargs):
+        if len(forge.commit_calls) > before:
+            monkeypatch.setattr(forge, "get_commits", commits)
+            return None
+        return await commits(*args, **kwargs)
+
+    monkeypatch.setattr(forge, "get_commits", miss_first_lookup)
+    forge.script("lose_answer")
+    if batch:
+        result = srw(
+            token,
+            "kb",
+            "batch",
+            project,
+            "-f",
+            "-",
+            "-o",
+            "json",
+            stdin="operations: [{op: update, id: shopping, append: Flour}]",
+        )
+    else:
+        result = srw(
+            token, "kb", "edit", project, "shopping", "--append", "Flour", "-o", "json"
+        )
+    assert result.code == 0 and not result.err, result.err
+    assert json.loads(result.out)["repeated"] is True
+    assert len(forge.commit_calls) == before + 1
+    shopping = srw(token, "kb", "get", project, "shopping")
+    assert shopping.out.count("Flour") == 1
+
 
 def test_knowledge_batch_checks_then_writes_once(
     srw, installation, user, knowledge, tmp_path
