@@ -16,11 +16,16 @@ from urllib.parse import unquote
 from orchestrator.security.knowledge_access import KnowledgeApiError, KnowledgeBase
 from orchestrator.services import knowledge_bases as reads
 from orchestrator.services.kb_changes import Files
-from orchestrator.services.kb_history import History
-from orchestrator.services.kb_reindex import note_fields, parse_note_md
+from orchestrator.services.kb_history import History, note_path_rank
+from orchestrator.services.kb_reindex import (
+    OKF_PARSER_VERSION,
+    note_fields,
+    parse_note_md,
+)
 from shared.runtime.knowledge.note_header import (
     HeaderError,
     as_list,
+    body_line,
     edit_header,
     header_json,
     load_header,
@@ -121,11 +126,34 @@ class Desk:
         except KnowledgeApiError:
             return None
 
+    def note_from_file(self, file: File) -> dict[str, Any]:
+        """A push or commit may be newer than the index."""
+        fm, body = parse_note_md(file.text)
+        row = {
+            **note_fields(file.path, fm, body),
+            "path": file.path,
+            "properties": header_json(fm),
+            "changed_at": self.now,
+            "indexed_at": None,
+            "blob_sha": None,
+            "embedding_version": None,
+            "embed_error": None,
+            "body_line": body_line(file.text),
+        }
+        note = reads.note_json(self.kb, row, model=True)
+        return {**note, "version": file.version, "body": body}
+
 
 @dataclass(frozen=True)
-class File:
+class Blob:
+    """Git can check a replacement even when it cannot supply the text."""
+
     path: str
     version: str
+
+
+@dataclass(frozen=True)
+class File(Blob):
     text: str
 
     @classmethod
@@ -137,10 +165,10 @@ class File:
 class Step:
     """Compare the same note on both sides, even if it changed paths."""
 
-    note_id: str
+    note_id: str | None
     path: str
     text: str | None
-    before: File | None = None
+    before: Blob | None = None
     restored_from: str | None = None
     moved_from: str | None = None
     update_links: bool = False
@@ -148,7 +176,7 @@ class Step:
     @property
     def unchanged(self) -> bool:
         return bool(
-            self.before
+            isinstance(self.before, File)
             and self.path == self.before.path
             and self.text == self.before.text
         )
@@ -159,7 +187,7 @@ class FileChange:
     """Git compares the same path on both sides, even if the note changed."""
 
     path: str
-    before: File | None
+    before: Blob | None
     after: File | None
     old_id: str | None
     note_id: str | None
@@ -174,6 +202,7 @@ class FileChange:
 @dataclass(frozen=True)
 class Plan:
     changes: list[FileChange]
+    obsolete: list[Blob]
     moves: dict[str, tuple[str, str]]
     restores: dict[str, str]
     results: list[dict[str, Any]]
@@ -238,13 +267,31 @@ def _parents(path: str) -> Iterable[str]:
         yield path
 
 
+class _OriginalNames(Names):
+    """Resolve first, so opting out cannot give a link to a namesake."""
+
+    def __init__(self, branch: Branch, moves: dict[str, str], skipped: set[str]):
+        super().__init__(
+            branch.versions,
+            (Named(p, n.id, n.aliases) for p, n in branch.start.items()),
+        )
+        self.moves = moves
+        self.skipped = skipped
+
+    def _lookup(self, ref: str, at: str, markdown: bool) -> tuple[str | None, str]:
+        target, style = super()._lookup(ref, at, markdown)
+        if target in self.skipped or (at in self.skipped and target not in self.moves):
+            return None, ""
+        return target, style
+
+
 class Branch:
     """Read each original file at most once. Only touched paths need new text."""
 
     def __init__(self, history: History, head: str, snapshot: Files):
         self.history, self.head, self.versions = history, head, snapshot.versions
         self.note_paths = snapshot.notes
-        self.originals: dict[str, File | None] = {}
+        self.originals: dict[str, Blob] = {}
         self.edited: dict[str, File | None] = {}
         self.files = set(self.versions)
         self.directories = Counter(
@@ -256,14 +303,14 @@ class Branch:
         self.broken: set[str] = set()
         self.previous_ids: dict[str, str | None] = {}
         self.indexed: set[str] = set()
+        self.stale: dict[str, Blob] = {}
         self.rewrites: dict[str, bool] = {}
         self.restored: dict[str, str] = {}
         self.origins: dict[str, str] = {}
         self.results: list[dict[str, Any]] = []
 
-    async def prepare(self, wanted: Iterable[str], paths: Iterable[str]) -> None:
-        """A push can put any id in any file the index has not seen yet."""
-        unknown = set(self.note_paths)
+    async def read_index(self) -> None:
+        """Only an unchanged blob can tell us what is in the file now."""
         rows = await self.history.dependencies.vector_db.fetch(
             """SELECT path, note_id, title, status, (properties -> 'aliases')::text AS aliases,
                       blob_sha FROM knowledge_index
@@ -275,9 +322,12 @@ class Branch:
         )
         for row in rows:
             path = row["path"]
-            if path not in unknown or row["blob_sha"] != self.versions[path]:
+            if row["blob_sha"] != self.versions.get(path):
+                if row["note_id"]:
+                    self.stale[row["note_id"]] = Blob(path, row["blob_sha"])
                 continue
-            unknown.remove(path)
+            if path not in self.note_paths:
+                continue
             if note_id := row["note_id"]:
                 aliases = json.loads(row["aliases"]) if row["aliases"] else None
                 self.notes[path] = Note(
@@ -290,11 +340,46 @@ class Branch:
                 self.indexed.add(path)
             else:
                 self.broken.add(path)
+
+    async def prepare(
+        self,
+        wanted: set[str],
+        paths: set[str],
+        *,
+        scan: bool = False,
+        puts: set[str] | None = None,
+    ) -> None:
+        """Only search the rest of the tree when an operation needs its names."""
+        unknown = self.note_paths - self.indexed - self.broken
         requested = {self.paths[n] for n in wanted if n in self.paths}
-        await self._read(unknown | requested | self.note_paths.intersection(paths))
-        for path in sorted(unknown):
+        raw = self.note_paths & paths
+        scan = scan or not wanted.issubset(self.paths)
+        await self._read(requested | raw | (unknown if scan else set()))
+        # A large file may be available only from the forge's raw endpoint.
+        raw_read = getattr(self.history.client, "get_file_content", None)
+        for path in raw:
+            if isinstance(self.originals[path], File):
+                continue
+            if raw_read:
+                text = await raw_read(self.history.ref.repo, path, ref=self.head)
+                if text is not None and "\x00" not in text:
+                    self._remember(path, text)
+                    continue
+            if note := self.notes.pop(path, None):
+                self.paths.pop(note.id)
+                self.stale[note.id] = self.originals[path]
+        self._identify(unknown if scan else unknown & raw)
+        if not scan and puts and not puts.issubset(self.notes):
+            # A new or repaired file can claim an id hidden in a push.
+            await self._read(unknown - raw)
+            self._identify(unknown - raw)
+        self.start = self.notes.copy()
+        self.initial = self.paths.copy()
+
+    def _identify(self, paths: Iterable[str]) -> None:
+        for path in paths:
             file = self.originals[path]
-            if file is None:
+            if not isinstance(file, File):
                 self.broken.add(path)
                 continue
             try:
@@ -303,9 +388,15 @@ class Branch:
                 self.broken.add(path)
                 continue
             self.notes[path] = note
-            self.paths.setdefault(note.id, path)
-        self.start = self.notes.copy()
-        self.initial = self.paths.copy()
+            owner = self.paths.get(note.id)
+            previous = self.stale.get(note.id)
+            indexed = previous.path if previous else None
+            if not owner or (
+                owner not in self.indexed
+                and (note_path_rank(path, note.id, indexed), path)
+                < (note_path_rank(owner, note.id, indexed), owner)
+            ):
+                self.paths[note.id] = path
 
     async def sources_at(
         self, commit: str, wanted: set[str]
@@ -314,30 +405,40 @@ class Branch:
         snapshot = self
         if commit != self.head:
             snapshot = Branch(self.history, commit, await self.history.files(commit))
-            await snapshot.prepare(wanted, ())
+            await snapshot.read_index()
+            await snapshot.prepare(wanted, set())
         sources = {}
         for note_id in wanted:
             path = snapshot.initial.get(note_id)
-            if path and (file := snapshot.originals.get(path)):
+            if path and isinstance(file := snapshot.originals.get(path), File):
                 sources[note_id, commit] = Source(path, file.text, commit)
         return sources
 
     async def _read(self, paths: Iterable[str]) -> None:
         missing = sorted(set(paths) - self.originals.keys())
         for path, text in (await self.history.texts(self.head, missing)).items():
-            file = File.of(path, text) if text is not None else None
-            if file and self.versions[path] != file.version:
+            self._remember(path, text)
+
+    def _remember(self, path: str, text: str | None) -> None:
+        if text is None or "\x00" in text:
+            self.originals[path] = Blob(path, self.versions[path])
+        else:
+            file = File.of(path, text)
+            if self.versions[path] != file.version:
                 raise reads.storage_unavailable()
             self.originals[path] = file
 
-    async def file(self, path: str) -> File | None:
+    async def blob(self, path: str) -> Blob | None:
         if path not in self.files:
             return None
         if path in self.edited:
             return self.edited[path]
         await self._read([path])
-        file = self.originals[path]
-        if file is None:
+        return self.originals[path]
+
+    async def file(self, path: str) -> File | None:
+        file = await self.blob(path)
+        if file is not None and not isinstance(file, File):
             raise KnowledgeApiError(
                 422, "invalid_text", "This file is not readable text", path=path
             )
@@ -400,7 +501,7 @@ class Branch:
                 )
                 if not step.restored_from:
                     self.rewrites[note_id] = step.update_links
-        else:
+        elif note_id is not None:
             self.deleted[note_id] = step.before
             self.origins.pop(note_id, None)
             self.restored.pop(note_id, None)
@@ -418,6 +519,13 @@ class Branch:
 
     async def _candidates(self, moves: dict[str, str]) -> set[str]:
         """Include inbound links and names the new file could take from another note."""
+        stamp = await self.history.dependencies.vector_db.fetchval(
+            "SELECT pipeline_version FROM kb_index_watermark WHERE kb_id = $1",
+            self.history.kb.id,
+        )
+        if f":{OKF_PARSER_VERSION}:" not in (stamp or ""):
+            # A previous parser may have recorded no links at all.
+            return {p for p in self.files if p.lower().endswith(".md")}
         names = {_fold(_stem(path)) for path in (*moves, *moves.values())}
         for path in moves:
             if source := self.start.get(path):
@@ -434,7 +542,8 @@ class Branch:
             if p.lower().endswith(".md") and (p not in self.indexed or p in self.edited)
         }
         rows = await self.history.dependencies.vector_db.fetch(
-            """SELECT i.path, i.blob_sha, l.* FROM knowledge_index i
+            """SELECT i.path, i.blob_sha, l.target_id, l.target_ref, l.target_key
+                 FROM knowledge_index i
                  LEFT JOIN knowledge_links l ON l.source_note_row = i.id
                 WHERE i.kb_id = $1 AND i.path IS NOT NULL""",
             self.history.kb.id,
@@ -448,33 +557,39 @@ class Branch:
             target = row["target_id"]
             if not target:
                 continue
-            ref = row.get("target_ref") or target
-            if target in ids or _stem(_fold(unquote(ref))) in names:
+            ref = row["target_ref"]
+            if (
+                not ref
+                or row["target_key"] is None
+                or target in ids
+                or _stem(_fold(unquote(ref))) in names
+            ):
                 paths.add(path)
         return paths | ((self.indexed - seen) & self.files)
 
     async def _links(self, by_id: dict[str, tuple[str, str]]) -> list[dict[str, Any]]:
         # A restore can share its old path with the note that lives there now.
-        moves = {
-            old: new
-            for note_id, (old, new) in by_id.items()
-            if self.rewrites.get(note_id) and self.initial.get(note_id) == old
-        }
+        moves, origins, skipped = {}, {}, set()
+        for note_id, (old, new) in by_id.items():
+            if self.initial.get(note_id) != old or note_id not in self.rewrites:
+                continue
+            origins[new] = old
+            if self.rewrites[note_id]:
+                moves[old] = new
+            else:
+                skipped.add(old)
         if not moves:
             return []
-        before = Names(
-            self.versions, (Named(p, n.id, n.aliases) for p, n in self.start.items())
-        )
+        before = _OriginalNames(self, moves, skipped)
         after = Names(
             self.files, (Named(p, n.id, n.aliases) for p, n in self.notes.items())
         )
         candidates = await self._candidates(moves)
         await self._read(candidates - self.edited.keys())
-        origins = {new: old for old, new in moves.items()}
         links = []
         for path in sorted(candidates):
             file = self.edited.get(path, self.originals.get(path))
-            if not file:
+            if not isinstance(file, File):
                 continue
             changed = repoint(
                 file.text,
@@ -551,4 +666,13 @@ class Branch:
                     note = self.edited[path]
             result["version"] = note.version if note else None
         restores = {self.paths[n]: sha for n, sha in self.restored.items()}
-        return Plan(changes, moves, restores, self.results, links, note)
+        obsolete = [
+            blob
+            for note_id, blob in self.stale.items()
+            if (blob.path in self.edited and blob.path not in self.start)
+            or (
+                self.paths.get(note_id) in self.edited
+                and self.initial.get(note_id) != blob.path
+            )
+        ]
+        return Plan(changes, obsolete, moves, restores, self.results, links, note)

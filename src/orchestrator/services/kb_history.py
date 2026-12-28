@@ -65,6 +65,13 @@ def _note_path(path: str) -> bool:
     )
 
 
+def note_path_rank(path: str, note_id: str, indexed: str | None) -> int:
+    """Keep the indexed owner of a duplicate id while its file still claims it."""
+    if path == indexed:
+        return 0
+    return 1 if path.endswith(f"/{note_id}.md") else 2
+
+
 def _uuid(value: str | None) -> str | None:
     try:
         return str(UUID(value)) if value else None
@@ -239,9 +246,10 @@ class History(Git):
 
     async def _locations(
         self, files: Mapping[str, str]
-    ) -> tuple[dict[str, str], set[str], set[str]]:
+    ) -> tuple[dict[str, str], set[str], set[str], dict[str, str]]:
         """A matching blob makes the index reliable even for an older tree."""
         known = {}
+        previous = {}
         unknown = {p for p in files if _note_path(p)}
         broken = set()
         rows = await self.dependencies.vector_db.fetch(
@@ -260,7 +268,9 @@ class History(Git):
                     known[row["note_id"]] = path
                 else:
                     broken.add(path)
-        return known, unknown, broken
+            elif row["note_id"]:
+                previous[row["note_id"]] = path
+        return known, unknown, broken, previous
 
     async def find(
         self,
@@ -271,12 +281,14 @@ class History(Git):
         report_invalid: bool = False,
     ) -> str | None:
         """Only unindexed blobs can hide an id behind an unexpected filename."""
-        known, unknown, broken = await self._locations(files)
+        known, unknown, broken, previous = await self._locations(files)
         if note_id in known:
             return known[note_id]
-        likely = {p for p in unknown if p.endswith(f"/{note_id}.md")}
-        for group in (likely, unknown - likely):
-            for path, text in (await self.texts(commit, sorted(group))).items():
+        groups = [[], [], []]
+        for path in sorted(unknown):
+            groups[note_path_rank(path, note_id, previous.get(note_id))].append(path)
+        for group in groups:
+            for path, text in (await self.texts(commit, group)).items():
                 note, _ = identify(path, text)
                 if note and note[0] == note_id:
                     return path
@@ -305,7 +317,7 @@ class History(Git):
     ) -> tuple[list[str], list[str], dict[str, str]]:
         """Keep the live set even if a rebuild clears the index during paging."""
         files = await self.files(commit)
-        known, unknown, broken = await self._locations(files.versions)
+        known, unknown, broken, _ = await self._locations(files.versions)
         for path, text in (await self.texts(commit, unknown)).items():
             note, _ = identify(path, text)
             if note:

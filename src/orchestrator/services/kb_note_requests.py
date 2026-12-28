@@ -87,6 +87,8 @@ def guard(if_match: Optional[str], version: Optional[str] = None) -> Guard:
     header = None
     if if_match is not None:
         header = if_match.strip().removeprefix("W/").strip('"')
+        if not header.strip():
+            raise _invalid("If-Match needs a version or *")
     if header and version and header != version:
         raise _invalid("If-Match and version name two versions")
     return Guard(version or header or None)

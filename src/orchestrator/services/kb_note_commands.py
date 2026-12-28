@@ -39,6 +39,7 @@ from orchestrator.services.kb_note_operations import (
 )
 from orchestrator.services.kb_note_plan import (
     MAX_NOTE_BYTES,
+    Blob,
     Branch,
     Desk,
     File,
@@ -46,17 +47,9 @@ from orchestrator.services.kb_note_plan import (
     Plan,
     note_id_at,
 )
-from orchestrator.services.kb_reindex import (
-    NoteIndexError,
-    note_fields,
-    parse_note_md,
-)
+from orchestrator.services.kb_reindex import NoteIndexError
 from orchestrator.services.kb_write_requests import WriteRequest
 from shared.runtime.knowledge.note_edits import TextEdit
-from shared.runtime.knowledge.note_header import (
-    body_line,
-    header_json,
-)
 from shared.runtime.services.knowledge_store import KnowledgeStore
 
 logger = logging.getLogger(__name__)
@@ -112,7 +105,7 @@ def commit_message(
             verb = {"create": "add", "update": "change", "delete": "delete"}[
                 plan.changes[0].operation
             ]
-        subject = f"kb: {verb} {result['id']}"
+        subject = f"kb: {verb} {result['id'] or result['path']}"
     lines = [
         line.rstrip()
         for line in (message or "").splitlines()
@@ -199,6 +192,7 @@ async def _before_delete(plan: Plan, desk: Desk, history: History) -> None:
     for change in plan.changes:
         if (
             not change.old_id
+            or not isinstance(change.before, File)
             or change.old_id == change.note_id
             or change.old_id in plan.moves
         ):
@@ -326,7 +320,8 @@ async def _store(plan: Plan, desk: Desk) -> bool:
     if len(plan.changes) > 25:
         return await _catch_up(desk)
     store = KnowledgeStore(db=desk.db, embedding_service=None)
-    deleted = False
+    for blob in plan.obsolete:
+        await store.delete_kb_note(desk.kb.id, blob.path, expected=blob.version)
     for change in plan.changes:
         if not change.before:
             continue
@@ -342,7 +337,7 @@ async def _store(plan: Plan, desk: Desk) -> bool:
         if change.old_id in plan.moves and not change.after:
             # The store can adopt the old row and keep its vectors.
             continue
-        deleted |= await store.delete_kb_note(
+        await store.delete_kb_note(
             desk.kb.id, change.path, expected=change.before.version
         )
         await store.delete_pathless_note(desk.kb.id, change.old_id)
@@ -353,15 +348,13 @@ async def _store(plan: Plan, desk: Desk) -> bool:
             pending |= await _store_text(
                 desk, change.path, change.after.text, change.before
             )
-    if deleted:
-        await store.resolve_note_links(desk.kb.id)
     if not plan.changes and plan.note and not desk.batch:
         return await _store_text(desk, plan.note.path, plan.note.text, plan.note)
     return pending
 
 
 async def _store_text(
-    desk: Desk, path: str, text: str, before: Optional[File] = None
+    desk: Desk, path: str, text: str, before: Optional[Blob] = None
 ) -> bool:
     dependencies = desk.dependencies
     result = await kb_materialize.store_committed_note(
@@ -377,25 +370,6 @@ async def _store_text(
     )
     dependencies.knowledge_index.wake_embedder()
     return not result["indexed"] or result.get("links_pending", False)
-
-
-def _note_from_file(kb: KnowledgeBase, file: File) -> dict[str, Any]:
-    """The answer when the index could not take the note yet."""
-    fm, body = parse_note_md(file.text or "")
-    fields = note_fields(file.path, fm, body)
-    row = {
-        **fields,
-        "path": file.path,
-        "properties": header_json(fm),
-        "changed_at": _now(),
-        "indexed_at": None,
-        "blob_sha": None,
-        "embedding_version": None,
-        "embed_error": None,
-        "body_line": body_line(file.text or ""),
-    }
-    note = reads.note_json(kb, row, model=True)
-    return {**note, "version": file.version, "body": body}
 
 
 async def run(
@@ -560,7 +534,7 @@ async def _answer(
         }
     note = await desk.note_or_none(outcome["note_id"])
     if not note or note["version"] != file.version or note["path"] != file.path:
-        note = _note_from_file(desk.kb, file)
+        note = desk.note_from_file(file)
     return {**note, **written}
 
 
@@ -624,7 +598,7 @@ async def _current_note(
     note = await desk.note_or_none(note_id)
     if note and note["path"] == path and note["version"] == version:
         return note
-    return _note_from_file(desk.kb, File(path, version, text))
+    return desk.note_from_file(File(path, version, text))
 
 
 async def _version_changed(command: Command, desk: Desk) -> KnowledgeApiError:

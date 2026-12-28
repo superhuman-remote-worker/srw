@@ -106,6 +106,10 @@ class Link:
         return unquote(self.raw) if self.markdown else self.raw
 
     @property
+    def relative(self):
+        return self.markdown and not self.target.startswith(("/", "knowledge/"))
+
+    @property
     def picture(self):
         ext = path.splitext(self.target)[1].lower()
         return ext != ".md" and (self.markdown or bool(ext))
@@ -224,13 +228,10 @@ class Folder:
         }
 
     def spelling(self, link, rule, source, target):
-        # A Markdown path may have survived an earlier move by name alone.
-        if link.markdown and rule == "name":
-            rule = (
-                "root"
-                if link.target.lstrip("/").startswith("knowledge/")
-                else "relative"
-            )
+        if link.relative:
+            rule = "relative"
+        elif link.markdown and rule == "name":
+            rule = "root"
         if rule == "relative":
             new = path.relpath(target, path.dirname(source))
             if (
@@ -267,7 +268,11 @@ def rewrite(before, after, moves):
                 continue
             want = moves.get(old, old)
             now, by = after.resolve(dest, link)
-            if now == want and STRENGTH.get(by, 4) >= STRENGTH.get(rule, 4):
+            # A Markdown reader cannot fall back to the knowledge folder or a name.
+            if link.relative and (p != dest or old != want):
+                if now == want and by == "relative":
+                    continue
+            elif now == want and STRENGTH.get(by, 4) >= STRENGTH.get(rule, 4):
                 continue
             new = after.spelling(link, rule, dest, want)
             result = result[: link.start] + new + result[link.end :]
@@ -864,6 +869,8 @@ def test_model_checks_meaning_and_untouched_bytes_separately():
 
 def test_model_rewrites_a_path_even_if_the_name_alone_would_work():
     tree = Folder(kitchen())
+    menu = Plan.make(tree, [update("menu", folder="knowledge/plans")], {})
+    assert "[First](../recipes/soup.md)" in menu.final.files["knowledge/plans/menu.md"]
     moved = Plan.make(tree, [update("winter", folder="knowledge/sets/new")], {})
     winter = moved.final.paths["winter"]
     text = moved.final.files[winter]

@@ -6,10 +6,11 @@ from datetime import datetime
 from typing import Annotated, Any, Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, field_validator
 
 NoteStatus = Literal["active", "resolved", "superseded", "archived"]
 SearchMode = Literal["hybrid", "words", "exact", "regex"]
+Version = Annotated[str, Field(min_length=1, max_length=64, pattern=r"\S")]
 
 
 class NoteFilters(BaseModel):
@@ -74,7 +75,7 @@ class _Fields(BaseModel):
 
 class _Restore(_Fields):
     commit: str | None = None
-    version: str | None = Field(None, max_length=64)
+    version: Version | None = None
     path: str | None = None
 
 
@@ -122,8 +123,8 @@ class NoteTextEdit(BaseModel):
 
     old: str = Field(..., min_length=1)
     new: str
-    all: bool = False
-    whole_line: bool = Field(
+    all: StrictBool = False
+    whole_line: StrictBool = Field(
         False,
         description=(
             "Compare complete lines. An empty new removes the line, and a line that "
@@ -135,11 +136,10 @@ class NoteTextEdit(BaseModel):
 class _Change(_NoteWrite):
     path: str | None = None
     folder: str | None = None
-    update_links: bool = True
+    update_links: StrictBool = True
 
-    version: str | None = Field(
+    version: Version | None = Field(
         None,
-        max_length=64,
         description="The version you read; refused with 412 if it is another now",
     )
     title: str | None = Field(None, min_length=1, max_length=300)
@@ -183,20 +183,20 @@ class RestoreOperation(_Restore):
 class DeleteOperation(_Fields):
     op: Literal["delete"]
     id: str
-    version: str | None = Field(None, max_length=64)
+    version: Version | None = None
 
 
 class PutFileOperation(_Fields):
     op: Literal["put_file"]
     path: str
     text: str
-    version: str | None = Field(None, max_length=64)
+    version: Version | None = None
 
 
 class DeleteFileOperation(_Fields):
     op: Literal["delete_file"]
     path: str
-    version: str | None = Field(None, max_length=64)
+    version: Version | None = None
 
 
 Operation = Annotated[
@@ -212,7 +212,7 @@ Operation = Annotated[
 
 class KnowledgeChanges(_CommitRequest):
     operations: list[Operation] = Field(min_length=1, max_length=200)
-    dry_run: bool = False
+    dry_run: StrictBool = False
 
 
 __all__ = [

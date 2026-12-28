@@ -226,6 +226,14 @@ async def test_links_updated_omits_all_moved_notes(api):
     assert done["links_updated"] == []
 
 
+async def test_mixed_moves_only_rewrite_links_to_the_enabled_move(api):
+    party = "knowledge/party.md"
+    api.forge.write_outside(REPO, PARTY, "[list](../shopping.md) [pie](pie.md)")
+    api.forge.write_outside(REPO, "knowledge/family/pie.md", "Pie")
+    await batch(api, update("party", path=party, update_links=False), update(path=CART))
+    assert api.forge.text(REPO, party) == "[list](cart.md) [pie](pie.md)"
+
+
 async def test_moving_without_links_changes_only_the_id_line(api):
     done = await move(api, path=CART, update_links=False)
     assert done["links_updated"] == []
@@ -839,17 +847,17 @@ async def test_delete_resolves_a_shared_alias_immediately(api, lost):
 
 
 async def test_matching_blobs_do_not_hide_unresolved_links(api):
-    store = kb_materialize.store_committed_note
-
-    async def unresolved(**kwargs):
-        return {**await store(**kwargs), "links_pending": kwargs["path"] == CART}
-
-    with patch.object(kb_materialize, "store_committed_note", unresolved):
-        done = await batch(api, update(path=CART), idempotency_key="cart")
-    assert done["pending"]
     with patch.object(KnowledgeStore, "resolve_note_links", side_effect=RuntimeError):
+        done = await batch(api, update(path=CART), idempotency_key="cart")
+        assert done["pending"]
+        assert (await api.get(f"{NOTES}/shopping"))["version"] == done["results"][0][
+            "version"
+        ]
         assert (await batch(api, update(path=CART), idempotency_key="cart"))["pending"]
     assert not (await batch(api, update(path=CART), idempotency_key="cart"))["pending"]
+    assert (await api.get(f"{NOTES}/party", include="links"))["links"][
+        "unresolved"
+    ] == ["nowhere"]
 
 
 async def test_restore_sees_an_earlier_deletion_and_can_copy_it(api):
@@ -952,3 +960,167 @@ async def test_repeat_after_a_lost_move_brings_in_the_links(api):
         "version"
     ]
     assert len(api.forge.commit_calls) == 1
+
+
+@pytest.mark.parametrize("replace", [False, True])
+async def test_damaged_push_does_not_leave_the_old_note_in_the_index(api, replace):
+    broken = "---\ntags: [\n---\nMilk"
+    api.forge.write_outside(REPO, SHOP, broken)
+    op = {"path": SHOP, "version": blob_id(broken)}
+    if replace:
+        op.update(op="put_file", text="---\nid: list\n---\nTea")
+    else:
+        op.update(op="delete_file")
+    done = await batch(api, op)
+    assert not done["pending"]
+    await api.get(f"{NOTES}/shopping", status=404)
+    if replace:
+        assert (await api.get(f"{NOTES}/list"))["body"] == "Tea"
+    else:
+        assert done["results"][0]["id"] is None
+
+
+async def test_removing_a_damaged_file_keeps_a_later_writers_row(api):
+    api.forge.write_outside(REPO, SHOP, FILES["knowledge/broken.md"])
+    commit = api.forge.commit_files
+
+    async def replaced(*args):
+        result = await commit(*args)
+        api.forge.write_outside(REPO, SHOP, "New list")
+        await api.sweep()
+        return result
+
+    with patch.object(api.forge, "commit_files", replaced):
+        done = await batch(api, {"op": "delete_file", "path": SHOP})
+    assert done["pending"]
+    assert (await api.get(f"{NOTES}/shopping"))["body"] == "New list"
+
+
+async def test_a_broken_file_is_not_its_namesake(api):
+    path = "knowledge/extra/shopping.md"
+    api.forge.write_outside(REPO, path, FILES["knowledge/broken.md"])
+    done = await batch(api, {"op": "delete_file", "path": path}, update(append="Oats"))
+    assert done["results"][0]["id"] is None
+    assert (await api.get(f"{NOTES}/shopping"))["body"].endswith("Oats\n")
+
+
+@pytest.mark.parametrize("method", ["DELETE", "PUT"])
+async def test_an_unreadable_file_still_has_a_version(api, method):
+    url = f"{BASE}/files/{CART}"
+    text = "\x00BINARY"
+    api.forge.write_outside(REPO, CART, text)
+    data = {"content": "Peaches"} if method == "PUT" else {}
+    await api.ask(method, url, status=412, headers={"If-Match": "old"}, **data)
+    result = await api.ask(method, url, headers={"If-Match": blob_id(text)}, **data)
+    assert result["previous_version"] == blob_id(text)
+    assert result["id"] == ("cart" if data else None)
+    assert api.forge.text(REPO, CART) == data.get("content")
+
+
+@pytest.mark.parametrize("owner", ["indexed", "pushed", "named", "alphabet"])
+async def test_duplicate_ids_pick_the_same_note_for_history_writes_and_conflicts(
+    api, owner
+):
+    first, named, last = "knowledge/a.md", "knowledge/list.md", "knowledge/z.md"
+    prefix = "---\nid: list\n---\n"
+    if owner in ("indexed", "pushed"):
+        api.forge.write_outside(REPO, last, prefix + "Old")
+        await api.sweep()
+    files = {first: prefix + "Apple"}
+    if owner != "alphabet":
+        files[named] = prefix + "Milk"
+    if owner != "indexed":
+        files[last] = prefix + "Tea"
+    commit = api.forge.push(REPO, files)
+    path = {"named": named, "alphabet": first}.get(owner, last)
+    note = await api.get(f"{NOTES}/list", commit=commit)
+    assert note["path"] == path
+    for op in (update("list", append="Fruit"), {"op": "delete", "id": "list"}):
+        assert (await batch(api, op, dry_run=True))["results"][0]["path"] == path
+    error = await move(api, name="list", status=412, version="old", append="Fruit")
+    assert error["detail"]["note"]["path"] == path
+
+
+@pytest.mark.parametrize("legacy", ["watermark", "row"])
+async def test_a_move_reads_files_whose_old_parser_missed_links(api, legacy):
+    text = "---\ninfo: '[[shopping]]'\n---\n![[shopping]]"
+    if legacy == "row":
+        text += " [[party]]"
+    api.forge.write_outside(REPO, CART, text)
+    await api.sweep()
+    await api.pool.execute(
+        "DELETE FROM knowledge_links WHERE source_id='cart' AND target_id='shopping'"
+    )
+    if legacy == "watermark":
+        await api.pool.execute(
+            "UPDATE kb_index_watermark SET pipeline_version='none:okf-parser-v1:old'"
+        )
+    else:
+        await api.pool.execute(
+            "UPDATE knowledge_links SET target_ref=NULL, target_key=NULL WHERE source_id='cart'"
+        )
+    await move(api, path="knowledge/bag.md")
+    assert api.forge.text(REPO, CART) == text.replace("[[shopping]]", "[[bag]]")
+
+
+async def test_known_changes_ignore_an_unrelated_push(api):
+    api.forge.push(REPO, {f"knowledge/n{i}.md": "Tea" for i in range(25)})
+    with (
+        patch.object(api.forge, "download_repo_archive", return_value=False) as archive,
+        patch.object(
+            api.forge, "read_text_file", wraps=api.forge.read_text_file
+        ) as read,
+    ):
+        await move(api, append="Bread")
+        await move(api, path=SHOP, append="Tea")
+        await api.ask("DELETE", f"{BASE}/files/{PARTY}")
+        assert not archive.called
+        assert {c.args[1] for c in read.await_args_list} == {SHOP, PARTY}
+
+
+async def test_recreating_a_file_cannot_take_an_id_from_a_push(api):
+    api.forge.write_outside(REPO, CART, "Peaches")
+    refused = await batch(
+        api,
+        {"op": "delete", "id": "shopping"},
+        {"op": "put_file", "path": SHOP, "text": "---\nid: cart\n---\nTea"},
+        status=422,
+    )
+    assert refused["detail"]["errors"][0]["code"] == "id_exists"
+
+
+async def test_an_id_conflict_in_a_push_returns_the_current_note(api):
+    text = "---\nid: fruit\n---\nApples"
+    api.forge.write_outside(REPO, CART, text)
+    error = await api.ask("POST", NOTES, status=409, json={"title": "Fruit"})
+    note = error["detail"]["note"]
+    assert (note["path"], note["body"], note["version"]) == (
+        CART,
+        "Apples",
+        blob_id(text),
+    )
+
+
+async def test_a_push_can_release_an_id_before_the_next_sweep(api):
+    api.forge.write_outside(REPO, SHOP, "---\nid: list\n---\nPeaches")
+    done = await batch(
+        api, {"op": "create", "title": "Shopping", "path": CART, "id": "shopping"}
+    )
+    assert not done["pending"]
+    assert (await api.get(f"{NOTES}/shopping"))["path"] == CART
+
+
+async def test_write_flags_are_booleans_and_empty_versions_are_refused(api):
+    await batch(api, update(path=CART), dry_run="off", status=422)
+    await move(api, path=CART, update_links=0, status=422)
+    for key in ("all", "whole_line"):
+        await batch(
+            api, update(edits=[{"old": "Milk", "new": "Tea", key: "no"}]), status=422
+        )
+    await move(api, append="Tea", version="", status=422)
+    await batch(api, {"op": "delete", "id": "shopping", "version": ""}, status=422)
+    for header in ("", '""', 'W/""'):
+        await api.ask(
+            "DELETE", f"{NOTES}/shopping", status=422, headers={"If-Match": header}
+        )
+    assert not api.forge.commit_calls

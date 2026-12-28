@@ -18,6 +18,7 @@ from orchestrator.services.kb_history import History
 from orchestrator.services.kb_note_plan import (
     Branch,
     Desk,
+    File,
     Plan,
     Source,
     Step,
@@ -127,7 +128,11 @@ def check_result(kb: KnowledgeBase, step: Step) -> None:
         if "\x00" in step.text:
             raise _refuse(422, "invalid_text", "A note is text, without NUL characters")
     try:
-        before = load_header(split_note(step.before.text).header) if step.before else {}
+        before = (
+            load_header(split_note(step.before.text).header)
+            if isinstance(step.before, File)
+            else {}
+        )
     except HeaderError:
         before = {}  # A raw file write can repair or delete an unreadable note.
     after = _header(step.text) if step.text is not None else {}
@@ -179,11 +184,20 @@ async def refuse_taken(
     if (owner and owner != besides) or any(
         p != besides and p.endswith(f"/{note_id}.md") for p in branch.broken
     ):
+        note = None
+        if not desk.batch and owner:
+            note = await desk.note_or_none(note_id)
+            if (
+                not note
+                or note["path"] != owner
+                or note["version"] != branch.versions[owner]
+            ):
+                note = desk.note_from_file(await branch.file(owner))
         raise _refuse(
             409,
             "id_exists",
             f"There is a note '{note_id}' already",
-            note=None if desk.batch else await desk.note_or_none(note_id),
+            note=note,
         )
 
 
@@ -409,12 +423,7 @@ class Restore:
         moved_from = None
         if self.id is not None:
             if current:
-                raise _refuse(
-                    409,
-                    "id_exists",
-                    f"There is a note '{target}' already",
-                    note=None if desk.batch else await desk.note_or_none(target),
-                )
+                await refuse_taken(target, branch, desk)
             path = self.copy_path(source.path)
         elif current:
             if self.commit is None or self.path is not None:
@@ -474,13 +483,15 @@ class PutFile:
 
     async def plan(self, branch: Branch, desk: Desk) -> Step:
         path = check_note_path(self.path)
-        before = await branch.file(path)
+        before = await branch.blob(path)
         if before is None:
             _vacant(branch, path)
         else:
             if self.only_new:
                 raise _refuse(412, "version_changed", "This file exists already")
-            if self.guard.version is None and (desk.batch or before.text != self.text):
+            if self.guard.version is None and (
+                desk.batch or not isinstance(before, File) or before.text != self.text
+            ):
                 raise version_required("the file")
         _check_guard(self.guard, branch.versions.get(path))
         header = _header(self.text)
@@ -511,13 +522,11 @@ class DeleteFile:
 
     async def plan(self, branch: Branch, desk: Desk) -> Step:
         path = check_note_path(self.path)
-        before = await branch.file(path)
+        before = await branch.blob(path)
         if before is None:
             raise _refuse(404, "not_found", f"There is no file at {path}")
         _check_guard(self.guard, branch.versions.get(path))
-        note_id = (
-            branch.notes[path].id if path in branch.notes else note_id_at(path, {})
-        )
+        note_id = branch.notes[path].id if path in branch.notes else None
         return Step(note_id, path, None, before)
 
 
@@ -590,17 +599,34 @@ def _targets(command: Command, branch: Branch) -> tuple[set[str], set[str]]:
 
 async def make_plan(command: Command | Batch, desk: Desk, branch: Branch) -> Plan:
     commands = command.commands if isinstance(command, Batch) else [command]
+    await branch.read_index()
+    wanted, files, puts, removed = set(), set(), set(), set()
+    scan = False
     for item in commands:
+        if isinstance(item, (Change, Delete, Restore)):
+            wanted.add(item.note_id)
+            path = branch.paths.get(item.note_id)
+            if path and isinstance(item, Change) and item.destination(path) != path:
+                scan = True
+            if path and isinstance(item, Delete):
+                removed.add(path)
+        if isinstance(item, (Create, Restore)):
+            scan = True
+        if isinstance(item, (PutFile, DeleteFile)):
+            files.add(item.path)
+            if isinstance(item, PutFile):
+                puts.add(item.path)
+                if item.path in removed:
+                    scan = True
+            else:
+                removed.add(item.path)
         if (
             isinstance(item, Restore)
             and item.commit
             and (item.note_id, item.commit) not in desk.sources
         ):
             desk.wanted.setdefault(item.commit, set()).add(item.note_id)
-    await branch.prepare(
-        (c.note_id for c in commands if isinstance(c, (Change, Delete, Restore))),
-        (c.path for c in commands if isinstance(c, (PutFile, DeleteFile))),
-    )
+    await branch.prepare(wanted, files, scan=scan, puts=puts)
     failed_ids, failed_paths = set(), set()
     errors = []
     for index, item in enumerate(commands):
