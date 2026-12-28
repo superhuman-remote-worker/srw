@@ -74,6 +74,7 @@ export default defineConfig({
 				{
 					label: 'Guides',
 					items: [
+						'trial',
 						'models',
 						'local-kubernetes',
 						'k3s-host-preparation',

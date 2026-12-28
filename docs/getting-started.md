@@ -1,19 +1,22 @@
 ---
 title: Get started
-description: Install SRW with the generated installer on a fresh k3s node or an existing cluster, or locally on k3d, then run your first session and job.
+description: Try SRW in one Docker container or install it on Kubernetes, then run your first session and job.
 ---
 
 # Get started
 
-SRW installs as one Helm chart. There are two ways to get a running system:
+The same Helm chart powers each installation.
 
+- **[One-container trial](trial.md)** for testing on a trusted Linux amd64
+  host with Docker. It includes a K3s node, a local HTTPS address and a
+  generated administrator login. It requires privileged access.
 - **The generated installer** (recommended). A form on the SRW website writes
   your Helm values, Secrets, an `install.sh` and a runbook. It works on a fresh
   Linux machine running k3s or on a Kubernetes cluster you already have.
 - **Local k3d from a clone**, for development and for evaluating changes to
   SRW itself on a Linux workstation.
 
-Both end in the same place: Cockpit, SRW's web app, where you add models and
+Each opens Cockpit, SRW's web app, where you add models and
 start work. That part is described at the end of this page.
 
 ## Install with the generated installer
@@ -41,7 +44,7 @@ Then it shows a runbook and offers **Download installation ZIP**.
 
 | Profile | Use it for | What it sets up |
 |---|---|---|
-| **Evaluation** — everything bundled | Trying SRW on a machine only you can reach | Postgres, identity, Git, cloud storage and search in one release, with every generated password in `values.yaml`. Agent pods scale to zero when idle. |
+| **Evaluation** — everything bundled | Trying SRW on a machine only you can reach | Postgres, identity, Git, cloud storage and search in one release, with every generated password in `values.yaml`. Keeps one agent warm for the first job. |
 | **Production** — your Secrets, your services | An installation people rely on | Credentials in a separate Secret you apply. Each bundled service (Postgres, identity provider, Git, cloud storage) can be swapped for one you already run. Optional **HA databases with CloudNativePG**: two instances per database with automatic failover and a second orchestrator replica. |
 | **Production + VMs** — full virtual machines per job | Work that needs its own kernel or root | Everything in Production, plus KubeVirt workspaces with gated `sudo`. Needs nodes with hardware virtualization. |
 
@@ -119,13 +122,11 @@ every value it sets, upgrades and VM workspaces.
 
 ### Models
 
-SRW needs models for four capabilities before it accepts jobs and sessions:
-**chat**, **embedding** (4096-dimensional vectors), **auxiliary** (memory
-extraction, curation and titles) and **rerank** (memory recall ordering). They
-can come from your own OpenAI-compatible server or from a provider of your
-choice; no particular provider is required. The quickest start is one
-OpenRouter API key, which can supply all four. [Models](models.md) lists
-suitable models, other providers and a fully self-hosted setup.
+Set defaults for **chat** and **auxiliary** to start ordinary sessions and
+jobs. One tool-capable model can handle both. Add **embedding** for vector
+search and memory recall and **rerank** for recall ordering. Experts with
+explicit memory requirements still need the corresponding models.
+[Models](models.md) lists suitable models and a fully self-hosted setup.
 
 With an OpenRouter key, SRW can be ready at the first login: in the form, open
 **Preconfigure model access**, tick **Preconfigure providers or an endpoint**
@@ -138,8 +139,7 @@ and Qwen3 Reranker 8B and pins the four defaults.
 Otherwise you add models in Cockpit after the first login (below). The form's
 **Use AI subscriptions** option instead installs a proxy that lets you connect a
 supported subscription account under **Settings → Administration →
-Subscriptions**; a subscription may not supply every capability, so you may
-still need a provider for the rest.
+Subscriptions**. Import a supported model and check both required defaults.
 
 ## Run SRW locally with k3d
 
@@ -173,11 +173,12 @@ missing, and creating a job or session fails with HTTP 503.
 2. On the **Providers** tab, add your API key under **Provider API Keys** (for
    example OpenRouter), or register an OpenAI-compatible server under **System
    Endpoints**.
-3. On the **Catalog** tab, add a model for each capability: pick the provider,
-   tick its **Capabilities**, enter the **Model ID** and choose **Add model**.
+3. On the **Catalog** tab, pick the provider, tick **Chat** and
+   **Auxiliary** for a model that supports both, enter the **Model ID** and
+   choose **Add model**.
    For a system endpoint, **Discover available models** lists what it serves.
-4. On the **Defaults** tab, check the default for chat, embedding, auxiliary
-   and rerank. SRW pins the first model of a capability as its default
+4. On the **Defaults** tab, check the defaults for chat and auxiliary.
+   SRW pins the first model of a capability as its default
    automatically when none is set.
 
 The banner disappears when every required capability has a model and a

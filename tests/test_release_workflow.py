@@ -162,3 +162,26 @@ def test_the_preview_is_read_only_and_pr_only():
         not s.get("uses", "").startswith(("docker/", "actions/upload-artifact@"))
         for s in preview["steps"]
     )
+
+
+def test_trial_uses_verified_release_package_and_never_publishes_offline_images():
+    steps = JOBS["release-chart"]["steps"]
+    runs = [step.get("run", "") for step in steps]
+
+    def position(command):
+        return next(i for i, script in enumerate(runs) if command in script)
+
+    trial = position("scripts/build-trial.py")
+    assert position("verify_chart_images.py") < position("helm package") < trial
+    assert "--preloaded" not in runs[trial]
+    assert "./dist/superhuman-remote-worker-${CHART_VERSION}.tgz" in runs[trial]
+    assert "cat /opt/srw/chart.tgz" in runs[trial] and "cmp -" in runs[trial]
+    assert (
+        steps[trial]["env"]["CHART_VERSION"]
+        == "${{ needs.resolve-version.outputs.version }}"
+    )
+    image = steps[trial]["env"]["TRIAL_IMAGE"]
+    assert image.endswith("-trial:${{ needs.resolve-version.outputs.tag }}")
+    push = position(f'docker push "{image}"')
+    assert trial < push < position("git push origin")
+    assert steps[push]["if"] == "vars.PUBLISH_TRIAL_IMAGE == 'true'"

@@ -1,0 +1,17 @@
+# Only referenced when a runtime key file is present on first setup.
+llm:
+  seed:
+    enabled: true
+    systemApiKeys:
+      openrouter:
+        secretName: srw-trial-openrouter
+        key: api-key
+        required: true
+    systemModels:
+      - provider: openrouter
+        id: openrouter/openai/gpt-5.4-mini
+        displayName: GPT-5.4 mini (OpenRouter)
+        capabilities: [chat, auxiliary]
+    defaults:
+      chat: openrouter/openai/gpt-5.4-mini
+      auxiliary: openrouter/openai/gpt-5.4-mini

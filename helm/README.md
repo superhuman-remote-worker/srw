@@ -363,13 +363,18 @@ private and map `127.0.0.1:8443` on your host to node port `30443`. A NodePort c
 also be reachable on the node's other interfaces. The chart supplies a
 self-signed HTTPS gateway.
 
-From the source checkout, install into a new namespace. Use a release chart with
-pinned images for repeatable results.
+For a complete node in one Docker container, see the [trial guide](../docs/trial.md).
+For a cluster you manage, choose a release containing the small profile and
+install its package into a new namespace. Use the profile from that same release.
 
 ```bash
-helm dependency build ./helm
-helm install srw ./helm --namespace srw --create-namespace \
-  -f helm/profiles/small.yaml --wait --timeout 30m
+version=X.Y.Z
+helm pull oci://ghcr.io/superhuman-remote-worker/charts/superhuman-remote-worker \
+  --version "$version"
+chart="superhuman-remote-worker-$version.tgz"
+tar -xOf "$chart" superhuman-remote-worker/profiles/small.yaml > small.yaml
+helm install srw "$chart" --namespace srw --create-namespace \
+  -f small.yaml --wait --timeout 30m
 ```
 
 Once Helm reports success, retrieve the initial password in a private terminal.
@@ -381,16 +386,17 @@ printf '\n'
 
 Open <https://localhost:8443> and sign in as `srwadmin`. Keycloak imports this
 password once. A later password change in Keycloak leaves the original bootstrap
-value in the Secret. Under **Settings → Administration → Models**, connect a
-subscription or configure a provider such as OpenRouter. Choose a tool-capable
-model for both chat and auxiliary. See [Models](../docs/models.md).
+value in the Secret. Under **Settings → Administration**, connect an account
+in **Subscriptions** or configure a provider such as OpenRouter in **Models**.
+Choose a tool-capable model for both chat and auxiliary. See [Models](../docs/models.md).
 
 The profile keeps the bundled databases, Keycloak, Gitea, Garage, SearXNG, MCP
 and subscription proxy. It uses no cloud folder provider, starts one stateless
 executor and allows up to three on-demand agents with no reserved slots.
 It skips image prewarming and starts with no warm agent. With a zero minimum,
-idle agents can remain after a job finishes. Jobs default to `container-minimal`
-and Sessions to virtual workspaces. The profile reduces requests and PVC sizes
+idle agents can remain after a job finishes. Jobs default to `container-minimal`.
+Sessions use virtual workspaces by default and can start a container for
+shell tools. The profile reduces requests and PVC sizes
 while retaining the usual resource limits. The requests guide scheduling.
 Host requirements still need measurement.
 

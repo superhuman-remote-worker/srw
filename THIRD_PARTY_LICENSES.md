@@ -44,6 +44,22 @@ Software. This file discharges that obligation for every bundled dependency.
 
 ---
 
+## Trial image
+
+The [trial Dockerfile](docker/Dockerfile.trial) uses the upstream
+`rancher/k3s` Linux amd64 image pinned by digest. The connected image
+includes the K3s binary and its filesystem utilities, including BusyBox
+and coreutils. The inventories below do not describe that base. Check
+the [upstream release](https://github.com/k3s-io/k3s/releases/tag/v1.36.7%2Bk3s1)
+and record notices and corresponding source for the pinned build before
+enabling trial image publication.
+
+The [preloaded build](docs/trial.md#preload-images-for-offline-use)
+also includes the matching K3s air-gap archive and workload images.
+Its workload inventory lives at `/opt/srw/images.txt` inside the image.
+Include the K3s archive and every workload in a separate review before
+redistributing a local bundle. Release CI only builds the connected variant.
+
 ## Components with NOTICE-file obligations (Apache-2.0 §4(d))
 
 Apache-2.0 requires that, where a dependency provides a `NOTICE` file, its contents be

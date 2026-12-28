@@ -1,0 +1,202 @@
+---
+title: Try SRW in one Docker container
+description: Start a local SRW trial with K3s, HTTPS, a generated administrator and persistent storage, including a preloaded option.
+---
+
+# Try SRW in one Docker container
+
+Use a **trusted Linux amd64 machine with rootful Docker** and a free port
+8443. The container runs a real K3s node and the SRW Helm chart. It needs
+privileged access to mount filesystems, start pods and enforce network
+policies. Treat it as having control of the host. Use a disposable machine,
+test data and trusted workloads. Keep the port bound to loopback.
+
+Choose a release that provides an `srw-trial` image. Replace `vX.Y.Z` with
+its tag. For a build from a checkout, see [Build the image](#build-the-image).
+
+```bash
+docker run -d --name srw --privileged --stop-timeout 60 \
+  -p 127.0.0.1:8443:30443 \
+  -v srw-data:/var/lib/rancher/k3s \
+  ghcr.io/superhuman-remote-worker/srw-trial:vX.Y.Z
+```
+
+The first start downloads several gigabytes and initializes the databases,
+identity service, Git and object storage. Leave room for both compressed
+images and their unpacked files, plus workspaces and data. A preloaded
+build additionally stores the archives in Docker. The trial uses an
+absolute 3 GiB disk eviction threshold inside K3s. Keep substantially more
+free space than that on Docker's storage filesystem.
+
+```bash
+docker ps --filter name=srw
+docker logs srw 2>&1 | grep 'SRW trial'
+docker exec srw srw-password
+```
+
+Wait for **healthy**. Open <https://localhost:8443>, accept the local
+self-signed certificate for this address and sign in as **srwadmin** with
+the initial password from the last command. The hostname and port are part
+of the identity provider's redirect URLs. The password command reads the
+original value even after you change it in Keycloak. Protect the volume
+and access to Docker like administrator credentials.
+
+## Connect a model
+
+Choose one of these paths. A single tool-capable model can serve both
+**chat** and **auxiliary**.
+
+- In **Settings → Administration → Subscriptions**, connect a supported
+  account and import a model. Check both defaults under **Models**.
+- Under **Models**, add a provider key such as OpenRouter, or register an
+  OpenAI-compatible endpoint, add a model to the catalog and check the
+  defaults. See [Add models](getting-started.md#1-add-models).
+- To seed OpenRouter during the initial installation, put only the key
+  in a private file, then add this option before the image name in
+  `docker run`. The directory and file must already exist.
+
+  ```bash
+  --mount type=bind,src="$HOME/.config/srw/openrouter",dst=/run/secrets/openrouter,readonly
+  ```
+
+  The installer copies the key into a dedicated Kubernetes Secret and
+  seeds GPT-5.4 mini for both roles. The key stays in the volume. Editing
+  the file later does not rotate it. Manage provider changes in Cockpit.
+  Use an appropriate SELinux label on enforcing hosts.
+
+To start, type in **New chat** and send a message. The first request
+can take longer while the workspace starts. Hosted inference may incur
+charges. [Models](models.md) covers optional vector search, memory and
+experts that require memory.
+
+The [small profile](../helm/profiles/small.yaml) keeps one chat executor,
+starts without warm agent pods and allows up to three agents. Idle agents
+can remain after work. The default workspace is the minimal container.
+The trial includes Git and S3-compatible storage, with no external cloud
+folder or VM setup. The [Helm guide](../helm/README.md) also explains how
+to use this profile on a K3s cluster you manage.
+
+## Stop, upgrade or reset
+
+```bash
+docker stop srw
+docker start srw
+```
+
+The named volume contains the cluster database, credentials, node identity,
+persistent volumes and workspaces. For an upgrade, stop the container,
+back up the **entire stopped volume** and retain the old image. Remove the
+stopped container with `docker rm -v srw` and repeat the run command with
+the new image and **the same named volume**. The `-v` flag here removes
+Docker's anonymous volumes and preserves `srw-data`. Only one instance can
+use the volume at a time. If a migration fails, restore the pre-upgrade
+backup to a fresh volume and use the old image. Reinstalling over partially
+migrated data can lose work.
+
+For a new trial, stop and remove the container and give the next run a
+different volume name. Delete the old volume with `docker volume rm srw-data`
+only when you intend to permanently erase everything in it.
+
+## Build the image
+
+Use a versioned chart package that includes `profiles/small.yaml` and
+the corresponding SRW component images. The development chart in a fresh
+clone uses placeholder tags. The builder rejects those. The build host
+needs Python 3.11+, PyYAML, Helm and Docker (or `--engine podman` to build).
+Use the matching source checkout for these commands.
+
+```bash
+version=X.Y.Z
+helm pull oci://ghcr.io/superhuman-remote-worker/charts/superhuman-remote-worker \
+  --version "$version"
+python3 scripts/build-trial.py "superhuman-remote-worker-$version.tgz" \
+  --tag "srw-trial:v$version"
+```
+
+Use that local tag in the run command. The builder uses a temporary
+directory for the chart, scripts and image inventory. It sends only those
+inputs to the container engine.
+
+Release CI builds the connected image from the same package as the Helm
+release. Publishing the image to GHCR is opt-in. Maintainers can set the
+repository variable `PUBLISH_TRIAL_IMAGE` to `true` after reviewing the
+[bundled K3s base](../THIRD_PARTY_LICENSES.md#trial-image). A release
+without an image tag can still be built locally from its chart.
+
+For a development build, use a matching `srw-dev` package from the
+`develop` workflow that includes the small profile. Set `version` to that
+workflow's chart version.
+
+```bash
+helm pull oci://ghcr.io/superhuman-remote-worker/charts/srw-dev --version "$version"
+python3 scripts/build-trial.py "srw-dev-$version.tgz" --tag "srw-trial:dev-$version"
+```
+
+## Preload images for offline use
+
+On a connected build machine with `skopeo` and `curl`, use the same release
+package. Allow several GiB in the temporary directory or point `TMPDIR`
+at a larger disk.
+
+```bash
+python3 scripts/build-trial.py "superhuman-remote-worker-$version.tgz" \
+  --preloaded --tag "srw-trial:offline-$version"
+docker save -o srw-trial.tar "srw-trial:offline-$version"
+sha256sum srw-trial.tar > srw-trial.tar.sha256
+```
+
+Transfer both files to the target, then run these commands there.
+
+```bash
+sha256sum -c srw-trial.tar.sha256
+docker load -i srw-trial.tar
+```
+
+Use the loaded tag with `--pull=never` before the image name in the run
+command. The preloaded image imports the matching K3s air-gap bundle,
+chart workloads and default on-demand images before starting pods. The
+inventory is available via `docker exec srw cat /opt/srw/images.txt`.
+The bundled registry configuration disables external fallback. Custom
+images and other workspace templates require separate preparation.
+
+No model weights are bundled. On an isolated network, configure a local
+endpoint reachable **from the pods**. An endpoint at `localhost` inside
+a pod points back at that pod. Subscriptions, hosted models, web searches
+and external connectors still need their respective services. Keep the
+bundle local and review [third-party notices](../THIRD_PARTY_LICENSES.md)
+before redistribution.
+
+## Troubleshooting
+
+```bash
+docker exec srw kubectl get pods -A
+docker exec srw kubectl -n kube-system logs job/helm-install-srw
+docker exec srw kubectl -n srw get events --sort-by=.lastTimestamp
+docker exec srw kubectl describe node srw-trial
+```
+
+Allow several minutes for identity setup, including after restarts.
+Check disk and memory pressure, registry reachability for the thin image
+and the status of the Helm install job. A failed install stops the rollout
+to protect the existing data. The health check covers HTTPS, Cockpit,
+the API and the login realm. Model readiness is reported separately in
+Cockpit after login.
+
+## Verify a local build
+
+The repository includes a disposable test for Linux with rootful Docker,
+Python 3 and the Cockpit Playwright dependencies. It runs the supplied image
+with privileged access, starts a local deterministic provider, signs in with
+Chromium, checks two chat turns, and reads two concurrent job deliveries
+from Gitea by commit. It also checks identity and content after a restart
+and container replacement. The test removes its own container and volume.
+
+Run from the root of a trusted checkout. The connected test needs a free
+port 8443. The offline test uses an internal Docker bridge without an
+external route. Chromium reaches the node directly on the bridge.
+
+```bash
+(cd cockpit && npm ci && npx playwright install chromium)
+tests/e2e/trial/smoke.sh "srw-trial:v$version"
+tests/e2e/trial/smoke.sh "srw-trial:offline-$version" --offline
+```

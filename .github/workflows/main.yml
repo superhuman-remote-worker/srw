@@ -2876,6 +2876,21 @@ jobs:
             --version "${{ needs.resolve-version.outputs.version }}" \
             --app-version "${{ needs.resolve-version.outputs.version }}" \
             --destination ./dist
+      # Use the verified, version-stamped package byte for byte. Preloaded
+      # bundles with third-party workloads stay local to the operator.
+      - name: Build the Linux amd64 trial image
+        env:
+          CHART_VERSION: ${{ needs.resolve-version.outputs.version }}
+          TRIAL_IMAGE: ${{ env.REGISTRY }}/${{ env.REPO_LOWER }}-trial:${{ needs.resolve-version.outputs.tag }}
+        run: |
+          python3 -m venv "$RUNNER_TEMP/trial"
+          "$RUNNER_TEMP/trial/bin/pip" install PyYAML==6.0.3
+          "$RUNNER_TEMP/trial/bin/python" scripts/build-trial.py "./dist/superhuman-remote-worker-${CHART_VERSION}.tgz" --tag "$TRIAL_IMAGE"
+          docker run --rm --entrypoint /bin/sh "$TRIAL_IMAGE" -c 'test -x /bin/srw-password && cat /opt/srw/chart.tgz' | cmp - "./dist/superhuman-remote-worker-${CHART_VERSION}.tgz"
+      - name: Push trial image
+        # Opt in after reviewing the bundled K3s base for distribution.
+        if: vars.PUBLISH_TRIAL_IMAGE == 'true'
+        run: docker push "${{ env.REGISTRY }}/${{ env.REPO_LOWER }}-trial:${{ needs.resolve-version.outputs.tag }}"
       - name: Push chart to OCI registry
         run: |
           helm push "./dist/superhuman-remote-worker-${{ needs.resolve-version.outputs.version }}.tgz" \

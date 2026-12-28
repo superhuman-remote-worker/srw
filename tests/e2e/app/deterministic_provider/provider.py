@@ -49,6 +49,7 @@ SUPPORTED_SCENARIOS = frozenset(
         "search-job",
         "fetch-job",
         "worker-job",
+        "delivery-job",
         "workspace-command-worker",
         "retained-sentinel-worker",
         "prepared-workspace-job",
@@ -85,6 +86,7 @@ class ArmScenarioRequest(BaseModel):
         "search-job",
         "fetch-job",
         "worker-job",
+        "delivery-job",
         "workspace-command-worker",
         "retained-sentinel-worker",
         "prepared-workspace-job",
@@ -892,6 +894,7 @@ class ScenarioStore:
                 and decision.scenario
                 in {
                     "worker-job",
+                    "delivery-job",
                     "prepared-workspace-job",
                     "retained-sentinel-worker",
                     "workspace-command-worker",
@@ -1206,6 +1209,7 @@ def create_inference_app(
                     )
             elif structured_name is None and state["scenario"] in {
                 "worker-job",
+                "delivery-job",
                 "workspace-command-worker",
                 "retained-sentinel-worker",
                 "prepared-workspace-job",
@@ -1218,7 +1222,11 @@ def create_inference_app(
                     "job_complete",
                     "run_command",
                 }:
-                    if state["scenario"] == "prepared-workspace-job":
+                    if state["scenario"] == "delivery-job":
+                        tool_call = _delivery_job_tool_call(
+                            state["worker_job_tool_steps"], run_id
+                        )
+                    elif state["scenario"] == "prepared-workspace-job":
                         tool_call = _prepared_workspace_tool_call(
                             state["worker_job_tool_steps"], run_id, messages
                         )
@@ -1729,6 +1737,7 @@ _MODELLED_SCHEMAS: Final = frozenset(
     {
         None,
         "ConversationTitle",
+        "JobTitle",
         "ExtractedMemories",
         "ConversationCheckpoint",
         "CurationResult",
@@ -1780,6 +1789,8 @@ def _structured_output_name(payload: dict[str, Any]) -> str | None:
 
 
 def _structured_content(schema_name: str, run_id: str) -> str:
+    if schema_name == "JobTitle":
+        return json.dumps({"title": f"Trial delivery {run_id}"})
     if schema_name == "ConversationTitle":
         return json.dumps(
             {"title": f"E2E-{run_id} deterministic assistant reply session"},
@@ -2246,6 +2257,31 @@ def _retained_sentinel_tool_call(
                 "Retained sentinel command did not return the required proof.",
             )
     return _worker_job_tool_call(step if step < 6 else step - 1, run_id)
+
+
+def _delivery_job_tool_call(step: int, run_id: str) -> ToolCallSpec:
+    """Drive a direct task with a verifiable file in the job repository."""
+    if step == 0:
+        return ToolCallSpec(
+            name="write_file",
+            arguments=json.dumps(
+                {"path": "trial.txt", "content": f"SRW delivery {run_id}\n"}
+            ),
+        )
+    if step == 1:
+        return ToolCallSpec(
+            name="read_file", arguments=json.dumps({"path": "trial.txt"})
+        )
+    return ToolCallSpec(
+        name="job_complete",
+        arguments=json.dumps(
+            {
+                "summary": f"Created trial.txt for E2E-{run_id}.",
+                "deliverables": ["trial.txt"],
+                "confidence": 1.0,
+            }
+        ),
+    )
 
 
 def _worker_job_tool_call(step: int, run_id: str) -> ToolCallSpec:

@@ -2024,3 +2024,27 @@ async def test_workspace_command_stale_stage_cannot_reserve_after_prior_call_fin
     state = (await control.get(f"/control/scenarios/{run_id}")).json()
     assert state["worker_job_tool_steps"] == 1
     assert state["pending_calls"] == 0
+
+
+async def test_delivery_job_writes_reads_and_declares_the_same_file(control, inference):
+    run_id = "trial-001"
+    await arm(control, run_id, scenario="delivery-job")
+    tools = [
+        {"type": "function", "function": {"name": name}}
+        for name in ("write_file", "read_file", "job_complete")
+    ]
+    for tool in tools:
+        response = await inference.post(
+            "/v1/chat/completions",
+            json=chat_request(run_id, extra={"tools": tools}),
+        )
+        assert response.status_code == 200
+        call = response.json()["choices"][0]["message"]["tool_calls"][0]["function"]
+        assert call["name"] == tool["function"]["name"]
+        arguments = json.loads(call["arguments"])
+        if call["name"] == "job_complete":
+            assert arguments["deliverables"] == ["trial.txt"]
+        else:
+            assert arguments["path"] == "trial.txt"
+            if call["name"] == "write_file":
+                assert arguments["content"] == f"SRW delivery {run_id}\n"

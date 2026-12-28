@@ -98,6 +98,13 @@ manage citations, delegate work to other agents, and
 
 ## Quick start
 
+For a local test on Linux amd64, [run SRW in one Docker container](docs/trial.md).
+The trial runs its own K3s node, serves Cockpit at <https://localhost:8443>
+and generates an administrator login. It needs privileged Docker access on
+a trusted machine. A preloaded build can start without registry access.
+
+### Install on Kubernetes
+
 SRW installs as one Helm chart on Kubernetes: a fresh Linux machine running
 k3s, or a cluster you already have.
 
@@ -110,12 +117,11 @@ k3s, or a cluster you already have.
 
 A single k3s node needs at least **8 vCPU and 16 GiB RAM**.
 
-SRW also needs a chat model, an embedding model and a rerank model. Serve them
-yourself from any OpenAI-compatible server, or use a provider of your choice.
-No cloud provider is required. An [OpenRouter](https://openrouter.ai/keys) API
-key is only the quickest way to start, because that one key covers all three.
-[Models](docs/models.md) lists what each model must do and shows a fully
-self-hosted setup.
+One tool-capable model can serve both **chat** and **auxiliary**. Connect a
+supported subscription, add a provider key or point SRW to your own
+OpenAI-compatible endpoint. Embeddings and reranking are optional for
+ordinary sessions and jobs. [Models](docs/models.md) explains what depends
+on them and how to set up a fully self-hosted system.
 
 ### Run from a clone on k3d
 
