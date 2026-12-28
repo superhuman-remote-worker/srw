@@ -442,10 +442,11 @@ class DatasourceDriver:
     async def revoke(self, binding: Mapping[str, Any], *, ctx: BindContext) -> None:
         """Nothing a built-in driver delivers outlives its execution."""
 
-    def knowledge_note(self, row: Mapping[str, Any]) -> str:
+    def knowledge_note(self, row: Mapping[str, Any]) -> str | None:
         """The project knowledge note that describes a stored connector.
 
-        Never a credential value. The default names the connector only.
+        Never a credential value. The default names the connector only; None
+        writes no note at all.
         """
         return knowledge_note.bare_note(row)
 

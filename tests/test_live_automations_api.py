@@ -318,7 +318,7 @@ class TestCreateLive:
         result = await mod.create_automation(
             MagicMock(), _live_body(), dependencies=_deps(db)
         )
-        assert result == {"id": AUTOMATION_ID}
+        assert result == {"id": AUTOMATION_ID, "memory": None}
         kwargs = db.create_automation.await_args.kwargs
         assert kwargs["trigger_type"] == "live"
         assert kwargs["trigger_connector_id"] == LINE_ID
@@ -477,7 +477,7 @@ class TestRunNowAndResume:
         result = await mod.resume_automation(
             MagicMock(), AUTOMATION_ID, dependencies=_deps(db)
         )
-        assert result == {"id": AUTOMATION_ID}
+        assert result == {"id": AUTOMATION_ID, "memory": None}
         db.update_automation.assert_awaited_once_with(AUTOMATION_ID, enabled=True)
         db.live_automation_for_connector.assert_awaited_once_with(
             LINE_ID, exclude_id=AUTOMATION_ID

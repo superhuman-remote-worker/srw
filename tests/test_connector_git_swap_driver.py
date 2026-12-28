@@ -516,6 +516,9 @@ async def test_the_reconciler_starts_its_pod_from_the_derived_connector(monkeypa
                 ]
             return []
 
+        async def execute(self, query, *args):
+            return "DELETE 0"
+
     class Store:
         @asynccontextmanager
         async def acquire(self):

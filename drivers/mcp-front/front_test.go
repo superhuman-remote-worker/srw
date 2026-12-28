@@ -769,7 +769,7 @@ func TestTheHTTPAuthorityAuthenticatesWithTheIdentityAndMapsAnswers(t *testing.T
 	defer exchange.Close()
 	a := newHTTPAuthority(exchange.URL, identity)
 	answers[introspectPath] = func(w http.ResponseWriter) {
-		writeJSON(w, 200, map[string]any{"active": true, "lease_id": "l1", "connector_id": connectorID, "access": "ReadOnly", "expires_at": "2026-10-08T12:15:00.123456+00:00"})
+		writeJSON(w, 200, map[string]any{"active": true, "tool_selection": map[string]any{"mode": "all", "names": []string{}, "revision": 1}, "lease_id": "l1", "connector_id": connectorID, "access": "ReadOnly", "expires_at": "2026-10-08T12:15:00.123456+00:00"})
 	}
 	found, err := a.introspect(context.Background(), tokenA)
 	if err != nil || !found.active || found.access != "ReadOnly" || found.expires.IsZero() {
@@ -811,5 +811,69 @@ func TestTheHTTPAuthorityAuthenticatesWithTheIdentityAndMapsAnswers(t *testing.T
 	exchange.Close()
 	if _, err := a.introspect(context.Background(), tokenA); err != errUnavailable {
 		t.Fatal("an unreachable exchange")
+	}
+}
+
+func TestSelectedToolNamesAreExactAndIntersectAccess(t *testing.T) {
+	for _, stream := range []bool{false, true} {
+		h := newHarness(t)
+		h.server.stream = stream
+		l := h.authority.leases[tokenRO]
+		if !l.setSelection(map[string]any{"mode": "selected", "names": []any{"whoami", "notes_write", "NOTES_READ"}, "revision": float64(2)}) {
+			t.Fatal("valid selection refused")
+		}
+		h.authority.leases[tokenRO] = l
+		names := listed(t, h.do(t, http.MethodPost, tokenRO, rpc(1, "tools/list", nil), nil))
+		if len(names) != 1 || names[0] != "whoami" {
+			t.Fatalf("listed %v", names)
+		}
+		l.revision++
+		l.selected = map[string]bool{}
+		h.authority.leases[tokenRO] = l
+		count := h.server.count()
+		h.do(t, http.MethodPost, tokenRO, rpc(2, "tools/call", map[string]any{"name": "whoami"}), nil)
+		if h.server.count() != count {
+			t.Fatal("removed call reached server")
+		}
+		l.revision--
+		l.selected = nil
+		h.authority.leases[tokenRO] = l
+		if _, err := h.front.auth.leaseFresh(context.Background(), tokenRO); err == nil {
+			t.Fatal("accepted stale revision")
+		}
+	}
+}
+
+func TestMalformedSelectionCannotMeanAll(t *testing.T) {
+	for _, raw := range []string{`null`, `{}`, `{"mode":"all","names":["x"],"revision":1}`, `{"mode":"selected","names":null,"revision":1}`, `{"mode":"selected","names":["x","x"],"revision":1}`, `{"mode":"selected","names":["*"],"revision":1}`, `{"mode":"all","names":[],"revision":1.5}`} {
+		var fields any
+		if err := json.Unmarshal([]byte(raw), &fields); err != nil {
+			t.Fatal(err)
+		}
+		if new(lease).setSelection(fields) {
+			t.Fatalf("accepted %s", raw)
+		}
+	}
+}
+
+type delayedSelection struct {
+	*fakeAuthority
+	delay func()
+}
+
+func (a delayedSelection) introspect(ctx context.Context, token string) (lease, error) {
+	found, err := a.fakeAuthority.introspect(ctx, token)
+	a.delay()
+	return found, err
+}
+
+func TestSelectionBudgetStartsBeforeIntrospection(t *testing.T) {
+	h := newHarness(t)
+	cache := newAuthCache(delayedSelection{h.authority, func() { h.advance(maxCache) }}, h.clock.Now)
+	if _, err := cache.leaseFresh(context.Background(), tokenA); err != errUnavailable {
+		t.Fatal("delayed answer gained a new budget on arrival")
+	}
+	if len(cache.leases) != 0 {
+		t.Fatal("expired answer entered cache")
 	}
 }

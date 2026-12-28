@@ -236,8 +236,7 @@ class TestTheTools:
         )
 
         assert all(
-            s["url"] == "http://orch/api/session-runtime/personal-memory/edits"
-            for s in sent
+            s["url"] == "http://orch/api/session-runtime/memories/edits" for s in sent
         )
         assert all(s["headers"]["x-srw-runtime-actor"].startswith("sra_") for s in sent)
         assert all(s["headers"]["x-internal-key"] == "ik" for s in sent)

@@ -2715,6 +2715,7 @@ class AsyncCockpitClient:
         workspace_supplied: bool = False,
         phases: bool | None = None,
         network_tier: str | None = None,
+        memory: str | None = None,
     ) -> dict[str, Any]:
         """Create a job within a project context.
 
@@ -2741,6 +2742,7 @@ class AsyncCockpitClient:
                 the server then uses the expert's own setting.
             network_tier: the job's network, sent only when set; the server
                 then uses the project's default, then the installation's.
+            memory: the memory the job starts with, sent only when set.
 
         Returns:
             Created job record with ID
@@ -2754,6 +2756,8 @@ class AsyncCockpitClient:
             body["phases"] = phases
         if network_tier is not None:
             body["network_tier"] = network_tier
+        if memory is not None:
+            body["memory"] = memory
         if expert_id:
             body["expert_id"] = expert_id
         if datasource_ids is not None:
@@ -3587,6 +3591,7 @@ class AsyncCockpitClient:
         workspace_supplied: bool = False,
         datasource_access: dict[str, str] | None = None,
         network_tier: str | None = None,
+        memory: str | None = None,
     ) -> dict[str, Any]:
         """Create a new persistent thread.
 
@@ -3606,6 +3611,8 @@ class AsyncCockpitClient:
 
         ``network_tier``: the session's network, sent only when set; the
         server then uses the project's default, then the installation's.
+
+        ``memory``: the memory the session starts with, sent only when set.
 
         Returns:
             Dict with ``thread_id`` and ``status``.
@@ -3635,6 +3642,8 @@ class AsyncCockpitClient:
             body["datasource_access"] = datasource_access
         if network_tier is not None:
             body["network_tier"] = network_tier
+        if memory is not None:
+            body["memory"] = memory
         resp = await self._mutation_request(
             "POST", "/api/persistent/threads", json=body
         )

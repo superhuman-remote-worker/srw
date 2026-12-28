@@ -22,6 +22,7 @@ from fastapi.testclient import TestClient
 
 from orchestrator.application import connectors as connectors_composition
 from orchestrator.services import connector_lease_exchange as lease_exchange
+from orchestrator.services.connector_drivers import builtin_connector_drivers
 from orchestrator.services.connector_bind_time_launch import RESULT_PATH
 from orchestrator.services.connector_lease_exchange import (
     EXCHANGE_PATH,
@@ -938,7 +939,8 @@ class TestIntrospectNamesTheExecution:
     async def test_a_jobs_lease_carries_its_job_id(self):
         job_id = uuid4()
         exchange = ConnectorLeaseExchange(
-            store=_IntrospectStore(_lease_row(lease_job_id=job_id)), drivers=None
+            store=_IntrospectStore(_lease_row(lease_job_id=job_id)),
+            drivers=builtin_connector_drivers(),
         )
         outcome = await exchange.introspect(
             identity_token=mint_token("sdi"), lease_token=mint_token("scl")
@@ -954,7 +956,7 @@ class TestIntrospectNamesTheExecution:
         thread_id = uuid4()
         exchange = ConnectorLeaseExchange(
             store=_IntrospectStore(_lease_row(lease_thread_id=thread_id)),
-            drivers=None,
+            drivers=builtin_connector_drivers(),
         )
         outcome = await exchange.introspect(
             identity_token=mint_token("sdi"), lease_token=mint_token("scl")
@@ -968,7 +970,7 @@ class TestIntrospectNamesTheExecution:
             store=_IntrospectStore(
                 _lease_row(lease_unexpired=False, lease_job_id=uuid4())
             ),
-            drivers=None,
+            drivers=builtin_connector_drivers(),
         )
         outcome = await exchange.introspect(
             identity_token=mint_token("sdi"), lease_token=mint_token("scl")

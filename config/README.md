@@ -1031,12 +1031,15 @@ The roster does nothing until [delegation](#delegation) is on. The resolution
 chain, failure policy and how to add a library entry are in
 [config/subagents/README.md](subagents/README.md).
 
-### Memory Light
+### Memory Light (deprecated)
+
+Off for every role since 2026-12-27, and not to be built on. Use the
+knowledge base for what has to last.
 
 Recall system backed by PostgreSQL and pgvector hybrid search. It stores
 and retrieves project-scoped insights across context compactions; see
 [state, knowledge, and recovery](../docs/architecture.md#state-knowledge-and-recovery).
-`expert_base.yaml` turns it on; set `memory.enabled: false` to turn it off.
+An expert or a run can still turn it on:
 
 ```yaml
 memory:

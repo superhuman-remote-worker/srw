@@ -89,6 +89,7 @@ import {AppButtonComponent} from '../../ui/button';
 import {AppIconButtonComponent} from '../../ui/icon-button';
 import {AppMenuComponent, AppMenuItemComponent, AppMenuTriggerDirective} from '../../ui/menu';
 import {AppBadgeComponent} from '../../ui/badge';
+import {MemoryNameComponent} from '../memories/memory-name.component';
 import {CitationsPanelComponent} from './citations-panel/citations-panel.component';
 import {CloudReviewDialogComponent} from '../job-diff-review/cloud-review-dialog.component';
 import {CloudReviewBannerComponent} from './cloud-review-banner/cloud-review-banner.component';
@@ -1176,6 +1177,7 @@ export function draftDefaultsRetryShown(isDraftSession: boolean, defaultsError: 
         AppMenuItemComponent,
         AppMenuTriggerDirective,
         AppBadgeComponent,
+        MemoryNameComponent,
         AppIconComponent,
         AppDialogComponent,
         AppToolCardComponent,
@@ -1210,6 +1212,16 @@ export function draftDefaultsRetryShown(isDraftSession: boolean, defaultsError: 
       }
 
       <!-- Header -->
+      <!-- Who the session is, when it was started with a memory: beside the
+           title, and on a phone, whose header has no room left, below it. -->
+      <ng-template #sessionMemory>
+        @if (chat.sessionMemory(); as who) {
+          <span class="header-memory" data-testid="session-memory">
+            <app-icon size="xs">psychology</app-icon>
+            <app-memory-name [memory]="who.memory" [projectId]="who.projectId" />
+          </span>
+        }
+      </ng-template>
       <div class="chat-header" #chatHeaderEl>
         <div class="header-left">
           <app-sidebar-toggle />
@@ -1225,6 +1237,9 @@ export function draftDefaultsRetryShown(isDraftSession: boolean, defaultsError: 
               {{ chat.sessionTitle() || ('chat.defaultTitle' | transloco) }}
             }
           </span>
+          @if (!viewport.isMobile()) {
+            <ng-container [ngTemplateOutlet]="sessionMemory" />
+          }
           <!-- A new session has nothing to connect yet: no dot, and no
                "Disconnected" for a screen reader. -->
           @if (!chat.isDraftSession()) {
@@ -1431,6 +1446,9 @@ export function draftDefaultsRetryShown(isDraftSession: boolean, defaultsError: 
             </app-button>
           }
         </div>
+        @if (viewport.isMobile()) {
+          <ng-container [ngTemplateOutlet]="sessionMemory" />
+        }
       </div>
 
       <!-- A VM Session's lifecycle, else a container Session's (asleep,

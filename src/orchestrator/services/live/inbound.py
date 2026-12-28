@@ -208,6 +208,8 @@ def job_from_automation(
     if "workspace" in shape:
         # The tri-state survives: a missing key is the default, null is none.
         body["workspace"] = shape["workspace"]
+    if automation.get("memory_id"):
+        body["memory"] = str(automation["memory_id"])
     for field in ("network_tier", "voice", "voice_prompt"):
         if shape.get(field) is not None:
             body[field] = shape[field]

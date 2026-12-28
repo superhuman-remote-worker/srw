@@ -2452,6 +2452,7 @@ def create_persistent_app(config_path: str, thread_id: Optional[str] = None) -> 
         session_identity_fingerprint = _session_identity.fingerprint()
         capabilities: dict[str, Any] = {
             "durable_input_delivery": True,
+            "mcp_tool_selection_v1": True,
             "pinned_session_identity_contract": (
                 PINNED_SESSION_READY_IDENTITY_CONTRACT
             ),
@@ -4767,6 +4768,37 @@ async def _drain_current_thread_controls() -> int:
     return 0
 
 
+@asynccontextmanager
+async def _session_selection_notifications(listener):
+    """Share LISTEN with session controls. Interrupts hold the second
+    connection and the third must remain available for the turn itself."""
+    from agent.tools.mcp.binding import LiveBinding
+
+    def binding():
+        return getattr(getattr(_session, "tool_context", None), "mcp_binding", None)
+
+    def changed(conn, pid, channel, payload):
+        # A warm session can replace its manager after registration.
+        current = binding()
+        if isinstance(current, LiveBinding):
+            current.manager.selection_changed(conn, pid, channel, payload)
+
+    if not isinstance(binding(), LiveBinding):
+        yield
+        return
+    try:
+        await listener.add_listener("mcp_selection", changed)
+    except Exception:
+        logger.warning("MCP selection notifications unavailable. Checking on use.")
+        yield
+        return
+    try:
+        yield
+    finally:
+        with suppress(Exception):
+            await listener.remove_listener("mcp_selection", changed)
+
+
 async def _control_watcher_loop(
     *,
     postgres_conn: Any,
@@ -4788,7 +4820,10 @@ async def _control_watcher_loop(
             wake.set()
 
     try:
-        async with postgres_conn.acquire() as listener:
+        async with (
+            postgres_conn.acquire() as listener,
+            _session_selection_notifications(listener),
+        ):
             await listener.add_listener(_CONTROL_NOTIFY_CHANNEL, _on_notify)
             try:
                 # Register first, then drain: a request committed in the

@@ -654,6 +654,32 @@ def test_officer_memory_wire_uses_its_own_scope_and_shared_file(
     note = srw(reader, "memory", "list", "--officer", target)
     assert note.code == 0 and "Check invoices" in note.out, note.err
 
+    # The officer's memory is one of the project's, and here is another.
+    named = srw(reader, "memory", "names", str(pid))
+    assert "mailbox" in named.out and "officer mailbox" in named.out, named.err
+    anna = f"{pid}/Anna the second"
+    assert srw(reader, "memory", "new", anna).code == 3
+    made = srw(writer, "memory", "new", anna, "--copy-of", "mailbox")
+    assert made.code == 0, made.err
+    added = srw(
+        writer, "memory", "add", "Water the plants", "--section", "open", "--of", anna
+    )
+    assert added.code == 0, added.err
+    hers = srw(reader, "memory", "list", "--of", anna)
+    assert "Check invoices" in hers.out and "## Open work" in hers.out, hers.err
+    assert "plants" not in srw(reader, "memory", "list", "--officer", target).out
+    history = srw(reader, "memory", "history", "--of", anna, "-o", "json")
+    entries = json.loads(history.out)["entries"]
+    assert len(entries) == 2, history.err
+    back = srw(writer, "memory", "restore", entries[-1]["commit"], "--of", anna)
+    assert back.code == 0 and "plants" not in back.out, back.err
+    assert srw(writer, "memory", "rename", anna, "Ben").code == 0
+    busy = srw(writer, "memory", "delete", target, "--yes")
+    assert busy.code != 0 and "mailbox" in busy.err
+    gone = srw(writer, "memory", "delete", f"{pid}/Ben", "--yes")
+    assert gone.code == 0, gone.err
+    assert "Ben" not in srw(reader, "memory", "names", str(pid)).out
+
 
 @pytest.fixture
 def knowledge(installation, user):

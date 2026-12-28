@@ -244,7 +244,7 @@ def test_officer_headings_keep_order_and_accept_the_cli_section_names():
             add("Waiting for review", "What is at stake now"),
         ],
         today=TODAY,
-        officer=True,
+        agent=True,
     )
     assert [line for line in edit.content.splitlines() if line.startswith("##")] == [
         "## Handled work",

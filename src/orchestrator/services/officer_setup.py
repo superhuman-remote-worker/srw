@@ -27,18 +27,20 @@ import re
 import zlib
 from datetime import datetime, timedelta, timezone
 from typing import Any, Literal
+from uuid import uuid4
 
 import asyncpg
 from fastapi import HTTPException
 from pydantic import BaseModel, Field, field_validator
 
+from orchestrator.database.repositories import agent_memories
 from orchestrator.database.repositories import officers as store
 from orchestrator.database.repositories.officers import ROLE_WAKE, ROLE_WORKER
 from orchestrator.security.config_redaction import (
     redact_public_config_override,
     restore_hidden_config_values,
 )
-from orchestrator.services import officer_loop
+from orchestrator.services import memories, memory_connectors, officer_loop
 from orchestrator.services.automation_templates import (
     NETWORK_TIER_KEY,
     validated_template,
@@ -240,6 +242,10 @@ class OfficerSpec(BaseModel):
 
     #: ``Held`` pauses both automations.
     state: Literal["Active", "Held"] = "Active"
+    #: The memory both halves have, by name or ID. Left out, a new officer
+    #: gets one of its own with its name, and an officer that exists keeps
+    #: what it has. ``null``: none, each run starts from nothing.
+    memory: str | None = Field(None, min_length=1, max_length=200)
     notices: OfficerNotices = Field(default_factory=OfficerNotices)
     wake: OfficerWake = Field(default_factory=OfficerWake)
     worker: OfficerHalf = Field(default_factory=OfficerHalf)
@@ -455,11 +461,25 @@ async def write_officer(
             connectors=worker_connectors,
         ),
     }
+    if spec.memory is not None and not _has_memory(existing, spec.memory):
+        # Whose jobs will have it, and who gives it to them. A client that
+        # sends the officer back with the memory it has gives nobody anything.
+        await memory_connectors.pick_memory(
+            db,
+            spec.memory,
+            user_id=str(owner["id"]),
+            also=str(caller["id"]),
+            project_id=project_id,
+        )
     try:
         async with db.acquire() as conn:
             async with conn.transaction():
                 rows = await store.lock_officer_rows(conn, project_id, name)
+                memory = await _memory_fields(
+                    conn, spec, rows, project_id=project_id, name=name, owner=owner
+                )
                 for role, fields in halves.items():
+                    fields |= memory
                     if role in rows:
                         await store.update_officer_row(conn, rows[role]["id"], fields)
                     else:
@@ -479,6 +499,76 @@ async def write_officer(
     officer = await get_officer(db, project_id, name)
     assert officer is not None
     return officer
+
+
+def _has_memory(rows: list[dict[str, Any]], ref: str) -> bool:
+    """Whether the officer has the memory ``ref`` names already."""
+    ref = " ".join(ref.split()).lower()
+    return any(
+        ref in (str(row.get("memory_id")), str(row.get("memory_name") or "").lower())
+        for row in rows
+        if row.get("memory_id")
+    )
+
+
+async def _memory_fields(
+    conn: Any,
+    spec: OfficerSpec,
+    rows: dict[str, dict[str, Any]],
+    *,
+    project_id: str,
+    name: str,
+    owner: dict[str, Any],
+) -> dict[str, Any]:
+    """The ``memory_id`` both rows get, in the transaction that writes them.
+
+    A client that does not know the field sends an officer back without it:
+    that keeps what is there. A new officer never takes over a memory of its
+    name in silence: it would go on with somebody else's open work."""
+    if "memory" in spec.model_fields_set:
+        if spec.memory is None:
+            return {"memory_id": None}
+        ref = " ".join(spec.memory.split())
+        row = await agent_memories.find_memory(conn, project_id, ref)
+        if row is None:
+            raise HTTPException(
+                422,
+                {
+                    "code": "memory_not_found",
+                    "message": f"This project has no memory {spec.memory!r}.",
+                },
+            )
+        # Held until the officer has it: a delete at the same time waits.
+        await agent_memories.require_memory(conn, row["id"], project_id)
+        return {"memory_id": row["id"]}
+    kept = next(
+        (row["memory_id"] for row in rows.values() if row.get("memory_id")), None
+    )
+    if rows:
+        return {"memory_id": kept}
+    memory_id = str(uuid4())
+    row = await agent_memories.insert_memory(
+        conn,
+        memory_id,
+        project_id=project_id,
+        name=name,
+        path=memories.path_of(memory_id),
+        created_by=str(owner["id"]),
+    )
+    if row is None:
+        taken = await agent_memories.find_memory(conn, project_id, name)
+        raise HTTPException(
+            409,
+            {
+                "code": "memory_name_taken",
+                "message": f"The project has a memory named {name!r} already, "
+                "from an officer that was removed or made by somebody. Set "
+                f"memory to {name!r} to go on with it, or give the officer "
+                "another name.",
+                "memory": {"id": taken["id"], "name": taken["name"]} if taken else None,
+            },
+        )
+    return {"memory_id": row["id"]}
 
 
 def _half_view(row: dict[str, Any]) -> dict[str, Any]:
@@ -528,6 +618,8 @@ def officer_view(rows: dict[str, dict[str, Any]]) -> dict[str, Any]:
         "project_id": str(any_row["project_id"]),
         "owner_id": str(any_row["owner_id"]),
         "state": "Held" if held else "Active",
+        "memory": any_row.get("memory_name"),
+        "memory_id": str(any_row["memory_id"]) if any_row.get("memory_id") else None,
         "notices": OfficerNotices(
             **{k: v for k, v in settings.items() if k in OfficerNotices.model_fields}
         ).model_dump(),
@@ -602,8 +694,13 @@ async def _add_warnings(
     return officers
 
 
-def talk_request(officer: dict[str, Any]) -> ThreadCreateRequest:
-    """Use the worker's selections without running its task or inheriting its authority."""
+def talk_request(
+    officer: dict[str, Any], *, with_memory: bool = True
+) -> ThreadCreateRequest:
+    """Use the worker's selections without running its task or inheriting its authority.
+
+    ``with_memory`` is off for somebody who may talk to the officer and not see
+    what it remembers: an administrator in somebody's personal project."""
     worker = officer.get("worker")
     if not worker:
         raise HTTPException(409, "This officer has no worker.")
@@ -623,11 +720,12 @@ def talk_request(officer: dict[str, Any]) -> ThreadCreateRequest:
         expert=worker["expert_id"] or worker["expert"],
         model=(config.get("llm") or {}).get("model"),
         network_tier=worker["network_tier"],
+        memory=officer.get("memory_id") if with_memory else None,
         **args,
     )
     body._trusted_seed = TrustedThreadSeed(
         metadata={"officer_talk": {"automation_id": worker["automation_id"]}},
-        opening_event=f"You are talking with the user as the project's officer {officer['name']}. Personal memory is read-only here.",
+        opening_event=f"You are talking with the user as the project's officer {officer['name']}.",
     )
     return body
 
@@ -676,11 +774,24 @@ async def get_officer(db: Any, project_id: str, name: str) -> dict[str, Any] | N
 
 
 async def delete_officer(
-    db: Any, project_id: str, name: str, *, provisioning=None
+    db: Any,
+    project_id: str,
+    name: str,
+    *,
+    delete_memory: bool = False,
+    provisioning=None,
+    memory_dependencies: memories.MemoryDependencies | None = None,
 ) -> bool:
-    """Remove the officer: both automations. Their jobs stay."""
+    """Remove the officer: both automations. Their jobs stay, and its memory
+    unless the caller wants it gone too."""
     async with officer_edit(db, project_id, name) as conn:
-        removed = bool(await store.delete_officer_rows(conn, project_id, name))
+        removed = bool(
+            await store.delete_officer_rows(
+                conn, project_id, name, delete_memory=delete_memory
+            )
+        )
+    if removed and delete_memory and memory_dependencies is not None:
+        await memories.clear_deleted_files(memory_dependencies)
     if removed and provisioning is not None:
         from orchestrator.services import officer_storage
 

@@ -34,6 +34,20 @@ def get_thread_workspace_dependencies(
     return request.app.state.thread_workspace_delivery_dependencies_factory()
 
 
+@router.post("/api/agents/mcp/selection")
+async def agent_mcp_selection(request: Request):
+    from fastapi.responses import JSONResponse
+    from orchestrator.services.mcp_policy import current_selection
+
+    dependencies = get_thread_workspace_dependencies(request)
+    await dependencies.require_internal(request)
+    handle = request.headers.get("X-SRW-MCP-Binding", "")
+    return JSONResponse(
+        await current_selection(dependencies.store, handle),
+        headers={"Cache-Control": "no-store"},
+    )
+
+
 @router.get("/api/agents/threads/{thread_id}/workspace")
 async def agent_get_thread_workspace(
     request: Request, thread_id: str
@@ -65,6 +79,7 @@ async def agent_get_thread_workspace(
             presented_runtime_generation=presented_runtime_generation,
             presented_attach_token=presented_attach_token,
             presented_cloud_mount_delivery=request_headers.get(DELIVERY_HEADER),
+            selection_capable=request_headers.get("X-SRW-MCP-Selection") == "1",
             dependencies=dependencies,
         )
     if payload.get("cloud_mount_agent_outdated"):

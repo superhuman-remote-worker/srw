@@ -81,6 +81,7 @@ def datasources_dependencies(
     resources: ApplicationResources,
 ) -> datasources_routes.DatasourcesDependencies:
     """Compose the connector CRUD adapters over the current stores."""
+    hosting = connectors_composition.service_hosting_settings(resources)
     return datasources_routes.DatasourcesDependencies(
         store=resources.postgres_db,
         operations=datasources_operations.DatasourceDependencies(
@@ -97,6 +98,11 @@ def datasources_dependencies(
             ),
             # A registered driver's Test runs its check in a driver pod (D6).
             driver_check_runner=connector_bind_time.run_check,
+            catalog_host=connectors_composition.connector_service_reconciler_builder(
+                resources, hosting
+            )
+            if hosting
+            else None,
             is_protected_cloud_mode_enabled=(
                 deployment_gates.is_protected_cloud_mode_enabled
             ),

@@ -84,6 +84,15 @@ var (
 
 	OfficerMemoryGet      = Route{"GET", "/api/projects/{project_id}/officers/{name}/memory", "memory:read"}
 	OfficerMemoryEdits    = Route{"POST", "/api/projects/{project_id}/officers/{name}/memory/edits", "memory:write"}
+	ProjectMemories       = Route{"GET", "/api/projects/{project_id}/memories", "memory:read"}
+	ProjectMemoryNew      = Route{"POST", "/api/projects/{project_id}/memories", "memory:write"}
+	ProjectMemoryGet      = Route{"GET", "/api/projects/{project_id}/memories/{memory}", "memory:read"}
+	ProjectMemoryRename   = Route{"PATCH", "/api/projects/{project_id}/memories/{memory}", "memory:write"}
+	ProjectMemoryDelete   = Route{"DELETE", "/api/projects/{project_id}/memories/{memory}", "memory:write"}
+	ProjectMemoryEdits    = Route{"POST", "/api/projects/{project_id}/memories/{memory}/edits", "memory:write"}
+	ProjectMemoryHistory  = Route{"GET", "/api/projects/{project_id}/memories/{memory}/history", "memory:read"}
+	ProjectMemoryVersion  = Route{"GET", "/api/projects/{project_id}/memories/{memory}/history/{commit}", "memory:read"}
+	ProjectMemoryRestore  = Route{"POST", "/api/projects/{project_id}/memories/{memory}/restore", "memory:write"}
 	MemoryGet             = Route{"GET", "/api/me/memory", "memory:read"}
 	MemoryEdits           = Route{"POST", "/api/me/memory/edits", "memory:write"}
 	MemoryHistory         = Route{"GET", "/api/me/memory/history", "memory:read"}
@@ -113,7 +122,8 @@ var All = []Route{
 	SessionList, SessionRunRecord, ProjectRunRecords,
 	KnowledgeBases, KnowledgeNotes, KnowledgeNote, KnowledgeSearch,
 	KnowledgeCreate, KnowledgeChange, KnowledgeDelete,
-	OfficerMemoryGet, OfficerMemoryEdits, MemoryGet, MemoryEdits, MemoryHistory, MemoryVersion, MemoryRestore, MemoryPause, MemoryClear,
+	OfficerMemoryGet, OfficerMemoryEdits, ProjectMemories, ProjectMemoryNew, ProjectMemoryGet, ProjectMemoryRename,
+	ProjectMemoryDelete, ProjectMemoryEdits, ProjectMemoryHistory, ProjectMemoryVersion, ProjectMemoryRestore, MemoryGet, MemoryEdits, MemoryHistory, MemoryVersion, MemoryRestore, MemoryPause, MemoryClear,
 	ProjectPersonalMemory, MemoryReview, MemoryReviewStatus,
 	Legion,
 }

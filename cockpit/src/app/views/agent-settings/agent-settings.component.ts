@@ -1,7 +1,7 @@
 import {Component, computed, contentChild, inject, input, linkedSignal, output, signal, viewChild, ViewChild} from '@angular/core';
 import {TranslocoPipe, TranslocoService} from '@jsverse/transloco';
 import {toSignal} from '@angular/core/rxjs-interop';
-import {Datasource, EffectiveModels} from '../../core/models/api.model';
+import {Datasource, EffectiveModels, WorkMemory} from '../../core/models/api.model';
 import type {
     SessionToolCategory,
     SessionToolGroupsResponse,
@@ -12,7 +12,7 @@ import {ExecutionGroupComponent} from './execution-group.component';
 import {StartingInference} from './inference-reset';
 import {ModelGroupComponent} from './model-group.component';
 import {delegationCapScopeForMode, ToolsGroupComponent} from './tools-group.component';
-import {DatasourceAccessMode, DatasourcesGroupComponent} from './datasources-group.component';
+import {DatasourceAccessMode, DatasourcesGroupComponent, isMemoryConnector} from './datasources-group.component';
 import {InstructionsTabComponent} from './instructions-tab.component';
 import {AdvancedAccordionComponent} from './advanced-accordion.component';
 import {WorkspacePickerComponent} from './workspace-picker.component';
@@ -37,6 +37,7 @@ import type {BadgeTone} from '../../ui/badge';
  * - `[settingsTopAside]` — fields that sit beside autonomy (priority);
  * - `[expertPicker]` — the template grid (create forms);
  * - `[workspacePicker]` — the `app-workspace-picker` (create forms);
+ * - `[connectorsTop]` — what stands above the connector list;
  * - `[connectorsExtra]` — controls that belong under the connector list.
  *
  * Live mode shows every section too. What a running session cannot change is
@@ -280,6 +281,7 @@ import type {BadgeTone} from '../../ui/badge';
         (expandedChange)="connectorsOpen.set($event)"
       >
         <div class="es-section">
+          <ng-content select="[connectorsTop]" />
           <app-datasources-group [mailJobs]="mode() === 'job'" [mailProject]="mailProject()"
             [showHeader]="false"
             [searchable]="true"
@@ -296,6 +298,9 @@ import type {BadgeTone} from '../../ui/badge';
             [accessMode]="datasourceAccessMode()"
             [initialAccess]="mode() === 'live' ? initialDatasourceAccess() : null"
             [lockedIds]="lockedDatasourceIds()"
+            [memoryMode]="mode() === 'live' ? 'session' : 'choose'"
+            [memory]="mode() === 'live' ? sessionMemory() : null"
+            (memoryChange)="memoryChange.emit()"
             (settingsChange)="onChange()"
             (retry)="retryDatasources.emit()"
           />
@@ -513,6 +518,8 @@ export class AgentSettingsComponent {
   /** Live mode: the level each attached connector with access levels was
    *  bound at (`metadata.datasource_access`). */
   initialDatasourceAccess = input<Record<string, string> | null>(null);
+  /** Live mode: the memory the session was started with, shown fixed. */
+  sessionMemory = input<WorkMemory | null>(null);
   /** Live mode: whether the session runs a lite backend (virtual/none). */
   liteBackend = input(false);
   /** Live mode: the running session's workspace tier, and which tiers it can
@@ -566,6 +573,9 @@ export class AgentSettingsComponent {
    *  fails on such a name. */
   settingsChange = output<void>();
   retryDatasources = output<void>();
+  /** Another memory was picked. Apart from `settingsChange`: it changes
+   *  nothing the tool preview predicts. */
+  memoryChange = output<void>();
   /** Live mode: a workspace tier the user picked. The host confirms it and
    *  dispatches the upgrade verb — this surface only reports the intent. */
   tierChangeRequested = output<string>();
@@ -734,12 +744,18 @@ export class AgentSettingsComponent {
     const group = this.datasourcesQuery();
     if (!group) return '';
     if (this.loadingDatasources()) return this.transloco.translate('agentSettings.datasources.loading');
-    const names = group.selectedList().map((d) => d.name);
-    if (names.length === 0) return this.transloco.translate('agentSettings.sections.connectors.none');
+    const names = group.selectedList().filter((d) => !isMemoryConnector(d)).map((d) => d.name);
     const shown = names.slice(0, 2).join(', ');
-    return names.length > 2
-      ? this.transloco.translate('agentSettings.sections.connectors.summaryMore', {n: names.length, names: shown, more: names.length - 2})
-      : this.transloco.translate('agentSettings.sections.connectors.summary', {n: names.length, names: shown});
+    const connectors = names.length === 0
+      ? this.transloco.translate('agentSettings.sections.connectors.none')
+      : names.length > 2
+        ? this.transloco.translate('agentSettings.sections.connectors.summaryMore', {n: names.length, names: shown, more: names.length - 2})
+        : this.transloco.translate('agentSettings.sections.connectors.summary', {n: names.length, names: shown});
+    // Who the agent is stays readable while the section is closed.
+    const memory = this.mode() === 'live' ? this.sessionMemory() : group.getMemory?.();
+    return memory && !('deleted' in memory && memory.deleted)
+      ? `${this.transloco.translate('memoryPick.summary', {name: memory.name})} · ${connectors}`
+      : connectors;
   });
 
   readonly connectorsChip = computed<{label: string; tone: BadgeTone}>(() => {
@@ -856,6 +872,18 @@ export class AgentSettingsComponent {
   /** Return selected datasource IDs (not part of config_override). */
   getSelectedDatasourceIds(): string[] {
     return this.datasourcesGroup?.getSelectedIds() ?? [];
+  }
+
+  /** The memory picked for the new session or job, or null for nobody in
+   *  particular. Sent as `memory`, beside the connectors. */
+  getMemory(): {id: string; name: string} | null {
+    return this.datasourcesGroup?.getMemory() ?? null;
+  }
+
+  /** A new memory was named and is not made yet: a host does not start work
+   *  before the user has settled who it is. */
+  memoryUnfinished(): boolean {
+    return this.datasourcesGroup?.memoryUnfinished() ?? false;
   }
 
   /** Whether the user changed which connectors are selected. */

@@ -161,7 +161,7 @@ class TestTheRoutes:
         elif why == "installation off":
             past.state.enabled = False
         else:
-            await past.store.set_user_memory_paused(USER, True)
+            await past.store.set_memory_paused(USER, True)
         client, _deps = _client(past)
         for action, body in ROUTES:
             answer = client.post(

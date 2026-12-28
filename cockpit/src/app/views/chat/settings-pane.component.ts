@@ -22,7 +22,7 @@ import {
     toolsFragment,
 } from '../agent-settings/resolved-toolset';
 import {deepMergeConfig} from '../agent-settings/config-merge';
-import {tierHiddenAttachedIds} from '../agent-settings/datasources-group.component';
+import {isMemoryConnector, tierHiddenAttachedIds} from '../agent-settings/datasources-group.component';
 import {
     SESSION_DELEGATION_CAP,
     sessionDelegationCapValue,
@@ -38,7 +38,7 @@ import {CapabilitiesService} from '../../core/services/capabilities.service';
 import {RunRecordDownloadService} from '../../core/services/run-record-download.service';
 import {ConnectorDriversService} from '../../core/services/connector-drivers.service';
 import {ModelService} from '../../core/services/model.service';
-import {Datasource} from '../../core/models/api.model';
+import {Datasource, WorkMemory} from '../../core/models/api.model';
 import {NetworkFact, networkFactOf} from '../../core/util/network-tier';
 import {AppIconComponent} from '../../ui/icon';
 import {AppIconButtonComponent} from '../../ui/icon-button';
@@ -76,13 +76,14 @@ function datasourceAccessOf(value: unknown): Record<string, string> {
 
 /** The connector types whose driver refuses a live attach (`live_attach:
  *  false` in the capability matrix): a copy, used only until the matrix
- *  loads. A knowledge base binds when the session starts; the main cloud's
- *  folders are mounted then. */
+ *  loads. A knowledge base binds when the session starts, the main cloud's
+ *  folders are mounted then, and a session has one memory for its life. */
 const LIVE_ATTACH_REFUSED_TYPES: ReadonlySet<string> = new Set([
     'kb',
     'cloud_folder',
     'cloud_folder_checkout',
     'cloud_outbox',
+    'project_memory',
 ]);
 
 /**
@@ -136,6 +137,7 @@ const LIVE_ATTACH_REFUSED_TYPES: ReadonlySet<string> = new Set([
             [initialDatasourceIds]="attachedIds()"
             [initialDatasourceAccess]="attachedAccess()"
             [lockedDatasourceIds]="lockedDatasourceIds()"
+            [sessionMemory]="sessionMemory()"
             [liteBackend]="isLiteBackend()"
             [liveTier]="workspaceTier()"
             [tierReachability]="tierReachability()"
@@ -294,13 +296,14 @@ export class SettingsPaneComponent {
      *  list, minus unattached rows whose driver refuses a live attach (a
      *  knowledge base, a cloud folder: adding one here would only take
      *  effect at the next start), plus a placeholder per attached id that
-     *  fell out of eligibility. */
+     *  fell out of eligibility. The project's memories always show: the row
+     *  says who the session is, nobody in particular included. */
     readonly pickerDatasources = computed<Datasource[]>(() => {
         const answer = this.eligibleAnswer();
         if (!answer) return [];
         const {eligible, attachedIds} = answer;
         const shown = eligible.filter(
-            (ds) => !this.liveAttachRefused(ds) || attachedIds.includes(ds.id),
+            (ds) => !this.liveAttachRefused(ds) || attachedIds.includes(ds.id) || isMemoryConnector(ds),
         );
         const visibleIds = new Set(shown.map((ds) => ds.id));
         // A stored attachment that fell out of eligibility is a live
@@ -349,6 +352,8 @@ export class SettingsPaneComponent {
     readonly lockedConfig = signal<Record<string, unknown> | null>(null);
     /** The session's network, fixed at creation; null when the read has none. */
     readonly networkFact = signal<NetworkFact | null>(null);
+    /** The memory the session was started with; null = nobody in particular. */
+    readonly sessionMemory = signal<WorkMemory | null>(null);
     private labelRequestSerial = 0;
     /** Thread id the pane last prefilled for (re-prefill on session switch). */
     private prefilledThread: string | null = null;
@@ -592,6 +597,7 @@ export class SettingsPaneComponent {
         this.lockedConfig.set(null);
         this.startSource.set(null);
         this.networkFact.set(null);
+        this.sessionMemory.set(null);
         // Honest "unknown" while loading: the tools surface degrades to its
         // static list until the server answers, so nothing is shown as
         // measured that has not been measured.
@@ -639,6 +645,7 @@ export class SettingsPaneComponent {
             this.loadingThread.set(false);
             if (toolGroups || !again) this.resolvedToolset.set(toolGroups);
             this.networkFact.set(networkFactOf(thread));
+            this.sessionMemory.set((thread?.['memory'] as WorkMemory | null | undefined) ?? null);
             const metadata = (thread?.['metadata'] ?? {}) as Record<string, unknown>;
             const override = (metadata['config_override'] ?? {}) as Record<string, unknown>;
             this.threadOverride.set(override);

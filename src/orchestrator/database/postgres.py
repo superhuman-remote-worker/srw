@@ -152,6 +152,10 @@ from orchestrator.services.datasource_policy_errors import (
     DatasourceMaterializationAuthorizationError as DatasourceMaterializationAuthorizationError,
 )
 
+from orchestrator.database.repositories.agent_memories import (
+    AgentMemoryRepository,
+    require_memory,
+)
 from orchestrator.database.repositories.personal_memory import (
     PersonalMemoryRepository,
 )
@@ -1956,6 +1960,35 @@ async def _transaction_if(conn, enabled: bool):
         yield
 
 
+async def _write_tool_selection(conn, connector_id, selection, *, creating=False):
+    """Called under the datasource write lock, before projecting its manifest."""
+    from shared.mcp_selection import checked_selection
+
+    selection = checked_selection(selection, creating=creating)
+    row = await conn.fetchrow(
+        """UPDATE mcp_tool_selections
+              SET mode=$2, names=$3, revision=revision+
+                  CASE WHEN $5 OR (mode=$2 AND names=$3) THEN 0 ELSE 1 END
+            WHERE connector_id=$1 AND revision=$4
+        RETURNING revision""",
+        connector_id,
+        selection["mode"],
+        selection["names"],
+        selection.get("revision", 1),
+        creating,
+    )
+    if not row:
+        raise DatasourcePolicyConflictError(
+            "Tool selection changed. Reload the connector."
+        )
+    if not creating and row["revision"] != selection["revision"]:
+        # PostgreSQL delivers NOTIFY only on commit.
+        await conn.execute(
+            "SELECT pg_notify('mcp_selection', $1)",
+            f"{connector_id}:{row['revision']}",
+        )
+
+
 def _writes_connector(*, from_result: bool = False):
     """Write a datasource and its manifest Connector in one transaction.
 
@@ -2521,6 +2554,15 @@ def _datasource_row_to_dict(
     raw JSONB string).
     """
     d = dict(row)
+    if "tool_selection" in d:
+        from shared.connectors.builtin import spec_for_type
+
+        spec = spec_for_type(d.get("type"))
+        if spec is None or "mcp_client" not in spec.delivery_forms:
+            d.pop("tool_selection")
+            d.pop("selection_expires_at", None)
+        elif isinstance(d["tool_selection"], str):
+            d["tool_selection"] = json.loads(d["tool_selection"])
     if "credentials" in d:
         d["credentials"] = _decrypt_credentials_field(d["credentials"], field=field)
     if "config" in d:
@@ -4211,6 +4253,7 @@ class PostgresDB:
         self._pool: Optional[asyncpg.Pool] = None
         self._contacts = ContactsRepository(lambda: self.acquire())
         self._personal_memory = PersonalMemoryRepository(lambda: self.acquire())
+        self._agent_memories = AgentMemoryRepository(lambda: self.acquire())
         self._past_sessions = PastSessionsRepository(lambda: self.acquire())
         self._memory_review = MemoryReviewRepository(lambda: self.acquire())
         self._account_retirement = AccountRetirementRepository(lambda: self.acquire())
@@ -5221,7 +5264,7 @@ class PostgresDB:
                        j.exported_folder_handle, j.exported_at,
                        j.creation_order, j.worktree_path, j.delegation_context,
                        j.error_message, j.error_details, j.runner_kind,
-                       j.execution_lane, j.network_tier,
+                       j.execution_lane, j.network_tier, j.memory_id,
                        j.created_by_thread_id, j.wake_on_complete,
                        j.created_at, j.updated_at, j.completed_at,
                        j.description, j.title,
@@ -5336,6 +5379,7 @@ class PostgresDB:
         create_key: Any = None,
         live_voice: Mapping[str, Any] | None = None,
         planned_by: Any = None,
+        memory_id: str | None = None,
     ) -> Dict[str, Any]:
         """Create a new job.
 
@@ -5437,6 +5481,10 @@ class PostgresDB:
             automation_id: The automation that fired this job. Only
                 ``services.automations.create_job_from_automation`` passes it;
                 no request body or tool argument reaches this parameter.
+            memory_id: The memory the job is started with, already resolved
+                (``services.memory_connectors.pick_memory``). Raises
+                ``MemoryNotInProject`` when the job's project has none by that
+                id, or it was deleted meanwhile.
             planned_by: The session or job that planned this job earlier
                 (``shared.network_tiers.Creator``), a limit for its network.
             officer_role: ``wake`` or ``worker`` when that automation is one
@@ -5706,9 +5754,10 @@ class PostgresDB:
                 **(context.get("workspace_sources") or {}),
                 "network": network_choice.source,
             }
+            await require_memory(active_conn, memory_id, project_uuid)
             written = await active_conn.fetchrow(
                 """
-                INSERT INTO jobs (description, document_path, config_name, config_override, context, status, user_id, project_id, branch_name, parent_job_id, priority, repo_name, creation_order, worktree_path, delegation_context, expert_id, runner_kind, freeze_data, created_by_thread_id, wake_on_complete, origin, execution_lane, id, harness_image, network_tier, automation_id, officer_role, creator_job_id)
+                INSERT INTO jobs (description, document_path, config_name, config_override, context, status, user_id, project_id, branch_name, parent_job_id, priority, repo_name, creation_order, worktree_path, delegation_context, expert_id, runner_kind, freeze_data, created_by_thread_id, wake_on_complete, origin, execution_lane, id, harness_image, network_tier, automation_id, officer_role, creator_job_id, memory_id)
                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21,
                         COALESCE(
                             $22::text,
@@ -5718,8 +5767,8 @@ class PostgresDB:
                               FOR SHARE),
                             'pinned'
                         ),
-                        $23, NULLIF($24, ''), $25, $26, $27, $28)
-                RETURNING id, status, config_name, assigned_agent_id, user_id, project_id, parent_job_id, priority, branch_name, repo_name, created_at, updated_at, description, creation_order, worktree_path, expert_id, runner_kind, created_by_thread_id, wake_on_complete, origin, execution_lane, network_tier, creator_job_id
+                        $23, NULLIF($24, ''), $25, $26, $27, $28, $29)
+                RETURNING id, status, config_name, assigned_agent_id, user_id, project_id, parent_job_id, priority, branch_name, repo_name, created_at, updated_at, description, creation_order, worktree_path, expert_id, runner_kind, created_by_thread_id, wake_on_complete, origin, execution_lane, network_tier, creator_job_id, memory_id
                 """,
                 description,
                 document_path or document_dir,
@@ -5751,6 +5800,7 @@ class PostgresDB:
                 UUID(str(automation_id)) if automation_id else None,
                 officer_role,
                 creator_uuid,
+                UUID(str(memory_id)) if memory_id else None,
             )
             if datasource_uuids:
                 await active_conn.executemany(
@@ -42561,8 +42611,12 @@ class PostgresDB:
         protected_source: Mapping[str, Any] | None = None,
         requested_network_tier: str | None = None,
         caller_is_admin: bool = False,
+        memory_id: str | None = None,
     ) -> str:
         """Create a thread with its complete connector selection in one row.
+
+        ``memory_id`` is the memory the session is started with, already
+        resolved; it is never another one later.
 
         The ``datasource_ids`` metadata key is always present, including for an
         empty selection, so inheritance can distinguish authoritative ``[]``
@@ -42767,14 +42821,15 @@ class PostgresDB:
                     **(metadata.get("workspace_sources") or {}),
                     "network": network_choice.source,
                 }
+                await require_memory(conn, memory_id, primary_project_uuid)
                 row = await conn.fetchrow(
                     """
                     INSERT INTO threads (
                         user_id, project_id, config_name, permission_mode,
                         narration_mode, title, metadata, execution_lane,
-                        runtime_generation, ssh_handle, network_tier
+                        runtime_generation, ssh_handle, network_tier, memory_id
                     )
-                    VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, $9, $10, $11)
+                    VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, $9, $10, $11, $12)
                     RETURNING id
                     """,
                     user_id,
@@ -42788,6 +42843,7 @@ class PostgresDB:
                     created_runtime_generation,
                     mint_ssh_handle(),
                     network_choice.tier,
+                    UUID(str(memory_id)) if memory_id else None,
                 )
                 if initial_event is not None:
                     await conn.execute(
@@ -58316,7 +58372,7 @@ class PostgresDB:
                 SELECT id, name, tool_name, description, type, connection_url, credentials,
                        config, cli_hint, default_branch, job_id, created_by, is_global,
                        read_only, scope_mode, auto_attach, policy_revision,
-                       managed_key, created_at, updated_at
+                       managed_key, created_at, updated_at, mcp_tool_selection(id) AS tool_selection
                 FROM datasources
                 {where_clause}
                 ORDER BY created_at DESC
@@ -58495,6 +58551,7 @@ class PostgresDB:
                        d.config, d.cli_hint, d.default_branch, d.job_id,
                        d.created_by, d.is_global, d.read_only, d.scope_mode,
                        d.auto_attach, d.policy_revision, d.managed_key,
+                       mcp_tool_selection(d.id) AS tool_selection,
                        d.created_at, d.updated_at,
                        CASE
                            WHEN $3::boolean OR (
@@ -58803,7 +58860,7 @@ class PostgresDB:
                 SELECT id, name, tool_name, description, type, connection_url, credentials,
                        config, cli_hint, default_branch, job_id, created_by, is_global,
                        read_only, scope_mode, auto_attach, policy_revision,
-                       managed_key, created_at, updated_at
+                       managed_key, created_at, updated_at, mcp_tool_selection(id) AS tool_selection
                 FROM datasources
                 WHERE id = $1
                 """,
@@ -58864,6 +58921,28 @@ class PostgresDB:
                 """
             )
         return [dict(row) for row in rows]
+
+    async def list_projects_without_memory_connector(self) -> List[Dict[str, Any]]:
+        """``id``, ``name`` and ``owner_id`` (the earliest-added owner) of every
+        project whose memory connector was not made yet."""
+        async with self.acquire() as conn:
+            rows = await conn.fetch(
+                """
+                SELECT p.id, p.name,
+                       (SELECT pm.user_id FROM project_members pm
+                         WHERE pm.project_id = p.id AND pm.role = 'owner'
+                         ORDER BY pm.added_at, pm.user_id LIMIT 1) AS owner_id
+                FROM projects p
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM datasources d
+                    WHERE d.managed_key = 'project-memory:' || p.id::text)
+                ORDER BY p.id
+                """
+            )
+        return [
+            {**dict(row), "owner_id": str(row["owner_id"]) if row["owner_id"] else None}
+            for row in rows
+        ]
 
     async def get_native_project_kb_datasource_ref(
         self, project_id: str
@@ -58980,6 +59059,7 @@ class PostgresDB:
         driver_registration_id: str | None = None,
         managed_key: str | None = None,
         tool_name: str | None = None,
+        tool_selection: dict | None = None,
     ) -> Dict[str, Any] | None:
         """Create a new datasource.
 
@@ -59086,6 +59166,10 @@ class PostgresDB:
                 if row is None:
                     return None
                 datasource_uuid = row["id"]
+                if tool_selection is not None:
+                    await _write_tool_selection(
+                        conn, datasource_uuid, tool_selection, creating=True
+                    )
                 if driver_registration_id is not None:
                     # Locked against a delete or disable racing this create.
                     usable = await conn.fetchval(
@@ -59137,6 +59221,17 @@ class PostgresDB:
                         datasource_uuid,
                     )
 
+        from shared.connectors.builtin import spec_for_type
+
+        spec = spec_for_type(ds_type)
+        if spec and "mcp_client" in spec.delivery_forms:
+            row = {
+                **row,
+                "tool_selection": {
+                    **(tool_selection or {"mode": "all", "names": []}),
+                    "revision": 1,
+                },
+            }
         return _datasource_row_to_dict(row)
 
     @_writes_connector()
@@ -59154,6 +59249,7 @@ class PostgresDB:
         read_only: bool | None = None,
         authority_project_scope_id: str | None = None,
         tool_name: Any = TOOL_NAME_UNCHANGED,
+        tool_selection: dict | None = None,
     ) -> bool:
         """Update a datasource.
 
@@ -59250,6 +59346,8 @@ class PostgresDB:
             updates.append(f"tool_name = ${param_count}")
             values.append(tool_name)
 
+        if tool_selection is not None:
+            updates.append("updated_at = now()")
         if not updates:
             return False
 
@@ -59314,6 +59412,8 @@ class PostgresDB:
                             "Connector mutation exceeds the caller's project scope"
                         )
                 result = await conn.execute(query, *values)
+                if result == "UPDATE 1" and tool_selection is not None:
+                    await _write_tool_selection(conn, uuid_val, tool_selection)
                 if result == "UPDATE 1" and note_content_changed:
                     await conn.execute(
                         """
@@ -59402,6 +59502,7 @@ class PostgresDB:
         authority_is_admin: bool = False,
         authority_project_scope_id: str | None = None,
         tool_name: Any = TOOL_NAME_UNCHANGED,
+        tool_selection: dict | None = None,
     ) -> Dict[str, Any] | None:
         """Atomically update connector content, policy, and project links.
 
@@ -59665,13 +59766,15 @@ class PostgresDB:
                         datasource_uuid,
                     )
 
+                if tool_selection is not None:
+                    await _write_tool_selection(conn, datasource_uuid, tool_selection)
                 updated = await conn.fetchrow(
                     """
                     SELECT id, name, tool_name, description, type, connection_url,
                            credentials, config, job_id, cli_hint,
                            default_branch, created_by, is_global, read_only,
                            scope_mode, auto_attach, policy_revision,
-                           created_at, updated_at
+                           created_at, updated_at, mcp_tool_selection(id) AS tool_selection
                     FROM datasources
                     WHERE id = $1
                     """,
@@ -59965,6 +60068,8 @@ class PostgresDB:
                     d.cli_hint, d.default_branch, d.read_only,
                     d.created_by, d.is_global, d.scope_mode, d.auto_attach,
                     d.policy_revision, d.created_at, d.updated_at,
+                    mcp_tool_selection(d.id) AS tool_selection,
+                    extract(epoch from statement_timestamp())::float8 + 30 AS selection_expires_at,
                     pd.read_only AS project_read_only,
                     pd.description AS _project_note
                 FROM job_datasources jd
@@ -60044,6 +60149,8 @@ class PostgresDB:
                     d.cli_hint, d.default_branch, d.read_only,
                     d.created_by, d.is_global, d.scope_mode, d.auto_attach,
                     d.policy_revision, d.created_at, d.updated_at,
+                    mcp_tool_selection(d.id) AS tool_selection,
+                    extract(epoch from statement_timestamp())::float8 + 30 AS selection_expires_at,
                     project_policy.read_only AS project_read_only,
                     project_policy.note AS _project_note,
                     CASE WHEN {native_project} IS NOT NULL THEN (
@@ -66884,14 +66991,61 @@ class PostgresDB:
     async def personal_memory_eligibility(self, user_id: str) -> Dict[str, Any] | None:
         return await self._personal_memory.personal_memory_eligibility(user_id)
 
-    async def get_user_memory(self, user_id: str) -> Dict[str, Any] | None:
-        return await self._personal_memory.get_user_memory(user_id)
+    # -- Named memories (features/memory_connector.md §4.1) --
 
-    async def write_user_memory(self, user_id: str, **fields: Any) -> bool:
-        return await self._personal_memory.write_user_memory(user_id, **fields)
+    async def get_memory(self, memory_id: str) -> Dict[str, Any] | None:
+        return await self._agent_memories.get_memory(memory_id)
 
-    async def set_user_memory_paused(self, user_id: str, paused: bool) -> bool:
-        return await self._personal_memory.set_user_memory_paused(user_id, paused)
+    async def find_memory(self, project_id: str, ref: str) -> Dict[str, Any] | None:
+        return await self._agent_memories.find_memory(project_id, ref)
+
+    async def list_memories(self, project_id: str) -> List[Dict[str, Any]]:
+        return await self._agent_memories.list_memories(project_id)
+
+    async def memory_users(self, memory_id: str) -> Dict[str, List[str]]:
+        return await self._agent_memories.memory_users(memory_id)
+
+    async def create_memory(
+        self, memory_id: str, **fields: Any
+    ) -> Dict[str, Any] | None:
+        return await self._agent_memories.create_memory(memory_id, **fields)
+
+    async def rename_memory(self, memory_id: str, name: str) -> Dict[str, Any] | None:
+        return await self._agent_memories.rename_memory(memory_id, name)
+
+    async def delete_memory(self, memory_id: str) -> bool:
+        return await self._agent_memories.delete_memory(memory_id)
+
+    async def write_memory(self, memory_id: str, **fields: Any) -> bool:
+        return await self._agent_memories.write_memory(memory_id, **fields)
+
+    async def get_own_memory(self, user_id: str) -> Dict[str, Any] | None:
+        return await self._agent_memories.get_own_memory(user_id)
+
+    async def ensure_own_memory(
+        self, user_id: str, project_id: str, path: str
+    ) -> Dict[str, Any] | None:
+        return await self._agent_memories.ensure_own_memory(user_id, project_id, path)
+
+    async def get_memory_paused(self, user_id: str) -> bool:
+        return await self._agent_memories.get_memory_paused(user_id)
+
+    async def set_memory_paused(self, user_id: str, paused: bool) -> bool:
+        return await self._agent_memories.set_memory_paused(user_id, paused)
+
+    async def clear_file_of_deleted_memory(self, memory_id: str) -> None:
+        await self._agent_memories.clear_file_of_deleted_memory(memory_id)
+
+    async def claim_deleted_memory(self) -> Dict[str, Any] | None:
+        return await self._agent_memories.claim_deleted_memory()
+
+    async def deleted_memory_file_is_gone(self, memory_id: str, claimed: Any) -> None:
+        await self._agent_memories.deleted_memory_file_is_gone(memory_id, claimed)
+
+    async def copy_older_memory_rows(self) -> int:
+        return await self._agent_memories.copy_older_memory_rows()
+
+    # -- A session's grant and the project's switch (personal_memory.md §4.2) --
 
     async def get_session_memory_grant(
         self, thread_id: str
@@ -73809,6 +73963,7 @@ class PostgresDB:
         next_run_at: datetime | None = None,
         trigger_connector_id: str | None = None,
         job_shape: Dict[str, Any] | None = None,
+        memory_id: str | None = None,
     ) -> Dict[str, Any]:
         """Insert an automation row. Caller pre-computes ``next_run_at`` for
         cron triggers (via croniter against the row's timezone) so the
@@ -73822,7 +73977,8 @@ class PostgresDB:
         ``next_run_at``): it runs when it is started. ``event_filter`` is
         accepted here so an event dispatcher can land without a schema change.
         """
-        async with self.acquire() as conn:
+        async with self.acquire() as conn, conn.transaction():
+            await require_memory(conn, memory_id, project_id)
             row = await conn.fetchrow(
                 """
                 INSERT INTO automations (
@@ -73831,7 +73987,7 @@ class PostgresDB:
                     event_filter, enabled,
                     expert, expert_id, prompt, config_override, autonomy, priority,
                     max_chain_depth, max_fires_per_day,
-                    next_run_at, trigger_connector_id, job_shape
+                    next_run_at, trigger_connector_id, job_shape, memory_id
                 )
                 VALUES (
                     $1, $2, $3, $4, $5,
@@ -73839,7 +73995,7 @@ class PostgresDB:
                     $9::jsonb, $10,
                     $11, $12, $13, $14::jsonb, $15, $16,
                     $17, $18,
-                    $19, $20, $21::jsonb
+                    $19, $20, $21::jsonb, $22
                 )
                 RETURNING *
                 """,
@@ -73864,6 +74020,7 @@ class PostgresDB:
                 next_run_at,
                 UUID(trigger_connector_id) if trigger_connector_id else None,
                 json.dumps(job_shape or {}),
+                UUID(str(memory_id)) if memory_id else None,
             )
         return self._automation_row_to_dict(row)
 
@@ -73929,6 +74086,7 @@ class PostgresDB:
             "next_run_at",
             "job_shape",
             "trigger_connector_id",
+            "memory_id",
         }
     )
 
@@ -73958,7 +74116,7 @@ class PostgresDB:
             if key in ("config_override", "job_shape"):
                 params.append(json.dumps(value or {}))
                 sets.append(f"{key} = ${len(params)}::jsonb")
-            elif key in ("expert_id", "trigger_connector_id"):
+            elif key in ("expert_id", "trigger_connector_id", "memory_id"):
                 params.append(UUID(str(value)) if value else None)
                 sets.append(f"{key} = ${len(params)}")
             else:
@@ -73967,7 +74125,16 @@ class PostgresDB:
 
         sets.append("updated_at = now()")
         params.append(UUID(automation_id))
-        async with self.acquire() as conn:
+        async with self.acquire() as conn, conn.transaction():
+            if fields.get("memory_id"):
+                await require_memory(
+                    conn,
+                    fields["memory_id"],
+                    await conn.fetchval(
+                        "SELECT project_id FROM automations WHERE id = $1",
+                        UUID(automation_id),
+                    ),
+                )
             row = await conn.fetchrow(
                 f"UPDATE automations SET {', '.join(sets)} WHERE id = ${len(params)} RETURNING *",
                 *params,

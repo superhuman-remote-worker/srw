@@ -14,9 +14,11 @@ from types import SimpleNamespace
 import pytest
 
 import shared.personal_memory as lines
+from orchestrator.services import memories
 from orchestrator.services import personal_memory as pm
 from shared.personal_memory import Operation, Refused
 from tests._forge_fake import ForgeFake, blob_id
+from tests._memory_store import MemoryRows
 
 USER = "11111111-1111-1111-1111-111111111111"
 PROJECT = "22222222-2222-2222-2222-222222222222"
@@ -27,11 +29,11 @@ TODAY = date(2026, 11, 23)
 D = TODAY.isoformat()
 
 
-class Store:
+class Store(MemoryRows):
     """The store methods the service and ``resolve_kb_repo`` call."""
 
     def __init__(self) -> None:
-        self.memories: dict[str, dict] = {}
+        super().__init__()
         self.eligibility = {
             "project_id": PROJECT,
             "is_default": True,
@@ -62,31 +64,6 @@ class Store:
 
     async def get_native_project_kb_datasource_ref(self, project_id):
         return {"id": "ds", "config": self.native_config}
-
-    async def get_user_memory(self, user_id):
-        row = self.memories.get(user_id)
-        return dict(row) if row else None
-
-    async def write_user_memory(self, user_id, *, expected_blob, **fields):
-        row = self.memories.get(user_id)
-        if row is not None and row.get("blob_sha") != expected_blob:
-            return False
-        if row is None and expected_blob is not None:
-            return False
-        merged = {"paused": False, "last_writer": None, **(row or {})}
-        writer = fields.pop("last_writer")
-        merged.update(fields)
-        if writer is not None:
-            merged["last_writer"] = writer
-        self.memories[user_id] = merged
-        return True
-
-    async def set_user_memory_paused(self, user_id, paused):
-        row = self.memories.setdefault(
-            user_id, {"content": "", "blob_sha": None, "commit_sha": None}
-        )
-        row["paused"] = paused
-        return paused
 
 
 class Clock:
@@ -131,7 +108,9 @@ async def save(world, *ops, writer="agent", **kw):
 
 
 def mirror(world) -> dict:
-    return world.store.memories[USER]
+    row = world.store._own(USER)
+    assert row is not None
+    return row
 
 
 class TestWritePath:
@@ -236,7 +215,7 @@ class TestWritePath:
             await save(world, add("Uses pnpm"))
         assert len(world.forge.commit_calls) == 4
         assert world.forge.text(VAULT, PATH) is None
-        assert USER not in world.store.memories
+        assert mirror(world)["content"] == "" and mirror(world)["blob_sha"] is None
 
     @pytest.mark.asyncio
     async def test_the_time_budget_ends_a_save(self, world, monkeypatch):
@@ -264,8 +243,8 @@ class TestWritePath:
     async def test_a_mirror_write_on_a_moved_blob_does_nothing(self, world):
         await save(world, add("Uses pnpm"))
         before = dict(mirror(world))
-        written = await world.store.write_user_memory(
-            USER,
+        written = await world.store.write_memory(
+            mirror(world)["id"],
             expected_blob="0" * 40,
             content="stale",
             blob_sha="1" * 40,
@@ -485,7 +464,7 @@ class TestEligibility:
     async def test_an_eligible_user_gets_their_vault(self, world):
         found = await pm.eligibility(USER, world.deps)
         assert found.ok
-        assert found.vault == pm.Vault(REPO_ID, VAULT, "main")
+        assert found.vault == memories.Vault(REPO_ID, VAULT, "main")
 
     @pytest.mark.parametrize(
         "change,reason",
@@ -551,21 +530,22 @@ class TestEligibility:
 
 class TestCommitMessages:
     def test_the_message_names_writer_action_session_and_seq_only(self):
-        assert pm.commit_message("review", "edit", session_id="t", seq=4) == (
+        assert memories.commit_message("review", "edit", session_id="t", seq=4) == (
             "memory: review edit\n\nSession: t\nSeq: 4"
         )
-        assert pm.commit_message("user", "clear") == "memory: user clear"
+        assert memories.commit_message("user", "clear") == "memory: user clear"
         with pytest.raises(ValueError):
-            pm.commit_message("someone", "add")
+            memories.commit_message("someone", "add")
 
     def test_parsing_tells_srw_commits_from_others(self):
-        assert pm.parse_commit_message(
+        assert memories.parse_commit_message(
             "memory: agent remove\n\nSession: s\nSeq: 2"
         ) == {
             "writer": "agent",
             "action": "remove",
             "session_id": "s",
+            "job_id": None,
             "seq": 2,
             "outside": False,
         }
-        assert pm.parse_commit_message("Update MEMORY.md")["outside"] is True
+        assert memories.parse_commit_message("Update MEMORY.md")["outside"] is True

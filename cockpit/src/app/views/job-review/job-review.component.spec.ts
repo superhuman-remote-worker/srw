@@ -389,6 +389,17 @@ describe('JobReviewComponent delivery section', () => {
     return fixture.nativeElement as HTMLElement;
   }
 
+  it('names whose memory the job has beside its expert, and nobody where it has none', async () => {
+    const memory = {id: 'a', name: 'Anna', deleted: false};
+    const root = await render(undefined, OPEN_STATUS, undefined, {memory, project_id: 'p1'} as Partial<Job>);
+    const line = root.querySelector('.byline [data-testid="job-memory"]')!;
+    expect(line.textContent).toContain(en.jobResult.byline.memory);
+    expect(line.querySelector('app-memory-name')).toMatchObject({memory, projectId: 'p1'});
+    TestBed.resetTestingModule();
+    expect((await render(undefined, OPEN_STATUS, undefined, {memory: null} as Partial<Job>))
+      .querySelector('[data-testid="job-memory"]')).toBeNull();
+  });
+
   it('completes cold VM IDE startup once on the original review lease', async () => {
     await render(undefined, OPEN_STATUS, undefined, {status: 'waiting_for_reply', workspace_lifecycle: {state: 'suspended'}} as Partial<Job>);
     api['startIdeSession'] = vi.fn().mockReturnValueOnce(of({status: 'restoring', access_lease_id: 'original-lease'})).mockReturnValue(of({status: 'active', access_lease_id: 'original-lease', code_server_url: 'https://example.test/ide'}));

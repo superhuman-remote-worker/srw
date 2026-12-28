@@ -2,6 +2,7 @@
 
 from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, model_validator
+from shared.mcp_selection import checked_selection
 from shared.runtime.core.datasource_catalog import DATASOURCE_TYPE_IDS
 
 #: A connector's ``tool_name``: lower case, a letter first, single ``-`` or
@@ -77,7 +78,7 @@ class DatasourceCreate(BaseModel):
             "The creator's read-only tag: agents get no write tools for this "
             "connector, for everyone who uses it (defaults to true on "
             "publish; kb is always read-only; a remote MCP connector still "
-            "gets every tool its server lists). The credential still decides "
+            "uses the owner’s tool selection). The credential still decides "
             "what is really allowed."
         ),
     )
@@ -96,8 +97,15 @@ class DatasourceCreate(BaseModel):
         ),
     )
 
+    tool_selection: dict[str, Any] | None = Field(
+        None,
+        description="MCP only. All or selected original names. Supply revision on edits.",
+    )
+
     @model_validator(mode="after")
     def validate_availability_policy(self) -> "DatasourceCreate":
+        if "tool_selection" in self.model_fields_set:
+            self.tool_selection = checked_selection(self.tool_selection, creating=True)
         if "project_ids" in self.model_fields_set and self.project_ids is None:
             raise ValueError("project_ids may be omitted or an array, not null")
         if self.scope_mode == "projects" and not self.project_ids:
@@ -153,7 +161,7 @@ class DatasourceUpdate(BaseModel):
         description=(
             "The creator's read-only tag: agents get no write tools for this "
             "connector, for everyone who uses it (kb: always true; a remote "
-            "MCP connector still gets every tool its server lists)"
+            "MCP connector still uses the owner’s tool selection)"
         ),
     )
     scope_mode: Literal["all", "projects"] | None = Field(
@@ -169,8 +177,15 @@ class DatasourceUpdate(BaseModel):
         None, ge=1, description="Optimistic concurrency token for policy edits"
     )
 
+    tool_selection: dict[str, Any] | None = Field(
+        None,
+        description="MCP only. All or selected original names. Supply revision on edits.",
+    )
+
     @model_validator(mode="after")
     def validate_availability_policy(self) -> "DatasourceUpdate":
+        if "tool_selection" in self.model_fields_set:
+            self.tool_selection = checked_selection(self.tool_selection, creating=False)
         policy_fields = {"scope_mode", "project_ids", "auto_attach"}
         changed = policy_fields.intersection(self.model_fields_set)
         for field_name in changed | ({"policy_revision"} & self.model_fields_set):
@@ -179,6 +194,11 @@ class DatasourceUpdate(BaseModel):
         if changed and self.policy_revision is None:
             raise ValueError("policy_revision is required for availability changes")
         return self
+
+
+class McpCatalogRequest(DatasourceUpdate):
+    type: str
+    datasource_id: str | None = None
 
 
 class DatasourceTestRequest(BaseModel):

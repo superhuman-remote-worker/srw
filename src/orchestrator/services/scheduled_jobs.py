@@ -300,6 +300,9 @@ async def plan(
     )
     if check.user_id is None:
         raise HTTPException(422, f"{REFUSAL_PREFIX}the job needs an owner.")
+    if check.memory_id is not None:
+        # The one it names today. By then the name may be somebody else's.
+        body["memory"] = check.memory_id
     now = _now()
     planned = start.read(
         default_timezone=await person_timezone(store, check.user_id), now=now

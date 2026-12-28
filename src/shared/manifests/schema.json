@@ -538,6 +538,17 @@
             "$ref": "#/$defs/SecretValue"
           }
         },
+        "toolSelection": {
+          "description": "Linked MCP connector's current selection. Edit through its connector.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["mode", "names", "revision"],
+          "properties": {
+            "mode": {"enum": ["all", "selected"]},
+            "names": {"type": "array", "uniqueItems": true, "items": {"type": "string"}},
+            "revision": {"type": "integer", "minimum": 1}
+          }
+        },
         "access": {
           "enum": [
             "ReadOnly",
@@ -630,6 +641,12 @@
         "network": {
           "description": "The network of the Job's workspace: no-internet reaches only the cluster's own services, internet-only also the public internet, home-allowed also private and LAN addresses. Omit it for the Project's default, then the installation's. Anyone may choose a narrower network than the default; only an administrator may choose a wider one. A network without internet is refused for a VM workspace and for a generic image's workspace.",
           "enum": ["no-internet", "internet-only", "home-allowed"]
+        },
+        "memory": {
+          "description": "The memory the Job starts with, by name or ID: one of its Project's memories. The Job goes on as whoever it belongs to, reads it and writes it. It attaches the Project's memory connector by itself. Omit it for nobody in particular.",
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
         }
       }
     },
@@ -944,6 +961,13 @@
       "additionalProperties": false,
       "properties": {
         "state": {"enum": ["Active", "Held"]},
+        "memory": {
+          "description": "The memory of the officer, by name or ID; null for none. A new officer without it gets one of its own, named like the officer. An officer that exists keeps the memory it has when it is omitted, also when an earlier version of the document named one.",
+          "oneOf": [
+            {"type": "null"},
+            {"type": "string", "minLength": 1, "maxLength": 200}
+          ]
+        },
         "notices": {
           "type": "object",
           "additionalProperties": false,

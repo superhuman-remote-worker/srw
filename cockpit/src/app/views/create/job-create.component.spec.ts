@@ -1000,6 +1000,44 @@ describe('JobCreateComponent project picker', () => {
     });
   });
 
+  describe('the memory', () => {
+    function withPick(memory: {id: string; name: string} | null, unfinished = false) {
+      const made = setup(null);
+      Object.assign(made.component.agentSettings ?? (made.component.agentSettings = {
+        vmSizingValid: () => true, getOverrides: () => ({}), getTaskOverrides: () => ({}), hasExpertChanges: () => false,
+        getSelectedDatasourceIds: () => ['kb-1'], getInstructions: () => null,
+      } as unknown as JobCreateComponent['agentSettings']), {
+        getMemory: () => memory, memoryUnfinished: () => unfinished,
+      });
+      made.component.formData.description = 'Sort the mail';
+      return made;
+    }
+
+    it('is sent by its ID, and shown by its name in the manifest', async () => {
+      const {component, api} = withPick({id: 'a', name: 'Anna'});
+      component.toggleManifest();
+      expect(component.manifestText()).toContain('memory: Anna');
+      await component.onSubmit();
+      expect(api.createJob.mock.calls.at(-1)![0]).toMatchObject({memory: 'a'});
+    });
+
+    it('is not sent for nobody in particular', async () => {
+      const {component, api} = withPick(null);
+      await component.onSubmit();
+      expect(api.createJob.mock.calls.at(-1)![0]).not.toHaveProperty('memory');
+    });
+
+    it('starts nothing while a new one is named and not made', async () => {
+      const {component, api} = withPick(null, true);
+      await component.onSubmit();
+      expect(api.createJob).not.toHaveBeenCalled();
+      expect(component.memoryUnfinished()).toBe(true);
+      expect(component.isSubmitting()).toBe(false);
+      component.clearError();
+      expect(component.memoryUnfinished()).toBe(false);
+    });
+  });
+
   it('omits workspace entirely for the default choice', async () => {
     const {component, api} = setup(null);
     component.formData.description = 'Do it';

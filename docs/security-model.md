@@ -128,7 +128,7 @@ nearly every token it issues.
 
 ## Project officers
 
-Every project member can read an officer's jobs and shared memory. An
+Every project member can read an officer's jobs and its memory. An
 editor can send a one-off prompt to the worker, which can write memory.
 For a private mailbox use a single-member project. Prefer read-only access
 for a wake check. Check the permissions of each selected connector, including
@@ -137,13 +137,37 @@ the tools offered by an MCP server.
 Wake checks have read access to the officer's file. The worker can update
 it. The model receives saved text as a labelled tool result with its
 source. Treat any copied mail or other external content as untrusted.
-Removing the officer removes the current file. A person with repository
-history access can still recover older commits.
+Removing the officer keeps its memory unless you ask to delete it. A person
+with repository history access can still recover older commits.
 
 Job tools use the issuing job's project and the owner's permissions.
 An independent job created by a worker has its own connectors and workspace.
 The orchestrator records the creator and checks its current authority at
-admission. The independent job does not inherit the officer's memory grant.
+admission. The independent job does not inherit the officer's memory.
+
+## Memories
+
+A memory belongs to a project, and every member of the project can read it.
+Do not write anything into it that a member must not see. The agent that
+starts with one is told so.
+
+- **Which memory a run has is stored with the run** when a person starts it.
+  No request of an agent names one, so an agent can neither read nor write
+  another memory, and it cannot start work with one.
+- **The person's role is asked at every read and every save.** Someone who
+  left the project loses the memory in the middle of a session. A viewer's
+  session reads and never writes.
+- **The text is data, not instruction.** Colleagues, mail and web pages can end
+  up in it, so the model receives it as a labelled tool result.
+- **A person's own notes** go into that person's own sessions only. A job never
+  gets them, because every member of a project can read a job's record. In a
+  session with a memory of the project they are read, never written.
+- **An administrator** can read the memories of shared projects. In somebody's
+  personal project the memory routes refuse them, and they cannot give such a
+  memory to an automation or an officer. They can still read every job's
+  record, and with it what a job got from its memory.
+- **A name is data too.** Whoever makes a memory chooses its name, so the model
+  gets it beside the text and not in SRW's own words.
 
 ## Workspace boundaries
 
@@ -656,6 +680,29 @@ reference describes every key, and the chart guide covers
   after every orchestrator and agent pod runs the new images: an older
   orchestrator labels a workspace from its project, and an older agent does
   not refuse its web tools.
+
+## MCP tool permissions
+
+An editor can [choose MCP tools](concepts.md#choosing-mcp-tools) for a whole
+connector. SRW matches the server's original, case-sensitive tool names
+before assigning agent names. It filters the definitions it sends to the
+model and checks again when the agent calls a tool. The managed server's
+front also checks the selection and the access level on each lease.
+Selecting a write tool cannot override a managed read-only restriction.
+
+Remote servers supply their own descriptions and hints about side effects.
+Check the server and limit its credential to the access you intend. If one
+tool accepts both `action=draft` and `action=send`, selecting its name
+allows either action subject to the existing permission checks. The selection
+leaves resource helpers, server questions and upstream credentials unchanged.
+
+A saved change invalidates pending approvals for that connector, even if a
+tool is subsequently restored. SRW applies a removal as soon as it learns of
+it. Even if a notification is lost, the previous selection expires within
+30 seconds. When SRW cannot confirm a current selection, it withholds that
+connector's server tools until it can, including in **All available tools**
+mode. Earlier messages may still mention a removed tool, and a call already
+sent may finish.
 
 ## Defense in depth
 

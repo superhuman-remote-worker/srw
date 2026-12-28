@@ -27,7 +27,12 @@ from uuid import UUID
 from fastapi import HTTPException
 
 from orchestrator.services.project_status import project_is_archived
-from shared.connectors.platform import PROJECT_CLOUD, PROJECT_KB, platform_owned_sql
+from shared.connectors.platform import (
+    PROJECT_CLOUD,
+    PROJECT_KB,
+    PROJECT_MEMORY,
+    platform_owned_sql,
+)
 
 MANAGED_BY_MANIFEST = "These defaults are managed by the Project manifest."
 NOT_LINKED = (
@@ -56,7 +61,9 @@ ON CONFLICT (project_id) DO UPDATE SET
 #: first). ``platform_owned_sql`` is the predicate the datasource API refuses
 #: link changes with.
 _LINKED = f"""
-SELECT d.id, {platform_owned_sql("d")} AS platform_owned
+SELECT d.id, {platform_owned_sql("d")} AS platform_owned,
+       COALESCE(split_part(d.managed_key, ':', 1) = '{PROJECT_MEMORY}', FALSE)
+           AS is_memory
 FROM project_datasources pd JOIN datasources d ON d.id = pd.datasource_id
 WHERE pd.project_id = $1
 ORDER BY CASE split_part(d.managed_key, ':', 1)
@@ -134,10 +141,15 @@ async def read_current_project_connector_defaults(
 
 
 async def linked_connectors(db, project_id) -> list[dict[str, Any]]:
-    """The connectors linked to a Project: ``id`` and ``platform_owned``."""
+    """The connectors linked to a Project: ``id``, ``platform_owned`` and
+    ``is_memory``."""
     rows = await db.fetch(_LINKED, UUID(str(project_id)))
     return [
-        {"id": str(row["id"]), "platform_owned": bool(row["platform_owned"])}
+        {
+            "id": str(row["id"]),
+            "platform_owned": bool(row["platform_owned"]),
+            "is_memory": bool(row["is_memory"]),
+        }
         for row in rows
     ]
 
@@ -145,16 +157,16 @@ async def linked_connectors(db, project_id) -> list[dict[str, Any]]:
 async def effective_project_connector_defaults(db, project_id) -> list[dict[str, Any]]:
     """The layer as creation applies it: the platform-owned connectors linked
     to the Project (its knowledge base, its cloud folder) first, then the
-    stored ids still linked, each once."""
+    stored ids still linked, each once. The Project's memory connector is not
+    among them: it is attached by picking a memory."""
     linked = await linked_connectors(db, project_id)
     stored = await read_current_project_connector_defaults(db, project_id)
     by_id = {row["id"]: row for row in linked if not row["platform_owned"]}
     chosen = dict.fromkeys(
         value for value in (stored.connector_ids if stored else ()) if value in by_id
     )
-    return [row for row in linked if row["platform_owned"]] + [
-        by_id[value] for value in chosen
-    ]
+    own = [row for row in linked if row["platform_owned"] and not row["is_memory"]]
+    return own + [by_id[value] for value in chosen]
 
 
 async def save_settings_connector_defaults(

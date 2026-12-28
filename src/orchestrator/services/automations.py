@@ -85,6 +85,7 @@ def classify_fire_error(exc: BaseException) -> tuple[str, str]:
       every other cron automation of the installation; Run now lets it
       surface as the server error it is.
     """
+    from orchestrator.database.repositories.agent_memories import MemoryNotInProject
     from orchestrator.services.datasource_policy import DatasourceUnavailableError
     from orchestrator.services.datasource_policy_errors import (
         DatasourceMaterializationAuthorizationError,
@@ -104,6 +105,8 @@ def classify_fire_error(exc: BaseException) -> tuple[str, str]:
         # own, so the cron tick's claim connection is healthy: recorded as a
         # failure, the run would be lost.
         return "retry", ""
+    if isinstance(exc, MemoryNotInProject):
+        return "refused", "Its memory was deleted; give it another one, or none."
     if isinstance(
         exc, (DatasourceUnavailableError, DatasourceMaterializationAuthorizationError)
     ):
@@ -551,6 +554,18 @@ async def _create_job_from_automation(
     # the 96 a day apart from other automation jobs.
     officer_role = automation.get("officer_role") or None
 
+    # Who the job is: the memory this automation has, if it has one.
+    memory_id = _uuid_text(automation.get("memory_id"))
+    from orchestrator.services.memory_connectors import attach as attach_memory
+
+    datasource_ids, datasource_policy_revisions, _ = await attach_memory(
+        db,
+        memory_id,
+        project_id=str(project_id) if project_id else None,
+        datasource_ids=datasource_ids,
+        policy_revisions=datasource_policy_revisions,
+    )
+
     job = await db.create_job(
         **network_choice,
         **(
@@ -564,6 +579,7 @@ async def _create_job_from_automation(
         **({"conn": conn} if conn is not None else {}),
         automation_id=automation_id,
         officer_role=officer_role,
+        **({"memory_id": memory_id} if memory_id else {}),
         origin=WAKE_CHECK_ORIGIN if officer_role == "wake" else "automation",
         description=automation["prompt"],
         config_name=config_name,

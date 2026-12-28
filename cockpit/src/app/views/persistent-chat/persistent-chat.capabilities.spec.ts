@@ -61,7 +61,9 @@ function sessionState() {
   };
   return {...state, submissions, conversationRevision: signal(0), outboxIds: signal(new Set<string>()),
     isConnected: signal(true), sessionReady: signal(true), threadId: signal('test-thread'),
-    threadStatus: signal('active'), sessionTitle: signal('Test session'), connectionState: signal('connected'),
+    threadStatus: signal('active'), sessionTitle: signal('Test session'),
+    sessionMemory: signal<{memory: {id: string; name: string; deleted: boolean}; projectId: string | null} | null>(null),
+    connectionState: signal('connected'),
     modelName: signal('Test model'), permissionMode: signal('read_only'), narrationMode: signal('off'),
     questionUi: signal({}),
     workspaceUpgradeFailureText: () => '',
@@ -1280,6 +1282,21 @@ describe('the slash menu completes the command word, never its argument', () => 
       fixture.destroy();
       TestBed.resetTestingModule();
     }
+  });
+});
+
+describe('whose memory a session has', () => {
+  it('stands beside the title, linked to its project, and nowhere for nobody', async () => {
+    const chat = sessionState();
+    const fixture = await mountChat(chat, {
+      getMyCapabilities: () => of(null), getSshHostKeys: () => of(null), getThreadIdeStatus: () => of(null),
+    }, false);
+    const find = () => fixture.nativeElement.querySelector('.chat-header [data-testid="session-memory"] app-memory-name');
+    expect(find()).toBeNull();
+    const memory = {id: 'a', name: 'Anna', deleted: false};
+    chat.sessionMemory.set({memory, projectId: 'p1'});
+    fixture.detectChanges();
+    expect(find()).toMatchObject({memory, projectId: 'p1'});
   });
 });
 

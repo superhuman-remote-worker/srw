@@ -1,4 +1,4 @@
-"""Keep both personal and officer memory outside the knowledge base.
+"""Keep every memory outside the knowledge base.
 
 personal_memory.md §4.1 rests on this: the note sits at the vault's root,
 beside ``knowledge/``, and every knowledge-base path (the sweep, the index,
@@ -13,14 +13,11 @@ import pytest
 
 from orchestrator.services.kb_materialize import _SAFE_SLUG, _resolve_note_path
 from orchestrator.services.kb_reindex import knowledge_blob_map
-from orchestrator.services.personal_memory import MEMORY_PATH, OfficerSubject
+from orchestrator.services.memories import MEMORY_PATH, path_of
 
-OFFICER_PATH = OfficerSubject(
-    worker_id="11111111-1111-4111-8111-111111111111",
-    project_id="22222222-2222-4222-8222-222222222222",
-    name="inbox",
-    writable=False,
-).path
+NAMED_PATH = path_of("22222222-2222-4222-8222-222222222222")
+#: Officers from before memories had rows of their own.
+OFFICER_PATH = "memory/officers/11111111-1111-4111-8111-111111111111/MEMORY.md"
 
 TREE = [
     {"type": "tree", "path": "knowledge", "sha": "t1"},
@@ -29,6 +26,7 @@ TREE = [
     {"type": "tree", "path": "memory", "sha": "t2"},
     {"type": "blob", "path": MEMORY_PATH, "sha": "bm"},
     {"type": "blob", "path": OFFICER_PATH, "sha": "bo"},
+    {"type": "blob", "path": NAMED_PATH, "sha": "bn"},
 ]
 
 
@@ -39,9 +37,7 @@ class _Repo:
 
 def test_the_memory_file_is_at_the_root_beside_knowledge():
     assert MEMORY_PATH == "memory/MEMORY.md"
-    assert (
-        OFFICER_PATH == "memory/officers/11111111-1111-4111-8111-111111111111/MEMORY.md"
-    )
+    assert NAMED_PATH == "memory/22222222-2222-4222-8222-222222222222/MEMORY.md"
 
 
 def test_the_sweep_never_lists_the_memory_file():

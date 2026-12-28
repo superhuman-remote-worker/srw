@@ -179,6 +179,13 @@
 
 .meta-item {
   white-space: nowrap;
+
+  // A name a person gave can be longer than a phone is wide.
+  &--name {
+    min-width: 0;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
 }
 
 .meta-link {

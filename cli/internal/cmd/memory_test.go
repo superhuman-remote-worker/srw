@@ -320,3 +320,106 @@ func TestOfficerMemoryTargetsOnlyTheRequestedFile(t *testing.T) {
 		}
 	}
 }
+
+func TestAProjectsMemoryIsSelectedByName(t *testing.T) {
+	h := newHarness(t)
+	h.login()
+	sent := memoryServer(h)
+	const project = "22222222-2222-2222-2222-222222222222"
+	const path = "/api/projects/" + project + "/memories/Anna the second"
+	for own, named := range map[string]string{
+		"GET /api/me/memory": "GET " + path, "POST /api/me/memory/edits": "POST " + path + "/edits",
+		"GET /api/me/memory/history": "GET " + path + "/history", "GET /api/me/memory/history/c1": "GET " + path + "/history/c1",
+		"POST /api/me/memory/restore": "POST " + path + "/restore",
+	} {
+		h.routes[named] = h.routes[own]
+		delete(h.routes, own)
+	}
+	for _, args := range [][]string{
+		{"list"}, {"add", "Check invoices", "--section", "open"}, {"edit", "invoices", "Check orders"},
+		{"rm", "orders"}, {"history"}, {"history", "c1"}, {"restore", "c1"},
+	} {
+		args = append(append([]string{"memory"}, args...), "--of", "thesis/Anna the second")
+		if _, errOut, code := h.run("", args...); code != exit.OK {
+			t.Fatalf("%v: %s", args, errOut)
+		}
+	}
+	operation := (*sent)[0]["operations"].([]any)[0].(map[string]any)
+	if operation["section"] != "Open work" {
+		t.Errorf("section %v", operation["section"])
+	}
+	for _, bad := range []string{"", "Anna", "thesis/", "/Anna"} {
+		if _, _, code := h.run("", "memory", "list", "--of", bad); code != exit.Usage {
+			t.Errorf("accepted %q", bad)
+		}
+	}
+	if _, _, code := h.run("", "memory", "list", "--of", "thesis/Anna", "--officer", "thesis/north"); code != exit.Usage {
+		t.Error("accepted both --of and --officer")
+	}
+}
+
+func TestAMemoryCannotSteerTheTerminal(t *testing.T) {
+	h := newHarness(t)
+	h.login()
+	memoryServer(h)
+	h.routes["GET /api/projects/22222222-2222-2222-2222-222222222222/memories/Anna"] = func(w http.ResponseWriter, r *http.Request) {
+		json.NewEncoder(w).Encode(map[string]any{
+			"available": true, "content": "## Handled work\n- A \x1b]52;c;ZXZpbA==\x07 line\n- Next\n",
+			"used": map[string]any{"lines": 2}, "limits": map[string]any{"lines": 200},
+		})
+	}
+	out, errOut, code := h.run("", "memory", "list", "--of", "thesis/Anna")
+	if code != exit.OK || strings.ContainsAny(out, "\x1b\x07") || !strings.Contains(out, "\n- Next\n") {
+		t.Fatalf("%q %q", out, errOut)
+	}
+}
+
+func TestProjectMemoriesAreMadeRenamedAndDeleted(t *testing.T) {
+	h := newHarness(t)
+	h.login()
+	memoryServer(h)
+	const base = "/api/projects/22222222-2222-2222-2222-222222222222/memories"
+	var got []string
+	answer := func(status int, body any) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			data, _ := io.ReadAll(r.Body)
+			got = append(got, r.Method+" "+string(data))
+			w.WriteHeader(status)
+			if body != nil {
+				json.NewEncoder(w).Encode(body)
+			}
+		}
+	}
+	h.routes["GET "+base] = answer(200, map[string]any{"memories": []any{map[string]any{
+		"id": "m1", "name": "Anna", "used": map[string]any{"lines": 7}, "updated_at": "2026-12-28T01:00:00+00:00",
+		"officers": []any{"north"}, "automations": []any{},
+	}}})
+	h.routes["POST "+base] = answer(201, map[string]any{"id": "m2", "name": "Ben"})
+	h.routes["PATCH "+base+"/Ben"] = answer(200, map[string]any{"id": "m2", "name": "Bea"})
+	h.routes["DELETE "+base+"/Bea"] = answer(204, nil)
+
+	out, errOut, code := h.run("", "memory", "names", "thesis")
+	if code != exit.OK || !strings.Contains(out, "Anna") || !strings.Contains(out, "officer north") || !strings.Contains(out, "2026-12-28") {
+		t.Fatalf("%q %q", out, errOut)
+	}
+	for _, step := range []struct {
+		args []string
+		says string
+	}{
+		{[]string{"new", "thesis/Ben", "--copy-of", "Anna"}, "Made Ben."},
+		{[]string{"rename", "thesis/Ben", "Bea"}, "Renamed Ben."},
+		{[]string{"delete", "thesis/Bea", "--yes"}, "Deleted Bea."},
+	} {
+		out, errOut, code := h.run("", append([]string{"memory"}, step.args...)...)
+		if code != exit.OK || !strings.Contains(out, step.says) {
+			t.Fatalf("%v: %q %q", step.args, out, errOut)
+		}
+	}
+	if _, _, code := h.run("", "memory", "delete", "thesis/Anna"); code != exit.Usage {
+		t.Error("deleted without --yes")
+	}
+	want := []string{"GET ", `POST {"copy_of":"Anna","name":"Ben"}`, `PATCH {"name":"Bea"}`, "DELETE "}
+	if strings.Join(got, "|") != strings.Join(want, "|") {
+		t.Errorf("sent %q", got)
+	}
+}

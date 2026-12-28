@@ -1151,10 +1151,10 @@ class GiteaClient:
             logger.warning(f"Failed to write {file_path} to {repo_name}: {e}")
             return False
 
-    def _turn(self, repo_name: str, branch: str):
+    def _turn(self, repo_name: str, branch: str, patience: float = _TURN_PATIENCE):
         """This process's place in the line for a branch. Without it the call
         goes ahead all the same: the forge judges every commit anyway."""
-        return self._turns.take(f"{repo_name}@{branch}", patience=_TURN_PATIENCE)
+        return self._turns.take(f"{repo_name}@{branch}", patience=patience)
 
     async def commit_files(
         self,
@@ -1524,8 +1524,14 @@ class GiteaClient:
         message: str,
         blob_sha: str | None = None,
         timeout: float = 10.0,
+        patience: float = _TURN_PATIENCE,
     ) -> FileCommit:
         """Commit one file with compare-and-swap on its blob id.
+
+        ``patience`` is how long it waits for the other commits of this
+        process on the branch. When many come in the same second, a caller
+        that gives up early goes ahead together with all the others that did,
+        and the forge takes one of them.
 
         ``blob_sha`` None creates the file (the forge refuses a create over an
         existing path with 422); a blob id updates it, or deletes it when
@@ -1554,7 +1560,7 @@ class GiteaClient:
         client = self._get_client()
         url = self._repo_api_url(repo_name, "contents")
         try:
-            async with self._turn(repo_name, branch):
+            async with self._turn(repo_name, branch, patience):
                 resp = await client.post(
                     url,
                     json={"branch": branch, "message": message, "files": [entry]},

@@ -1545,6 +1545,9 @@ async def resolve_thread_creation_plan(
     # Its cloud folders are its attached cloud connectors from birth (main
     # cloud slice 3): it never converts, and End rebuilds that rule.
     metadata_patch[CLOUD_MOUNT_RULE_KEY] = CONNECTOR_RULE
+    if request_body.personal_memory is False:
+        # Read once, when the session's grant is decided (services.personal_memory).
+        metadata_patch["personal_memory"] = False
     trusted_seed = request_body._trusted_seed
     if trusted_seed is not None:
         # Keep this narrow and auditable. A future server-owned seed needs
@@ -1583,6 +1586,27 @@ async def resolve_thread_creation_plan(
             },
         }
 
+    from orchestrator.services import memory_connectors
+
+    memory_id = await memory_connectors.pick_memory(
+        dependencies.store,
+        request_body.memory,
+        user_id=str(user["id"]),
+        project_id=primary_project_id,
+    )
+    (
+        selected_thread_datasource_ids,
+        selected_thread_datasource_revisions,
+        thread_selection_provenance,
+    ) = await memory_connectors.attach(
+        dependencies.store,
+        memory_id,
+        project_id=primary_project_id,
+        datasource_ids=selected_thread_datasource_ids,
+        policy_revisions=selected_thread_datasource_revisions,
+        provenance=thread_selection_provenance,
+    )
+
     create_kwargs = dict(
         user_id=str(user["id"]),
         project_id=primary_project_id,
@@ -1599,6 +1623,8 @@ async def resolve_thread_creation_plan(
     )
     if workspace_selection is not None:
         create_kwargs["workspace_selection"] = workspace_selection
+    if memory_id is not None:
+        create_kwargs["memory_id"] = memory_id
     if request_body.network_tier is not None:
         # Decided in the INSERT's transaction (PostgresDB.create_thread).
         create_kwargs["requested_network_tier"] = request_body.network_tier
@@ -1667,8 +1693,15 @@ async def commit_thread_creation(
     and the thread it minted is stood down through the injected End funnel, so
     the JSONB-predicate machinery never sees two live officers.
     """
+    from orchestrator.database.repositories.agent_memories import MemoryNotInProject
+
     store = dependencies.store
-    thread_id = await store.create_thread(**plan.create_kwargs)
+    try:
+        thread_id = await store.create_thread(**plan.create_kwargs)
+    except MemoryNotInProject as exc:
+        raise HTTPException(
+            409, {"code": "memory_not_found", "message": "That memory was deleted."}
+        ) from exc
     created_runtime_authority = thread_runtime_authority(
         await store.get_thread(str(thread_id))
     )

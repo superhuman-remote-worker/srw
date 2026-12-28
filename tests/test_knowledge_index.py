@@ -262,3 +262,11 @@ class TestSaveRules:
         assert "your notes about them (memory_add)" in both
         assert "exactly like that" not in both
         assert "{preferences}" not in alone + both
+
+    @pytest.mark.parametrize("tools", [TOOLS, [*TOOLS, "memory_add"]])
+    def test_with_a_picked_memory_facts_about_the_user_stay_out(self, tools):
+        """There memory_add writes that memory, which the project reads."""
+        text = project_notes_system_floor(ON, tools, picked_memory=True)
+        assert "memory_add" not in text and "your notes about them" not in text
+        assert "holds for the user everywhere is not saved in this conversation" in text
+        assert "{preferences}" not in text

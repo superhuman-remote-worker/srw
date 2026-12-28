@@ -9,15 +9,17 @@ const managed = managedFixture as unknown as ConnectorDriverMatrix;
 
 describe('the bespoke connector form registry', () => {
   it('registers every installed datasource driver by name, at its own section', () => {
-    // A connector only SRW creates (the main cloud's folders) has no form.
+    // A connector only SRW creates (the main cloud's folders, a project's
+    // memories) has no form.
     const datasourceDrivers = matrix.drivers.filter(
       (driver) => driver.legacy_type !== null && driver.user_creatable !== false,
     );
     expect(matrix.drivers.filter((driver) => driver.user_creatable === false).map((d) => d.name))
-      .toEqual(['srw.cloud-folder/v1', 'srw.cloud-outbox/v1', 'srw.cloud-folder-checkout/v1']);
+      .toEqual(['srw.cloud-folder/v1', 'srw.cloud-outbox/v1', 'srw.cloud-folder-checkout/v1', 'srw.memory/v1']);
     expect(bespokeFormFor('srw.cloud-folder/v1')).toBeNull();
     expect(bespokeFormFor('srw.cloud-outbox/v1')).toBeNull();
     expect(bespokeFormFor('srw.cloud-folder-checkout/v1')).toBeNull();
+    expect(bespokeFormFor('srw.memory/v1')).toBeNull();
     expect(Object.keys(BESPOKE_CONNECTOR_FORMS).sort()).toEqual(
       datasourceDrivers.map((driver) => driver.name).sort(),
     );

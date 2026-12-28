@@ -703,6 +703,11 @@ async def create_knowledge_connector(store, project, owner_id):
     project_id = str(project["id"])
     id8 = project_id[:8]
     repo_name = f"project-{id8}-knowledge"
+    from orchestrator.services.memory_connectors import ensure_memory_connector
+
+    # The project's memories lie in the same repository, with a connector of
+    # their own.
+    await ensure_memory_connector(store, project, owner_id=owner_id)
     # Names are unique per (name, type, owner), so the id8 keeps two projects
     # with the same title from colliding on their KB connectors.
     return await store.create_datasource(

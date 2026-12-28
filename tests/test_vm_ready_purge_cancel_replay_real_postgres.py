@@ -74,6 +74,13 @@ def migrations_through(stage: Path, head: str) -> Path:
     return stage
 
 
+async def add_read_columns(pool):
+    """The memory of a job, which get_job reads too. Its migration (0642) needs
+    the memories themselves, so only the column is added; 0642 does so when it
+    is missing."""
+    await pool.execute("ALTER TABLE jobs ADD COLUMN IF NOT EXISTS memory_id uuid")
+
+
 async def upgrade_to_today(db):
     """What the start of the orchestrator does before anybody can delete a Job.
     A connection from before would keep statements for the old columns."""
@@ -89,6 +96,7 @@ async def _schema_applied(pg_dsn, tmp_path_factory):  # noqa: F811
     pool = await asyncpg.create_pool(pg_dsn, min_size=1, max_size=3)
     try:
         await run_migrations(pool, stage)
+        await add_read_columns(pool)
         assert not await pool.fetchval(
             "SELECT to_regprocedure('public.vm_job_initial_ready_retention_candidate(uuid,uuid,uuid,uuid,uuid,uuid,boolean)') IS NOT NULL"
         )
@@ -109,6 +117,7 @@ async def own_db(pg_dsn, tmp_path):  # noqa: F811
             await run_migrations(
                 pool, migrations_through(tmp_path / "migrations", "0339")
             )
+            await add_read_columns(pool)
         await store.connect()
         yield store
     finally:

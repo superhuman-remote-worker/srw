@@ -38,6 +38,7 @@ from shared.runtime.core.context_entries import (
     ENTRY_SEPARATOR,
     FOLDED_KEY,
     INJECTION_KINDS,
+    TOOL_DATA_KINDS,
     SRW_INJECTION_KEY,
     context_entry_from_row,
     digest,
@@ -147,6 +148,7 @@ class TestSchema:
         assert INJECTION_KINDS == (
             "charter",
             "personal_memory",
+            "agent_memory",
             "knowledge_index",
             "memory_summary",
             "memory",
@@ -658,6 +660,13 @@ def _is_standalone(message: BaseMessage) -> bool:
     )
 
 
+def _is_tool_data(message: BaseMessage) -> bool:
+    """One half of the pair a tool-data entry is sent as."""
+    if isinstance(message, AIMessage):
+        return any(c["name"] in TOOL_DATA_KINDS.values() for c in message.tool_calls)
+    return isinstance(message, ToolMessage) and message.name in TOOL_DATA_KINDS.values()
+
+
 def _unfold(message: BaseMessage) -> BaseMessage:
     """The original carrier of a folded copy (entry texts removed)."""
     kinds = message.additional_kwargs.get(FOLDED_KEY)
@@ -697,9 +706,19 @@ def test_fold_guarantees_over_random_histories(seed):
     assert not any(is_context_entry(m) for m in folded)
 
     # Every non-entry message survives in order; carriers only gain text.
-    assert [_unfold(m) for m in folded if not _is_standalone(m)] == [
-        m for m in history if not is_context_entry(m)
-    ]
+    assert [
+        _unfold(m) for m in folded if not _is_standalone(m) and not _is_tool_data(m)
+    ] == [m for m in history if not is_context_entry(m)]
+    # Tool data is never in a message of the user's or in another tool's
+    # result, and its pairs are whole.
+    for kind, name in TOOL_DATA_KINDS.items():
+        for index, message in enumerate(folded):
+            if not _is_tool_data(message):
+                assert kind not in message.additional_kwargs.get(FOLDED_KEY, [])
+            elif isinstance(message, AIMessage):
+                (call,) = message.tool_calls
+                assert folded[index + 1].tool_call_id == call["id"]
+                assert call["name"] == name
     # Every entry is delivered exactly once, unless it follows a tool call.
     entries = [m for m in history if is_context_entry(m)]
     delivered = sum(len(m.additional_kwargs.get(FOLDED_KEY, [])) for m in folded)

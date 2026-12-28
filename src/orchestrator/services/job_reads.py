@@ -17,6 +17,7 @@ from uuid import UUID
 
 from fastapi import HTTPException
 
+from orchestrator.services import run_memories
 from orchestrator.services.completion import job_outcome
 from orchestrator.services.job_canceller import cancelled_by
 from orchestrator.services.job_projection import (
@@ -153,6 +154,7 @@ async def read_job(
         # admitted before jobs had a network of their own.
         network_tier_source = network_source(job.get("context"))
         canceller = await cancelled_by(dependencies.store, job)
+        memory = await run_memories.shown(dependencies.store, job.get("memory_id"))
         result = dependencies.with_cloud_review_mode(dependencies.redact_job(job))
         if not include_resolved_config:
             # Only now, so the projection always works on the complete row.
@@ -170,6 +172,8 @@ async def read_job(
         result["network_tier"] = job.get("network_tier")
         result["network_tier_source"] = network_tier_source
         result["cancelled_by"] = canceller
+        result.pop("memory_id", None)
+        result["memory"] = memory
         return result
     except HTTPException:
         raise

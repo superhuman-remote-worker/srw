@@ -46,6 +46,11 @@ def job_network(prepared) -> str | None:
     return prepared["resolved"]["spec"]["execution"].get("network")
 
 
+def job_memory(prepared) -> str | None:
+    """The memory a Job manifest starts with (``spec.execution.memory``)."""
+    return prepared["resolved"]["spec"]["execution"].get("memory")
+
+
 class ManifestExecutionService:
     def __init__(
         self,
@@ -109,11 +114,20 @@ class ManifestExecutionService:
             )
         return entry
 
-    async def admit(self, prepared, resource, user, *, request=None, network_tier=None):
+    async def admit(
+        self,
+        prepared,
+        resource,
+        user,
+        *,
+        request=None,
+        network_tier=None,
+        memory=None,
+    ):
         """Admit a Job manifest as a job. ``network_tier`` is the Job's own
         choice of network (``None``: the project's default, then the
         installation's), checked as the executing account in the INSERT's
-        transaction."""
+        transaction. ``memory`` names the Project's memory it starts with."""
         resolved = prepared["resolved"]
         spec = resolved["spec"]
         scope = resolved["metadata"]["scope"]
@@ -390,6 +404,22 @@ class ManifestExecutionService:
                 if not self.workspace:
                     raise HTTPException(422, "Native workspace hosting is unavailable.")
                 await self.workspace.validate(workspace, user, request=request)
+        from orchestrator.services import memory_connectors
+
+        memory_id = await memory_connectors.pick_memory(
+            self.db, memory, user_id=str(user["id"]), project_id=project_id
+        )
+        if memory_id and adapter == "generic":
+            raise HTTPException(
+                422, "A memory needs the SRW harness; a generic image has none."
+            )
+        datasource_ids, policy_revisions, _ = await memory_connectors.attach(
+            self.db,
+            memory_id,
+            project_id=project_id,
+            datasource_ids=datasource_ids,
+            policy_revisions=policy_revisions,
+        )
         snapshot["harness_adapter"] = adapter
         snapshot["revision"] = content_revision(snapshot["resolved"]["spec"])
         snapshot["resource"] = resource
@@ -424,6 +454,7 @@ class ManifestExecutionService:
             workspace_selection=workspace_receipt,
             requested_network_tier=network_tier,
             caller_is_admin=bool(user.get("is_admin")),
+            **({"memory_id": memory_id} if memory_id else {}),
         )
         if live is None:
             job = await create()

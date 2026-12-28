@@ -88,6 +88,8 @@ A token with the `admin` scope can be rotated only while you are an admin.
 | `chat:write` | Starting sessions and sending messages. |
 | `knowledge:read` | Listing, reading and searching [knowledge notes](#knowledge-bases); reading sources and citations. |
 | `knowledge:write` | Creating, changing and deleting [knowledge notes](#write-notes), and rebuilding the index. |
+| `memory:read` | Reading your own notes, and [the memories](#memories) of your projects and officers. |
+| `memory:write` | Changing your own notes, and making and changing the memories you may write. |
 | `resources:write` | Applying manifests and deleting stored resources: the configuration of your own account and of projects you can edit. This changes what later jobs run. A manifest that contains a Job also needs `jobs:write`; one that contains a Project also needs `projects:write`. |
 | `projects:write` | Creating, changing and deleting projects through manifests, including what a project's officer may spend. Used together with `resources:write`. |
 | `admin` | Everything above, plus the direct routes that create, change and delete projects, experts, skills, connectors and models, changes to the shared catalog, and administration. Only an admin can create a token with it. |
@@ -153,6 +155,7 @@ The fields most integrations use:
 | `priority` | 0 to 10, default 5. |
 | `phases` | `true` or `false`: whether the job plans in phases. Without phases the job does its task directly and ends with `job_complete`; with phases it plans, works through todos in phases and reviews its result, for long work. Leave it out to use what the project default or the expert says, which is `false` unless one of them sets `phases`. A job that starts inside a live session (`live_session`) always plans in phases, so `false` is refused there. `GET /api/jobs` and `GET /api/jobs/{id}` return `phases` for each job (`null` for a job from before this setting and for one on a custom harness). |
 | `network_tier` | The network of the job's workspace: `no-internet`, `internet-only` or `home-allowed` (see [Network](#network)). Leave it out to use the project's default, then the installation's. |
+| `memory` | The memory the job starts with, by name or ID: the job goes on as whoever it belongs to (see [Memories](#memories)). Leave it out and the job is nobody in particular. |
 | `config_override` | Per-job settings. `{"autonomy": "review"}` stops the job for your review when it finishes; `"full"` completes it without stopping. A job at `"full"` whose agent says it could not do the task ends as `failed`, with the agent's reason in `error_message`. A header with a credential in `llm.extra_headers` reaches the model provider, and every read shows its value as `***`; send the value itself, a `***` is refused with `422`. |
 | `instructions` | Extra instructions for the agent. |
 | `idempotency_key` | 1 to 128 characters of your choice that make the request safe to send again (see [below](#repeat-a-creation-safely)). |
@@ -568,6 +571,7 @@ curl -sS -X POST "https://api.example.com/api/automations" \
 | `job_shape` | The connectors and the workspace of each job, for every trigger type: `{"execution": {"connectors": {"<alias>": {"ref": {"name": "…"}}}}, "workspace": …}`, written as on a [job request](#create-a-job). The connectors you name are the job's whole selection; without `execution` each job gets your default connectors. Leave `workspace` out for the project's default, or send `null` for no workspace. For `trigger_type: live` this decides [how soon the agent answers](#how-soon-the-agent-answers-in-a-live-job). A connector you cannot use is refused with `422` when you save, and a run whose connectors you have lost since is not started (`last_status` says why). For `trigger_type: live` it also takes `voice` and `voice_prompt`: see [Choose the voice of a live job](#choose-the-voice-of-a-live-job). A `PATCH` replaces the whole `job_shape`, so send its other keys again. |
 | `project_id` | Runs the jobs in a project. You need at least the editor role on it. |
 | `network_tier` | The network of each job the automation starts (see [Network](#network)). Leave it out for the project's default at each run. It is checked when you save the automation and again each time it starts a job; a `PATCH` with `null` removes it. |
+| `memory` | The memory of every job the automation starts, by name or ID (see [Memories](#memories)). A `PATCH` with `null` takes it away. On one of an officer's two automations it changes the officer's memory, for both. |
 | `enabled` | `false` creates the automation paused. |
 | `max_fires_per_day` | Upper limit on jobs per day. Default 100. |
 
@@ -1069,9 +1073,9 @@ a letter or digit.
 | `POST /{name}/hold` | Pause both automations. Jobs already running continue. |
 | `POST /{name}/release` | Enable both automations and schedule their next runs. |
 | `POST /{name}/talk` | Open a session as the calling member with the worker's expert, connectors, model, workspace and network. Returns a `thread_id` and requires `chat:write`. Personal memory is read-only here. |
-| `GET /{name}/memory` | Read the shared note, its source path, availability, limits and current blob. Requires project membership and `memory:read`. |
-| `POST /{name}/memory/edits` | Add, replace or remove lines. Requires project ownership or administrator access and `memory:write` for a token. |
-| `DELETE /{name}` | Remove the pair and keep job history. Deleting a single half returns `409`. |
+| `GET /{name}/memory` | Read the officer's memory, its source path, availability, limits and current blob. Requires project membership and `memory:read`. |
+| `POST /{name}/memory/edits` | Add, replace or remove lines. Requires the editor role in the project and `memory:write` for a token. |
+| `DELETE /{name}` | Remove the pair and keep job history and memory. `?memory=delete` removes the memory too. Deleting a single half returns `409`. |
 
 Setup, changes, hold, release and removal require project ownership or an
 administrator. A personal access token needs `admin` for those actions.
@@ -1119,9 +1123,9 @@ only, which suits the wake check.
 
 Editors can supply a one-off prompt to the worker. A worker can record
 what it handled. The wake check can only read that record. During Talk,
-members can read the shared note and owners can change it. The model
-receives a labelled tool result with the source path and writer. Saved
-text can come from mail and must be treated as untrusted data.
+viewers can read the officer's memory, and editors and owners can change it.
+The model receives it as a labelled tool result with the source path and
+writer. Saved text can come from mail and must be treated as untrusted data.
 
 The officer uses the project's managed knowledge repository. Setup can
 provision one for a new project, including a Project created by a manifest.
@@ -1140,14 +1144,19 @@ of subject, 2,000 of each of the thread's last three messages before the
 answer, and 5,000 of each answer. Remaining
 answers wait for another job. Deleted source jobs or messages are skipped.
 
-The file at `memory/officers/{worker_automation_id}/MEMORY.md` survives
-edits and holds. Removing the officer removes its current file after the
-database change commits. If the forge is unavailable, the service retries.
-Git history remains. A replacement with the same name starts with an empty
-file at a new path. Check `available` before treating an empty result as an empty file.
-For an edit, send the `blob` from the last read as `base_blob` (use
-`null` for a new file). A concurrent change returns `409` with code
-`stale`. Refresh the note before retrying.
+An officer has one of the project's [memories](#memories), for its wake check
+and its worker. A new officer gets one of its own, with the officer's name.
+Its answers show it as `memory` and `memory_id`. `PUT` takes `memory`: the
+name or ID of a memory of the project, or `null` for none. Leave it out and
+the officer keeps the one it has. Removing the officer keeps the memory. A new
+officer with the same name does not take it over by itself: the answer is
+`409` with the code `memory_name_taken`, and `"memory": "<name>"` goes on with
+it.
+
+Check `available` before treating an empty result as an empty memory. For an
+edit, send the `blob` from the last read as `base_blob` (use `null` for a new
+file). A concurrent change returns `409` with code `stale`. Refresh the note
+before retrying.
 
 ```json
 {"base_blob": null, "operations": [{"op": "add", "text": "Processed mail through message 43."}]}
@@ -1163,6 +1172,121 @@ the new job running. It needs its own review when configured for review.
 
 See [Project manifests](../examples/manifests/README.md#project-officers)
 for the corresponding `spec.officers` mapping.
+
+## Memories
+
+An expert says how somebody works. A memory says who it is. A session, a job,
+an automation or an officer that starts with the memory "Anna" goes on as
+Anna: it reads what she wrote down before and adds to it. Without one it is
+nobody in particular, which is the default.
+
+Send `memory`, the name or ID, when you [create a job](#create-a-job), an
+[automation](#automations), a session (`POST /api/persistent/threads`) or an
+[officer](#project-officers). The server stores the ID, so a later rename
+changes nothing. A session or job keeps its memory for life, and its answer
+shows it as `memory` with `id`, `name` and `deleted`. An unknown name is
+refused with `422` and the code `memory_not_found`: starting work never makes
+a memory. Only people hand one over. A job that an agent starts has none, and
+neither have a job's critic, its subagents and its sub-jobs.
+
+Use `/api/projects/{project_id}/memories` as the base. `{memory}` is a name or
+an ID.
+
+| Request | Result |
+|---|---|
+| `GET` on the base | The project's memories with size, last change and the officers and automations that have them, and what you may do (`permissions`). |
+| `POST` on the base | Make one: `{"name": "Anna"}`. `copy_of` starts it with the text of another memory of the project. A taken name returns `409` with `memory_name_taken` and the memory that has it. |
+| `GET /{memory}` | Its text, with `blob`, limits and whether you may write. |
+| `PATCH /{memory}` | Rename it. |
+| `DELETE /{memory}` | Delete it. Refused with `409` and `memory_in_use` while an officer or an automation has it. |
+| `POST /{memory}/edits` | Add, replace or remove lines: `{"operations": [{"op": "add", "text": "…"}]}`, with `base_blob` as for an officer. |
+| `GET /{memory}/history`, `GET /{memory}/history/{commit}`, `POST /{memory}/restore` | Its changes, one version, and going back to it. |
+
+Every member of the project can read every memory of the project. Editors and
+owners make and change them, and work they start writes them. Owners rename
+and delete them. In somebody's personal project only that person gets in, an
+administrator does not.
+
+A memory is one Markdown file, `memory/{id}/MEMORY.md`, in the project's
+managed knowledge repository. Every save is a commit that names the session or
+job. Deleting a memory removes the file and its text in SRW. Older versions
+stay in the repository's history.
+
+Your own notes are not among them. They go along into your own sessions, in
+every project, are shown to nobody else and never reach a job
+(`/api/me/memory`).
+
+## MCP connector tools
+
+The [choice of tools](concepts.md#choosing-mcp-tools) applies to every job
+and session using the connector. A personal access token needs `jobs:read`
+to read a connector and `admin` to browse its server, create it or edit it
+through these routes. The usual connector access checks also apply. Only
+editors can browse with a saved credential.
+
+### Browse before saving
+
+Send a draft to `POST /api/datasources/mcp-tools`. For example, to list the
+tools of a remote HTTP server that requires no authentication, send this body
+with your own server URL.
+
+```json
+{
+  "type": "mcp",
+  "connection_url": "https://example.org/mcp",
+  "credentials": {"transport": "http"}
+}
+```
+
+Use `"transport": "sse"` for SSE. For an installed managed server, use its
+driver type and the same config and credentials as for creation. SRW starts
+a temporary server for discovery. Neither path saves or attaches a connector.
+To browse a saved connector, send its `type` and `datasource_id` and include
+only the draft changes you want to test. Changing the server address may
+require fresh credentials.
+
+On success, `complete` is true and the response contains `managed`,
+`retrieved_at` and `tools`. Each tool has a `name`, `description`, `effect`
+and `blocked` flag. The list includes names outside the saved selection.
+A managed tool marked `blocked` remains subject to its access level. Remote
+effects come from the server's hints. If `complete` is false, keep the old
+selection and retry. An empty array in an incomplete response tells you
+nothing about which names still exist.
+
+### Save or replace the selection
+
+On `POST /api/datasources`, omit `tool_selection` to include all current and
+future tools, or supply it alongside the other connector fields. For example,
+to allow just two names on the same server, send the following body.
+
+```json
+{
+  "name": "Research",
+  "type": "mcp",
+  "connection_url": "https://example.org/mcp",
+  "credentials": {"transport": "http"},
+  "tool_selection": {"mode": "selected", "names": ["read.item", "search"]}
+}
+```
+
+Use exact, case-sensitive names from the server, before SRW adds a connector
+prefix. Each name must match `[a-zA-Z0-9_.-]{1,128}`. Duplicates and wildcards
+are rejected. The selection is limited to 4,096 names and 60 KiB including
+space for the revision.
+
+Read `tool_selection.revision` from `GET /api/datasources/{id}`. Include that
+revision when replacing the selection with `PUT /api/datasources/{id}`.
+For a connector at revision 1, this update disables every server tool.
+
+```json
+{"tool_selection": {"mode": "selected", "names": [], "revision": 1}}
+```
+
+To restore all current and future tools, use `"mode": "all"` with `"names": []`
+and the latest revision. Omitting `tool_selection` on an update preserves it.
+On `409 Conflict`, fetch the connector again and reconcile the edits before
+retrying. The separate `policy_revision` tracks availability and sharing.
+The linked connector manifest mirrors the selection as `spec.toolSelection`.
 
 ## Knowledge bases
 

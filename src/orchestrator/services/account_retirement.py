@@ -17,8 +17,8 @@ it referenced. A retirement removes all of it:
 4. ``forge_account``: delete the forge account found by subject, with
    ``purge`` (what it owns goes too). The service account and forge admins
    are never deleted.
-5. ``user_row``: delete the user row (``user_memories`` cascades); the cloud
-   root's credential is revoked afterwards.
+5. ``user_row``: delete the user row (``agent_memories`` cascades for their
+   own notes); the cloud root's credential is revoked afterwards.
 6. ``personal_project``: decide the personal project's deletion, which lifts
    the default-project refusal for this reason only, and drive it. The
    project deletion removes the managed repositories (the vault with

@@ -159,7 +159,7 @@ def test_centurion_registry_binds_completion_messaging_jobs_and_officer_memory()
     workspace.backend.supports_shell = False
     workspace.backend.supports_file_tools = True
     context = ToolContext(workspace_manager=workspace, config={"agent_id": "centurion"})
-    context.officer_memory = "write"
+    context.picked_memory = "write"
     # The server grant adds these names at UniversalAgent._setup_job_tools.
     names = filter_tools_by_backend(get_all_tool_names(config), workspace.backend)
     tools = load_tools([*names, *PERSONAL_MEMORY_TOOL_NAMES], context)
@@ -172,4 +172,4 @@ def test_centurion_registry_binds_completion_messaging_jobs_and_officer_memory()
     } <= {tool.name for tool in tools}
     for tool in tools:
         if tool.name in PERSONAL_MEMORY_TOOL_NAMES:
-            assert "this officer's shared file" in tool.description
+            assert "your memory" in tool.description

@@ -2404,6 +2404,9 @@ administrator uses `KEYCLOAK_ADMIN_USER` and `KEYCLOAK_ADMIN_PASSWORD`.
 
 ## Upgrade
 
+If this upgrade introduces migration `0639`, read the
+[MCP tool selection steps](#mcp-tool-selection) before running Helm.
+
 ```bash
 helm upgrade srw oci://ghcr.io/superhuman-remote-worker/charts/superhuman-remote-worker \
   --version <new-version> \
@@ -2412,6 +2415,44 @@ helm upgrade srw oci://ghcr.io/superhuman-remote-worker/charts/superhuman-remote
 
 The chart preserves `APP_ENCRYPTION_KEY` across upgrades when `secrets.create=true`
 via `lookup`. ESO mode reads from Vault on each refresh interval.
+
+### MCP tool selection
+
+Migration `0639` gives existing connectors **All available tools**.
+[Tool selection](../docs/concepts.md#choosing-mcp-tools) takes effect at
+deployment where MCP is enabled. There is no separate activation switch.
+An older agent can already hold credentials, and a managed server pod can
+outlive an upgrade of the orchestrator.
+
+1. Back up the application database. Pause new MCP assignments and connector
+   edits. Record active jobs and sessions so you can resume them. Drain
+   workers and retire persistent agents that use the old code.
+2. Deploy the migration, orchestrator, agents, managed MCP front and Cockpit
+   together. Replace any serving managed pods still using the old front.
+   Verify the running image digests and that agents receiving MCP connectors
+   advertise `mcp_tool_selection_v1`.
+3. Resume the recorded work with fresh bindings. On a test connector,
+   remove one tool and keep another. Within 30 seconds, verify that the
+   removed name disappears from new model tool definitions and a call
+   cannot reach the server. Check that the retained tool still works.
+   Reopen assignments and edits after verification.
+
+**Recovery.** Keep readers that enforce the saved selections in service.
+Before exchanging readers, pause edits and new deliveries, drain affected
+agents and retire their leases. This read-only query finds restricted
+connectors, including those with zero tools, and missing policy rows.
+
+```sql
+SELECT d.id, d.type, p.mode, p.revision
+FROM datasources d
+LEFT JOIN mcp_tool_selections p ON p.connector_id = d.id
+WHERE p.mode IS DISTINCT FROM 'all';
+```
+
+Any result rules out a reader that would expose all tools. An empty result
+alone does not establish schema compatibility. Preserve owners' choices and
+[fix forward](../docs/versioning.md#before-you-upgrade) if the earlier
+release cannot enforce them or read the migrated schema.
 
 ### Settings that restart the stateless executors
 

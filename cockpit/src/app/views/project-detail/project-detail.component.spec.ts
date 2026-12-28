@@ -1,9 +1,9 @@
 import {Injector, NO_ERRORS_SCHEMA, runInInjectionContext, signal} from '@angular/core';
 import {TestBed} from '@angular/core/testing';
 import {HttpErrorResponse} from '@angular/common/http';
-import {ActivatedRoute, Router} from '@angular/router';
+import {ActivatedRoute, convertToParamMap, Router} from '@angular/router';
 import {TranslocoPipe, TranslocoService, TranslocoTestingModule} from '@jsverse/transloco';
-import {of, Subject, throwError} from 'rxjs';
+import {BehaviorSubject, of, Subject, throwError} from 'rxjs';
 import {afterEach, describe, expect, it, vi} from 'vitest';
 
 import {
@@ -181,6 +181,56 @@ describe('Project officer navigation', () => {
     expect(tabs).toContain('officers');
     expect(tabs).toContain('loop');
     expect(tabs).not.toContain('centurion');
+  });
+});
+
+describe('Project memories navigation', () => {
+  const ID = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+
+  function route({component, api}: ReturnType<typeof createComponent>, start: Record<string, string>) {
+    Object.assign(api, {getUsers: () => of([]), getExpertDetail: () => of(null)});
+    const query = new BehaviorSubject(convertToParamMap(start));
+    const navigate = vi.fn().mockResolvedValue(true);
+    Object.assign(component, {
+      route: {
+        paramMap: of(convertToParamMap({})), queryParamMap: query,
+        get snapshot() { return {queryParamMap: query.value}; },
+      },
+      router: {navigate},
+    });
+    return {query, navigate};
+  }
+
+  it('opens the tab and the memory a link names, and follows the address back to the list', () => {
+    const made = createComponent();
+    const {component} = made;
+    const {query} = route(made, {tab: 'memories', memory: ID});
+    component.ngOnInit();
+    expect(component.activeTab()).toBe('memories');
+    expect(component.openMemory()).toBe(ID);
+    query.next(convertToParamMap({tab: 'memories'}));
+    expect(component.openMemory()).toBeNull();
+    query.next(convertToParamMap({tab: 'officers', memory: ID}));
+    expect([component.activeTab(), component.openMemory()]).toEqual(['officers', null]);
+    // Neither an unknown tab nor something that is no ID reaches the page.
+    query.next(convertToParamMap({tab: 'nonsense'}));
+    expect(component.activeTab()).toBe('officers');
+    query.next(convertToParamMap({tab: 'memories', memory: '../officers'}));
+    expect(component.openMemory()).toBeNull();
+    component.ngOnDestroy();
+  });
+
+  it('drops the address of a linked tab when another is picked by hand', () => {
+    const made = createComponent();
+    const {component} = made;
+    const {query, navigate} = route(made, {tab: 'memories', memory: ID});
+    component.selectTab('jobs');
+    expect(component.activeTab()).toBe('jobs');
+    expect(navigate).toHaveBeenCalledWith([], expect.objectContaining({queryParams: {}, replaceUrl: true}));
+    navigate.mockClear();
+    query.next(convertToParamMap({}));
+    component.selectTab('knowledge');
+    expect(navigate).not.toHaveBeenCalled();
   });
 });
 
@@ -1640,6 +1690,12 @@ describe('ProjectDetailPageComponent connectors tab', () => {
     config: {},
     managed_key: `project-cloud-checkout:${PROJECT}`,
   });
+  const MEMORY = linked('memory', {
+    type: 'project_memory',
+    connection_url: null,
+    config: {},
+    managed_key: `project-memory:${PROJECT}`,
+  });
 
   function withUpdate() {
     const made = createComponent({drivers: BUILTIN_DRIVERS});
@@ -1652,11 +1708,11 @@ describe('ProjectDetailPageComponent connectors tab', () => {
   it("lists what SRW keeps for the project first, in a fixed order, then what was linked", () => {
     const {component} = createComponent({drivers: BUILTIN_DRIVERS});
     // As the server sends them: by link time, the knowledge base first.
-    component.projectDatasources.set([KB, linked('pg'), COPY, FOLDER, linked('mail', {type: 'email'})]);
+    component.projectDatasources.set([MEMORY, KB, linked('pg'), COPY, FOLDER, linked('mail', {type: 'email'})]);
 
     const groups = component.connectorGroups();
     expect(groups.map((group) => group.id)).toEqual(['included', 'linked']);
-    expect(groups[0].rows.map((ds) => ds.id)).toEqual(['folder', 'copy', 'kb']);
+    expect(groups[0].rows.map((ds) => ds.id)).toEqual(['folder', 'copy', 'kb', 'memory']);
     expect(groups[1].rows.map((ds) => ds.id)).toEqual(['pg', 'mail']);
   });
 
@@ -1675,6 +1731,7 @@ describe('ProjectDetailPageComponent connectors tab', () => {
     const {component} = createComponent({drivers: BUILTIN_DRIVERS});
     expect(component.linkTitleKey(FOLDER)).toBe('datasources.platform.kind.projectCloud');
     expect(component.linkTitleKey(KB)).toBe('datasources.platform.kind.projectKb');
+    expect(component.linkTitleKey(MEMORY)).toBe('datasources.platform.kind.projectMemory');
     // A member's own connector shows its name.
     expect(component.linkTitleKey(linked('pg'))).toBeNull();
   });
@@ -1704,6 +1761,14 @@ describe('ProjectDetailPageComponent connectors tab', () => {
     expect(component.linkNoteEditable(KB)).toBe(true);
     expect(component.linkNoteEditable(FOLDER)).toBe(false);
     expect(component.linkNoteEditable(COPY)).toBe(false);
+    // Nor on the memories, which no agent gets as a connector.
+    expect(component.linkNoteEditable(MEMORY)).toBe(false);
+  });
+
+  it('shows the access of the memories in words, not as the driver spells it', () => {
+    const {component} = createComponent({drivers: BUILTIN_DRIVERS});
+    expect(component.linkAccessManaged(MEMORY)).toBe(true);
+    expect(component.accessLevelKey(component.linkAccessLevel(MEMORY)!.id)).toBe('projectDetail.datasources.accessReadWrite');
   });
 
   it("does not copy the connector's description onto the link when the note is left as shown", () => {

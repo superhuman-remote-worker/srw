@@ -446,7 +446,8 @@ def mcp_sdk(
             async def list_tools(self, **_kwargs):
                 calls.append("list_tools")
                 return SimpleNamespace(
-                    tools=[SimpleNamespace(name=name) for name in tools]
+                    tools=[SimpleNamespace(name=name) for name in tools],
+                    next_cursor=None,
                 )
 
         monkeypatch.setattr(

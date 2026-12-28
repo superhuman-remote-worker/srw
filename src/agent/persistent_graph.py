@@ -62,6 +62,7 @@ from agent.core.memory_summary import (
     conversation_memory_summary,
     memory_summary_enabled,
 )
+from shared.tool_catalog.definitions import PERSONAL_MEMORY_TOOL_NAMES
 from shared.runtime.core.context_entries import (
     entry_kind,
     fold_context_entries,
@@ -114,6 +115,8 @@ if TYPE_CHECKING:
     from agent.api.session_steering import SessionSteering
 
 logger = logging.getLogger(__name__)
+
+_MEMORY_TOOL_NAMES = frozenset(PERSONAL_MEMORY_TOOL_NAMES)
 
 
 def _holds_system_prompt(message: BaseMessage) -> bool:
@@ -2488,9 +2491,22 @@ async def _execute_turn(
     # the loop picks the binding up once per input (``get_current_tools``),
     # so it can differ from turn to turn (a connector attached, a workspace
     # upgrade, a subagent's tool-less synthesis turn), and every call below
-    # goes through it, so a rebind during the turn shows from the next turn
-    # on, as it reaches the provider. The list is the one the binding sends,
-    # never copied or edited.
+    # goes through it. Live MCP permissions are refreshed again before
+    # each provider attempt, including the fields saved for that attempt.
+    from agent.tools.mcp.binding import LiveBinding
+
+    # A child's forced synthesis uses the raw model with an empty map.
+    live = getattr(tool_context, "mcp_binding", None)
+    if isinstance(live, LiveBinding) and (
+        tool_map or live.current[0] is llm_with_tools
+    ):
+        llm_with_tools, bound_tools = await live.refresh(context_manager)
+        tool_map = {t.name: t for t in bound_tools}
+    else:
+        from shared.mcp_selection import provider_selection_guard
+
+        provider_selection_guard.set(None)
+        live = None
     binding_archive_fields = bound_request_fields(llm_with_tools)
     # Append-only context injection (WP2 spec §F.5): charter, memory,
     # knowledge, citation feedback, the subagent status and the App Guide
@@ -2529,6 +2545,11 @@ async def _execute_turn(
 
     async def _admit_provider_execution() -> bool:
         """Prove current authority at the last await before provider I/O."""
+        nonlocal llm_with_tools, tool_map, binding_archive_fields
+        if live is not None:
+            llm_with_tools, bound_tools = await live.refresh(context_manager)
+            tool_map = {t.name: t for t in bound_tools}
+            binding_archive_fields = bound_request_fields(llm_with_tools)
 
         if _provider_admission_closed():
             return False
@@ -2966,24 +2987,23 @@ async def _execute_turn(
         tool_names=tool_map,
     )
 
-    # The session's notes about its user (personal memory §4.4): read from
-    # the orchestrator's mirror at turn start, only with the memory tools
-    # bound. None (not granted now, a switch off, the read failed) adds
-    # nothing to the context this turn.
-    personal_memory_note = None
-    from agent.tools.officer_memory import officer_memory_exchange, with_officer_memory
+    # The memory this session was started with and the notes about its user
+    # (memory_connector.md §4.4): read from the orchestrator's mirror at turn
+    # start. Notes that cannot be read now add nothing to the context.
+    from agent.tools.run_memory import has_picked_memory, read_run_memories
 
-    officer_notes = await officer_memory_exchange(tool_context)
-    if (not officer_notes and "memory_add" in tool_map) or getattr(
-        tool_context, "personal_memory_in_talk", False
-    ) is True:
+    memory_is_stale = False
+    own_notes = (
+        getattr(tool_context, "own_memory", False) is True
+        if has_picked_memory(tool_context)
+        else "memory_add" in tool_map
+    )
+    if own_notes or has_picked_memory(tool_context):
         if _provider_admission_closed():
             return _closed_result()
-        from agent.tools.personal_memory import read_personal_memory
-
-        personal_memory_note = await read_personal_memory(
-            tool_context, timeout=_RETRIEVAL_TIMEOUT
-        )
+    agent_memory, personal_memory_note = await read_run_memories(
+        tool_context, own=own_notes, timeout=_RETRIEVAL_TIMEOUT
+    )
 
     # WP2 spec §C: the turn-start payload as the planner's input. Every
     # provider call of the turn plans against it after compaction, so what a
@@ -2993,6 +3013,7 @@ async def _execute_turn(
     context_sources = ContextSources(
         charter=charter_block,
         personal_memory=personal_memory_note,
+        agent_memory=agent_memory,
         knowledge_index=knowledge_index,
         memory_summary=memory_summary,
         memory_records=memory_records,
@@ -3232,6 +3253,18 @@ async def _execute_turn(
             )
             if not turn_retrieval_started:
                 turn_retrieval_started = memory_service.start_retrieval(turn_retrieval)
+        if memory_is_stale:
+            # The model just changed its memory: compared with the one read
+            # before, its own new line would look removed.
+            memory_is_stale = False
+            agent_memory, personal_memory_note = await read_run_memories(
+                tool_context, own=own_notes, timeout=_RETRIEVAL_TIMEOUT
+            )
+            context_sources = replace(
+                context_sources,
+                agent_memory=agent_memory,
+                personal_memory=personal_memory_note,
+            )
         planned = plan_context_entries(
             prepared,
             replace(
@@ -3299,9 +3332,7 @@ async def _execute_turn(
             provider_messages = list(prepared)
             provider_attempt_history = provider_messages
             # Typed context entries ride their carriers (D27).
-            provider_messages = with_officer_memory(
-                fold_context_entries(provider_messages), officer_notes, turn_start=True
-            )
+            provider_messages = fold_context_entries(provider_messages)
             provider_messages = request_within_budget(
                 context_manager, provider_messages
             )
@@ -4249,6 +4280,7 @@ async def _execute_turn(
         _batch_tool_names = [
             str(tool_call.get("name") or "unknown") for tool_call in response.tool_calls
         ]
+        memory_is_stale = not _MEMORY_TOOL_NAMES.isdisjoint(_batch_tool_names)
         _has_delegate_agent = "delegate_agent" in _batch_tool_names
         _delegation_only_batch = _has_delegate_agent and all(
             name == "delegate_agent" for name in _batch_tool_names

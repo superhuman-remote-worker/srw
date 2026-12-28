@@ -889,7 +889,7 @@ Examples:
 
 ## srw memory
 
-Read and change personal or officer memory.
+Read and change your note and the memories of projects.
 
 ```text
 Your sessions keep a short note about you: who you are, how you want things
@@ -897,7 +897,9 @@ done, what is at stake now, and where things are. It lives in your personal
 vault as memory/MEMORY.md, and these commands change it line by line, the same
 way your sessions do. A line is named by a few words that occur in it.
 
-Use --officer PROJECT/NAME with list, add, edit or rm to select an officer's shared file.
+A project has memories of its own: a session or job that starts with one goes on
+as whoever it belongs to. --of PROJECT/NAME selects one of them, --officer
+PROJECT/NAME the one an officer has. Every member of the project can read them.
 The token needs memory:read to read and memory:write to change.
 ```
 
@@ -911,8 +913,9 @@ srw memory add TEXT [flags]
 
 | Flag | Meaning |
 |---|---|
+| `--of string` | Select a project's memory, as PROJECT/NAME. A project name requires jobs:read |
 | `--officer string` | Select the shared memory of PROJECT/NAME. A project name requires jobs:read |
-| `--section string` | The heading: about, how, stakes or where (default how) |
+| `--section string` | The heading: about, how, stakes or where (default how); for a project's memory rules, handled, open or references (default handled) |
 
 ## srw memory clear
 
@@ -931,6 +934,24 @@ in the history of your vault.
 |---|---|
 | `--yes` | Confirm the deletion |
 
+## srw memory delete
+
+Delete a memory.
+
+```text
+srw memory delete PROJECT/NAME [flags]
+```
+
+```text
+Delete a memory. Its text is gone from SRW; earlier versions stay in the history
+of the project's repository. Refused while an officer or an automation has it.
+Only a project owner may.
+```
+
+| Flag | Meaning |
+|---|---|
+| `--yes` | Confirm the deletion |
+
 ## srw memory edit
 
 Replace the line that contains WORDS with TEXT.
@@ -941,6 +962,7 @@ srw memory edit WORDS TEXT [flags]
 
 | Flag | Meaning |
 |---|---|
+| `--of string` | Select a project's memory, as PROJECT/NAME. A project name requires jobs:read |
 | `--officer string` | Select the shared memory of PROJECT/NAME. A project name requires jobs:read |
 
 ## srw memory history
@@ -953,6 +975,7 @@ srw memory history [COMMIT] [flags]
 
 | Flag | Meaning |
 |---|---|
+| `--of string` | Select a project's memory, as PROJECT/NAME. A project name requires jobs:read |
 | `--page int` | Page of 20 changes, newest first (default 1) |
 
 ## srw memory list
@@ -965,7 +988,34 @@ srw memory list [flags]
 
 | Flag | Meaning |
 |---|---|
+| `--of string` | Select a project's memory, as PROJECT/NAME. A project name requires jobs:read |
 | `--officer string` | Select the shared memory of PROJECT/NAME. A project name requires jobs:read |
+
+## srw memory names
+
+List a project's memories and who has them.
+
+```text
+srw memory names PROJECT
+```
+
+## srw memory new
+
+Make a memory.
+
+```text
+srw memory new PROJECT/NAME [flags]
+```
+
+```text
+Make a memory: somebody new in a project. Start work as that one with
+srw run --memory NAME. With --copy-of it starts with what another memory of the
+project knows, and goes its own way from there.
+```
+
+| Flag | Meaning |
+|---|---|
+| `--copy-of string` | Start with the text of this memory of the project |
 
 ## srw memory pause
 
@@ -992,18 +1042,34 @@ Naming the project by its id needs only memory:write; naming it by name also
 needs jobs:read, to look the name up.
 ```
 
+## srw memory rename
+
+Give a memory another name.
+
+```text
+srw memory rename PROJECT/NAME NEW-NAME
+```
+
+```text
+Give a memory another name. Work that has it keeps it. Only a project owner may.
+```
+
 ## srw memory restore
 
 Make a version your note, or write the saved copy back.
 
 ```text
-srw memory restore [COMMIT]
+srw memory restore [COMMIT] [flags]
 ```
 
 ```text
 With COMMIT, that version of the note becomes your note. Without it, the copy
 SRW keeps is written back to your vault, for a memory file that went missing.
 ```
+
+| Flag | Meaning |
+|---|---|
+| `--of string` | Select a project's memory, as PROJECT/NAME. A project name requires jobs:read |
 
 ## srw memory review
 
@@ -1039,6 +1105,7 @@ versions stay in the history of your vault.
 
 | Flag | Meaning |
 |---|---|
+| `--of string` | Select a project's memory, as PROJECT/NAME. A project name requires jobs:read |
 | `--officer string` | Select the shared memory of PROJECT/NAME. A project name requires jobs:read |
 
 ## srw memory unpause
@@ -1213,6 +1280,9 @@ home-allowed (and private and LAN addresses). Without the flag the job gets
 the project's default, then the installation's. Anyone may choose a narrower
 network than the default; only an administrator may choose a wider one.
 
+--memory starts the job as somebody: it reads what that memory of the project
+holds and writes down there what it did. srw memory names PROJECT lists them.
+
 --at and --in plan the job instead of starting it: it starts once, at that
 time, and is an ordinary job from then on. --at takes a date and a clock time
 in --timezone, or in the time zone of your account; --in takes a delay such
@@ -1237,6 +1307,7 @@ the same job. With a server too old for keys srw does not ask again (exit
 | `--in string` | Start the job once after this delay, for example 45m, 3h or 2d |
 | `--interval duration` | With --wait: ask at this fixed interval instead of backing off |
 | `--lane string` | Execution lane: pinned or stateless |
+| `--memory string` | The project's memory the job starts with, by name or id: it goes on as that one |
 | `--model string` | Model for this job |
 | `--network string` | Network of the job's workspace: no-internet, internet-only or home-allowed |
 | `--no-connectors` | Attach no connector |

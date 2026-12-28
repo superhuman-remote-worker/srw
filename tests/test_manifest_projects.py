@@ -1086,10 +1086,12 @@ async def test_officer_manifest_vault_tracks_the_applied_version_and_rolls_back(
     import logging
     from tests._forge_fake import ForgeFake
     from orchestrator.services import (
-        project_provisioning,
+        memories,
         personal_memory,
-        officer_memory,
+        project_memories,
+        project_provisioning,
     )
+    from shared.personal_memory import Operation
 
     owner, _ = await db.create_user_with_default_project("Officer admin")
     actor = {**owner, "is_admin": True, "is_approved": True}
@@ -1123,29 +1125,33 @@ async def test_officer_manifest_vault_tracks_the_applied_version_and_rolls_back(
     current = await ManifestStore(db).by_id(applied["uid"])
     assert applied["resourceVersion"] == current["resource_version"]
     assert applied["resource"] == current["document"]
-    assert len(current["document"]["spec"]["resources"]["connectors"]) == 1
+    # The project's knowledge and its memories.
+    assert len(current["document"]["spec"]["resources"]["connectors"]) == 2
     assert (
         await svc.apply(
             json.dumps([doc]), actor, format="json", idempotency_key="new-vault"
         )
     )["resources"] == result["resources"]
     create_repo.assert_awaited_once()
-    subject = await officer_memory.for_member(db, actor, pid, "assistant", writing=True)
+    memory = memories.Memory.from_row(await db.find_memory(pid, "assistant"))
     deps = personal_memory.PersonalMemoryDependencies(
         store=db, forge=forge, enabled=lambda: False
     )
-    await officer_memory.edit(
-        subject,
-        SimpleNamespace(
-            operations=[{"op": "add", "text": "remember"}],
-            base_blob=None,
-            model_fields_set=set(),
-        ),
-        deps,
+    access = await memories.access_to(memory, deps, writable=True)
+    await memories.edit(
+        access, [Operation("add", text="remember")], deps=deps, writer="user"
     )
+    # A rename goes into the document, or the next apply would look for a name
+    # that is gone, or find somebody else under it.
+    named = await project_memories.rename(memory, "Ben", deps)
+    current = await ManifestStore(db).by_id(applied["uid"])
+    assert current["document"]["spec"]["officers"]["assistant"]["memory"] == "Ben"
+    await project_memories.rename(named, "assistant", deps)
+    current = await ManifestStore(db).by_id(applied["uid"])
+    assert "memory" not in current["document"]["spec"]["officers"]["assistant"]
     name = f"project-{pid[:8]}-knowledge"
-    doc = deepcopy(applied["resource"])
-    expected = {resource_key(doc): applied["resourceVersion"]}
+    doc = deepcopy(current["document"])
+    expected = {resource_key(doc): current["resource_version"]}
     doc["spec"]["officers"] = {
         "broken": {"wake": {"schedule": {"cron": "* * * * * *"}}}
     }
@@ -1153,11 +1159,15 @@ async def test_officer_manifest_vault_tracks_the_applied_version_and_rolls_back(
         await svc.apply(
             json.dumps([doc]), actor, format="json", expected_versions=expected
         )
-    assert "remember" in forge.text(name, subject.path)
+    assert "remember" in forge.text(name, memory.path)
     assert not await db.fetchval(
         "SELECT 1 FROM officer_memory_tasks WHERE project_id=$1", UUID(pid)
     )
     doc["spec"].pop("officers")
     await svc.apply(json.dumps([doc]), actor, format="json", expected_versions=expected)
-    assert forge.text(name, subject.path) is None
-    assert len(forge.log(name, subject.path)) == 2
+    assert not await db.fetchval(
+        "SELECT 1 FROM automations WHERE project_id=$1", UUID(pid)
+    )
+    # The officer is gone, what it remembers is not.
+    assert "remember" in forge.text(name, memory.path)
+    assert (await db.find_memory(pid, "assistant"))["id"] == memory.id

@@ -108,6 +108,27 @@
         min-width: 0;
       }
 
+      // Whose memory the session has. It yields like the title, on one line.
+      .header-memory {
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+        flex: 0 1 auto;
+        // Room for a short name where the settings pane leaves none for the title.
+        min-width: 4rem;
+        max-width: 14rem;
+        overflow: hidden;
+        color: var(--text-muted);
+        font-size: 13px;
+
+        app-memory-name {
+          min-width: 0;
+          overflow: hidden;
+          text-overflow: ellipsis;
+          white-space: nowrap;
+        }
+      }
+
       .status-dot {
         width: 8px;
         height: 8px;
@@ -2474,6 +2495,12 @@
         .header-title {
           flex: 1;
           min-width: 0;
+        }
+
+        /* A line of its own under the header's one row. */
+        .header-memory {
+          flex: 1 0 100%;
+          max-width: 100%;
         }
 
         .header-right {

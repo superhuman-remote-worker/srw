@@ -211,6 +211,26 @@ async def _thread_project_ids(db: Any, thread: dict[str, Any]) -> list[str]:
     return durable_project_ids(thread, legacy_mounts=legacy_mounts)
 
 
+async def thread_caller_kind(
+    db: Any, thread: dict[str, Any], project_id: str | None
+) -> tuple[str, int | None]:
+    """Who a session acts as: a person, the old officer of its project (with
+    its incarnation) or a conference with that officer."""
+    if not project_id:
+        return "human", None
+    post = await db.get_project_officer(project_id)
+    if post and str(post.get("thread_id") or "") == str(thread["id"]):
+        incarnations = post.get("incarnations") or []
+        return "officer", len(incarnations) if isinstance(incarnations, list) else 0
+    config_override = _metadata(thread).get("config_override") or {}
+    officer_config = (
+        config_override.get("officer") if isinstance(config_override, dict) else None
+    )
+    if isinstance(officer_config, dict) and officer_config.get("conference") is True:
+        return "conference", None
+    return "human", None
+
+
 async def derive_runtime_actor(
     db: Any,
     *,
@@ -253,29 +273,7 @@ async def derive_runtime_actor(
             raw_role = await db.get_user_role_in_project(project_id, user_id)
             project_role = str(raw_role) if raw_role else None
 
-    caller_kind = "human"
-    officer_incarnation: int | None = None
-    if project_id:
-        post = await db.get_project_officer(project_id)
-        if post and str(post.get("thread_id") or "") == str(thread_id):
-            caller_kind = "officer"
-            incarnations = post.get("incarnations") or []
-            officer_incarnation = (
-                len(incarnations) if isinstance(incarnations, list) else 0
-            )
-        else:
-            config_override = _metadata(thread).get("config_override") or {}
-            officer_config = (
-                config_override.get("officer")
-                if isinstance(config_override, dict)
-                else None
-            )
-            if (
-                isinstance(officer_config, dict)
-                and officer_config.get("conference") is True
-            ):
-                caller_kind = "conference"
-
+    caller_kind, officer_incarnation = await thread_caller_kind(db, thread, project_id)
     return RuntimeActorContext(
         caller_kind=caller_kind,
         project_id=project_id,
@@ -463,9 +461,10 @@ async def mint_runtime_actor(
                 refresh_expires_at,
             )
             if job_id and actor.caller_kind == "worker":
-                # One current grant per worker delivery. Only the server-written
-                # automation role can additionally grant officer memory.
-                role = await conn.fetchval(
+                # One current grant per worker delivery. Whether the job has a
+                # memory, and may write it, stands in its row; the agent only
+                # learns which tools to load.
+                actor.officer_memory = await conn.fetchval(
                     """WITH bound AS (
                         INSERT INTO officer_job_grants(job_id, grant_id, lease_token)
                         SELECT id, $2, $5::bigint FROM jobs
@@ -479,16 +478,15 @@ async def mint_runtime_actor(
                         WHERE officer_job_grants.lease_token IS NULL
                            OR EXCLUDED.lease_token >= officer_job_grants.lease_token
                         RETURNING job_id
-                    ) SELECT officer_role FROM jobs JOIN bound ON jobs.id = bound.job_id
-                      WHERE automation_id IS NOT NULL AND officer_role IN ('wake','worker')""",
+                    ) SELECT CASE WHEN officer_role = 'wake' THEN 'read' ELSE 'write' END
+                        FROM jobs JOIN bound ON jobs.id = bound.job_id
+                       WHERE memory_id IS NOT NULL""",
                     job_id,
                     row["id"],
                     actor.project_id,
                     actor.user_id,
                     job_lease_token,
                 )
-                if role:
-                    actor.officer_memory = "write" if role == "worker" else "read"
             access_token, access_expires_at = await _insert_access_token(
                 conn, row["id"], now=now
             )
@@ -994,20 +992,21 @@ async def job_creator_grant(db: Any, request: Any) -> str:
         raise _http_denial(error, action="create_job") from error
 
 
-async def authorize_officer_memory(
+async def authorize_run_memory(
     db: Any, request: Any, *, action: str
 ) -> RuntimeActorContext:
-    """Authenticate before looking up the job or trusted talk seed in the store."""
+    """The session or job behind a call about its memories. Authenticates
+    only; ``services.run_memories`` says what the run may use."""
     try:
         token = _required_request_token(request, RUNTIME_ACTOR_HEADER, "sra")
         actor = await _actor_for_access(db, token)
         if (
             actor.caller_kind not in {"human", "worker"}
-            or not actor.project_id
             or not actor.user_id
+            or not (actor.project_id or actor.thread_id)
         ):
             raise RuntimeActorCredentialError(
-                "project_role_denied", "Officer memory is unavailable.", actor=actor
+                "project_role_denied", "Memory is unavailable.", actor=actor
             )
         await _current_actor(db, actor)
         return actor

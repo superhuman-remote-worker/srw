@@ -9,6 +9,7 @@ import {stripMarkdown} from '../../core/util/strip-markdown';
 import {effectiveJobStatus} from '../../core/util/job-status';
 import {jobDisplayName} from '../../core/util/job-name';
 import {isNetworkTier, networkOptions, networkTierKey} from '../../core/util/network-tier';
+import {uuidParam} from '../../core/util/uuid-param';
 import {ApiService} from '../../core/services/api.service';
 import {CapabilitiesService} from '../../core/services/capabilities.service';
 import {PersonalMemoryService} from '../../core/services/personal-memory.service';
@@ -31,6 +32,7 @@ import {
   PROJECT_CLOUD,
   PROJECT_CLOUD_CHECKOUT,
   PROJECT_KB,
+  PROJECT_MEMORY,
   USER_CLOUD_ROOT,
 } from '../../core/models/platform-connector';
 import {connectorTypeIcon} from '../../core/models/connector-icons';
@@ -53,6 +55,7 @@ import {AppFormFieldComponent} from '../../ui/form-field';
 import {ProjectLoopComponent} from './project-loop.component';
 import {HUMAN_ORIGINS, KNOWN_JOB_ORIGINS} from '../jobs/job-filters';
 import {ProjectOfficersComponent} from './project-officers.component';
+import {ProjectMemoriesComponent} from '../memories/project-memories.component';
 import {CloudRootStateComponent} from '../datasources/cloud-root-state.component';
 import {ProjectBacklogComponent} from './project-backlog.component';
 import {ExternalImageDirective} from '../../ui/external-image';
@@ -99,12 +102,13 @@ function templateRef(key: string | null): WorkspaceTemplateRef | null {
 }
 
 /** The order a project's own connectors are listed in: its folder, the copy
- *  its jobs work on, its knowledge base, then a user's own (a personal
- *  project's "My cloud"). A kind this cockpit does not know goes last. */
+ *  its jobs work on, its knowledge base, its memories, then a user's own (a
+ *  personal project's "My cloud"). A kind this cockpit does not know goes last. */
 const INCLUDED_KIND_ORDER: readonly string[] = [
   PROJECT_CLOUD,
   PROJECT_CLOUD_CHECKOUT,
   PROJECT_KB,
+  PROJECT_MEMORY,
   USER_CLOUD_ROOT,
   CLOUD_OUTBOX,
 ];
@@ -120,7 +124,10 @@ export interface ConnectorGroup {
   rows: ProjectDatasource[];
 }
 
-type Tab = 'overview' | 'jobs' | 'knowledge' | 'datasources' | 'repos' | 'experts' | 'members' | 'loop' | 'officers' | 'settings';
+type Tab = 'overview' | 'jobs' | 'knowledge' | 'memories' | 'datasources' | 'repos' | 'experts' | 'members' | 'loop' | 'officers' | 'settings';
+
+/** The tabs a link can open (`?tab=`): the ones other pages point at. */
+const LINKED_TABS: ReadonlySet<string> = new Set<Tab>(['officers', 'memories']);
 
 @Component({
   selector: 'app-project-detail-page',
@@ -146,6 +153,7 @@ type Tab = 'overview' | 'jobs' | 'knowledge' | 'datasources' | 'repos' | 'expert
     ExternalImageDirective,
     ProjectLoopComponent,
     ProjectOfficersComponent,
+    ProjectMemoriesComponent,
     ProjectBacklogComponent,
     CloudRootStateComponent,
   ],
@@ -216,7 +224,7 @@ type Tab = 'overview' | 'jobs' | 'knowledge' | 'datasources' | 'repos' | 'expert
             <button
               class="tab-btn"
               [class.active]="activeTab() === t.id"
-              (click)="activeTab.set(t.id)"
+              (click)="selectTab(t.id)"
             >
               {{ t.labelKey | transloco }}
             </button>
@@ -1189,6 +1197,10 @@ type Tab = 'overview' | 'jobs' | 'knowledge' | 'datasources' | 'repos' | 'expert
             <app-project-officers [projectId]="proj.id" />
           }
 
+          @if (activeTab() === 'memories') {
+            <app-project-memories [projectId]="proj.id" [memoryId]="openMemory()" />
+          }
+
           @if (activeTab() === 'settings') {
             <div class="settings-section">
               <!-- Archived is read-only, not hidden: every value below stays
@@ -1635,9 +1647,11 @@ type Tab = 'overview' | 'jobs' | 'knowledge' | 'datasources' | 'repos' | 'expert
       line-height: 1.4;
     }
 
-    /* Tabs */
+    /* Tabs: a second row where they do not fit (a cut-off tab cannot be
+       reached with a mouse); a phone scrolls them sideways instead. */
     .tab-bar {
       display: flex;
+      flex-wrap: wrap;
       gap: 2px;
       border-bottom: 1px solid var(--border-color);
       margin-bottom: 20px;
@@ -1649,7 +1663,7 @@ type Tab = 'overview' | 'jobs' | 'knowledge' | 'datasources' | 'repos' | 'expert
     .tab-bar::-webkit-scrollbar { display: none; }
 
     .tab-btn {
-      padding: 10px 20px;
+      padding: 10px 16px;
       background: none;
       border: none;
       border-bottom: 2px solid transparent;
@@ -2694,6 +2708,7 @@ type Tab = 'overview' | 'jobs' | 'knowledge' | 'datasources' | 'repos' | 'expert
 
       .tab-bar {
         position: relative;
+        flex-wrap: nowrap;
         mask-image: linear-gradient(to right, black calc(100% - 24px), transparent);
         -webkit-mask-image: linear-gradient(to right, black calc(100% - 24px), transparent);
       }
@@ -2770,6 +2785,9 @@ export class ProjectDetailPageComponent implements OnInit, OnDestroy {
   readonly members = signal<ProjectMember[]>([]);
   readonly isLoading = signal(false);
   readonly activeTab = signal<Tab>('overview');
+  /** The memory the Memories tab shows (`?tab=memories&memory=<id>`); null =
+   *  the list. */
+  readonly openMemory = signal<string | null>(null);
 
   // Overview editing
   readonly isEditingOverview = signal(false);
@@ -2947,6 +2965,7 @@ export class ProjectDetailPageComponent implements OnInit, OnDestroy {
     { id: 'overview', labelKey: 'projectDetail.tabs.overview' },
     { id: 'jobs', labelKey: 'projectDetail.tabs.jobs' },
     { id: 'knowledge', labelKey: 'projectDetail.tabs.knowledge' },
+    { id: 'memories', labelKey: 'projectMemories.title' },
     { id: 'datasources', labelKey: 'projectDetail.tabs.datasources' },
     { id: 'repos', labelKey: 'projectDetail.tabs.repos' },
     { id: 'experts', labelKey: 'projectDetail.tabs.experts' },
@@ -2983,8 +3002,12 @@ export class ProjectDetailPageComponent implements OnInit, OnDestroy {
       });
     this.route.paramMap.subscribe((params) => {
       this.projectId = params.get('id') ?? '';
-      if (this.route.snapshot?.queryParamMap?.get('tab') === 'officers') this.activeTab.set('officers');
       if (this.projectId) this.loadAll();
+    });
+    this.route.queryParamMap?.pipe(takeUntilDestroyed(this.destroyRef)).subscribe((query) => {
+      const tab = query.get('tab');
+      if (tab && LINKED_TABS.has(tab)) this.activeTab.set(tab as Tab);
+      this.openMemory.set(tab === 'memories' ? uuidParam(query.get('memory')) : null);
     });
     this.api.getUsers().subscribe((users) => this.allUsers.set(users));
     // Load the worker base so project job toggles reflect the actual fallback.
@@ -3003,6 +3026,15 @@ export class ProjectDetailPageComponent implements OnInit, OnDestroy {
     if (this.refreshInterval) clearInterval(this.refreshInterval);
     if (this.datasourceCandidateSearchTimer) {
       clearTimeout(this.datasourceCandidateSearchTimer);
+    }
+  }
+
+  /** A tab picked by hand. The address then names no tab any more, or the
+   *  next link to the same one would go nowhere. */
+  selectTab(tab: Tab): void {
+    this.activeTab.set(tab);
+    if (this.route.snapshot?.queryParamMap?.has('tab')) {
+      void this.router.navigate([], {relativeTo: this.route, queryParams: {}, replaceUrl: true});
     }
   }
 
@@ -3410,10 +3442,10 @@ export class ProjectDetailPageComponent implements OnInit, OnDestroy {
    *  cloud folder), which shows its connector's own description. */
   /** Whether a row takes a note for the agents: every connector the agent
    *  receives as one. A cloud folder (and its copy for jobs, an outbox)
-   *  reaches it as a mount instead, which carries no note, so a note there
-   *  would reach nobody. */
-  linkNoteEditable(ds: Pick<Datasource, 'type'>): boolean {
-    return !isCloudConnectorType(ds.type);
+   *  reaches it as a mount instead, which carries no note, and a project's
+   *  memories as the text of one of them: a note there would reach nobody. */
+  linkNoteEditable(ds: Pick<Datasource, 'type' | 'managed_key'>): boolean {
+    return !isCloudConnectorType(ds.type) && platformOwnedKind(ds) !== PROJECT_MEMORY;
   }
 
   /** Whether SRW keeps this connector for the project (or for a person). */
@@ -3501,7 +3533,11 @@ export class ProjectDetailPageComponent implements OnInit, OnDestroy {
     return isPlatformOwned(ds) && this.linkAccessShown(ds) === 'choice';
   }
 
+  /** A level's name: the main cloud's, or one end of a driver SRW runs itself
+   *  (a project's memories are read and written). */
   accessLevelKey(level: string): string | null {
+    if (level === 'ReadWrite') return 'projectDetail.datasources.accessReadWrite';
+    if (level === 'ReadOnly') return 'projectDetail.datasources.accessReadOnly';
     return accessLevelLabelKey(level);
   }
 

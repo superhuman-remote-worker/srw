@@ -18,15 +18,19 @@ import {
   DatasourceIndexStatus,
   DatasourceType,
   EligibleDatasource,
+  WorkMemory,
 } from '../../core/models/api.model';
 import {
   accessLevelLabelKey,
   isPlatformOwned,
+  platformConnectorOwnerId,
   PlatformRow,
   platformKindLabelKey,
   platformOwnedKind,
+  PROJECT_MEMORY,
   USER_CLOUD_ROOT,
 } from '../../core/models/platform-connector';
+import {MemoryPick, MemoryPickComponent, MemoryPickMode} from '../memories/memory-pick.component';
 
 /** A user's explicit picker selection, tagged with the datasource-set identity
  *  it was made against (so a stale tag falls back to the default). */
@@ -156,6 +160,12 @@ export function accessRefusalKey(level: ConnectorAccessChoiceLevel): string | nu
   if (level.offered) return null;
   return ACCESS_REFUSAL_KEYS.get(String(level.reason ?? '')) ??
     'agentSettings.datasources.access.refused.notOffered';
+}
+
+/** Whether a row is the project's memories: a choice of one of them, not a
+ *  connector that is ticked. */
+export function isMemoryConnector(ds: PlatformRow): boolean {
+  return platformOwnedKind(ds) === PROJECT_MEMORY;
 }
 
 /** Stable identity of a datasource set (order-independent). */
@@ -304,7 +314,7 @@ interface MailChoice { mode: string; contacts?: MailAddressChoice[]; access?: st
 @Component({
   selector: 'app-datasources-group',
   standalone: true,
-  imports: [TranslocoPipe, AppIconComponent, AppSpinnerComponent],
+  imports: [TranslocoPipe, AppIconComponent, AppSpinnerComponent, MemoryPickComponent],
   template: `
     @if (!loading() && datasources().length > 0) {
       <div class="settings-group">
@@ -352,6 +362,11 @@ interface MailChoice { mode: string; contacts?: MailAddressChoice[]; access?: st
           </div>
         }
         <div class="ds-picker">
+          <!-- Who the agent is comes first: the project's memories, of which
+               the work has one or none. Not a connector to tick. -->
+          @if (memoryVisible()) {
+            <app-memory-pick [pick]="memoryPick" [disabled]="memoryDisabled() ?? (disabled() || error())" />
+          }
           @for (ds of visibleDatasources(); track ds.id) {
             <label
               class="ds-option"
@@ -519,7 +534,7 @@ interface MailChoice { mode: string; contacts?: MailAddressChoice[]; access?: st
               </div>
             }
           }
-          @if (searchable() && visibleDatasources().length === 0) {
+          @if (searchable() && visibleDatasources().length === 0 && !memoryVisible()) {
             <div class="ds-empty">
               {{ (query().trim() ? 'agentSettings.datasources.noMatch' : 'agentSettings.datasources.noneAttached') | transloco:{ query: query().trim() } }}
             </div>
@@ -902,6 +917,17 @@ export class DatasourcesGroupComponent {
   loading = input(false);
   error = input(false);
   disabled = input(false);
+
+  /** What the project's memory row does here ({@link MemoryPickMode}). */
+  memoryMode = input<MemoryPickMode>('choose');
+  /** The memory the work has already; null where work is started. */
+  memory = input<WorkMemory | null>(null);
+  /** Locks the memory alone. Null follows `disabled`: an automation that
+   *  takes the default connectors can still have a memory. */
+  memoryDisabled = input<boolean | null>(null);
+  /** Another memory was picked. Not a change of the connectors: the server
+   *  attaches the memory connector itself. */
+  memoryChange = output<void>();
   /** Stable identity of the selected project set / execution context. */
   contextKey = input('standalone');
   /**
@@ -968,6 +994,32 @@ export class DatasourcesGroupComponent {
     this.selections()[this.contextKey()] ?? null,
   );
 
+  /** The project's memory connector, when the list has one. */
+  readonly memoryRow = computed(() => this.datasources().find(isMemoryConnector) ?? null);
+  /** Every other connector: the rows with a checkbox. */
+  private readonly boxes = computed(() => this.datasources().filter((ds) => !isMemoryConnector(ds)));
+  readonly memoryPick = new MemoryPick(this.injector, {
+    project: computed(() => platformConnectorOwnerId(this.memoryRow())),
+    mode: computed(() => this.memoryMode()),
+    initial: computed(() => this.memory()),
+    context: computed(() => this.contextKey()),
+    changed: () => this.memoryChange.emit(),
+  });
+  /** A running session keeps its memory connector: the memory is in force
+   *  only while it is attached, so a save of the other connectors names it. */
+  private readonly keptMemoryRow = computed(() => {
+    const row = this.memoryRow();
+    return row && this.memoryMode() === 'session' && this.initialSelectedIds()?.includes(row.id) ? row : null;
+  });
+  /** Whether the memory row stands for somebody. */
+  private readonly hasMemory = computed(() =>
+    this.memoryMode() === 'choose' ? this.memoryPick.picked() !== null : !!this.memory() && !this.memory()!.deleted);
+  /** The memory row after the search text and the Attached-only filter. */
+  readonly memoryVisible = computed(() => {
+    const row = this.memoryRow();
+    return !!row && (!this.onlyAttached() || this.hasMemory()) && this.matchesSearch(row);
+  });
+
   /** Central index status per KB datasource id (for the still-indexing warning). */
   readonly indexStatuses = signal<Record<string, DatasourceIndexStatus>>({});
 
@@ -1027,9 +1079,9 @@ export class DatasourcesGroupComponent {
 
   readonly modifiedCount = computed(() =>
     datasourceSelectionDifferenceCount(
-      this.datasources(), this.selection(), this.defaultIds(),
+      this.boxes(), this.selection(), this.defaultIds(),
       this.datasourceDefaultsEnabled(),
-    ) + Object.keys(this.getSelectedDatasourceAccessFor(this.selectedList())).length,
+    ) + (this.memoryPick.changed() ? 1 : 0) + Object.keys(this.getSelectedDatasourceAccessFor(this.selectedList())).length,
   );
 
   private defaultIds(): Set<string> | null {
@@ -1038,14 +1090,15 @@ export class DatasourcesGroupComponent {
   }
 
   /** The connectors that would be attached, in list order — what the
-   *  section's one-line summary names. Same rule as `getSelectedIds`. */
+   *  section's one-line summary names. Same rule as `getSelectedIds`, and
+   *  the memory row when the work has a memory: the server attaches it. */
   readonly selectedList = computed<Datasource[]>(() => {
     const ids = new Set(selectedDatasourceIds(
-      this.datasources(), this.selection(), this.isLiteBackend(), this.defaultIds(),
+      this.boxes(), this.selection(), this.isLiteBackend(), this.defaultIds(),
       this.datasourceDefaultsEnabled(), this.drivers(), this.cloudFoldersTakeContainer(),
       this.liteBackendName(),
     ));
-    return this.datasources().filter(d => ids.has(d.id));
+    return this.datasources().filter(d => ids.has(d.id) || (isMemoryConnector(d) && this.hasMemory()));
   });
 
   /** Nothing would be attached although the project's own connectors were
@@ -1055,34 +1108,34 @@ export class DatasourcesGroupComponent {
       !this.loading() &&
       !this.error() &&
       this.selectedList().length === 0 &&
-      this.datasources().some((ds) => isPlatformOwned(ds) && !this.isLiteExcluded(ds)),
+      this.boxes().some((ds) => isPlatformOwned(ds) && !this.isLiteExcluded(ds)),
   );
 
   /** Rows after the search text and the Attached-only filter. */
   readonly visibleDatasources = computed<Datasource[]>(() => {
-    const needle = this.query().trim().toLowerCase();
     const attached = this.onlyAttached() ? new Set(this.selectedList().map(d => d.id)) : null;
-    return this.datasources().filter(ds => {
-      if (attached && !attached.has(ds.id)) return false;
-      if (!needle) return true;
-      return [ds.name, ds.type, ds.description ?? '']
-        .some(text => (text || '').toString().toLowerCase().includes(needle));
-    });
+    return this.boxes().filter(ds => (!attached || attached.has(ds.id)) && this.matchesSearch(ds));
   });
+
+  private matchesSearch(ds: Datasource): boolean {
+    const needle = this.query().trim().toLowerCase();
+    return !needle || [ds.name, ds.type, ds.description ?? '']
+      .some(text => (text || '').toString().toLowerCase().includes(needle));
+  }
 
   /** Datasources the user can actually toggle (not lite-excluded, not locked). */
   readonly selectableDatasources = computed<Datasource[]>(() =>
-    this.datasources().filter(ds => !this.isLiteExcluded(ds) && !this.isLocked(ds))
+    this.boxes().filter(ds => !this.isLiteExcluded(ds) && !this.isLocked(ds))
   );
 
   /** True when every selectable datasource is currently checked. */
   readonly allSelected = computed(() =>
     allDatasourcesSelected(
-      this.datasources(),
+      this.boxes(),
       this.selection(),
       this.isLiteBackend(),
       this.defaultIds(),
-      this.datasources().filter(ds => this.isLocked(ds)).map(ds => ds.id),
+      this.boxes().filter(ds => this.isLocked(ds)).map(ds => ds.id),
       this.datasourceDefaultsEnabled(),
       this.drivers(),
       this.cloudFoldersTakeContainer(),
@@ -1108,18 +1161,18 @@ export class DatasourcesGroupComponent {
     return (
       !this.isLiteExcluded(ds) &&
       activeDatasourceIds(
-        this.datasources(), this.selection(), this.defaultIds(),
+        this.boxes(), this.selection(), this.defaultIds(),
         this.datasourceDefaultsEnabled(),
       ).has(ds.id)
     );
   }
 
   toggle(id: string): void {
-    const ds = this.datasources().find(item => item.id === id);
+    const ds = this.boxes().find(item => item.id === id);
     if (!ds || this.isLocked(ds) || this.isLiteExcluded(ds)) return;
     const next = new Set(
       activeDatasourceIds(
-        this.datasources(), this.selection(), this.defaultIds(),
+        this.boxes(), this.selection(), this.defaultIds(),
         this.datasourceDefaultsEnabled(),
       ),
     );
@@ -1131,7 +1184,7 @@ export class DatasourcesGroupComponent {
     const touched = new Set(this.selection()?.touched ?? []);
     touched.add(id);
     this.setCurrentSelection({
-      key: datasourceSetKey(this.datasources()),
+      key: datasourceSetKey(this.boxes()),
       ids: next,
       touched,
     });
@@ -1143,10 +1196,10 @@ export class DatasourcesGroupComponent {
   toggleAll(): void {
     const selectAll = !this.allSelected();
     const active = activeDatasourceIds(
-      this.datasources(), this.selection(), this.defaultIds(),
+      this.boxes(), this.selection(), this.defaultIds(),
       this.datasourceDefaultsEnabled(),
     );
-    const lockedKept = this.datasources()
+    const lockedKept = this.boxes()
       .filter(d => this.isLocked(d) && active.has(d.id))
       .map(d => d.id);
     const ids = selectAll
@@ -1155,7 +1208,7 @@ export class DatasourcesGroupComponent {
     const touched = new Set(
       this.selectableDatasources().map(d => d.id),
     );
-    this.setCurrentSelection({key: datasourceSetKey(this.datasources()), ids, touched});
+    this.setCurrentSelection({key: datasourceSetKey(this.boxes()), ids, touched});
     this.settingsChange.emit();
   }
 
@@ -1272,13 +1325,25 @@ export class DatasourcesGroupComponent {
     return out;
   }
 
+  /** The memory that was picked; null = nobody in particular. A host sends
+   *  its ID (`memory`) and nothing without one. */
+  getMemory(): {id: string; name: string} | null {
+    return this.memoryPick.picked();
+  }
+
+  /** A new memory was named and is not made yet. */
+  memoryUnfinished(): boolean {
+    return this.memoryPick.unfinished();
+  }
+
   /**
    * Selected datasource IDs, excluding clone-based repository sources disabled
-   * by a lite backend and any ids not in the current datasource set.
+   * by a lite backend and any ids not in the current datasource set. The
+   * memory connector is named only where a running session has it already.
    */
   getSelectedIds(): string[] {
-    return selectedDatasourceIds(
-      this.datasources(),
+    const ids = selectedDatasourceIds(
+      this.boxes(),
       this.selection(),
       this.isLiteBackend(),
       this.defaultIds(),
@@ -1287,6 +1352,8 @@ export class DatasourcesGroupComponent {
       this.cloudFoldersTakeContainer(),
       this.liteBackendName(),
     );
+    const memory = this.keptMemoryRow();
+    return memory ? [...ids, memory.id] : ids;
   }
 
   /** Whether the user has ticked or unticked a connector here: until then
@@ -1315,6 +1382,7 @@ export class DatasourcesGroupComponent {
     // an earlier touched selection.
     this.selections.set({});
     this.accessChoices.set({});
+    this.memoryPick.reset();
     this.settingsChange.emit();
   }
 

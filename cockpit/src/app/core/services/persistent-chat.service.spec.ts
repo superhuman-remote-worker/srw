@@ -1359,11 +1359,16 @@ describe('PersistentChatService — connect()', () => {
     await service.connect('thread-B');
 
     // Resolve A only after B owns the state and both transports.
-    slowAMeta.next({ status: 'active', title: 'Thread A', total_turns: 1 });
+    slowAMeta.next({
+      status: 'active', title: 'Thread A', total_turns: 1, project_id: 'p-A',
+      memory: { id: 'a', name: 'Anna', deleted: false },
+    });
     slowAMeta.complete();
     await connectA;
 
     expect(service.threadId()).toBe('thread-B');
+    // Neither who the other session is.
+    expect(service.sessionMemory()).toBeNull();
     expect(service.sessionTitle()).toBe('Thread B');
     expect(service.turns().map((turn) => turn.id)).toEqual(['b-user']);
     expect(sseInstances).toHaveLength(1);
@@ -12677,6 +12682,16 @@ describe('PersistentChatService — renameThread', () => {
       expect.stringContaining('/persistent/threads/thread-1'),
       { title: 'New name' },
     );
+  });
+
+  it('knows whose memory a session has, with its project, from the first read', async () => {
+    const { service, mockHttp } = createService();
+    mockHttp.get.mockImplementation((url: string) => of(url.endsWith('/persistent/threads/thread-1')
+      ? { status: 'active', title: 'Mail', project_id: 'p1', memory: { id: 'a', name: 'Anna', deleted: false } }
+      : {}));
+    service.threadId.set('thread-1');
+    await (service as unknown as { loadThreadMeta(id: string): Promise<unknown> }).loadThreadMeta('thread-1');
+    expect(service.sessionMemory()).toEqual({ memory: { id: 'a', name: 'Anna', deleted: false }, projectId: 'p1' });
   });
 
   it('updates sessionTitle when renaming the active thread', async () => {

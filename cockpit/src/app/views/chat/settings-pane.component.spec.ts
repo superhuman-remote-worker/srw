@@ -1228,6 +1228,34 @@ describe('SettingsPaneComponent datasources (Slice B)', () => {
   });
 });
 
+describe('SettingsPaneComponent memory', () => {
+  afterEach(() => TestBed.resetTestingModule());
+  const MEMORY = {id: 'memory', type: 'project_memory', name: 'Family Memory', managed_key: 'project-memory:p1'};
+  const KB = {id: 'kb', type: 'kb', name: 'Notes', managed_key: 'project-kb:p1'};
+
+  it('reads whose memory the session has, and shows its row fixed', () => {
+    const {component} = createPane({
+      network: {memory: {id: 'a', name: 'Anna', deleted: false}}, attachedIds: ['memory'], eligible: [MEMORY],
+    });
+    expect(component.sessionMemory()).toEqual({id: 'a', name: 'Anna', deleted: false});
+    expect(component.lockedDatasourceIds()).toEqual(['memory']);
+  });
+
+  it('shows the row to a session without a memory too, where another connector it cannot attach stays hidden', () => {
+    const {component} = createPane({attachedIds: [], eligible: [MEMORY, KB]});
+    expect(component.sessionMemory()).toBeNull();
+    expect(component.pickerDatasources().map((d) => d.id)).toEqual(['memory']);
+  });
+
+  it("drops the previous session's memory on a thread switch", () => {
+    const {component, chat, api} = createPane({network: {memory: {id: 'a', name: 'Anna', deleted: false}}});
+    api.getSessionToolGroups.mockReturnValue(new Subject<SessionToolGroupsResponse | null>());
+    chat.threadId.set('thread-2');
+    TestBed.tick();
+    expect(component.sessionMemory()).toBeNull();
+  });
+});
+
 describe('SettingsPaneComponent network', () => {
   afterEach(() => TestBed.resetTestingModule());
 

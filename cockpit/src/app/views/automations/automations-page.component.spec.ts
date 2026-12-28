@@ -830,6 +830,73 @@ describe('automation network', () => {
     expect(body).not.toHaveProperty('job_shape');
   });
 
+  describe('the memory of its jobs', () => {
+    const anna = {id: 'a', name: 'Anna', deleted: false};
+    /** The list of connectors with a pick, as it answers at save. */
+    function pick(component: AutomationsPageComponent, memory: {id: string; name: string} | null, unfinished = false) {
+      Object.defineProperty(component, 'additionalPicker', {configurable: true, value: () => ({
+        getMemory: () => memory, memoryUnfinished: () => unfinished, getSelectedIds: () => [], getMailboxes: () => ({}),
+      })});
+    }
+
+    it('is sent with a new automation, and leaves its connectors at the defaults', () => {
+      const {component, automationsServiceMock} = setup();
+      component.openNewEditor();
+      component.updateEditor('name', 'Morning mail');
+      component.updateEditor('prompt', 'Sort the mail');
+      pick(component, anna);
+      component.saveEditor();
+      const body = automationsServiceMock.create.mock.calls[0][0];
+      expect(body.memory).toBe('a');
+      expect(body).not.toHaveProperty('job_shape');
+    });
+
+    it('is not sent for nobody in particular', () => {
+      const {component, automationsServiceMock} = setup();
+      component.openNewEditor();
+      component.updateEditor('name', 'Morning mail');
+      component.updateEditor('prompt', 'Sort the mail');
+      pick(component, null);
+      component.saveEditor();
+      expect(automationsServiceMock.create.mock.calls[0][0]).not.toHaveProperty('memory');
+    });
+
+    it('is kept by an edit that leaves it, changed by its ID, and taken away with null', () => {
+      const {component, automationsServiceMock} = setup();
+      const saved = (memory: {id: string; name: string} | null) => {
+        component.openEditor({...scheduled, memory: anna} as Automation);
+        pick(component, memory);
+        component.saveEditor();
+        return automationsServiceMock.update.mock.calls.at(-1)![1];
+      };
+      expect(saved(anna)).not.toHaveProperty('memory');
+      expect(saved({id: 'b', name: 'Ben'})).toMatchObject({memory: 'b'});
+      expect(saved(null)).toHaveProperty('memory', null);
+    });
+
+    it("is the officer's on one of its halves, and only sent when it changes", () => {
+      const {component, automationsServiceMock} = setup();
+      const half = {...scheduled, officer: 'night-shift', officer_role: 'worker', memory: anna} as Automation;
+      component.openEditor(half);
+      pick(component, anna);
+      component.saveEditor();
+      expect(automationsServiceMock.update.mock.calls[0][1]).not.toHaveProperty('memory');
+      component.openEditor(half);
+      pick(component, {id: 'b', name: 'Ben'});
+      component.saveEditor();
+      expect(automationsServiceMock.update.mock.calls[1][1]).toMatchObject({memory: 'b'});
+    });
+
+    it('saves nothing while a new one is named and not made', () => {
+      const {component, automationsServiceMock} = setup();
+      component.openEditor({...scheduled} as Automation);
+      pick(component, null, true);
+      component.saveEditor();
+      expect(automationsServiceMock.update).not.toHaveBeenCalled();
+      expect(component.errorMessage()).toBeTruthy();
+    });
+  });
+
   it("shows a refused network's reason and keeps the editor open", () => {
     const {component, automationsServiceMock} = setup();
     const reason = 'Only an administrator can choose a wider network than the project default (Internet only).';
@@ -1226,6 +1293,36 @@ describe('live automation rendering', () => {
     expect(rows[1]).toContain('Officer assistant: worker');
     expect(rows[1]).toContain(en.automations.list.onDemand);
     expect(rows[2]).not.toContain('Officer');
+  });
+
+  it('says whose memory the jobs of an automation have', () => {
+    const {fixture, host, service} = mount();
+    const row = {trigger_type: 'manual', cron_expr: null, timezone: 'UTC', enabled: true};
+    service.automations.set([
+      {...row, id: 'a-1', name: 'one', memory: {id: 'a', name: 'Anna', deleted: false}},
+      {...row, id: 'a-2', name: 'two', memory: {id: 'b', name: 'Ben', deleted: true}},
+      {...row, id: 'a-3', name: 'three', memory: null},
+    ]);
+    fixture.detectChanges();
+    const rows = [...host.querySelectorAll('.row-meta')].map((r) => r.textContent ?? '');
+    expect(rows[0]).toContain('Memory: Anna');
+    expect(rows[1]).toContain('Memory: Ben (deleted)');
+    expect(rows[2]).not.toContain('Memory');
+  });
+
+  it("hands the memory to the list of connectors, and says when it is an officer's", () => {
+    const {fixture, component, host} = mount();
+    const open = (over: Record<string, unknown>, readOnly = false) => {
+      component.openEditor({id: 'a-1', trigger_type: 'cron', cron_expr: '0 3 * * *', timezone: 'UTC', name: 'x', expert: 'scholar',
+        prompt: 'Help', enabled: true, autonomy: 'review', priority: 5, max_fires_per_day: 100, catchup_window_seconds: 0,
+        project_id: 'p1', memory: {id: 'a', name: 'Anna', deleted: false}, ...over} as unknown as Automation, null, {readOnly});
+      fixture.detectChanges();
+      return host.querySelector('app-datasources-group') as unknown as Record<string, unknown>;
+    };
+    // The defaults switch locks the connectors, not the memory.
+    expect(open({})).toMatchObject({disabled: true, memoryDisabled: false, memoryMode: 'choose', memory: {id: 'a'}});
+    expect(open({}, true)).toMatchObject({memoryDisabled: true});
+    expect(open({officer: 'night-shift', officer_role: 'wake'})).toMatchObject({memoryMode: 'officer', memory: {id: 'a'}});
   });
 
   it('labels a live row with its line found among the caller\'s phone lines', () => {

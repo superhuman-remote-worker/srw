@@ -300,6 +300,19 @@ class JobCreate(BaseModel):
             "A network the installation has no policy for is refused."
         ),
     )
+    memory: str | None = Field(
+        None,
+        min_length=1,
+        max_length=200,
+        description=(
+            "The memory to start with, by name or ID (GET "
+            "/api/projects/{id}/memories): the agent goes on as whoever that "
+            "memory belongs to, reads it and writes it down there. It "
+            "attaches the project's memory connector on top of the other "
+            "connectors, and stays the same for the life of the job. Omit it "
+            "for nobody in particular. Only a person can name one: a job that an agent starts has none."
+        ),
+    )
 
     idempotency_key: str | None = Field(
         None,
@@ -377,6 +390,7 @@ PUBLIC_JOB_CREATE_FIELDS = (
     "voice_prompt",
     "phases",
     "network_tier",
+    "memory",
     "idempotency_key",
 )
 

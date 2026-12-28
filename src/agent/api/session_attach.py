@@ -36,7 +36,7 @@ import os
 import time
 from dataclasses import dataclass
 from functools import partial
-from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Sequence, Tuple
 
 from agent.api.lease_context import LeaseHandle, LeaseLostError
 from agent.api.orchestrator_client import (
@@ -149,6 +149,28 @@ def session_subagent_advertisement(
         subagent_batch_settle_advertised(batch_settle_contract),
         subagent_fanout_advertised(fanout),
     )
+
+
+def session_memory_grant(
+    pushed: Any, workspace_responses: Sequence[Any], *, from_workspace: bool
+) -> Optional[Dict[str, Any]]:
+    """Which memories the session has (memory_connector.md §4.4).
+
+    The claim bundle and the pushed attach body carry the grant. A pinned Pod
+    that attaches itself gets neither and reads it from the workspace response
+    it fetched (newest first), like the advertisements above."""
+
+    if not isinstance(pushed, dict) and from_workspace:
+        pushed = next(
+            (
+                response[PERSONAL_MEMORY_GRANT_KEY]
+                for response in workspace_responses
+                if isinstance(response, dict)
+                and isinstance(response.get(PERSONAL_MEMORY_GRANT_KEY), dict)
+            ),
+            None,
+        )
+    return dict(pushed) if isinstance(pushed, dict) else None
 
 
 def session_backend_is_lite(config: Optional[Dict[str, Any]]) -> bool:
@@ -1853,10 +1875,10 @@ class SessionAttachCoordinator:
             runtime_actor=runtime_actor_context,
             # Decided once by the orchestrator (personal_memory.md §4.2); only
             # a human session's credential can use it.
-            personal_memory_grant=(
-                dict(personal_memory_grant)
-                if isinstance(personal_memory_grant, dict)
-                else None
+            personal_memory_grant=session_memory_grant(
+                personal_memory_grant,
+                tuple(reversed(subagent_workspace_responses)),
+                from_workspace=not self._ports.stateless_mode(),
             ),
             _datasource_clients=datasource_clients,
             # Raw payload kept as the live-change diff baseline (Slice B).

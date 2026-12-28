@@ -23,6 +23,7 @@ def personal_memory_dependencies(
         forge=resources.gitea_client,
         enabled=deployment_gates.personal_memory_enabled,
         schedule_vault=functools.partial(schedule_default_project_knowledge, resources),
+        turns=resources.kb_write_turns,
     )
 
 

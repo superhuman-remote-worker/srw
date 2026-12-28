@@ -124,6 +124,7 @@ POST   /api/agents/jobs/{job_id}/subagents/live                                 
 POST   /api/agents/jobs/{job_id}/subagents/{thread_id}                                  pat=refused         internal:require_internal
 POST   /api/agents/jobs/{job_id}/subagents/{thread_id}/reopen                           pat=refused         internal:require_internal
 POST   /api/agents/jobs/{job_id}/subagents/{thread_id}/terminal                         pat=refused         internal:require_internal
+POST   /api/agents/mcp/selection                                                        pat=refused         internal:require_internal
 POST   /api/agents/register                                                             pat=refused         internal:require_internal
 POST   /api/agents/threads                                                              pat=refused         internal:require_internal
 POST   /api/agents/threads/{parent_thread_id}/subagents                                 pat=refused         internal:require_internal
@@ -218,6 +219,7 @@ POST   /api/datasources                                                         
 GET    /api/datasources/catalog                                                         pat=jobs:read       gated:require_project_member
 GET    /api/datasources/drivers                                                         pat=jobs:read       gated:require_approved_user
 GET    /api/datasources/eligible                                                        pat=jobs:read       gated:require_project_member
+POST   /api/datasources/mcp-tools                                                       pat=admin           gated:require_datasource_owner
 POST   /api/datasources/ssh-keys/generate                                               pat=admin           gated:require_approved_user
 DELETE /api/datasources/{datasource_id}                                                 pat=admin           gated:require_datasource_owner
 GET    /api/datasources/{datasource_id}                                                 pat=jobs:read       gated:require_datasource_access
@@ -548,6 +550,15 @@ GET    /api/projects/{project_id}/members                                       
 POST   /api/projects/{project_id}/members                                               pat=admin           gated:require_project_owner
 DELETE /api/projects/{project_id}/members/{user_id}                                     pat=admin           gated:require_approved_user
 PATCH  /api/projects/{project_id}/members/{user_id}                                     pat=admin           gated:require_project_owner
+GET    /api/projects/{project_id}/memories                                              pat=memory:read     gated:require_project_member
+POST   /api/projects/{project_id}/memories                                              pat=memory:write    gated:require_project_member
+DELETE /api/projects/{project_id}/memories/{memory}                                     pat=memory:write    gated:require_project_member
+GET    /api/projects/{project_id}/memories/{memory}                                     pat=memory:read     gated:require_project_member
+PATCH  /api/projects/{project_id}/memories/{memory}                                     pat=memory:write    gated:require_project_member
+POST   /api/projects/{project_id}/memories/{memory}/edits                               pat=memory:write    gated:require_project_member
+GET    /api/projects/{project_id}/memories/{memory}/history                             pat=memory:read     gated:require_project_member
+GET    /api/projects/{project_id}/memories/{memory}/history/{commit}                    pat=memory:read     gated:require_project_member
+POST   /api/projects/{project_id}/memories/{memory}/restore                             pat=memory:write    gated:require_project_member
 GET    /api/projects/{project_id}/memory/stats                                          pat=knowledge:read  gated:require_project_member
 GET    /api/projects/{project_id}/officer                                               pat=jobs:read       gated:require_project_member
 PATCH  /api/projects/{project_id}/officer                                               pat=admin           gated:require_project_owner
@@ -563,7 +574,7 @@ GET    /api/projects/{project_id}/officers/{name}                               
 PUT    /api/projects/{project_id}/officers/{name}                                       pat=admin           gated:require_project_owner
 POST   /api/projects/{project_id}/officers/{name}/hold                                  pat=admin           gated:require_project_owner
 GET    /api/projects/{project_id}/officers/{name}/memory                                pat=memory:read     gated:require_project_member
-POST   /api/projects/{project_id}/officers/{name}/memory/edits                          pat=memory:write    gated:require_project_owner
+POST   /api/projects/{project_id}/officers/{name}/memory/edits                          pat=memory:write    gated:require_project_member
 POST   /api/projects/{project_id}/officers/{name}/release                               pat=admin           gated:require_project_owner
 POST   /api/projects/{project_id}/officers/{name}/talk                                  pat=chat:write      gated:require_project_member
 PUT    /api/projects/{project_id}/personal-memory                                       pat=memory:write    gated:require_project_owner
@@ -587,6 +598,8 @@ POST   /api/scheduled-jobs                                                      
 DELETE /api/scheduled-jobs/{scheduled_id}                                               pat=jobs:write      gated:require_scheduled_job_control
 GET    /api/scheduled-jobs/{scheduled_id}                                               pat=jobs:read       gated:require_scheduled_job_access
 PATCH  /api/scheduled-jobs/{scheduled_id}                                               pat=jobs:write      gated:require_scheduled_job_control
+GET    /api/session-runtime/memories                                                    pat=refused         internal:require_internal_service
+POST   /api/session-runtime/memories/edits                                              pat=refused         internal:require_internal_service
 GET    /api/session-runtime/officer-memory                                              pat=refused         internal:require_internal_service
 POST   /api/session-runtime/officer-memory/edits                                        pat=refused         internal:require_internal_service
 POST   /api/session-runtime/past-sessions/list                                          pat=refused         internal:require_internal_service

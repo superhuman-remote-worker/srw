@@ -56,6 +56,7 @@ import {
   PROJECT_CLOUD,
   PROJECT_CLOUD_CHECKOUT,
   PROJECT_KB,
+  PROJECT_MEMORY,
   platformConnectorOwner,
   platformConnectorOwnerId,
   platformKindLabelKey,
@@ -63,6 +64,7 @@ import {
   platformOwnedKind,
   USER_CLOUD_ROOT,
 } from '../../core/models/platform-connector';
+import {McpPicker, McpToolPickerComponent} from './mcp-tool-picker.component';
 import {LiveConnectorWebhookComponent} from './live-connector-webhook.component';
 import {
   ConnectorFilterBarComponent,
@@ -99,6 +101,7 @@ const KEPT_KIND_ORDER: readonly string[] = [
   PROJECT_CLOUD,
   PROJECT_CLOUD_CHECKOUT,
   PROJECT_KB,
+  PROJECT_MEMORY,
   USER_CLOUD_ROOT,
   CLOUD_OUTBOX,
 ];
@@ -128,6 +131,7 @@ const TYPE_ORDER: readonly string[] = [
   'cloud_folder',
   'cloud_folder_checkout',
   'cloud_outbox',
+  'project_memory',
 ];
 
 function addCounts(target: Record<string, number>, counts: Record<string, number>): void {
@@ -175,6 +179,7 @@ const TOOL_NAME_PATTERN = /^[a-z][a-z0-9]*([_-][a-z0-9]+)*$/;
     AppIconComponent,
     AppSpinnerComponent,
     AppFormFieldComponent,
+    McpToolPickerComponent,
     AppDialogComponent,
     AppConfirmNameDialogComponent,
     AppMenuComponent,
@@ -522,7 +527,7 @@ const TOOL_NAME_PATTERN = /^[a-z][a-z0-9]*([_-][a-z0-9]+)*$/;
                 [disabled]="isSaving()"
                 [existing]="genericFormExisting"
                 [error]="genericFormError()"
-                (valueChange)="genericFormValue.set($event)"
+                (valueChange)="genericFormValue.set($event); invalidateCatalog()"
               />
             } @else {
             @if (formData.type === 'mcp') {
@@ -535,7 +540,7 @@ const TOOL_NAME_PATTERN = /^[a-z][a-z0-9]*([_-][a-z0-9]+)*$/;
                   type="password"
                   class="mono"
                   [value]="formData.mcpToken"
-                  (valueChange)="formData.mcpToken = $event"
+                  (valueChange)="formData.mcpToken = $event; invalidateCatalog()"
                   [placeholder]="'datasources.form.mcpTokenPlaceholder' | transloco"
                   [disabled]="isSaving()"
                 />
@@ -551,7 +556,7 @@ const TOOL_NAME_PATTERN = /^[a-z][a-z0-9]*([_-][a-z0-9]+)*$/;
                         size="sm"
                         class="mono env-key"
                         [value]="header.key"
-                        (valueChange)="header.key = $event"
+                        (valueChange)="header.key = $event; invalidateCatalog()"
                         [placeholder]="'datasources.form.mcpHeaderKeyPlaceholder' | transloco"
                         [disabled]="isSaving()"
                       />
@@ -561,7 +566,7 @@ const TOOL_NAME_PATTERN = /^[a-z][a-z0-9]*([_-][a-z0-9]+)*$/;
                         type="password"
                         class="mono env-val"
                         [value]="header.value"
-                        (valueChange)="header.value = $event"
+                        (valueChange)="header.value = $event; invalidateCatalog()"
                         [placeholder]="'datasources.form.mcpHeaderValuePlaceholder' | transloco"
                         [disabled]="isSaving()"
                       />
@@ -1577,6 +1582,11 @@ const TOOL_NAME_PATTERN = /^[a-z][a-z0-9]*([_-][a-z0-9]+)*$/;
               </div>
             }
 
+            @if (supportsToolSelection()) {
+              <app-mcp-tool-picker [picker]="picker" [busy]="isTesting()" [disabled]="isSaving()"
+                [canLoad]="canLoadMcpTools()" (loadTools)="loadMcpTools()" />
+            }
+
             <!-- MCP connectors (remote and managed): what a question the
                  server asks mid-call gets by itself. "Follow the default"
                  stores nothing, so a change of the installation default
@@ -1843,6 +1853,12 @@ const TOOL_NAME_PATTERN = /^[a-z][a-z0-9]*([_-][a-z0-9]+)*$/;
           </span>
           @if (ds.description) {
             <span class="ds-desc">{{ ds.description }}</span>
+          }
+          @if (ds.tool_selection; as selection) {
+            <span class="ds-desc">
+              {{ (selection.mode === 'all' ? 'datasources.form.tools.all' : 'datasources.form.tools.count') | transloco: {count: selection.names.length} }}
+              @if (selection.names.length) { · {{ selection.names.join(', ') }} }
+            </span>
           }
           @if (ds.driver_env_names?.length) {
             <span class="ds-desc" data-driver-env>
@@ -4491,6 +4507,7 @@ export class DatasourceListComponent implements OnInit {
     // knowledge base; the server would refuse the save.
     if (isPlatformOwned(ds) && platformOwnedKind(ds) !== PROJECT_KB) return;
     this.editingOriginal = ds;
+    this.resetPicker(ds);
     this.resetGenericForm({
       connection_url: ds.connection_url,
       connection_url_redacted: ds.connection_url_redacted,
@@ -4870,6 +4887,7 @@ export class DatasourceListComponent implements OnInit {
 
   onTypeSelect(value: DatasourceType | null): void {
     if (value) {
+      if (value !== this.formData.type) this.resetPicker();
       this.formData.type = value;
       // A driver forced read-only (the KB) saves read-only: formReadOnly().
       this.genericFormValue.set(null);
@@ -4933,6 +4951,7 @@ export class DatasourceListComponent implements OnInit {
       this.mcpTransportDirty =
         this.mcpTransportDirty || this.formData.mcpTransport !== value;
       this.formData.mcpTransport = value;
+      this.invalidateCatalog();
       this.formTestResult.set(null);
     }
   }
@@ -4960,6 +4979,7 @@ export class DatasourceListComponent implements OnInit {
       // A pinned host key names the old URL's host; the server would refuse it.
       this.sshKnownHosts = '';
     }
+    if (this.formData.type === 'mcp') this.invalidateCatalog();
     this.formData.connection_url = value;
     if (this.formData.type === 'repository' && !this.forgeDirty) {
       this.formData.forge = this.inferForgeFromUrl(value);
@@ -5086,6 +5106,8 @@ export class DatasourceListComponent implements OnInit {
 
   saveForm(): void {
     if (!this.formData.name) return;
+    if (this.supportsToolSelection() && this.picker.mode() === 'selected' && !this.picker.names().size &&
+        !confirm(this.transloco.translate('datasources.form.tools.confirm'))) return;
     const tier = this.publishConfirmTier();
     if (tier) {
       this.publishConfirmName.set(tier === 'name' ? this.formData.name : null);
@@ -5181,6 +5203,7 @@ export class DatasourceListComponent implements OnInit {
           : undefined;
       }
 
+      if (this.supportsToolSelection() && this.picker.change()) update.tool_selection = this.picker.change();
       this.api.updateDatasource(editId, update).subscribe({
         next: (result) => {
           this.isSaving.set(false);
@@ -5190,6 +5213,12 @@ export class DatasourceListComponent implements OnInit {
             const notices = (result.notices ?? []).join(' ');
             const updated = this.transloco.translate('datasources.messages.updated');
             this.successMessage.set(notices ? `${updated} ${notices}` : updated);
+            // A user can reopen the row before the catalog refresh returns.
+            // Give that edit the committed selection and revision immediately.
+            if (result.tool_selection) {
+              const rows = isPlatformOwned(result) ? this.keptDatasources : this.datasources;
+              rows.update(items => items.map(row => row.id === editId ? {...row, ...result} : row));
+            }
             this.closeForm();
             this.refresh();
           } else {
@@ -5222,6 +5251,7 @@ export class DatasourceListComponent implements OnInit {
         ...this.createAvailabilityPolicy(),
       };
 
+      if (this.supportsToolSelection() && this.picker.change()) create.tool_selection = this.picker.change();
       this.api.createDatasource(create).subscribe({
         next: (result) => {
           this.isSaving.set(false);
@@ -5255,7 +5285,74 @@ export class DatasourceListComponent implements OnInit {
     return connectorFormError(err)?.message ?? null;
   }
 
+  picker = new McpPicker();
+  private discovery = 0;
+
+  supportsToolSelection(): boolean {
+    const driver = this.formDriver();
+    return this.formData.type === 'mcp' || (!!driver?.service?.['mcp'] &&
+      driver.trust.tier === 'managed' && driver.delivery_forms.includes('mcp_client'));
+  }
+
+  canLoadMcpTools(): boolean {
+    return !this.isTesting() && (this.useGenericForm()
+      ? this.genericFormValue()?.problems.length === 0
+      : !!this.formData.connection_url.trim() || !!this.editingId());
+  }
+
+  private resetPicker(ds?: Datasource): void {
+    this.discovery++;
+    this.isTesting.set(false);
+    this.picker = new McpPicker(ds?.tool_selection);
+  }
+
+  invalidateCatalog(): void {
+    this.discovery++;
+    this.isTesting.set(false);
+    this.formTestResult.set(null);
+    if (this.picker.catalog()) this.picker.stale.set(true);
+  }
+
+  loadMcpTools(): void {
+    if (!this.canLoadMcpTools()) return;
+    const request = ++this.discovery;
+    this.isTesting.set(true);
+    this.formTestResult.set(null);
+    const failed = (err?: unknown) => {
+      if (request !== this.discovery) return;
+      this.isTesting.set(false);
+      this.picker.stale.set(true);
+      this.formTestResult.set({status: 'error', message: this.transloco.translate(
+        asksForSecretAgain(err) ? 'datasources.form.secretAgain' : 'datasources.form.tools.failed',
+      )});
+    };
+    this.api.discoverMcpTools({
+      type: this.formData.type,
+      datasource_id: this.editingId() ?? undefined,
+      connection_url: this.connectionUrlForPayload(),
+      credentials: this.buildCredentials(),
+      config: this.buildTypeConfig(),
+      read_only: this.savedReadOnly(),
+    }).pipe(takeUntilDestroyed(this.destroyRef)).subscribe({
+      next: result => {
+        if (request !== this.discovery) return;
+        if (!result.complete) return failed();
+        this.picker.catalog.set(result);
+        this.picker.stale.set(false);
+        this.isTesting.set(false);
+        this.formTestResult.set({status: 'ok', message: this.transloco.translate(
+          'datasources.form.tools.loaded', {count: result.tools.length},
+        )});
+      },
+      error: failed,
+    });
+  }
+
   testFromForm(): void {
+    if (this.supportsToolSelection() && (!this.editingId() || this.formData.type !== 'mcp')) {
+      this.loadMcpTools();
+      return;
+    }
     // An existing connector is tested as the form edits it (formTestEdits);
     // a new one is saved first, then tested.
     const editId = this.editingId();
@@ -5564,6 +5661,7 @@ export class DatasourceListComponent implements OnInit {
 
   removeMcpHeader(index: number): void {
     this.formData.mcpHeaders.splice(index, 1);
+    this.invalidateCatalog();
   }
 
   /** The repository config keys this form renders (and so decides). */
@@ -5818,6 +5916,7 @@ export class DatasourceListComponent implements OnInit {
   }
 
   private resetFormData(): void {
+    this.resetPicker();
     this.formData = {
       name: '',
       tool_name: '',

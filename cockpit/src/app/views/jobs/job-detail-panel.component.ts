@@ -43,6 +43,7 @@ import {
 } from '../../core/util/workspace-contract-presentation';
 import {LiveSession} from '../../core/models/live-session.model';
 import {JobLiveSessionPanelComponent} from './job-live-session-panel.component';
+import {MemoryNameComponent} from '../memories/memory-name.component';
 
 /** Own spend, or the whole subtree beneath the job. */
 export type UsageScope = 'job' | 'subtree';
@@ -448,7 +449,7 @@ export function failureReason(
   selector: 'app-job-detail-panel',
   standalone: true,
   changeDetection: ChangeDetectionStrategy.OnPush,
-  imports: [RouterLink, DatePipe, TranslocoModule, AppBadgeComponent, AppIconComponent, AppSpinnerComponent, VMCreationWaitComponent, JobLiveSessionPanelComponent],
+  imports: [RouterLink, DatePipe, TranslocoModule, AppBadgeComponent, AppIconComponent, AppSpinnerComponent, VMCreationWaitComponent, JobLiveSessionPanelComponent, MemoryNameComponent],
   template: `
     <div class="detail-panel">
       @if (job().description) {
@@ -486,6 +487,12 @@ export function failureReason(
           <span class="fact-label">{{ 'jobs.detail.expert' | transloco }}</span>
           <span class="fact-value" [class.muted]="!expertLabel()">{{ expertLabel() || '—' }}</span>
         </div>
+        @if (data()?.detail?.memory; as memory) {
+          <div class="fact" data-testid="job-memory-fact">
+            <span class="fact-label">{{ 'memoryPick.title' | transloco }}</span>
+            <span class="fact-value"><app-memory-name [memory]="memory" [projectId]="data()?.detail?.project_id ?? null" /></span>
+          </div>
+        }
         @if (phasesKey(); as key) {
           <div class="fact" data-testid="job-phases-fact">
             <span class="fact-label">{{ 'jobs.detail.phases' | transloco }}</span>

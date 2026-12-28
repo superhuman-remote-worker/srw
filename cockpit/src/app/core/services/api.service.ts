@@ -25,6 +25,7 @@ import {
     DatasourceIndexStatus,
     DatasourceReindexResult,
     DatasourceTestEdits,
+    McpCatalog,
     DatasourceTestResult,
     DatasourceUpdateRequest,
     EligibleDatasource,
@@ -1256,6 +1257,12 @@ export class ApiService {
         return of(null);
       }),
     );
+  }
+
+  discoverMcpTools(draft: DatasourceTestEdits & {
+    type: string; datasource_id?: string; read_only?: boolean;
+  }): Observable<McpCatalog> {
+    return this.http.post<McpCatalog>(`${this.baseUrl}/datasources/mcp-tools`, draft);
   }
 
   /**

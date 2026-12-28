@@ -37,6 +37,7 @@ from orchestrator.services.connector_drivers.base import (
     SupportsMintedLeaseUpstream,
 )
 from orchestrator.services.connector_minted_credentials import MintFailure
+from orchestrator.services.connector_drivers.managed_mcp import ManagedMcpDriver
 from shared.connectors.leases import (
     DRIVER_IDENTITY_PREFIX,
     LEASE_TOKEN_PREFIX,
@@ -74,10 +75,15 @@ SELECT ident.id AS identity_id,
        lease.revoke_reason,
        lease.expires_at > now() AS lease_unexpired,
        lease.job_id AS lease_job_id,
-       lease.thread_id AS lease_thread_id
+       lease.thread_id AS lease_thread_id,
+       mcp_tool_selection(lease.connector_id) AS selection,
+       catalog.id AS catalog_id, catalog.expires_at AS catalog_expiry,
+       catalog.credential AS catalog_credential
   FROM (SELECT 1) AS anchor
   LEFT JOIN connector_driver_identities AS ident ON ident.token_hash = $1
   LEFT JOIN connector_credential_leases AS lease ON lease.token_hash = $2
+  LEFT JOIN mcp_catalog_grants AS catalog ON catalog.identity_hash = $1
+       AND catalog.grant_hash = $2 AND catalog.expires_at > clock_timestamp()
 """
 
 
@@ -175,6 +181,10 @@ def _client_host(request: Any) -> str | None:
     client = getattr(request, "client", None)
     host = getattr(client, "host", None)
     return host if isinstance(host, str) else None
+
+
+def _selection_capable(request):
+    return request is not None and request.headers.get("X-SRW-MCP-Selection") == "1"
 
 
 class ConnectorLeaseExchange:
@@ -291,6 +301,32 @@ class ConnectorLeaseExchange:
         status = 401 if reason in _IDENTITY_DENIALS else 403
         return ExchangeOutcome(status, {"error": reason})
 
+    def _catalog(self, row, request, operation=None):
+        if not row or not row.get("catalog_id"):
+            return None
+        if not self._service_hosting or not _selection_capable(request):
+            return ExchangeOutcome(403, {"error": "catalog_unavailable"})
+        if operation is None:
+            return ExchangeOutcome(
+                200,
+                {
+                    "active": True,
+                    "access": "Catalog",
+                    "lease_id": str(row["catalog_id"]),
+                    "connector_id": str(row["catalog_id"]),
+                    "expires_at": row["catalog_expiry"].isoformat(),
+                    "tool_selection": {"mode": "selected", "names": [], "revision": 1},
+                },
+            )
+        if operation != "read":
+            return ExchangeOutcome(403, {"error": "operation_not_allowed"})
+        from orchestrator.security.crypto import decrypt
+
+        return ExchangeOutcome(
+            200,
+            {"credential": decrypt(row["catalog_credential"]), "max_cache_seconds": 0},
+        )
+
     async def exchange(
         self,
         *,
@@ -303,11 +339,15 @@ class ConnectorLeaseExchange:
         if operation not in OPERATION_ACCESS:
             return ExchangeOutcome(400, {"error": "unknown_operation"})
         row = await self._checked_row(identity_token, lease_token)
+        if catalog := self._catalog(row, request, operation):
+            return catalog
         reason = check_denial(
             row, operation=operation, service_hosting=self._service_hosting
         )
         if reason is None:
             driver = self._drivers.get(str(row["driver"]))
+            if isinstance(driver, ManagedMcpDriver) and not _selection_capable(request):
+                return ExchangeOutcome(403, {"error": "selection_required"})
             if not isinstance(driver, SupportsCredentialLease):
                 reason = "driver_not_installed"
         upstream: dict[str, Any] = {}
@@ -420,6 +460,8 @@ class ConnectorLeaseExchange:
         ``{"active": false}``; only the caller's identity can be refused.
         """
         row = await self._checked_row(identity_token, lease_token)
+        if catalog := self._catalog(row, request):
+            return catalog
         reason = check_denial(
             row, operation=None, service_hosting=self._service_hosting
         )
@@ -436,9 +478,24 @@ class ConnectorLeaseExchange:
             )
         if row["lease_revoked"] or not row["lease_unexpired"]:
             return ExchangeOutcome(200, {"active": False})
+        from shared.mcp_selection import checked_selection
+        import json
+
+        extra = {}
+        if isinstance(self._drivers.get(str(row["driver"])), ManagedMcpDriver):
+            if not _selection_capable(request):
+                return ExchangeOutcome(403, {"error": "selection_required"})
+            raw = row.get("selection")
+            try:
+                extra["tool_selection"] = checked_selection(
+                    json.loads(raw) if isinstance(raw, str) else raw
+                )
+            except ValueError:
+                return ExchangeOutcome(503, {"error": "selection_unavailable"})
         return ExchangeOutcome(
             200,
             {
+                **extra,
                 "active": True,
                 "lease_id": str(row["lease_id"]),
                 "connector_id": str(UUID(str(row["connector_id"]))),

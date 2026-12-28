@@ -453,6 +453,7 @@ async def check_moved_image(
     spec: DriverSpec,
     connector_id: str,
     image: BoundImage,
+    draft_config: Mapping[str, Any] | None = None,
 ) -> list[str]:
     """Why ``image`` cannot serve the connector, when its digest is new to it.
 
@@ -479,7 +480,11 @@ async def check_moved_image(
         new_contract = SpecContract.of_label(image.spec)
     except ValueError as exc:
         return [f"its spec label is malformed ({exc})"]
-    config = await _stored_config(conn, connector_uuid)
+    config = (
+        draft_config
+        if draft_config is not None
+        else await _stored_config(conn, connector_uuid)
+    )
     return compatibility_problems(
         previous_contract,
         new_contract,

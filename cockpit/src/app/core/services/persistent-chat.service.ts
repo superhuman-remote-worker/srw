@@ -15,7 +15,7 @@ import { pickNewWorkProject } from '../util/new-work-project';
 import { filter, firstValueFrom, map, Observable, Subscription, tap, timeout } from 'rxjs';
 import { environment } from '../environment';
 import { newRequestId } from '../util/request-id';
-import { NetworkDefaults, NetworkTier, Project, ThreadCloudDiffSummary, ThreadMount, ThreadProtectedSource, ThreadStatus, WorkspaceCreationView, WorkspaceLifecycleView, WorkspaceUpgradeView } from '../models/api.model';
+import { NetworkDefaults, NetworkTier, Project, ThreadCloudDiffSummary, ThreadMount, ThreadProtectedSource, ThreadStatus, WorkMemory, WorkspaceCreationView, WorkspaceLifecycleView, WorkspaceUpgradeView } from '../models/api.model';
 // Type + pure derivation only — importing them from the review component
 // would pull it (and Monaco's loader) back into the eager bundle graph and
 // defeat the @defer that keeps the review surface lazy.
@@ -1567,6 +1567,9 @@ export class PersistentChatService {
 
   // --- Session metadata (loaded from REST on connect) ---
   readonly sessionTitle = signal<string | null>(null);
+  /** Whose memory the session was started with, and the project it is in;
+   *  null = nobody in particular. Fixed for the life of the session. */
+  readonly sessionMemory = signal<{memory: WorkMemory; projectId: string | null} | null>(null);
   readonly modelName = signal<string | null>(null);
   /** True on a commissioned background officer's own thread (metadata.config_override.officer.enabled). */
   readonly isOfficerThread = signal<boolean>(false);
@@ -2930,6 +2933,7 @@ export class PersistentChatService {
       // backend='vm' lifecycle event re-asserts it for the resume path.
       if (!opts.carryOutbox) this.isVmSession.set(false);
       this.sessionTitle.set(null);
+      this.sessionMemory.set(null);
       this.modelName.set(null);
       this.isOfficerThread.set(false);
       this.temperature.set(0);
@@ -3058,6 +3062,7 @@ export class PersistentChatService {
     this.sessionReady.set(false);
     this.startupPhase.set(null);
     this.sessionTitle.set(null);
+    this.sessionMemory.set(null);
     this.error.set(null);
     this.creatingFromDraft = false;
     this.draftConnectorsEnabled.set(true);
@@ -3653,6 +3658,9 @@ export class PersistentChatService {
       // fan out into review requests. Connect/recovery retain full hydration.
       if (!lifecycleOnly) {
         this.sessionTitle.set(thread.title || null);
+        this.sessionMemory.set(
+          thread.memory ? { memory: thread.memory, projectId: thread.project_id ?? null } : null,
+        );
         const model = thread.metadata?.config_override?.llm?.model;
         // `config_name` is an expert profile (normally `session_base`),
         // not an LLM model.  Only a pinned override names the model here;
@@ -6094,6 +6102,7 @@ export class PersistentChatService {
     // config, and a stale one made it filter that thread's connectors.
     this.workspaceTier.set(null);
     this.sessionTitle.set(null);
+    this.sessionMemory.set(null);
     this.modelName.set(null);
     this.isOfficerThread.set(false);
     this.temperature.set(0);

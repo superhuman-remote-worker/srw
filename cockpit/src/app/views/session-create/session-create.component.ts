@@ -24,6 +24,7 @@ import {ErrorMessageService} from '../../core/services/error-message.service';
 import {SidebarToggleComponent} from '../../shell/sidebar-toggle/sidebar-toggle.component';
 import {moveLandingDraft} from '../persistent-chat/persistent-chat.component';
 import {TranslocoPipe} from '@jsverse/transloco';
+import {OwnNotesComponent} from '../memories/own-notes.component';
 import {AppButtonComponent} from '../../ui/button';
 import {AppInputComponent} from '../../ui/input';
 import {AppChipComponent} from '../../ui/chip';
@@ -132,6 +133,7 @@ interface ExpertDetail extends Expert {
     AppIconComponent,
     AppFormFieldComponent,
     ExpertPickerComponent,
+    OwnNotesComponent,
   ],
   template: `
     <div class="session-create-page">
@@ -167,6 +169,7 @@ interface ExpertDetail extends Expert {
           [expertName]="selectedExpert()?.display_name ?? ''"
           [expertSource]="selectedExpertSource()"
           (settingsChange)="onSettingsChange()"
+          (memoryChange)="memoryUnfinished.set(false); refreshManifest()"
           (retryDatasources)="loadDatasourcesList()"
         >
           <div settingsTop class="session-fields">
@@ -237,15 +240,19 @@ interface ExpertDetail extends Expert {
             [networkTier]="networkTier()"
             (networkTierChange)="onNetworkChoice($event)"
           />
+          <!-- The user's own notes go along by themselves, beside whoever
+               the agent is; here they can be left out of this one session. -->
+          <app-own-notes connectorsTop [projectId]="selectedProjectId()" [disabled]="creating()"
+            [along]="notesAlong()" (alongChange)="notesAlong.set($event); refreshManifest()" />
         </app-agent-settings>
 
         <!-- A rejected config is correctable, so the error lands here and the
              form keeps every selection instead of unmounting into the chat
              view and bouncing back to the sessions list. -->
-        @if (createError() || settingsStillLoading()) {
+        @if (createError() || settingsStillLoading() || memoryUnfinished()) {
           <div class="create-error" role="alert">
             <app-icon size="md">error</app-icon>
-            <span>{{ createError() ?? ('sessions.create.settingsStillLoading' | transloco) }}</span>
+            <span>{{ createError() ?? ((memoryUnfinished() ? 'memoryPick.unfinished' : 'sessions.create.settingsStillLoading') | transloco) }}</span>
           </div>
         }
 
@@ -433,6 +440,8 @@ export class SessionCreateComponent implements OnInit {
   readonly createError = signal<string | null>(null);
   /** Create gave up waiting for the settings check (see createSession). */
   readonly settingsStillLoading = signal(false);
+  /** Create was asked for while a new memory was named and not made. */
+  readonly memoryUnfinished = signal(false);
   readonly projects = signal<Project[]>([]);
   readonly selectedProjectIds = signal<Set<string>>(new Set());
   readonly selectedProjectId = computed(() => [...this.selectedProjectIds()][0] ?? null);
@@ -449,6 +458,9 @@ export class SessionCreateComponent implements OnInit {
     this.loadToolPreview();
     this.refreshManifest();
   }
+
+  /** Whether the user's own notes and earlier sessions go along. */
+  readonly notesAlong = signal(true);
 
   /** The session's Network; null (the default) sends no `network_tier`, so
    *  the project's default, then the installation's, decides. */
@@ -1076,6 +1088,7 @@ export class SessionCreateComponent implements OnInit {
     this.creating.set(true);
     this.createError.set(null);
     this.settingsStillLoading.set(false);
+    this.memoryUnfinished.set(false);
     let navigated = false;
     try {
       const loads = this.settingsLoads();
@@ -1085,6 +1098,10 @@ export class SessionCreateComponent implements OnInit {
         const outcome = await settleBeforeCreate(loads, this.injector);
         if (outcome === 'timeout') this.settingsStillLoading.set(true);
         if (outcome !== 'settled' || this.datasourceLoadError() || !this.vmSizingValid() || !this.delegationCapValid()) return;
+      }
+      if (this.agentSettings?.memoryUnfinished?.()) {
+        this.memoryUnfinished.set(true);
+        return;
       }
 
       const body = this.buildBody();
@@ -1192,6 +1209,12 @@ export class SessionCreateComponent implements OnInit {
     // makes the session protected. Unchosen ones get their project default.
     const access = settings?.getSelectedDatasourceAccess() ?? {};
     if (Object.keys(access).length) body['datasource_access'] = access;
+    // Whose memory the session has; nobody in particular sends nothing. A
+    // source thread's memory is not taken along: who goes on is a new choice.
+    const memory = settings?.getMemory?.();
+    if (memory) body['memory'] = memory.id;
+    // Left out, the user's own notes go along where they are on.
+    if (!this.notesAlong()) body['personal_memory'] = false;
     return body;
   }
 
@@ -1215,6 +1238,7 @@ export class SessionCreateComponent implements OnInit {
     if (body['permission_mode']) settings['permission_mode'] = body['permission_mode'];
     if (body['model']) settings['model'] = body['model'];
     if (body['config_override']) Object.assign(settings, body['config_override']);
+    if (body['personal_memory'] === false) settings['personal_memory'] = false;
     const doc = executionManifest({
       kind: 'session',
       expert: (body['expert'] as never) ?? (body['expert_id'] as string) ?? (body['config_name'] as string) ?? null,
@@ -1223,6 +1247,7 @@ export class SessionCreateComponent implements OnInit {
       connectors: this.datasources()
         .filter((d) => selected.has(d.id))
         .map((d) => ({id: d.id, name: d.name, access: access[d.id] ?? null})),
+      memory: body['memory'] ? this.agentSettings?.getMemory()?.name : undefined,
       settings,
     });
     this.manifestText.set(toYaml(doc));

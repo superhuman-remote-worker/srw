@@ -416,6 +416,7 @@ def build_service_launch(
     identity_token: str,
     pins: EgressPins,
     policy: ServiceLaunchPolicy,
+    catalog_only: bool = False,
 ) -> ServiceLaunchPlan:
     """The Secret, NetworkPolicy, Service and Pod of one service pod."""
     if spec.plane != "service" or spec.service is None:
@@ -488,7 +489,9 @@ def build_service_launch(
         # Agent pods are pooled: each call's lease authorizes it.
         ingress.append(
             {
-                "from": [
+                "from": [_orchestrator_peer(policy)]
+                if catalog_only
+                else [
                     _release_peer(
                         policy,
                         {

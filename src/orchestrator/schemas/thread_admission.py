@@ -216,6 +216,26 @@ class ThreadCreateRequest(BaseModel):
             "agent's web tools."
         ),
     )
+    memory: str | None = Field(
+        None,
+        min_length=1,
+        max_length=200,
+        description=(
+            "The memory to start with, by name or ID (GET "
+            "/api/projects/{id}/memories): the agent goes on as whoever that "
+            "memory belongs to, reads it and writes it down there. It "
+            "attaches the project's memory connector on top of the other "
+            "connectors, and stays the same for the life of the session. Omit it "
+            "for nobody in particular."
+        ),
+    )
+    personal_memory: bool | None = Field(
+        None,
+        description=(
+            "false: your own notes and your earlier sessions stay out of this "
+            "session. Omit it to have them go along where they are on."
+        ),
+    )
 
     # Server-only creation context. Pydantic private attributes are never
     # populated from JSON, so neither the public thread-create endpoint nor the

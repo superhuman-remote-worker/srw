@@ -31,7 +31,7 @@ from agent.core.source_embeddings import SourceEmbeddings
 from agent.core.summarizer import load_summarizer_prompt
 from shared.permission_modes import DEFAULT_PERMISSION_MODE
 from shared.personal_memory import past_sessions_granted, personal_memory_granted
-from agent.tools.officer_memory import talk_mode
+from agent.tools.run_memory import picked_mode
 from shared.runtime.core.loader import (
     AgentConfig,
     FileResolver,
@@ -762,7 +762,9 @@ class PersistentSession:
             model=self.config.llm.model or "",
             tool_names=[t.name for t in self.tools or []],
             prompt_type="interactive",
-            officer_talk=bool(talk_mode(self.personal_memory_grant)),
+            picked_memory=picked_mode(self.personal_memory_grant),
+            memory_is_shared=(self.personal_memory_grant or {}).get("shared")
+            is not False,
             # A stateless session cannot run a background child; the
             # delegation floor must not offer one (same test as the lane).
             delegation_background_available=self.shell_owner_token is None,
@@ -2783,11 +2785,8 @@ class PersistentSession:
             knowledge_store=self.knowledge_store,
             knowledge_bindings=list(self.knowledge_bindings),
             runtime_actor=self.runtime_actor,
-            officer_memory=talk_mode(self.personal_memory_grant),
-            personal_memory_in_talk=bool(
-                talk_mode(self.personal_memory_grant)
-                and personal_memory_granted(self.personal_memory_grant)
-            ),
+            picked_memory=picked_mode(self.personal_memory_grant),
+            own_memory=personal_memory_granted(self.personal_memory_grant),
             orchestrator_client=self.orchestrator_client,
         )
         # Mark the parent before factories close over this context.  Even if a
@@ -3268,8 +3267,8 @@ class PersistentSession:
 
         for granted, names in (
             (
-                talk_mode(self.personal_memory_grant) == "write"
-                if talk_mode(self.personal_memory_grant)
+                picked_mode(self.personal_memory_grant) == "write"
+                if picked_mode(self.personal_memory_grant)
                 else personal_memory_granted(self.personal_memory_grant),
                 PERSONAL_MEMORY_TOOL_NAMES,
             ),
@@ -3659,7 +3658,9 @@ class PersistentSession:
                 model=self.config.llm.model or "",
                 tool_names=[tool.name for tool in self.tools],
                 prompt_type="interactive",
-                officer_talk=bool(talk_mode(self.personal_memory_grant)),
+                picked_memory=picked_mode(self.personal_memory_grant),
+                memory_is_shared=(self.personal_memory_grant or {}).get("shared")
+                is not False,
                 delegation_background_available=self.shell_owner_token is None,
             )
         backend_name = type(getattr(self.workspace_manager, "backend", None)).__name__
@@ -3778,7 +3779,16 @@ class PersistentSession:
 
         def _swap_harness(connections: Dict[str, Any], clients: Dict[str, Any]) -> None:
             nonlocal new_connection_count
-            register_mcp_tools(connections.get(MCP_SLOT))
+            from agent.tools.mcp import MCPManager
+
+            previous = self.datasources.get(MCP_SLOT)
+            replacement = connections.get(MCP_SLOT)
+            if isinstance(previous, MCPManager) and previous is not replacement:
+                if isinstance(replacement, MCPManager):
+                    replacement.replace(previous)
+                else:
+                    previous._closing = True
+            register_mcp_tools(replacement)
             stale["connections"] = dict(self.datasources)
             stale["clients"] = dict(self._datasource_clients)
             # ToolContext shares this dict by REFERENCE — mutate in place,
@@ -3861,14 +3871,38 @@ class PersistentSession:
         )
         return summary
 
-    def _bind_tools(self) -> None:
+    def _rebind_mcp(self):
+        from agent.core.datasource_setup import inject_workspace_facts
+
+        self._refresh_runtime_facts()
+        if self.workspace_manager:
+            try:
+                inject_workspace_facts(
+                    self.datasource_configs,
+                    self.workspace_manager,
+                    expert=getattr(self.config, "display_name", None),
+                    ssh_identity_status=self.workspace_ssh_identity_status,
+                )
+            except Exception:
+                logger.warning("Could not update workspace MCP facts")
+        self._load_tools_for_backend()
+        self._bind_tools(rebinding=True)
+        return self.llm_with_tools, self.tools
+
+    def _bind_tools(self, *, rebinding=False) -> None:
         """Bind tools to LLM."""
         if not self._llm or self.tools is None:
             return
+        from agent.tools.mcp.binding import install
+
         if not self.tools:
             # No tools at all: the plain model. An empty `tools` list is an
             # invalid request, and a set bound earlier must not stay.
             self.llm_with_tools = self._llm
+            if not rebinding and self.tool_context is not None:
+                install(
+                    self.tool_context, self._rebind_mcp, self.llm_with_tools, self.tools
+                )
             return
 
         bind_kwargs = {}
@@ -3881,6 +3915,10 @@ class PersistentSession:
 
         bound_tools = apply_guardrails_to_tools(self.tools, model=self.config.llm.model)
         self.llm_with_tools = self._llm.bind_tools(bound_tools, **bind_kwargs)
+        if not rebinding and self.tool_context is not None:
+            install(
+                self.tool_context, self._rebind_mcp, self.llm_with_tools, self.tools
+            )
 
     # --- Durable workspace undo ---
 

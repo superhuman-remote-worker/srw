@@ -99,6 +99,18 @@ def _http_client_factory(refusals: _HttpRefusals):
     return factory
 
 
+class CatalogChanges:
+    """Track notifications while the SDK also evicts its own page cache."""
+
+    generation = 0
+
+    async def __call__(self, notification):
+        from mcp import types
+
+        if isinstance(notification, types.ToolListChangedNotification):
+            self.generation += 1
+
+
 async def open_client(
     stack: AsyncExitStack,
     *,
@@ -133,7 +145,12 @@ async def open_client(
         http_client = await stack.enter_async_context(factory(headers=headers or None))
         connection = streamable_http_client(url, http_client=http_client)
     client = await stack.enter_async_context(
-        Client(connection, mode="auto", elicitation_callback=elicitation_callback)
+        Client(
+            connection,
+            mode="auto",
+            elicitation_callback=elicitation_callback,
+            message_handler=CatalogChanges(),
+        )
     )
     refusals.connected = True
     return client

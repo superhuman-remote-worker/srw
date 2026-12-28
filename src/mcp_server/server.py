@@ -1677,6 +1677,7 @@ async def create_project_job(
     workspace: str | dict[str, Any] | None = None,
     phases: bool | None = None,
     network_tier: NetworkTier | None = None,
+    memory: str | None = None,
 ) -> str:
     """Create a job within a project context.
 
@@ -1733,6 +1734,10 @@ async def create_project_job(
             than the agent's own or its project's. Without a workspace pod
             (workspace "none" or a virtual one) it only blocks the agent's
             web tools.
+        memory: The memory the job starts with, by name or ID: it goes on as
+            whoever that memory belongs to, reads it and writes it. One of
+            the project's memories (its page in the web app lists them).
+            Omit it for nobody in particular.
 
     Returns:
         Created job summary with ID
@@ -1768,6 +1773,7 @@ async def create_project_job(
         workspace_supplied=workspace_supplied,
         phases=phases,
         network_tier=network_tier,
+        **({"memory": memory} if memory else {}),
     )
     return fmt.format_created_job(result, choice.config_name, expert=choice.reference)
 
@@ -2788,6 +2794,7 @@ async def create_persistent_thread(
     workspace: str | dict[str, Any] | None = None,
     datasource_access: dict[str, str] | None = None,
     network_tier: NetworkTier | None = None,
+    memory: str | None = None,
 ) -> str:
     """Create a new session (an interactive agent conversation; the API calls it
     a persistent thread).
@@ -2841,6 +2848,10 @@ async def create_persistent_thread(
             the default; a wider one is refused unless an administrator
             asks. Without a workspace pod (workspace "none" or a virtual
             one) it only blocks the agent's web tools.
+        memory: The memory the session starts with, by name or ID: the agent
+            goes on as whoever that memory belongs to, for the life of the
+            session. One of the session's project's memories. Everyone in the
+            project can read what it saves. Omit it for nobody in particular.
 
     Returns:
         Created thread ID and status
@@ -2880,6 +2891,7 @@ async def create_persistent_thread(
             **extra,
             **({"datasource_access": datasource_access} if datasource_access else {}),
             **({"network_tier": network_tier} if network_tier else {}),
+            **({"memory": memory} if memory else {}),
         )
         return fmt.format_created_thread(result, config_name, title)
     except Exception as e:

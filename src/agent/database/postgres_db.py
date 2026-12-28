@@ -371,6 +371,11 @@ class PostgresDB:
             self._pool = None
             logger.info("PostgreSQL connection pool closed")
 
+    @property
+    def can_hold_listener(self) -> bool:
+        """A job may reserve one connection only if ordinary queries can still run."""
+        return self._max_connections > 1
+
     @asynccontextmanager
     async def acquire(self):
         """Acquire a connection from the pool.

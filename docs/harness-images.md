@@ -163,6 +163,7 @@ object:
 | `pinned_recipient_binding` | **Must be `true`.** Without it the orchestrator never delivers a Job and the Job silently requeues. |
 | `jobs` | `true` when the image runs Jobs. A `/ready` without the key is treated as an earlier SRW pod, which runs Jobs; `false` refuses the Job. |
 | `model_protocols` | The API shapes the image can call: `openai-responses`, `openai-chat`, `anthropic-messages`. Omitted means any model. A Job whose model has another shape is refused before it starts, with a plain error. |
+| `mcp_tool_selection_v1` | `true` when the image follows the [tool selection](api.md#mcp-connector-tools) of an MCP connector. Without it a Job with an MCP connector attached is refused before it starts, with a plain error. |
 | `pause` | `true` when `/job/pause` works. Without it (and with `jobs` declared) the operator's pause gets 409, "This job's harness does not support pause; cancel it instead." |
 | `steer` | Declared for documentation. Operator guidance for a running Job is stored in the database; a harness that does not read it ignores guidance. |
 | `sessions` | Declared for documentation. Sessions never run on a custom image. |

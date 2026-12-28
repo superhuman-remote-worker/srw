@@ -35,10 +35,11 @@ import logging
 import os
 import time
 from dataclasses import dataclass
-from typing import Any, Awaitable, Callable
+from typing import Any, Awaitable, Callable, Mapping
 from uuid import UUID, NAMESPACE_URL, uuid5
 
 from fastapi import HTTPException
+from orchestrator.services import mcp_policy
 from orchestrator.schemas.agent_runtime import WorkspaceRecoveryReport
 from shared.workspace_recovery import (
     WorkspaceRecoveryCode,
@@ -84,6 +85,7 @@ from orchestrator.services.vm_provisioner import vm_provisioner
 from orchestrator.services.workspace_tier_policy import LiteWorkspaceConfigError
 from shared.content_redaction import sanitize_text
 from shared.runtime.core.loader import canonical_config_name
+from shared.personal_memory import ENTRIES_CAPABILITY
 from shared.personal_memory import GRANT_KEY as PERSONAL_MEMORY_GRANT_KEY
 from shared.session_pending_memory import (
     SESSION_PENDING_MEMORY_KEY,
@@ -497,6 +499,16 @@ async def _attest_recoverable_vm(owner: Any, *, dependencies: Any) -> Any:
         )
     except job_workspace_authority.RecoverableWorkspaceAuthorityRefusal as exc:
         raise _WorkspaceRecoveryRefusal(exc.detail, exc.recovery_code) from exc
+
+
+def _require_memory_entries(
+    work: Mapping[str, Any], claimant_capabilities: frozenset[str]
+) -> None:
+    """Work with a memory waits for an executor that sends it as tool data
+    (``shared.personal_memory.ENTRIES_CAPABILITY``). 425 is "not yet": it
+    never spends the park budget, and a newer executor takes over."""
+    if work.get("memory_id") and ENTRIES_CAPABILITY not in claimant_capabilities:
+        raise HTTPException(425, "Claimant cannot carry an agent's memory")
 
 
 def parse_claimant_capabilities(raw: str | None) -> frozenset[str]:
@@ -1189,6 +1201,22 @@ async def _assemble_claim_bundle(
                     # Credential leases (connector drivers C2), in the claim
                     # transaction: only the claimant whose run_queue lease was
                     # just re-checked receives a lease token.
+                    _require_memory_entries(job, claimant_capabilities)
+                    if mcp_policy.needs_selection(job_start.datasources):
+                        if mcp_policy.CAPABILITY not in claimant_capabilities:
+                            # An executor of the version before, during a
+                            # roll-out. 425 is "not yet": it never spends the
+                            # park budget, and a newer executor takes over.
+                            raise HTTPException(
+                                425, "Claimant cannot follow an MCP tool selection"
+                            )
+                        mcp_policy.bind_selection(
+                            job_start.datasources,
+                            kind="job",
+                            execution=unit_id,
+                            agent=pod_name,
+                            claim=lease_token,
+                        )
                     await _deliver_claim_leases(
                         conn,
                         job_start.datasources,
@@ -1282,6 +1310,7 @@ async def _assemble_claim_bundle(
     # performs the same check before writing, but correctness cannot depend on
     # every producer having done so.
     require_stateless_workspace(thread)
+    _require_memory_entries(thread, claimant_capabilities)
     # C1: a row that still owes its upgrade copy answers 425 until it can be
     # served. 425 is a transient release (turn_executor.
     # _TRANSIENT_BUNDLE_STATUSES): it re-queues with a capped backoff and
@@ -1498,6 +1527,21 @@ async def _assemble_claim_bundle(
                 if lease_still_current:
                     # Credential leases (C2), under the same thread row lock
                     # and claim stamp: the same token on every turn.
+                    if mcp_policy.needs_selection(attach.get("datasources")):
+                        if mcp_policy.CAPABILITY not in claimant_capabilities:
+                            # An executor of the version before, during a
+                            # roll-out. 425 is "not yet": it never spends the
+                            # park budget, and a newer executor takes over.
+                            raise HTTPException(
+                                425, "Claimant cannot follow an MCP tool selection"
+                            )
+                        mcp_policy.bind_selection(
+                            attach.get("datasources"),
+                            kind="thread",
+                            execution=unit_id,
+                            agent=pod_name,
+                            claim=lease_token,
+                        )
                     await _deliver_claim_leases(
                         conn,
                         attach.get("datasources"),

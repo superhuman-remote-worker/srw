@@ -174,7 +174,16 @@ class ForgeFake:
         )
 
     async def commit_text_file(
-        self, repo_name, branch, path, text, *, message, blob_sha=None, timeout=10.0
+        self,
+        repo_name,
+        branch,
+        path,
+        text,
+        *,
+        message,
+        blob_sha=None,
+        timeout=10.0,
+        patience=5.0,
     ) -> FileCommit:
         self.commit_calls.append(
             {

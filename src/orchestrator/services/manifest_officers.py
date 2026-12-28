@@ -15,6 +15,7 @@ from fastapi import HTTPException
 from pydantic import ValidationError
 
 from orchestrator.database.repositories import officers as store
+from orchestrator.database.repositories.agent_memories import require_memory
 from orchestrator.security.access import require_token_scopes
 from orchestrator.services.manifest_store import ManifestStore
 from orchestrator.services.project_connectors import entry_datasource_id
@@ -61,8 +62,13 @@ def _export_half(row, held):
 def _export_pair(rows):
     held = not any(row["enabled"] for row in rows)
     settings = rows[-1]["officer_settings"] or {}
+    # An officer's own memory has its name: that is what leaving it out means,
+    # here and in another project the document is applied to.
+    name = next((row["memory_name"] for row in rows if row.get("memory_name")), None)
+    named = name is not None and name.lower() == rows[0]["officer"].lower()
     return {
         "state": "Held" if held else "Active",
+        **({} if named else {"memory": name}),
         "notices": {
             "woken": settings.get("woken", True),
             "stillRunningHours": settings.get("still_running_hours", 24),
@@ -81,6 +87,10 @@ def _publish_pair(previous, before, rows):
     for field in ("state", "notices"):
         if updated[field] != original[field]:
             result[field] = updated[field]
+    if updated.get("memory", "") != original.get("memory", ""):
+        result.pop("memory", None)
+        if "memory" in updated:
+            result["memory"] = updated["memory"]
     for role in ("wake", "worker"):
         old, new = original.get(role, {}), updated.get(role, {})
         if old == new:
@@ -154,7 +164,18 @@ async def edit_automation(db, row, automation_id, **fields):
     """The automation editor and the officer editor publish the same revision."""
     if not row.get("officer"):
         return await db.update_automation(automation_id, **fields)
-    async with officer_edit(db, row["project_id"], row["officer"]):
+    async with officer_edit(db, row["project_id"], row["officer"]) as conn:
+        if "memory_id" in fields:
+            # An officer is one, whichever of its halves is edited.
+            memory_id = fields.pop("memory_id")
+            await require_memory(conn, memory_id, row["project_id"])
+            await conn.execute(
+                "UPDATE automations SET memory_id = $3, updated_at = now() "
+                "WHERE project_id = $1 AND officer = $2",
+                UUID(str(row["project_id"])),
+                row["officer"],
+                UUID(str(memory_id)) if memory_id else None,
+            )
         updated = await db.update_automation(automation_id, **fields)
         if updated is None:
             raise HTTPException(404, "Automation not found")
@@ -284,6 +305,7 @@ async def reconcile_officers(db, project, previous, user, request):
                     "woken": notices.get("woken", True),
                     "still_running_hours": notices.get("stillRunningHours", 24),
                 },
+                **({"memory": officer["memory"]} if "memory" in officer else {}),
                 **{
                     role: await _half(
                         db, project_id, user, spec["resources"], officer.get(role, {})

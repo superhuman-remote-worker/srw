@@ -51,7 +51,8 @@
           "lease_token",
           "cloud_mount",
           "cloud_checkout",
-          "cloud_remote"
+          "cloud_remote",
+          "memory"
         ]
       }
     },

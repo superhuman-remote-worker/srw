@@ -334,8 +334,12 @@ class ToolContext:
     knowledge_bindings: List["KnowledgeBinding"] = field(
         default_factory=list
     )  # Native + selected external OKF KB scopes
-    officer_memory: Optional[str] = None  # server-selected read or write access
-    personal_memory_in_talk: bool = False
+    # The memory this session or job was started with: "write", "read" or
+    # "unavailable"; None without one. The server decides, on every call.
+    picked_memory: Optional[str] = None
+    # The session also sees its user's own notes.
+    own_memory: bool = False
+    memory_was_read: bool = False
     runtime_actor: Optional[Any] = (
         None  # Hidden server-derived RuntimeActorContext; never a tool argument
     )
@@ -424,6 +428,7 @@ class ToolContext:
     _job_metadata: Dict[str, Any] = field(
         default_factory=dict
     )  # job_id, project_id, priority, config_name, repo_name
+    mcp_binding: Any = field(default=None, repr=False)
     _resolved_tool_names: List[str] = field(
         default_factory=list
     )  # Parent's actually-loaded tool names, stashed post-load: the runtime

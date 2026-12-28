@@ -312,22 +312,27 @@ No project   Officers appear above the other dots
 The terminal changes how the grid looks, never what it says: in a pipe it is
 the same grid, in letters.
 
-## Officer memory
+## Memories
 
-Use `--officer PROJECT/NAME` to select the officer's shared file. Without
-the flag, these commands use your personal note. Members can read officer
-memory. Owners and administrators can also edit it.
+Without a flag, `srw memory` reads and changes your own note. A project has
+[memories](api.md#memories) of its own, and a job that starts with one goes on
+as whoever it belongs to:
 
 ```bash
-srw memory list --officer inbox/night-shift
-srw memory add "Processed mail through message 43." --officer inbox/night-shift
-srw memory edit "through message 43" "Processed mail through message 51." --officer inbox/night-shift
-srw memory rm "through message 51" --officer inbox/night-shift
+srw memory new website/Anna
+srw memory names website
+srw run "Check the links on the start page" -p website --memory Anna
+srw memory list --of website/Anna
+srw memory add "The staging site needs the VPN." --of website/Anna --section rules
 ```
 
-For officer notes, `--section how` (the default) records handled work.
-Use `stakes` for open work, `where` for references and `about` for the
-officer's remit.
+`--of PROJECT/NAME` selects a memory for `list`, `add`, `edit`, `rm`, `history`
+and `restore`. `--officer PROJECT/NAME` selects the one an officer has, for the
+first four. `rename` and `delete` need the owner's role in the project,
+everything else that changes a memory the editor's.
+
+The headings of these memories are `rules` (how to work), `handled` (handled
+work, the default), `open` (open work) and `references`.
 
 Use a token with `memory:read` for listing and `memory:write` for edits.
 Resolving a project name also needs `jobs:read`. A project ID works directly.
@@ -415,6 +420,7 @@ Errors go to standard error: one line for a person, or
 | `record --project … --kind session` | `jobs:read` and `chat:read` |
 | `kb list`, `kb get`, `kb search` | `knowledge:read`, or `knowledge:read:ID` for one knowledge base |
 | `kb create`, `kb edit`, `kb rm` | `knowledge:write`, or `knowledge:write:ID`; also `knowledge:read` to name a knowledge base by its name |
+| `memory` | `memory:read`, or `memory:write` to change something; also `jobs:read` to name a project by its name |
 | `legion` | `jobs:read`; your sessions show only with `chat:read` as well |
 | `run`, `cancel`, `pause`, `resume`, `approve`, `delete job` | `jobs:write`; also `jobs:read` for names, id prefixes and `delete job` |
 | `apply`, `delete` of a stored resource | `resources:write` |

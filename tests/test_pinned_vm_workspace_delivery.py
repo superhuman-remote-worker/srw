@@ -308,6 +308,41 @@ async def test_vm_ready_payload_carries_the_fanout_advertisement(
     ) == (True, fanout)
 
 
+@pytest.mark.asyncio
+async def test_a_pod_that_attaches_itself_learns_the_sessions_memories(vm_delivery):
+    """memory_connector.md §4.4. The pushed attach body and the claim bundle
+    carry the grant; a Pod of the session's own (a VM, a protected folder) reads
+    it here. Without it the session had neither its memory nor the person's
+    notes."""
+    grant = {"memory": True, "past_sessions": True, "picked": "write", "shared": True}
+    asked = AsyncMock(return_value=grant)
+    vm_delivery.dependencies = replace(
+        vm_delivery.dependencies, session_memory_grant=asked
+    )
+    payload = await _deliver(vm_delivery)
+    assert payload["personal_memory_grant"] == grant
+    assert str(asked.await_args.args[0]["id"]) == THREAD
+    client = SimpleNamespace(get_thread_workspace=AsyncMock(return_value=payload))
+    ready = await session_workspace.poll_workspace_ready(
+        client,
+        THREAD,
+        timeout=5,
+        poll_interval=0,
+        require_vm=True,
+        session_runtime_generation=None,
+    )
+    resolve = session_attach.session_memory_grant
+    assert resolve(None, (None, ready), from_workspace=True) == grant
+    # What was pushed counts first, and a stateless attach never falls back.
+    assert resolve({"memory": False}, (ready,), from_workspace=True) == {
+        "memory": False
+    }
+    assert resolve(None, (ready,), from_workspace=False) is None
+
+    asked.side_effect = RuntimeError("no database")
+    assert "personal_memory_grant" not in await _deliver(vm_delivery)
+
+
 def test_initial_vm_wait_payload_carries_only_typed_startup_hint():
     from orchestrator.services.vm_thread_initial import initial_vm_wait_payload
 

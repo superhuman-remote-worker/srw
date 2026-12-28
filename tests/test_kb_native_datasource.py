@@ -208,6 +208,8 @@ class TestProjectCreationProvisioning:
             side_effect=lambda **kwargs: {"id": uuid.uuid4(), **kwargs}
         )
         db.get_native_project_kb_datasource_ref = AsyncMock(return_value=None)
+        # The project's memory connector, which is made beside this one.
+        db.get_datasource_by_managed_key = AsyncMock(return_value={"id": "memory"})
         db.get_user = AsyncMock(return_value={"email": "owner@example.test"})
         db.create_datasource = AsyncMock(
             return_value={"id": DATASOURCE_ID, "name": "Better Resavio Knowledge"}

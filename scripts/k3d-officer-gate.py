@@ -754,12 +754,14 @@ class Gate:
                 str(trace["calls"]),
             )
 
+        pair: dict[str, Any] = {}
+
         def memory():
             note = api("GET", url + "/memory")
             require(
-                "memory available at the worker's path",
+                "memory available in the officer's own file",
                 note["available"]
-                and note["source"] == f"memory/officers/{self.worker}/MEMORY.md",
+                and note["source"] == f"memory/{pair['memory_id']}/MEMORY.md",
             )
             return note["content"]
 
@@ -796,7 +798,7 @@ class Gate:
             f"SELECT linked_id FROM srw_resources WHERE kind='Expert' AND project_id='{self.project}' AND name='{self.run_id}-centurion' AND deleted_at IS NULL"
         )
         url = self.officer_url("watch")
-        pair = api("GET", url)
+        pair.update(api("GET", url))
         self.wake = pair["wake"]["automation_id"]
         self.worker = pair["worker"]["automation_id"]
         require(
@@ -922,10 +924,10 @@ class Gate:
         self.worker = pair["worker"]["automation_id"]
         path = self.officer_url() + "/memory"
         status, note = self.call("GET", path)
-        source = f"memory/officers/{self.worker}/MEMORY.md"
+        source = f"memory/{pair['memory_id']}/MEMORY.md"
         if not self.check(
             "M",
-            "the shared file starts empty at the worker's path",
+            "the officer's memory starts empty in a file of its own",
             status == 200
             and note.get("available")
             and note.get("source") == source

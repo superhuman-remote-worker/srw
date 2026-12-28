@@ -132,6 +132,7 @@ class DatasourceDependencies:
     #: Runs a registered driver's ``check`` in a driver pod (D6); ``None``
     #: where this installation runs no driver pods.
     driver_check_runner: CheckRunner | None = None
+    catalog_host: Callable[[], Any] | None = None
     #: The installation's protected-cloud switch, which narrows the levels
     #: the picker offers (``None``: on).
     is_protected_cloud_mode_enabled: Callable[[], bool] | None = None
@@ -447,6 +448,23 @@ async def require_scoped_datasource_mutation(
     return project_ids
 
 
+def _selection_fields(body, driver, existing=None) -> dict[str, Any]:
+    from orchestrator.services.connector_drivers.managed_mcp import ManagedMcpDriver
+    from orchestrator.services.connector_drivers.mcp_client import McpDriver
+
+    if body.tool_selection is None:
+        return {}
+    if not isinstance(driver, (McpDriver, ManagedMcpDriver)) or (
+        isinstance(driver, McpDriver)
+        and driver._transport(
+            body.credentials or (existing or {}).get("credentials") or {}
+        )
+        == "stdio"
+    ):
+        raise HTTPException(422, "Tool selection requires an enabled MCP server")
+    return {"tool_selection": body.tool_selection}
+
+
 async def create_datasource(
     *,
     body: DatasourceCreate,
@@ -553,6 +571,7 @@ async def create_datasource(
 
     try:
         created = await dependencies.store.create_datasource(
+            **_selection_fields(body, driver),
             name=body.name,
             ds_type=body.type,
             connection_url=normalized.connection_url,
@@ -802,6 +821,7 @@ async def update_datasource(
         content_fields = {
             "name",
             "tool_name",
+            "tool_selection",
             "description",
             "connection_url",
             "credentials",
@@ -835,6 +855,7 @@ async def update_datasource(
                 is_global=body.is_global,
                 read_only=read_only,
                 **tool_name_update,
+                **_selection_fields(body, driver, existing_ds),
                 authority_user_id=str(user["id"]),
                 authority_is_admin=bool(user.get("is_admin")),
                 authority_project_scope_id=(
@@ -859,6 +880,7 @@ async def update_datasource(
                 is_global=body.is_global,
                 read_only=read_only,
                 **tool_name_update,
+                **_selection_fields(body, driver, existing_ds),
             )
             if scope_project_id:
                 update_kwargs["authority_project_scope_id"] = str(scope_project_id)

@@ -858,6 +858,9 @@ class ReasoningCapturingClient(httpx.Client):
         )
 
     def send(self, request, **kwargs):
+        from shared.mcp_selection import check_tool_request
+
+        check_tool_request(request)
         is_chat, is_responses, overflow_response = _prepare_reasoning_request(
             request,
             model=self._model,
@@ -981,6 +984,9 @@ class ReasoningCapturingClient(httpx.Client):
             return None
 
         # Override header with new key and retry
+        from shared.mcp_selection import check_tool_request
+
+        check_tool_request(request)
         request.headers["authorization"] = f"Bearer {new_key}"
         logger.info(f"Retrying request with rotated key after: {reason}")
         return super().send(request, **kwargs)
@@ -1031,6 +1037,9 @@ class AsyncReasoningCapturingClient(httpx.AsyncClient):
         )
 
     async def send(self, request, **kwargs):
+        from shared.mcp_selection import check_tool_request
+
+        check_tool_request(request)
         is_chat, is_responses, overflow_response = _prepare_reasoning_request(
             request,
             model=self._model,
@@ -1155,6 +1164,9 @@ class AsyncReasoningCapturingClient(httpx.AsyncClient):
             )
             return None
 
+        from shared.mcp_selection import check_tool_request
+
+        check_tool_request(request)
         request.headers["authorization"] = f"Bearer {new_key}"
         logger.info(f"Retrying request with rotated key after: {reason}")
         return await super().send(request, **kwargs)

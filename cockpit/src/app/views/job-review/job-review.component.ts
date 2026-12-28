@@ -85,6 +85,7 @@ import {VmIdeTab, reserveVmIdeTab} from '../../core/util/vm-ide-tab';
 import {jobRunsInVm, unsavedFilesAreKept, workspaceLifecycleReasonKey} from '../../core/util/vm-lifecycle';
 import {jobWorkspaceUrl} from '../../core/util/job-workspace-url';
 import {jobHeading} from '../../core/util/job-name';
+import {MemoryNameComponent} from '../memories/memory-name.component';
 import {
   checkoutCaptureState,
   jobCloudAction,
@@ -286,6 +287,7 @@ export function deliverableFilePath(deliverable: string): string | null {
     NgTemplateOutlet,
     VMCreationWaitComponent,
     WorkspaceFileLinkDirective,
+    MemoryNameComponent,
   ],
   providers: [JobResultContentService],
   template: `
@@ -339,6 +341,9 @@ export function deliverableFilePath(deliverable: string): string | null {
                 <span>{{ (handedIn()?.recorded_at ? 'jobResult.byline.finished' : 'jobResult.byline.created') | transloco: {date: formatDate(handedIn()?.recorded_at || job()!.created_at)} }}</span>
                 @if (expert(); as name) {
                   {{ ' ' }}<span>{{ 'jobResult.byline.expert' | transloco: {name: name} }}</span>
+                }
+                @if (job()!.memory; as memory) {
+                  {{ ' ' }}<span data-testid="job-memory">{{ 'jobResult.byline.memory' | transloco }} <app-memory-name [memory]="memory" [projectId]="job()!.project_id ?? null" /></span>
                 }
                 @if (projectName(); as name) {
                   {{ ' ' }}<span>{{ 'jobResult.byline.project' | transloco: {name: name} }}</span>

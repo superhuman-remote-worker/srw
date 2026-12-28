@@ -9,7 +9,7 @@ exist at every head those suites stage. The migrations only create new tables (o
 nothing), so applying them early changes no other object.
 """
 
-LEASE_TABLE_MIGRATIONS = ("0346_", "0347_", "0430_")
+LEASE_TABLE_MIGRATIONS = ("0346_", "0347_", "0430_", "0639_")
 
 # Today's catalog reads select ``models.served_model_id`` (0552): a fixture
 # that creates a thread resolves the default chat model through them. 0552

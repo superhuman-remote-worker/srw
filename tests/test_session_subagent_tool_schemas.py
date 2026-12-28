@@ -170,6 +170,7 @@ def _session_binding(llm: Any, tools: List[Any]) -> Any:
     session = SimpleNamespace(
         _llm=llm,
         tools=list(tools),
+        tool_context=None,
         config=SimpleNamespace(
             llm=SimpleNamespace(
                 provider="openai", model=MODEL, parallel_tool_calls=True

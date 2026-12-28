@@ -71,6 +71,7 @@ from orchestrator.services.live.admission import (
     refuse_session_contradictions,
 )
 from orchestrator.services.workspace_defaults_resolution import network_http_error
+from shared.personal_memory import MemoryNotInProject
 from shared.job_phases import (
     PHASES_KEY,
     is_phases_value,
@@ -259,6 +260,8 @@ class JobAdmissionCheck:
     principal: dict[str, Any] | None
     project_id: str | None
     workspace_backend: str | None
+    #: The memory the request names, as its ID.
+    memory_id: str | None = None
 
 
 async def check_job(
@@ -430,6 +433,39 @@ async def _admit(
             # An officer's ticket is unattended: no outbox among its defaults.
             unattended=officer.preparation is not None,
         )
+        memory_id = None
+        if command.memory is not None:
+            # Here: importing admission loads no database code.
+            from orchestrator.services import memory_connectors
+
+            if (
+                scope.principal is None
+                or command.thread_id
+                or command.parent_job_id
+                or scope.creator_grant_id
+            ):
+                memory_connectors.refuse_for_agents(command.memory)
+            store = dependencies.creation().store
+            memory_id = await memory_connectors.pick_memory(
+                store,
+                command.memory,
+                user_id=str(scope.user_id) if scope.user_id else None,
+                project_id=str(config.project_id) if config.project_id else None,
+            )
+            ids, revisions, provenance = await memory_connectors.attach(
+                store,
+                memory_id,
+                project_id=str(config.project_id),
+                datasource_ids=datasources.datasource_ids,
+                policy_revisions=datasources.policy_revisions,
+                provenance=datasources.provenance,
+            )
+            datasources = replace(
+                datasources,
+                datasource_ids=ids,
+                policy_revisions=revisions,
+                provenance=provenance or {},
+            )
         live = None
         context = officer.context
         if dependencies.live is not None:
@@ -473,6 +509,7 @@ async def _admit(
                 principal=scope.principal,
                 project_id=str(config.project_id) if config.project_id else None,
                 workspace_backend=config.requested_workspace_backend,
+                memory_id=memory_id,
             )
         result = await create_admitted_job(
             command=command,
@@ -502,6 +539,7 @@ async def _admit(
                 requested_network_tier=command.network_tier,
                 caller_is_admin=bool((scope.principal or {}).get("is_admin")),
                 create_key=create_key,
+                memory_id=memory_id,
             ),
             dependencies=dependencies.creation(),
         )
@@ -524,6 +562,10 @@ async def _admit(
         ) from exc
     except (NetworkTierRefused, InvalidNetworkSettings) as exc:
         raise network_http_error(exc) from None
+    except MemoryNotInProject as exc:
+        raise HTTPException(
+            409, {"code": "memory_not_found", "message": "That memory was deleted."}
+        ) from exc
     except (JobCreateKeyTaken, HTTPException):
         # The first request with this key committed while this one was on its
         # way: its job may also be what this one was refused for (a ticket

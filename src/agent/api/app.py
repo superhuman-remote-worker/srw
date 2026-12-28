@@ -913,6 +913,7 @@ def create_app(config_path: Optional[str] = None) -> FastAPI:
             capabilities={
                 "resolved_config_resume": True,
                 "pinned_recipient_binding": True,
+                "mcp_tool_selection_v1": True,
                 PHASE_APPROVAL_CAPABILITY: True,
                 # Harness capabilities: worker mode runs jobs with every
                 # optional control route; a custom harness declares its own.

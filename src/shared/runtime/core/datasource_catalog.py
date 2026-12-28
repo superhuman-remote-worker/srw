@@ -29,6 +29,7 @@ DatasourceRuntimeKind = Literal[
     "ssh_identity",
     "cloud_mount",
     "cloud_checkout",
+    "agent_memory",
 ]
 
 
@@ -52,6 +53,7 @@ _RUNTIME_KIND_BY_FORM: dict[str, DatasourceRuntimeKind] = {
     "ssh_identity": "ssh_identity",
     "cloud_mount": "cloud_mount",
     "cloud_checkout": "cloud_checkout",
+    "memory": "agent_memory",
 }
 
 

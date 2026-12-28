@@ -40,7 +40,7 @@ Checks (each printed PASS/FAIL; the exit status is 0 only if all pass):
               checkout's D5a modules, byte for byte; hosting on with an
               exchange and canary port, a digest-pinned shim and front, both
               managed servers installed, room for three pods; migrations
-              0360-0363 and 0390-0392 applied; the driver namespace has Pod
+              0360-0363, 0390-0392 and 0639 applied; the driver namespace has Pod
               Security baseline and its default deny, the cluster enforces it
               (the 12-probe harness: a busybox pod under the default deny never
               reaches the orchestrator's API port) and refusedCidrs covers the
@@ -178,6 +178,7 @@ MIGRATIONS = (
     "0390_connector_service_pod_replacement.sql",
     "0391_connector_service_pod_key_v2_idx.notx.sql",
     "0392_drop_connector_service_pod_key_idx.notx.sql",
+    "0639_mcp_tool_selection.sql",
 )
 
 SHARED_CONNECTORS = "src/shared/connectors"
@@ -204,6 +205,9 @@ SERVED_SETS = (
             "src/orchestrator/application/__init__.py",
             "src/orchestrator/application/connectors.py",
             "src/orchestrator/application/settings.py",
+            "src/shared/mcp_selection.py",
+            "src/orchestrator/services/mcp_policy.py",
+            "src/orchestrator/services/mcp_catalog.py",
             "src/orchestrator/services/connector_credential_leases.py",
             "src/orchestrator/services/connector_egress.py",
             "src/orchestrator/services/connector_lease_exchange.py",
@@ -224,6 +228,13 @@ SERVED_SETS = (
         (SHARED_CONNECTORS,),
         (
             "src/shared/datasource_policy.py",
+            "src/shared/mcp_selection.py",
+            "src/agent/agent.py",
+            "src/agent/api/persistent_app.py",
+            "src/agent/api/persistent_session.py",
+            "src/agent/database/postgres_db.py",
+            "src/agent/tools/mcp/binding.py",
+            "src/agent/tools/mcp/policy.py",
             "src/agent/tools/mcp/manager.py",
             "src/agent/connectors/mcp.py",
         ),
@@ -1112,7 +1123,7 @@ PLAN = [
     "preflight: orchestrator and stateless agent pods serve this checkout's D5a "
     "modules; hosting on with an exchange and canary port, a digest-pinned shim "
     "and front, the Gitea and test servers installed, room for three pods; "
-    "migrations 0360-0363 and 0390-0392; the driver namespace's baseline and "
+    "migrations 0360-0363, 0390-0392 and 0639; the driver namespace's baseline and "
     "default deny, enforced (12-probe harness); refusedCidrs covers the node; "
     "the Gitea host resolves and answers from the orchestrator",
     "accounts: a disposable OAuth client and second account; the owner is an "
@@ -1129,6 +1140,7 @@ PLAN = [
     "denied: no token, a malformed one and session two's lease of another "
     "connector get 401 from both endpoints",
     "workspace: session one's workspace cannot connect to either endpoint",
+    "selection: list an unsaved draft, remove all tools on a live lease and reset to All",
     "readonly: session two's ReadOnly Gitea binding lists only read tools and "
     "create_repo is refused without a write exchange; session one lists it; "
     "the parsing-differential delete_file bodies are refused 400 by the front",
@@ -1486,7 +1498,7 @@ class ManagedMcpGate:
             f"IN ({names})"
         )
         self.report.check(
-            "preflight: migrations 0360-0363 and 0390-0392 applied",
+            "preflight: migrations 0360-0363, 0390-0392 and 0639 applied",
             applied == str(len(MIGRATIONS)),
             f"{applied} of {len(MIGRATIONS)}",
         )
@@ -1636,6 +1648,30 @@ class ManagedMcpGate:
     def create_connector(self, label: str, body: dict[str, Any], who: str) -> str:
         """POST a connector; its id is recorded before anything checks it."""
         api = self.owner if who == "owner" else self.other
+        if label in ("notes", "memory"):
+            # A different fixture may be removed during the pod launch.
+            # Comparing counts also misses a creation paired with a deletion.
+            owned = (
+                f"SELECT id FROM datasources WHERE created_by = {lit(self.owner_id)}"
+            )
+            before = set(sql(owned).splitlines())
+            catalog = api.ok("POST", "/api/datasources/mcp-tools", body)
+            expected = "whoami" if label == "notes" else "read_graph"
+            created = set(sql(owned).splitlines()) - before
+            grants = sql(
+                "SELECT count(*) FROM mcp_catalog_grants "
+                f"WHERE editor_id = {lit(self.owner_id)}"
+            )
+            listed = expected in {item["name"] for item in catalog["tools"]}
+            self.report.check(
+                f"{label} draft lists tools without saving or retaining a grant",
+                catalog.get("complete") is True
+                and listed
+                and not created
+                and grants == "0",
+                f"complete={catalog.get('complete')} listed={listed} "
+                f"created={len(created)} grants={grants}",
+            )
         # The owner's connectors as the D5 gate makes them; the second
         # account's as the D3c gate makes its own (no scope mode).
         scope = {"scope_mode": "all"} if who == "owner" else {}
@@ -1926,7 +1962,38 @@ class ManagedMcpGate:
             json.dumps(answers),
         )
 
+    def selection_checks(self, label: str, tool: str) -> None:
+        """Exercise a live lease across a connector-wide removal and reset."""
+        path = f"/api/datasources/{self.connectors[label]}"
+        initial = self.owner.ok("GET", path)["tool_selection"]
+        if initial["mode"] != "all":
+            raise GateError("A new connector should default to All")
+        entry = self.entry(label, "one")
+        self.owner.ok(
+            "PUT",
+            path,
+            {"tool_selection": {**initial, "mode": "selected", "names": []}},
+        )
+        try:
+            result = self.client(entry, [{"tool": tool, "raw": True}])
+            self.report.check(
+                f"{label} existing lease lists zero tools and refuses {tool}",
+                result["status"] == "connected"
+                and result["tools"] == []
+                and "Unknown tool" in (result["calls"][0].get("error") or ""),
+            )
+        finally:
+            self.owner.ok(
+                "PUT",
+                path,
+                {"tool_selection": {**initial, "revision": initial["revision"] + 1}},
+            )
+        self.report.check(
+            f"{label} reset restores {tool}", tool in self.client(entry)["tools"]
+        )
+
     def readonly_checks(self) -> None:
+        self.selection_checks("notes", "whoami")
         lease = self.live_lease("gitea-ro", self.threads["two"]) or {}
         read_only = self.client(
             self.entry("gitea-ro", "two"),

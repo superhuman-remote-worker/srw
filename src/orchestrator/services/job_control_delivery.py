@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from typing import Any, Awaitable, Callable
 
 from fastapi import HTTPException
+from orchestrator.services import mcp_policy
 from orchestrator.database.postgres import (
     _LEASE_RECOVERY_CONTEXT_KEY,
     LEASE_RECOVERY_UNCHANGED_LIMIT,
@@ -214,6 +215,15 @@ def _harness_refusal(
     release, and a job whose protocol is unknown is never refused for it.
     """
 
+    if (
+        mcp_policy.needs_selection(getattr(job_start, "datasources", None))
+        and capabilities.get(mcp_policy.CAPABILITY) is not True
+    ):
+        return (
+            "This harness cannot follow the tool selection of an MCP connector "
+            f"(capabilities.{mcp_policy.CAPABILITY} is not true). Detach the "
+            "job's MCP connectors, or use an image that supports it."
+        )
     if capabilities.get("jobs") is False:
         return "This harness does not run jobs (capabilities.jobs is false)."
     protocols = capabilities.get("model_protocols")
@@ -546,6 +556,12 @@ async def dispatch_job_to_agent(
                     expected_status="processing",
                 )
             return False
+        mcp_policy.bind_selection(
+            getattr(job_start, "datasources", None),
+            kind="job",
+            execution=job_id,
+            agent=agent_id,
+        )
         job_start = job_start.model_copy(update={"recipient": target.recipient})
         delivery_payload, delivery_intent = await _pinned_vm_delivery_intent(
             dependencies,
@@ -1487,6 +1503,20 @@ async def resume_job_on_agent(
         )
         if target is None:
             return False
+        if (
+            mcp_policy.needs_selection(datasources_payload)
+            and target.capabilities.get(mcp_policy.CAPABILITY) is not True
+        ):
+            dependencies.logger.warning(
+                "Resume dispatch: agent %s cannot follow the MCP tool selection "
+                "of job %s",
+                agent_id,
+                job_id,
+            )
+            return False
+        mcp_policy.bind_selection(
+            datasources_payload, kind="job", execution=job_id, agent=agent_id
+        )
         resume_payload["recipient"] = target.recipient.model_dump(mode="json")
         # Never consumed: the agent may die before it used the approval, and
         # it is good for the one stop it names only.

@@ -69,6 +69,8 @@ limits:
   llm_inproc_retries: 3
 
 memory:
+  # Deprecated and off for every role (expert_base.yaml). What a session gets
+  # when its config still sets `memory.enabled: true`.
   budget_tokens: 10000
   max_memories_per_injection: 150
   # Persistent mode has its own writer set: the elapsed-gate interval
