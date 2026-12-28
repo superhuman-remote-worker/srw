@@ -176,6 +176,7 @@ uses, so a workspace on it is the installation image in every respect.
 {{- $templates := list -}}
 {{- if .Values.workspace.builtinTemplates.enabled -}}
 {{- $scope := dict "kind" "Catalog" "name" "shared" -}}
+{{- $pullPolicy := .Values.workspace.builtinTemplates.pullPolicy -}}
 {{- $sizes := .Values.workspace.builtinTemplates.containerResources -}}
 {{- $vmSizes := .Values.workspace.builtinTemplates.vmResources -}}
 {{- $templates = append $templates (dict
@@ -187,7 +188,7 @@ uses, so a workspace on it is the installation image in every respect.
     "spec" (dict "backend" "virtual")) -}}
 {{- $minimalEnvironment := dict
     "image" (include "srw.imageRef" (dict "image" .Values.image.workspaceMinimal))
-    "pullPolicy" (include "srw.defaultPullPolicy" (dict "image" .Values.image.workspaceMinimal)) -}}
+    "pullPolicy" ($pullPolicy | default (include "srw.defaultPullPolicy" (dict "image" .Values.image.workspaceMinimal))) -}}
 {{- $templates = append $templates (dict
     "apiVersion" "srw/v1alpha1"
     "kind" "WorkspaceTemplate"
@@ -200,7 +201,7 @@ uses, so a workspace on it is the installation image in every respect.
       "resources" $sizes)) -}}
 {{- $fullEnvironment := dict
     "image" (include "srw.imageRef" (dict "image" .Values.image.workspace))
-    "pullPolicy" (include "srw.defaultPullPolicy" (dict "image" .Values.image.workspace)) -}}
+    "pullPolicy" ($pullPolicy | default (include "srw.defaultPullPolicy" (dict "image" .Values.image.workspace))) -}}
 {{- $templates = append $templates (dict
     "apiVersion" "srw/v1alpha1"
     "kind" "WorkspaceTemplate"

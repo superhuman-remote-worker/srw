@@ -1178,6 +1178,36 @@ class TestProvisionBasic:
         assert result.startswith("srw-agent-j-")
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "env, overrides, expected",
+        [
+            ({}, {}, {"cpu": "250m", "memory": "512Mi"}),
+            (
+                {"AGENT_CPU_REQUEST": "100m", "AGENT_MEMORY_REQUEST": "256Mi"},
+                {},
+                {"cpu": "100m", "memory": "256Mi"},
+            ),
+            (
+                {"AGENT_CPU_REQUEST": "100m", "AGENT_MEMORY_REQUEST": "256Mi"},
+                {"cpu_request": "200m", "memory_request": "384Mi"},
+                {"cpu": "200m", "memory": "384Mi"},
+            ),
+        ],
+    )
+    async def test_dynamic_requests_follow_chart_unless_overridden(
+        self, monkeypatch, env, overrides, expected
+    ):
+        for key in ("AGENT_CPU_REQUEST", "AGENT_MEMORY_REQUEST"):
+            monkeypatch.setenv(key, env.get(key, ""))
+        p, _ = _make_provisioner()
+        p._core_api.list_namespaced_pod.return_value.items = []
+        assert await p.provision_agent(purpose="job", **overrides)
+        pod = p._core_api.create_namespaced_pod.call_args.kwargs["body"]
+        resources = pod["spec"]["containers"][0]["resources"]
+        assert resources["requests"] == expected
+        assert resources["limits"] == {"cpu": "1000m", "memory": "2Gi"}
+
+    @pytest.mark.asyncio
     async def test_reservation_blocks_job_at_ceiling(self):
         p, conn = _make_provisioner(max_agents=10, reserved_session_slots=2)
 

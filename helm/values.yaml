@@ -2024,6 +2024,9 @@ secrets:
   #    never into this Secret (agents read it whole). Empty = generated once
   #    and kept. See helm/README.md "Bundled Postgres roles".
   create: false
+  # -- Only with create, for disposable trials. Fill missing bundled service
+  # credentials, the session signing key and a separate workspace SSH pair.
+  generateMissing: false
   values: {}
   # -- Separate existing secret for VM SSH key (optional)
   existingVmSshKeySecret: ""
@@ -3696,6 +3699,9 @@ workspace:
     # reloader.enabled (on by default), Reloader restarts the orchestrator so
     # the new start picks it up. With Reloader off, restart it by hand.
     enabled: true
+    # -- Override both built-in container pull policies. Empty follows the
+    # Kubernetes default for each image reference.
+    pullPolicy: ""
     # -- Sizes of the two built-in container templates. cpu and memory are the
     # maximum; requests is what Kubernetes reserves on the node. A Job that
     # names no workspace gets container-full (see workspace.defaults), so these
@@ -4603,8 +4609,7 @@ llm:
     # -- Enable the seed Job. Missing/false leaves system tables untouched.
     enabled: false
 
-    # -- How long the research-provider seed hook (post-install/post-upgrade,
-    # always rendered while the orchestrator has replicas) waits for the
+    # -- How long both the research-provider and model seed hooks wait for the
     # orchestrator's health endpoint before failing the release. 300 s suits a
     # warm cluster; a fresh single-node install that pulls every image and
     # walks Keycloak -> Gitea -> orchestrator needs 900+ (probe 1, 2026-09-04
@@ -4619,6 +4624,7 @@ llm:
     #
     # systemApiKeys:
     #   openrouter:                       # the one-key setup, see docs/models.md
+    #     required: true                  # wait for the key instead of skipping it
     #     secretName: "srw-llm-seed"
     #     key: "openrouter_api_key"
     #   anthropic:                        # optional extra chat provider

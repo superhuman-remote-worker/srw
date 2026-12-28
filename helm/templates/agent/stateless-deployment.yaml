@@ -313,6 +313,11 @@ spec:
         - name: vm-ssh-key
           secret:
             secretName: {{ include "srw.vmSshKeySecretName" . }}
+            {{- if and .Values.secrets.generateMissing (not .Values.secrets.existingVmSshKeySecret) }}
+            # Wait for the keygen Job to populate the Secret before subPath mounts.
+            items:
+              - {key: ssh-privatekey, path: ssh-privatekey}
+            {{- end }}
             defaultMode: 0444
         - name: tmp
           emptyDir:

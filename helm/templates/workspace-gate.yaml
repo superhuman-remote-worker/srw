@@ -57,7 +57,7 @@ spec:
       containers:
         - name: probe
           image: {{ include "srw.imageRef" (dict "image" .Values.connectors.drivers.shim.image) | quote }}
-          imagePullPolicy: {{ include "srw.defaultPullPolicy" (dict "image" .Values.connectors.drivers.shim.image) }}
+          imagePullPolicy: {{ .Values.connectors.drivers.shim.image.pullPolicy | default (include "srw.defaultPullPolicy" (dict "image" .Values.connectors.drivers.shim.image)) }}
           command: ["/srw-driver-shim"]
           args:
             - probe-serve

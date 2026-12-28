@@ -51,7 +51,9 @@ first, especially on shared Fedora hosts or when volumes must use a separate dis
 - **Helm** 3.12+
 - **Workspace SSH Secret** `srw-vm-ssh-key` with matching `ssh-privatekey` and
   `ssh-publickey`, including for container-only installations. The generator's
-  `install.sh` creates or validates this before Helm; manual installs must supply it.
+  `install.sh` creates or validates this before Helm. Supply it for manual
+  installs unless using the [small profile](#small-profile-for-local-trials)
+  or enabling `secrets.generateMissing`.
 - **A `dockerconfigjson` pull secret** if you're pulling private GHCR images. Public images need no credentials.
 
 Optional but recommended:
@@ -352,6 +354,50 @@ cleanup has finished.
 
 ---
 
+## Small profile for local trials
+
+Use [profiles/small.yaml](profiles/small.yaml) on a fresh, trusted, single-node
+K3s installation with the default `local-path` StorageClass, working NetworkPolicy
+and support for privileged FUSE workspaces. Use disposable data. Keep the node
+private and map `127.0.0.1:8443` on your host to node port `30443`. A NodePort can
+also be reachable on the node's other interfaces. The chart supplies a
+self-signed HTTPS gateway.
+
+From the source checkout, install into a new namespace. Use a release chart with
+pinned images for repeatable results.
+
+```bash
+helm dependency build ./helm
+helm install srw ./helm --namespace srw --create-namespace \
+  -f helm/profiles/small.yaml --wait --timeout 30m
+```
+
+Once Helm reports success, retrieve the initial password in a private terminal.
+
+```bash
+kubectl -n srw get secret srw -o jsonpath='{.data.KC_REALM_ADMIN_PASSWORD}' | base64 --decode
+printf '\n'
+```
+
+Open <https://localhost:8443> and sign in as `srwadmin`. Keycloak imports this
+password once. A later password change in Keycloak leaves the original bootstrap
+value in the Secret. Under **Settings → Administration → Models**, connect a
+subscription or configure a provider such as OpenRouter. Choose a tool-capable
+model for both chat and auxiliary. See [Models](../docs/models.md).
+
+The profile keeps the bundled databases, Keycloak, Gitea, Garage, SearXNG, MCP
+and subscription proxy. It uses no cloud folder provider, starts one stateless
+executor and allows up to three on-demand agents with no reserved slots.
+It skips image prewarming and starts with no warm agent. With a zero minimum,
+idle agents can remain after a job finishes. Jobs default to `container-minimal`
+and Sessions to virtual workspaces. The profile reduces requests and PVC sizes
+while retaining the usual resource limits. The requests guide scheduling.
+Host requirements still need measurement.
+
+Keep the same profile, release name, namespace and Secrets across upgrades.
+Back up the data and Secrets together. A fresh offline `helm template` render
+cannot look up the stored credentials and generates new ones.
+
 ## Quick start (evaluation, single command)
 
 For a self-contained evaluation install with everything in-cluster (Postgres,
@@ -382,12 +428,10 @@ see [Secret schema](#secret-schema). No test accounts are created.
 
 After install, follow the printed `NOTES.txt` to back up the encryption key.
 
-Jobs and sessions are refused until chat, auxiliary, embedding (4096-dim) and
-rerank models are configured. No particular provider is required: your own
-OpenAI-compatible server can serve all four. The quickest start is one
-OpenRouter API key, which also covers all four: seed it with `llm.seed` or add
-it under **Settings → Administration → Models** after login. See
-[Models](../docs/models.md).
+Jobs and Sessions need chat and auxiliary models. One tool-capable model can
+fill both roles. Add embedding and rerank models for features that require
+them. Connect a subscription, seed a provider with `llm.seed` or add one under
+**Settings → Administration → Models** after login. See [Models](../docs/models.md).
 
 ---
 
@@ -634,9 +678,24 @@ secrets:
     POSTGRES_PASSWORD: "..."
 ```
 
-Model provider keys do not go into `secrets.values`. In this mode
-`llm.seed.systemApiKeys.<provider>.value` accepts them inline; see
-[Models](../docs/models.md) for the complete OpenRouter seed.
+The [small profile](#small-profile-for-local-trials) also sets
+`secrets.generateMissing: true`. This requires `secrets.create: true` without
+an existing application Secret or External Secrets Operator. It fills in
+missing database, Keycloak, Gitea, MCP and subscription proxy credentials.
+An explicit nonempty `secrets.values` entry wins, followed by the stored value
+and finally a generated value. The database superuser passwords stay in their
+own Secret. The session signing key is also separate and supports either
+`sessionRouter.jwtSecret` or `sessionRouter.jwtSecretName` as an override.
+
+If `secrets.existingVmSshKeySecret` is empty, a one-time Job in the orchestrator
+image generates both halves of an Ed25519 workspace key together. Its service
+account can read and patch only the named SSH Secret. The Job makes that Secret
+immutable, and the next upgrade removes the Job's permissions. Protect access
+to both Kubernetes Secrets and Helm's stored release manifests.
+
+Keep provider keys out of `secrets.values`. Prefer a dedicated Secret referenced
+by the seed or enter the key after login. See [Models](../docs/models.md) for
+the complete OpenRouter seed.
 
 ### Secret schema
 
@@ -1184,9 +1243,11 @@ workspace:
   `virtual`, or a container when their Expert has shell tools and the user may
   use both (see [Which Sessions leave
   Virtual](../examples/manifests/container-workspace-templates.md#which-sessions-leave-virtual)).
-  The image pulls as before too: `Always` for a `latest` tag without
-  a digest, `IfNotPresent` for a pinned tag or a digest, whatever
-  `image.workspace.pullPolicy` says.
+  The built-in templates use `Always` for a `latest` tag without a digest and
+  `IfNotPresent` for a pinned tag or digest. Set `workspace.builtinTemplates.pullPolicy`
+  to override both. The orchestrator uses `agent.resources.requests` for
+  on-demand agents. The stateless executor inherits these resources unless
+  `agent.stateless.resources` is set.
 - **A template name must exist in the shared Catalog** with the matching
   backend. Any template there works, not only a built-in, so you can point every
   container at your own image without forking the chart.

@@ -2342,6 +2342,11 @@ spec:
             - name: UPLOAD_RETENTION_DAYS
               value: {{ .Values.orchestrator.uploadRetentionDays | quote }}
             # Agent pool sizing (AgentProvisioner)
+            {{- $agentRequests := (default dict .Values.agent.resources).requests | default dict }}
+            - name: AGENT_CPU_REQUEST
+              value: {{ $agentRequests.cpu | default "" | quote }}
+            - name: AGENT_MEMORY_REQUEST
+              value: {{ $agentRequests.memory | default "" | quote }}
             - name: MAX_AGENTS
               valueFrom:
                 configMapKeyRef:
@@ -2526,6 +2531,11 @@ spec:
         - name: vm-ssh-key
           secret:
             secretName: {{ include "srw.vmSshKeySecretName" . }}
+            {{- if and .Values.secrets.generateMissing (not .Values.secrets.existingVmSshKeySecret) }}
+            # Wait for the keygen Job to populate the Secret before subPath mounts.
+            items:
+              - {key: ssh-privatekey, path: ssh-privatekey}
+            {{- end }}
             # 0444 (world-readable) so the non-root `srw` user the orchestrator
             # runs as in prod (USER srw, docker/Dockerfile.orchestrator) can read
             # this root:root-owned key. The pod is single-purpose, so world-

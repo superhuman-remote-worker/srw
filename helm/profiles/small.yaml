@@ -1,0 +1,110 @@
+# Single-node trial on K3s with local-path as the default StorageClass.
+# Publish only 127.0.0.1:8443 -> node:30443. See helm/README.md.
+fullnameOverride: srw
+exposure:
+  mode: single-origin
+  singleOrigin:
+    address: localhost
+    publicPort: 8443
+    service:
+      nodePort: 30443
+
+secrets:
+  create: true
+  generateMissing: true
+keycloak:
+  bootstrapAdmin:
+    username: srwadmin
+  resources:
+    requests: {cpu: 100m, memory: 384Mi}
+opencloud:
+  enabled: false
+nextcloud:
+  enabled: false
+codexProxy:
+  enabled: true
+  storageSize: 256Mi
+  resources:
+    requests: {cpu: 25m, memory: 64Mi}
+llm:
+  seed:
+    researchProviderWaitSeconds: 1200
+
+image:
+  orchestrator: {pullPolicy: IfNotPresent}
+  agent: {pullPolicy: IfNotPresent}
+  cockpit: {pullPolicy: IfNotPresent}
+  mcp: {pullPolicy: IfNotPresent}
+  workspace: {pullPolicy: IfNotPresent}
+  workspaceMinimal: {pullPolicy: IfNotPresent}
+connectors:
+  drivers:
+    shim:
+      image: {pullPolicy: IfNotPresent}
+
+agent:
+  pool:
+    minAgents: "0"
+    buffer: "0"
+    maxAgents: "3"
+    reservedJobSlots: "0"
+    reservedSessionSlots: "0"
+  stateless:
+    replicas: 1
+  resources:
+    requests: {cpu: 100m, memory: 256Mi}
+workspace:
+  accessMode: ReadWriteOnce
+  storageClass: local-path
+  storageSize: 2Gi
+  ephemeralStorageClass: local-path
+  prewarm:
+    enabled: false
+  defaults:
+    container: container-minimal
+  builtinTemplates:
+    pullPolicy: IfNotPresent
+    containerResources:
+      requests: {cpu: 0.25, memory: 512Mi}
+
+# Requests are scheduling estimates. Keep the chart's normal limits.
+cockpit:
+  resources:
+    requests: {cpu: 25m, memory: 64Mi}
+searxng:
+  resources:
+    requests: {cpu: 50m, memory: 128Mi}
+mcp:
+  persistence:
+    size: 256Mi
+gitea:
+  storageSize: 2Gi
+  resources:
+    requests: {cpu: 50m, memory: 128Mi}
+garage:
+  enabled: true
+  dataStorageSize: 4Gi
+  capacityBytes: 3221225472
+  resources:
+    requests: {cpu: 50m, memory: 128Mi}
+databases:
+  postgres:
+    storageSize: 2Gi
+    resources:
+      requests: {cpu: 50m, memory: 128Mi}
+  vector:
+    storageSize: 1Gi
+    resources:
+      requests: {cpu: 25m, memory: 64Mi}
+  audit:
+    storageSize: 2Gi
+    resources:
+      requests: {cpu: 50m, memory: 128Mi}
+  gitea:
+    storageSize: 1Gi
+    resources:
+      requests: {cpu: 25m, memory: 64Mi}
+  keycloak:
+    storageSize: 1Gi
+    resources:
+      requests: {cpu: 25m, memory: 64Mi}

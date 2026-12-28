@@ -831,6 +831,9 @@
         "create": {
           "type": "boolean"
         },
+        "generateMissing": {
+          "type": "boolean"
+        },
         "existingSecret": {
           "type": "string"
         }
@@ -3252,6 +3255,7 @@
           "additionalProperties": false,
           "properties": {
             "enabled": {"type": "boolean"},
+            "pullPolicy": {"enum": ["", "IfNotPresent", "Always", "Never"]},
             "containerResources": {
               "type": "object",
               "additionalProperties": false,
