@@ -1445,10 +1445,9 @@ Only `title` is needed. `body` is stored as you send it. `type`, `status`,
 `description`, `tags`, `aliases` and `superseded_by` are fields SRW understands;
 everything else goes into `properties`. The note's id is made from the title and
 its file is `knowledge/<id>.md`, unless you send `id`, `folder` or `path`. If a
-note has that id, the answer is `409 id_exists`. You get the note in
-`detail.note` if the index has it, otherwise `null`. A note
-that is archived or superseded does not hold its title: the new one gets an id
-of its own.
+note has that id, the answer is `409 id_exists` with that note in
+`detail.note`. A note that is archived or superseded does not hold its title:
+the new one gets an id of its own.
 
 Change a note with `PATCH …/notes/{note}`. Send only what should change:
 
