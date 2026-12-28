@@ -477,3 +477,22 @@ def test_repeated_links_among_many_equal_filenames():
         == "[[Pea soup]]  " * 100_000
     )
     assert time.process_time() - start < 1
+
+
+@pytest.mark.parametrize("root", ["wiki", "guide/recipes", ""])
+def test_a_move_uses_the_connected_root(root):
+    prefix = root + "/" if root else ""
+    at = prefix + "party/menu.md"
+    old = prefix + "food/soup.md"
+    new = prefix + "dishes/broth.md"
+    text = f"[[food/soup]] [a](/{old}) [b](../food/soup.md)"
+    if root:
+        text += f" [[{root}/food/soup]] [c]({old})"
+    assert repoint(
+        text,
+        at=at,
+        now_at=at,
+        before=Names([at, old], [], root=root),
+        after=Names([at, new], [], root=root),
+        moved={old: new},
+    ) == text.replace("food/soup", "dishes/broth")

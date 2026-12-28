@@ -544,6 +544,7 @@ async def index_single_note(
     job_id: Optional[uuid.UUID] = None,
     changed_at: Optional[datetime] = None,
     keep_vectors: bool = True,
+    root_path: str = "knowledge",
 ) -> NoteIndexOutcome:
     """Store ONE note in the disposable index: its text, words and links.
 
@@ -608,6 +609,7 @@ async def index_single_note(
             body_line=body_line(text),
             changed_at=changed_at,
             keep_vectors=keep_vectors,
+            root_path=root_path,
         )
     except Exception as exc:
         raise NoteIndexError(exc, note_id) from exc
@@ -1269,6 +1271,7 @@ async def _read_indexed_headers(
     kb_id: uuid.UUID,
     current_map: Dict[str, str],
     indexed_now: Set[str],
+    root_path: str,
 ) -> None:
     """Store what the headers of already indexed notes say, once per KB.
 
@@ -1327,6 +1330,7 @@ async def _read_indexed_headers(
                 blob_sha=sha,
                 embedding_stamp=embedding_stamp,
                 expected=sha,
+                root_path=root_path,
             )
             continue
         fields = await asyncio.to_thread(read_header, path, text)
@@ -1518,6 +1522,7 @@ async def _reindex_snapshot(
                     expected=indexed_map.get(path),
                     movable_paths=delete_paths,
                     keep_vectors=keep_vectors,
+                    root_path=root_path,
                 )
             except NoteIndexError as err:
                 if err.note_id:
@@ -1624,7 +1629,7 @@ async def _reindex_snapshot(
     # A writer may have stored every changed blob already, or a previous
     # run may have stopped between storing the files and resolving links.
     try:
-        await store.resolve_note_links(kb_id)
+        await store.resolve_note_links(kb_id, root_path=root_path)
     except Exception as exc:
         logger.warning("kb_reindex[%s]: resolving links failed: %s", kb_id, exc)
         errors += 1
@@ -1673,6 +1678,7 @@ async def _reindex_snapshot(
                 kb_id=kb_id,
                 current_map=current_map,
                 indexed_now=indexed_now,
+                root_path=root_path,
             )
         except Exception as exc:
             logger.warning(

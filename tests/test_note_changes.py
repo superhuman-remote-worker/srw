@@ -13,6 +13,7 @@ from shared.runtime.knowledge.note_changes import (
     NoteChange,
     apply_note_change,
     reserved_fields_in,
+    split_relationships,
 )
 from shared.runtime.knowledge.note_header import HeaderError, parse_note, split_note
 
@@ -134,6 +135,13 @@ class TestText:
         assert after == (
             "# A\n\nx\n\ny\n\n## Relationships\n**REFERENCES:** [b](b.md)\n"
         )
+
+    def test_append_keeps_a_renamed_relationships_label_and_encoded_path(self):
+        block = "## Relationships\n**REFERENCES:** [soup](../food/Pea%20soup.md), [sale](50%25.md)\n"
+        text = "# Menu\n\n" + block
+        _, links = split_relationships(text)
+        assert [link["target"] for link in links] == ["../food/Pea soup", "50%"]
+        assert apply(text, append="Bread") == "# Menu\n\nBread\n\n" + block
 
     def test_windows_line_ends_stay_everywhere(self):
         text = TASK.replace("\n", "\r\n")

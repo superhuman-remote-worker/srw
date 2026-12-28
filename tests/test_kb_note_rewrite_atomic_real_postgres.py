@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import re
 import uuid
+from datetime import timedelta
 from pathlib import Path
 
 import pytest
@@ -23,6 +24,8 @@ from orchestrator.database.migrate import run_migrations  # noqa: E402
 from orchestrator.services.kb_reindex import note_fields  # noqa: E402
 from shared.runtime.knowledge.chunker import chunk_note  # noqa: E402
 from shared.runtime.services.knowledge_store import KnowledgeStore  # noqa: E402
+
+from tests._kb_api import BASE, HOME, REPO, stage  # noqa: E402, F401
 
 PG_IMAGE = "pgvector/pgvector:pg15"
 VECTOR_MIGRATIONS = (
@@ -388,3 +391,86 @@ async def test_a_rename_with_edited_links_has_no_open_edge(pool):
     )
     assert await store.delete_kb_note(kb, old)
     await put(new, changed)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("root", ["wiki", "guide/recipes", ""])
+async def test_sweep_resolves_paths_from_the_connected_root(api, root):
+    from orchestrator.services.kb_reindex import reindex_kb
+
+    prefix = root + "/" if root else ""
+    kb = uuid.uuid4()
+    api.forge.add_repo("recipes")
+    api.forge.push(
+        "recipes",
+        {
+            prefix + "a/menu.md": "[dish](docs/soup.md) [outside](../../other/soup.md)",
+            prefix + "a/soup.md": "---\nid: local\n---\n",
+            prefix + "docs/soup.md": "---\nid: starter\n---\n",
+        },
+    )
+    result = await reindex_kb(
+        gitea_client=api.forge,
+        store=api.store,
+        embedding_service=None,
+        kb_id=kb,
+        repo_name="recipes",
+        root_path=root,
+    )
+    assert result["errors"] == 0
+    assert await api.store.list_link_targets(kb) == {"menu": ["starter"]}
+
+
+@pytest.mark.asyncio
+async def test_a_plan_still_protects_a_learning_after_a_dotted_rename(api):
+    from orchestrator.services.kb_prefilter import prefilter_kb_tick
+    from orchestrator.services.kb_purge import purge_kb_tick
+
+    api.forge.push(
+        REPO,
+        {
+            "knowledge/old.md": "---\ntype: learning\ncreated: 2020-01-01\n---\n# Bread",
+            "knowledge/menu.md": "---\ntype: plan\n---\n[[soup]]",
+            "knowledge/soup.md": "---\ntype: learning\ncreated: 2020-01-01\n---\n# Soup",
+        },
+    )
+    assert (await api.sweep())["errors"] == 0
+    path = "knowledge/soup.v2.md"
+    await api.ask("PATCH", f"{BASE}/notes/soup", json={"path": path})
+    assert "[[soup.v2]]" in api.forge.text(REPO, "knowledge/menu.md")
+    assert (await api.sweep())["errors"] == 0
+    args = dict(
+        postgres_db=api.ledger, store=api.store, gitea_client=api.forge, kb_id=HOME
+    )
+    archived = await prefilter_kb_tick(**args, min_age=timedelta())
+    assert archived["candidates"] == archived["archived"] == 1
+    assert "archived" in api.forge.text(REPO, "knowledge/old.md")
+    assert "archived" not in api.forge.text(REPO, path)
+    # Even a manual retirement must leave a referenced file safe from purge.
+    await api.ask("PATCH", f"{BASE}/notes/soup", json={"status": "archived"})
+    assert (await api.sweep())["errors"] == 0
+    purged = await purge_kb_tick(**args, grace=timedelta())
+    assert purged["candidates"] == purged["purged"] == 1
+    assert api.forge.text(REPO, "knowledge/old.md") is None
+    assert api.forge.text(REPO, path) is not None
+
+
+@pytest.mark.asyncio
+async def test_a_sweep_with_no_changed_blobs_resolves_an_old_writers_alias(api):
+    api.forge.push(
+        REPO,
+        {
+            "knowledge/starter.md": "---\nid: soup\naliases: [broth]\n---\n",
+            "knowledge/menu.md": "[[broth]]",
+        },
+    )
+    assert (await api.sweep())["errors"] == 0
+    await api.pool.execute(
+        """UPDATE knowledge_links SET target_ref=NULL, target_key=NULL,
+               target_markdown=NULL, target_id='broth'
+           WHERE kb_id=$1 AND source_id='menu'""",
+        HOME,
+    )
+    api.forge.push(REPO, {"ingredients.txt": "Peas"})
+    assert (await api.sweep())["upserted"] == 0
+    assert (await api.store.list_link_targets(HOME))["menu"] == ["soup"]
