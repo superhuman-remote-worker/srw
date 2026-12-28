@@ -1277,7 +1277,7 @@ class TestReindexKbIncremental:
         assert result["status"] == "completed"
         assert result["deleted"] == 1
         store.delete_kb_note.assert_awaited_once_with(
-            kb, "knowledge/gone.md", expected="x"
+            kb, "knowledge/gone.md", expected="x", defer_links=True
         )
 
     @pytest.mark.asyncio
@@ -1310,7 +1310,7 @@ class TestReindexKbIncremental:
         assert result["upserted"] == 1
         assert _stored(store)["movable_paths"] == [old_path]
         store.delete_kb_note.assert_awaited_once_with(
-            kb, old_path, expected="same-blob"
+            kb, old_path, expected="same-blob", defer_links=True
         )
 
     @pytest.mark.asyncio
@@ -1841,7 +1841,7 @@ class TestReindexKbFailureHonesty:
         assert result["status"] == "completed"
         assert result["skipped"] == 1
         store.delete_kb_note.assert_awaited_once_with(
-            kb, "knowledge/bad.md", expected="old"
+            kb, "knowledge/bad.md", expected="old", defer_links=True
         )
 
     @pytest.mark.asyncio

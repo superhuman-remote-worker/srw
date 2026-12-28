@@ -226,6 +226,17 @@ class TestLintKb:
         assert orphans == []
         assert "dead-link" not in _rules(report)
 
+    def test_a_dotted_file_name_keeps_both_notes_connected(self):
+        from shared.runtime.knowledge.gardener import lint_kb
+
+        report = lint_kb(
+            [
+                _note("knowledge/menu.md", "[[v1.2]] [other](../docs/menu.md)"),
+                _note("knowledge/v1.2.md", "# Recipes"),
+            ]
+        )
+        assert {"orphan", "dead-link"}.isdisjoint(_rules(report))
+
     def test_dead_target_in_body_and_related_reported_once(self):
         from shared.runtime.knowledge.gardener import lint_kb
 

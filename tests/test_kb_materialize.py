@@ -697,9 +697,7 @@ class TestMaterializeDelete:
         assert "near-duplicate of x" in message
         assert JOB in message
         store.delete_kb_note.assert_awaited_once_with(uuid.UUID(PROJECT), PATH)
-        store.resolve_note_links.assert_awaited_once_with(
-            uuid.UUID(PROJECT), {PATH, SLUG}
-        )
+        store.resolve_note_links.assert_not_awaited()
         db.begin_knowledge_materialization.assert_awaited_once()
         assert (
             db.begin_knowledge_materialization.await_args.kwargs["operation"]
@@ -2149,6 +2147,30 @@ class TestInlineIndexOnMaterialize:
             )
         assert (result["indexed"], result["embedding"]) == (True, embedding)
         assert (index.await_args.kwargs["embedding_stamp"] is None) is (service is None)
+
+    def test_an_indexed_note_can_still_have_links_pending(self):
+        from orchestrator.services.kb_materialize import store_committed_note
+
+        store = AsyncMock()
+        store.resolve_note_links.side_effect = RuntimeError("unavailable")
+        outcome = NoteIndexOutcome(status="indexed", note_id=SLUG)
+        with patch(
+            "orchestrator.services.kb_materialize.index_single_note",
+            return_value=outcome,
+        ):
+            result = asyncio.run(
+                store_committed_note(
+                    postgres_db=None,
+                    gitea_client=None,
+                    store=store,
+                    embedding_service=None,
+                    project_id=PROJECT,
+                    path=PATH,
+                    content=BODY,
+                    intent_id=None,
+                )
+            )
+        assert result["indexed"] and result["links_pending"]
 
     def test_an_index_failure_leaves_the_note_canonical_and_deferred(self):
         db = _ledger_db()
