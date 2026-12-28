@@ -459,8 +459,8 @@ class NamedMemoryGate(base.SessionGate):
 
     def sessions(self) -> None:
         ask = (
-            "Without calling any tool: is there a check number in what you were given at the "
-            "start? Answer with the number alone, or with NONE."
+            "Without calling any tool now: which check number stands in your memory? "
+            "Answer with the number alone, or with NONE if you have no such number."
         )
         thread = self.start("as Anna", "owner", "one", "Anna")
         self.ran(
