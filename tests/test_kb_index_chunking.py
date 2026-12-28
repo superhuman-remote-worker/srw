@@ -931,10 +931,7 @@ class TestDeleteKbNote:
 
 
 class TestReplaceNoteLinks:
-    """Body markdown links become rows the reindexer rewrites per note (delete +
-    re-insert, mirroring replace_note_chunks). Targets are stored as slugs and
-    resolved to note rows at read time — so a link to a not-yet-indexed note is
-    kept, not dropped (dead links fall out of the read-time join naturally)."""
+    """Each distinct written target survives until the note is replaced."""
 
     @pytest.mark.asyncio
     async def test_deletes_then_inserts_each_target(self):
@@ -996,17 +993,9 @@ class TestReplaceNoteLinks:
         assert "references" in insert
 
     @pytest.mark.asyncio
-    async def test_over_long_target_is_clamped_to_the_column_bound(self):
-        """Live wedge: 17 archive notes could never finish indexing.
-
-        source_id/target_id are VARCHAR(100). An unclamped long `[[wikilink]]`
-        raised "value too long for type character varying(100)" here, and since
-        links are written before stamp_note_indexed the note stayed unstamped —
-        so every later sweep retried it and failed the same way, pinning the
-        whole KB at `partial`.
-        """
+    async def test_long_target_fits_the_index_and_keeps_its_spelling(self):
         store, mock_db, _ = _make_store()
-        long_target = "x" * 250
+        long_target = "茶" * 1000
         n = await store.replace_note_links(
             source_note_row=uuid.uuid4(),
             kb_id=uuid.uuid4(),
@@ -1015,27 +1004,24 @@ class TestReplaceNoteLinks:
         )
         assert n == 1
         [insert] = _inserted_rows(mock_db, "knowledge_links")
-        source_id, target_id = insert[2], insert[3]
-        assert len(target_id) == NOTE_ID_MAX
-        assert target_id == long_target[:NOTE_ID_MAX]
-        assert len(source_id) == NOTE_ID_MAX
+        assert len(insert[2]) == NOTE_ID_MAX
+        assert long_target.startswith(insert[3])
+        assert len(insert[3].encode()) <= 2400
+        assert insert[5] == long_target
 
     @pytest.mark.asyncio
-    async def test_targets_differing_past_the_bound_collapse_to_one_edge(self):
-        """Clamp before dedupe, not after.
-
-        Both of these resolve to the same note, so writing two edges would be
-        redundant — and the dedupe is the only thing keeping them apart.
-        """
+    async def test_paths_with_the_same_first_hundred_characters_stay_distinct(self):
         store, mock_db, _ = _make_store()
         prefix = "z" * NOTE_ID_MAX
+        targets = [prefix + "-one", prefix + "-two"]
         n = await store.replace_note_links(
             source_note_row=uuid.uuid4(),
             kb_id=uuid.uuid4(),
             source_id="a",
-            targets=[prefix + "-one", prefix + "-two"],
+            targets=targets,
         )
-        assert n == 1
+        assert n == 2
+        assert [row[3] for row in _inserted_rows(mock_db, "knowledge_links")] == targets
 
     @pytest.mark.asyncio
     async def test_target_at_the_bound_is_untouched(self):
