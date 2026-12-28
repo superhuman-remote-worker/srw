@@ -198,10 +198,9 @@ class TestKnowledgeNoteParsing:
             ("A > B", "## B\n\nmore"),
         ]
 
-    def test_wikilink_targets_drop_aliases_anchors_and_embeds(self) -> None:
+    def test_wikilink_targets_drop_aliases_and_anchors(self) -> None:
         body = "see [[alpha|A]] and ![[embed]] and [[b#s]] and [x](n.md)"
-        assert gardener._WIKILINK_RE.findall(body) == ["alpha|A", "b#s"]
-        assert gardener._internal_link_targets(body) == ["n", "alpha", "b"]
+        assert gardener._internal_link_targets(body) == ["n", "alpha", "embed", "b"]
 
     def test_h1_trailing_whitespace_run_is_linear(self) -> None:
         # "^#\s+(.+?)\s*$" under MULTILINE: the trailing "\s*" re-split the run.
@@ -223,11 +222,11 @@ class TestKnowledgeNoteParsing:
         ],
     )
     def test_code_in_a_note_is_skipped_in_linear_time(self, body: str) -> None:
-        assert_fast(gardener._without_code, body)
+        assert_fast(gardener.body_links, body)
 
     def test_unclosed_wikilink_openers_are_linear(self) -> None:
         # Each "[[" rescanned the tail for a closing "]]".
-        assert_fast(gardener._WIKILINK_RE.search, "[[" * (HOSTILE // 2))
+        assert_fast(gardener.body_links, "[[" * (HOSTILE // 2))
 
 
 class TestRepositoryUrls:

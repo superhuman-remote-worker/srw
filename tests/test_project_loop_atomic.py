@@ -323,7 +323,7 @@ def test_vector_idempotency_ledgers_are_current_and_in_generated_snapshot():
             REPO_ROOT / "src" / "orchestrator" / "database" / "migrations" / "vector"
         ).glob("*.sql")
     )
-    assert migrations[-1].name == "0036_knowledge_deleted_notes_index.notx.sql"
+    assert migrations[-1].name == "0037_knowledge_link_targets.sql"
     snapshot = (
         REPO_ROOT / "src/orchestrator/database/vector_schema_current.sql"
     ).read_text()
@@ -352,3 +352,4 @@ def test_vector_idempotency_ledgers_are_current_and_in_generated_snapshot():
     assert "description text," in knowledge_index.split(");", 1)[0]
     # 0031: the type a tag or folder names, apart from what counts as work.
     assert "derived_type text" in snapshot
+    assert "target_ref text" in snapshot

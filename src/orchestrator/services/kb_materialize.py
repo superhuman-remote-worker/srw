@@ -1061,6 +1061,8 @@ async def store_committed_note(
             if newest is None:
                 break
             (text, blob_sha), expected = newest, outcome.blob_sha
+        if outcome.status == "indexed":
+            await store.resolve_note_links(kb_id, {path, outcome.note_id, *movable})
     except Exception as e:  # noqa: BLE001 — non-fatal by contract
         logger.error(
             "kb-materialize: inline index of %s failed — deferred:%s: %r — "
@@ -1946,7 +1948,7 @@ async def drop_note_rows(*, store: Any, project_id: str, slug: str, path: str) -
         return False
     dropped = False
     try:
-        dropped = bool(await store.delete_kb_note(project_uuid, path)) or dropped
+        dropped = bool(await store.delete_kb_note(project_uuid, path))
     except Exception:  # noqa: BLE001 — the sweep self-heals
         logger.warning(
             "kb-materialize: row cleanup by path failed for %s/%s (sweep will reap)",
@@ -1961,6 +1963,15 @@ async def drop_note_rows(*, store: Any, project_id: str, slug: str, path: str) -
         logger.debug(
             "kb-materialize: legacy row cleanup skipped for %s/%s", project_id, slug
         )
+    if dropped:
+        try:
+            await store.resolve_note_links(project_uuid, {path, slug})
+        except Exception:
+            logger.warning(
+                "kb-materialize: links after deleting %s await sweep",
+                path,
+                exc_info=True,
+            )
     return dropped
 
 

@@ -378,7 +378,7 @@ class TestIndexSingleNote:
         stored = _stored(store)
         assert stored["blob_sha"] == "deadbeef"
         assert stored["embedding_version"] == EMBEDDING_VERSION
-        assert stored["links"] == ["other"]
+        assert [link.ref for link in stored["links"]] == ["other"]
         assert [c.chunk_ix for c in stored["chunks"]] == [0]
         assert stored["expected"] is ANY_VERSION
 
@@ -1005,7 +1005,7 @@ class TestReindexKbIncremental:
         assert note_kwargs["path"] == "knowledge/nested/note.md"
         assert note_kwargs["note_id"] == "note"  # basename, never nested path
         assert "External vault insight" in note_kwargs["body"]
-        assert _stored(store)["links"] == ["related-note"]
+        assert [link.ref for link in _stored(store)["links"]] == ["related-note"]
         assert len(note_kwargs["chunks"]) == 1
         wm_kwargs = store.upsert_watermark.await_args[1]
         assert wm_kwargs["indexed_commit"] == "head-sha"
@@ -1192,7 +1192,7 @@ class TestReindexKbIncremental:
     async def test_populates_links_from_body_markdown(self):
         # The reindexer extracts a note's outbound body markdown links and writes
         # them to the link table (the kg-less kb_related backend). Link targets
-        # are the basenames of `[...](slug.md)` links.
+        # keep their paths and extensions for resolution.
         kb = uuid.uuid4()
         wm = KbWatermark(
             kb_id=kb, indexed_commit="old", pipeline_version=CURRENT_VERSION
@@ -1213,7 +1213,10 @@ class TestReindexKbIncremental:
             repo_name="r",
         )
         assert result["status"] == "completed"
-        assert _stored(store)["links"] == ["other-note", "third"]
+        assert [(link.ref, link.markdown) for link in _stored(store)["links"]] == [
+            ("other-note.md", True),
+            ("third.md", True),
+        ]
 
     @pytest.mark.asyncio
     async def test_link_targets_include_wikilinks_and_related_frontmatter(self):
@@ -1246,10 +1249,10 @@ class TestReindexKbIncremental:
         )
         assert result["status"] == "completed"
         targets = _stored(store)["links"]
-        assert sorted(targets) == [
+        assert sorted(link.ref for link in targets) == [
             "body_wikilink",
             "from_frontmatter",
-            "md_link",
+            "md_link.md",
         ]
 
     @pytest.mark.asyncio
@@ -1584,7 +1587,7 @@ class TestReindexKbIncremental:
         ("pipeline", "stored"),
         [
             # Files are read as text differently: every one is read again.
-            (CURRENT_VERSION.replace("parser-v1", "parser-v0"), 2),
+            (CURRENT_VERSION.replace("parser-v2", "parser-v1"), 2),
             # Another model: the stored text gets other vectors, no file is read.
             (CURRENT_VERSION.replace("qwen3", "old-model"), 0),
         ],

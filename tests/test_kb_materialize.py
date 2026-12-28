@@ -697,6 +697,9 @@ class TestMaterializeDelete:
         assert "near-duplicate of x" in message
         assert JOB in message
         store.delete_kb_note.assert_awaited_once_with(uuid.UUID(PROJECT), PATH)
+        store.resolve_note_links.assert_awaited_once_with(
+            uuid.UUID(PROJECT), {PATH, SLUG}
+        )
         db.begin_knowledge_materialization.assert_awaited_once()
         assert (
             db.begin_knowledge_materialization.await_args.kwargs["operation"]
@@ -1386,6 +1389,7 @@ class TestDeleteEndpoints:
             return_value={"path": PATH, "blob_sha": _blob_sha(BODY)}
         )
         store.delete_kb_note = AsyncMock(return_value=True)
+        store.resolve_note_links = AsyncMock()
         store.delete_note = AsyncMock(return_value=False)
         store_cls.return_value = store
         deps = _knowledge_deps(store=_ledger_db(), gitea=g, vector=MagicMock())
@@ -1457,6 +1461,7 @@ class TestDeleteEndpoints:
             return_value={"path": PATH, "blob_sha": _blob_sha(BODY)}
         )
         store.delete_kb_note = AsyncMock(return_value=True)
+        store.resolve_note_links = AsyncMock()
         store.delete_note = AsyncMock(return_value=False)
         store_cls.return_value = store
         deps = _knowledge_deps(
@@ -1986,7 +1991,7 @@ class TestInlineIndexOnMaterialize:
                     project_id=PROJECT,
                     slug=SLUG,
                     content=BODY,
-                    store=MagicMock(),
+                    store=AsyncMock(),
                     embedding_service=AsyncMock(),
                 )
             )
@@ -2029,7 +2034,7 @@ class TestInlineIndexOnMaterialize:
                     slug=SLUG,
                     content=BODY,
                     job_id=job,
-                    store=MagicMock(),
+                    store=AsyncMock(),
                     embedding_service=AsyncMock(),
                 )
             )
@@ -2060,7 +2065,7 @@ class TestInlineIndexOnMaterialize:
                     project_id=PROJECT,
                     slug=SLUG,
                     content=BODY,
-                    store=MagicMock(),
+                    store=AsyncMock(),
                     embedding_service=AsyncMock(),
                 )
             )
@@ -2091,7 +2096,7 @@ class TestInlineIndexOnMaterialize:
                     slug=SLUG,
                     content=BODY,
                     job_id="not-a-uuid",
-                    store=MagicMock(),
+                    store=AsyncMock(),
                     embedding_service=AsyncMock(),
                 )
             )
@@ -2138,7 +2143,7 @@ class TestInlineIndexOnMaterialize:
                     project_id=PROJECT,
                     slug=SLUG,
                     content=BODY,
-                    store=MagicMock(),
+                    store=AsyncMock(),
                     embedding_service=service,
                 )
             )
@@ -2162,7 +2167,7 @@ class TestInlineIndexOnMaterialize:
                     project_id=PROJECT,
                     slug=SLUG,
                     content=BODY,
-                    store=MagicMock(),
+                    store=AsyncMock(),
                     embedding_service=AsyncMock(),
                 )
             )
@@ -2188,7 +2193,7 @@ class TestInlineIndexOnMaterialize:
                     project_id=PROJECT,
                     slug=SLUG,
                     content=BODY,
-                    store=MagicMock(),
+                    store=AsyncMock(),
                     embedding_service=AsyncMock(),
                 )
             )

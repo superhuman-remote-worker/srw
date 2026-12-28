@@ -144,3 +144,214 @@ async def test_a_note_is_stored_whole_or_not_at_all(pool):
     assert await seen() == ("# Two", "sha-2", ["# Two"], ["c"])
     await put("", "sha-3", [])
     assert await seen() == ("", "sha-3", [], [])
+
+
+@pytest.mark.asyncio
+async def test_inline_writes_reconsider_the_names_that_changed(pool):
+    from orchestrator.services.kb_materialize import (
+        drop_note_rows,
+        store_committed_note,
+    )
+    from shared.runtime.services.knowledge_queries import read_links
+
+    store = KnowledgeStore(db=pool, embedding_service=None)
+    kb = uuid.uuid4()
+
+    async def write(path, text):
+        result = await store_committed_note(
+            postgres_db=None,
+            gitea_client=None,
+            store=store,
+            embedding_service=None,
+            project_id=str(kb),
+            path="knowledge/" + path,
+            content=text,
+            intent_id=None,
+        )
+        assert result["indexed"], result
+
+    async def targets():
+        rows = await pool.fetch(
+            "SELECT target_ref, target_id FROM knowledge_links WHERE kb_id=$1", kb
+        )
+        return dict(rows)
+
+    await write(
+        "party/menu.md",
+        '---\nrelated: [starter]\nabout: "[[Winter soup]]"\n---\n'
+        '[[soup#Serve|Soup]] [[dinner]] [pie](../Apple%20pie.md#cut "Serve") '
+        "[[photo.png]] ![picture](photo.jpg) `[[example]]`",
+    )
+    await write(
+        "recipes/soup.md", "---\nid: dinner\naliases: [starter, Winter soup]\n---\n"
+    )
+    await write("Apple pie.md", "---\nid: pudding\n---\n")
+    assert await targets() == {
+        "soup": "dinner",
+        "dinner": "dinner",
+        "Winter soup": "dinner",
+        "starter": "dinner",
+        "../Apple%20pie.md": "pudding",
+        "example": "example",
+    }
+    await write("party/soup.md", "---\nid: lunch\naliases: starter\n---\n")
+    assert (await targets())["soup"] == "lunch"
+    assert (await targets())["starter"] == "starter"  # ambiguous
+    await write("party/soup.md", "---\nid: snack\n---\n")
+    assert (await targets())["starter"] == "dinner"
+    assert (await targets())["soup"] == "snack"
+    await write("recipes/soup.md", "---\nid: dinner\n---\n")
+    assert (await targets())["starter"] == "starter"
+    await write("dinner.md", "---\nid: special\n---\n")
+    assert (await targets())["dinner"] == "special"
+
+    for path, slug in [("party/soup.md", "snack"), ("dinner.md", "special")]:
+        assert await drop_note_rows(
+            store=store, project_id=str(kb), slug=slug, path="knowledge/" + path
+        )
+    assert (await targets())["soup"] == (await targets())["dinner"] == "dinner"
+    menu = await pool.fetchrow(
+        "SELECT id, note_id FROM knowledge_index WHERE kb_id=$1 AND note_id='menu'", kb
+    )
+    links = (await read_links(pool, kb, [menu]))[menu["id"]]
+    assert [i for i, _ in links.outgoing] == ["dinner", "pudding"]
+    assert set(links.unresolved) == {"Winter soup", "example", "starter"}
+    assert await store.resolve_note_links(kb) == 0
+    assert await drop_note_rows(
+        store=store, project_id=str(kb), slug="pudding", path="knowledge/Apple pie.md"
+    )
+    links = (await read_links(pool, kb, [menu]))[menu["id"]]
+    assert "../Apple%20pie.md" in links.unresolved
+
+
+@pytest.mark.asyncio
+async def test_a_push_can_move_a_note_without_touching_its_sources(pool):
+    from unittest.mock import AsyncMock
+
+    from orchestrator.services.kb_reindex import reindex_kb
+    from shared.runtime.services.forge import git_blob_sha
+
+    store = KnowledgeStore(db=pool, embedding_service=None)
+    kb = uuid.uuid4()
+    forge = AsyncMock()
+    files = {
+        "knowledge/menu.md": "[[soup]] [[dinner]] [[lunch]]",
+        "knowledge/soup.md": "---\nid: dinner\n---\n",
+    }
+
+    async def sweep(head):
+        forge.get_branch_head_sha.return_value = head
+        forge.list_tree.return_value = [
+            {"type": "blob", "path": path, "sha": git_blob_sha(text.encode())}
+            for path, text in files.items()
+        ]
+        forge.get_file_content.side_effect = lambda repo, path, ref=None: files[path]
+        result = await reindex_kb(
+            gitea_client=forge,
+            store=store,
+            embedding_service=None,
+            kb_id=kb,
+            repo_name="recipes",
+        )
+        assert result["status"] == "completed", result
+        return result
+
+    await sweep("one")
+    # Rows written by an older agent have only an id.
+    await pool.execute(
+        """INSERT INTO knowledge_links(source_note_row,kb_id,source_id,target_id)
+           SELECT id,kb_id,note_id,'dinner' FROM knowledge_index
+           WHERE kb_id=$1 AND note_id='menu'""",
+        kb,
+    )
+
+    async def targets():
+        return dict(
+            await pool.fetch(
+                "SELECT target_ref, target_id FROM knowledge_links WHERE kb_id=$1", kb
+            )
+        )
+
+    assert (await targets())["soup"] == "dinner"
+    files["knowledge/lunch.md"] = files.pop("knowledge/soup.md")
+    assert (await sweep("two"))["upserted"] == 1
+    assert await targets() == {
+        "soup": "soup",
+        "lunch": "dinner",
+        "dinner": "dinner",
+        None: "dinner",
+    }
+    files["knowledge/dinner.md"] = "---\nid: dessert\n---\n"
+    await sweep("three")
+    assert (await targets())["dinner"] == "dessert"
+    assert (await targets())[None] == "dinner"
+    assert await store.resolve_note_links(kb) == 0
+    assert [n["id"] for n in await store.get_inbound_links(kb, "dinner")] == ["menu"]
+    del files["knowledge/lunch.md"]
+    assert (await sweep("four"))["deleted"] == 1
+    assert (await targets())["lunch"] == "lunch"
+
+
+@pytest.mark.asyncio
+async def test_long_open_paths_and_two_link_styles_with_the_same_spelling(pool):
+    from shared.runtime.knowledge.note_links import link_targets
+    from shared.runtime.services.knowledge_queries import read_links
+
+    store = KnowledgeStore(db=pool, embedding_service=None)
+    kb = uuid.uuid4()
+    menu = await _note(store, kb)
+    for path, note_id in [
+        ("knowledge/pie.md", "plain"),
+        ("knowledge/recipes/sides/pie.md", "side"),
+    ]:
+        await store.upsert_kb_note(
+            kb, note_id, path, note_id, "learning", "text", None, None
+        )
+    long_path = "party/" * 24 + "menu.md"
+    refs = link_targets(f"[[sides/pie.md]] [pie](sides/pie.md) [menu]({long_path})")
+    assert await store.replace_note_links(menu, kb, "a", refs) == 3
+    assert await store.resolve_note_links(kb, {"a"}) == 2
+    links = (await read_links(pool, kb, [{"id": menu, "note_id": "a"}]))[menu]
+    assert links.unresolved == [long_path]
+    assert dict(links.outgoing) == {"plain": "plain", "side": "side"}
+    await store.upsert_kb_note(
+        kb, "food", "knowledge/" + long_path, "Menu", "learning", "text", None, None
+    )
+    assert await store.resolve_note_links(kb, {"food"}) == 1
+    links = (await read_links(pool, kb, [{"id": menu, "note_id": "a"}]))[menu]
+    assert links.unresolved == []
+    assert len(links.outgoing) == 3
+
+
+@pytest.mark.asyncio
+async def test_a_rename_with_edited_links_has_no_open_edge(pool):
+    from shared.runtime.knowledge.note_links import Named, Names, link_targets, repoint
+    from shared.runtime.services.knowledge_queries import read_links
+
+    store = KnowledgeStore(db=pool, embedding_service=None)
+    kb = uuid.uuid4()
+    source = await _note(store, kb)
+    old, new = "knowledge/food/soup.md", "knowledge/food/Pea soup.md"
+    text = "---\nrelated: [soup]\n---\n[[soup]] [soup](food/soup.md)"
+
+    async def put(path, text):
+        await store.upsert_kb_note(
+            kb, "lunch", path, "Lunch", "learning", "", None, None
+        )
+        await store.replace_note_links(source, kb, "a", link_targets(text))
+        await store.resolve_note_links(kb)
+        links = (await read_links(pool, kb, [{"id": source, "note_id": "a"}]))[source]
+        assert links.outgoing == [("lunch", "Lunch")]
+        assert links.unresolved == []
+
+    await put(old, text)
+    changed = repoint(
+        text,
+        at="knowledge/a.md",
+        now_at="knowledge/a.md",
+        before=Names([old], [Named(old, "lunch")]),
+        after=Names([new], [Named(new, "lunch")]),
+        moved={old: new},
+    )
+    assert await store.delete_kb_note(kb, old)
+    await put(new, changed)
