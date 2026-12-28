@@ -768,6 +768,10 @@ orchestrator:
       cpu: "500m"
   # -- Auto-assign jobs to idle agents
   autoAssignEnabled: "true"
+  # -- How many messages an hour the same two running agents may exchange
+  # (message_peer), both directions together, and no text twice. It stops two
+  # agents that answer each other without end. 0: no such brake.
+  peerMessagesPerHour: 20
   # -- The job dispatcher's own safeguards against a stall.
   dispatcher:
     # -- Log an error when the dispatcher has made no scheduling pass for

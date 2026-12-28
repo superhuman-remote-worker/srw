@@ -130,6 +130,9 @@ _POST_SPLIT_OVERLAY_ADDITIONS: dict[str, tuple[str, ...]] = {
         # new section (on in the shared root, off in the worker overlay, like
         # memory), so the whole section is the addition.
         "knowledge_injection",
+        # 2026-12-28: the shared root states the group of the other running
+        # agents, off (both roles; the dataclass default).
+        "tools.peers",
     ),
     # U3 WP1: the persistent loop reads limits.llm_inproc_retries (it was a
     # hard-coded 3); the overlay pins the historical 3 against the dataclass
@@ -149,6 +152,7 @@ _POST_SPLIT_OVERLAY_ADDITIONS: dict[str, tuple[str, ...]] = {
         # 2026-12-23: the session overlay grants the task list, which the
         # runtime used to add on its own (differs from the dataclass default).
         "tools.tasks",
+        "tools.peers",
     ),
 }
 #: Keys later work packages DELETED from an overlay after the baseline was

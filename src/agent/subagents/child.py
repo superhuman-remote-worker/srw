@@ -59,6 +59,9 @@ logger = logging.getLogger(__name__)
 CONTROL_PLANE_CATEGORIES = frozenset(
     {
         "delegation",
+        # A child shares its parent's credential, so to the other agents it
+        # would be its parent.
+        "peers",
         "core",
         "communication",
         "loop",
@@ -960,6 +963,8 @@ def rebase_context(
     ctx._instruction_read_stamps = {}
     ctx._pending_memories = []
     ctx._delivered_reply_keys = set()
+    ctx._unconfirmed_peer_keys = set()
+    ctx._restored_reply_keys = set()
     ctx._source_registry = {}
     ctx._current_phase = None
     ctx._current_phase_number = None

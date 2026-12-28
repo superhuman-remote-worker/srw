@@ -281,6 +281,9 @@ def parse_git_swap_fallback(raw: str | None) -> str:
 class DeploymentSettings:
     #: Auto-assignment toggle (default on).
     auto_assign_enabled: bool
+    #: Messages an hour between the same two running agents (``message_peer``),
+    #: both directions together, and no text twice; 0 turns this brake off.
+    peer_messages_per_hour: int
     #: Session admission reads the same default-off gate that renders the
     #: generic stateless executor Deployment. Helm supplies this explicitly to
     #: the orchestrator; an unset/local process preserves pinned behavior.
@@ -481,6 +484,14 @@ class DeploymentSettings:
     def from_environment(cls) -> DeploymentSettings:
         return cls(
             auto_assign_enabled=_enabled("AUTO_ASSIGN_ENABLED", "true"),
+            peer_messages_per_hour=int(
+                parse_positive_number(
+                    "PEER_MESSAGES_PER_HOUR",
+                    os.environ.get("PEER_MESSAGES_PER_HOUR"),
+                    default=20,
+                    minimum=0,
+                )
+            ),
             stateless_session_enabled=_enabled("STATELESS_SESSION_ENABLED"),
             stateless_worker_enabled=_enabled("STATELESS_WORKER_ENABLED"),
             stateless_worker_default_enabled=_enabled(

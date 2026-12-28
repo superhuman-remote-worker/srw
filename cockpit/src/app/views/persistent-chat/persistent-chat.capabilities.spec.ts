@@ -1451,6 +1451,25 @@ describe('the continuation a delegation-batch recovery wrote', () => {
     }
   });
 
+  it('shows who wrote and what, when the event is a message of another agent', async () => {
+    const chat = sessionState() as any;
+    chat.visibleTurns.set([
+      {kind: 'system', id: 'peer', content: 'WHAT THE MODEL READS', timestamp: 0,
+        peerMessage: {kind: 'message', from: 'HALL (job:3f9c1a2b)', text: 'Is the oven <b>free</b>?'}},
+    ]);
+    const fixture = await mountChat(chat, api, false);
+    try {
+      const line = fixture.nativeElement.querySelector('[data-testid="peer-message"]') as HTMLElement;
+      expect(line.getAttribute('title')).toBe('WHAT THE MODEL READS');
+      expect(line.querySelector('.peer-message-text')!.textContent).toBe('Is the oven <b>free</b>?');
+      expect(line.textContent).toContain('chat.system.peerMessage');
+      expect(line.textContent).not.toContain('WHAT THE MODEL READS');
+    } finally {
+      fixture.destroy();
+      TestBed.resetTestingModule();
+    }
+  });
+
   it('leaves an event without the marker as the plain line it always was', async () => {
     const chat = sessionState() as any;
     chat.visibleTurns.set([{kind: 'system', id: 'legacy', content: 'report of the orphaned child', timestamp: 0}]);

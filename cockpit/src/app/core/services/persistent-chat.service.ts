@@ -30,6 +30,7 @@ import {
   ConversationState,
   EMPTY_CONVERSATION,
   isAssistantTurn,
+  parsePeerMessage,
   SystemTurn,
   ToolCallEvent,
   Turn,
@@ -7595,8 +7596,7 @@ export class PersistentChatService {
   }
 
   /** Add a system line to the transcript; returns its id. */
-  private _systemMessage(content: string): string {
-    const id = makeLocalId('sys');
+  private _systemMessage(content: string, id = makeLocalId('sys')): string {
     this.dispatch({
       type: 'system_message',
       id,
@@ -8454,6 +8454,7 @@ export class PersistentChatService {
       'control_pending',
       'pending_input_delivery',
       'pending_scheduled_wake',
+      'pending_peer_message',
       'pending_child',
       'pending_job_wake',
       'active_job',
@@ -9849,16 +9850,18 @@ export class PersistentChatService {
         break;
 
       case 'session.event':
-        // A system notice was injected into the running session
-        // (currently: a worker job this session created finished —
-        // knowledge-base/knowledge/features/session_wake_on_job_completion.md). Required,
-        // not polish: /api/input broadcasts nothing on its own and no
-        // frame carries user-message content, so without this the user
-        // watches a turn start and stream a reply with no visible
-        // prompt — the agent apparently talking to itself. Matches the
-        // muted system line the same row gets on history reload
-        // (role='event' in historyToTurns).
-        this._systemMessage((params['content'] as string) || '');
+        // The server put something into the session that starts a turn: a
+        // worker job this session created finished, a planned wake fired, or
+        // another agent wrote. Required, not polish: no other frame carries
+        // it, so without this the user watches a turn start and stream a
+        // reply with no visible prompt — the agent apparently talking to
+        // itself. Matches the muted system line the same row gets on history
+        // reload (role='event' in historyToTurns) and has its ID, so a page
+        // that shows the row already keeps one line.
+        this._systemMessage(
+          (params['content'] as string) || '',
+          (params['id'] as string) || undefined,
+        );
         break;
 
       case 'session.suspended':
@@ -10625,6 +10628,7 @@ export function historyToTurns(messages: HistoryMessage[]): Turn[] {
     // the viewer's language instead of the text written for the model.
     if (m.role === 'event') {
       const subagentRecovery = parseSubagentRecoveryContinuation(m.metrics);
+      const peerMessage = parsePeerMessage(m.content || '');
       // The continuation carries the abandoned turn's number, and the
       // successor answers it as that same turn. Everything the turn holds so
       // far came from the run it replaced, which the journal replay of the
@@ -10638,6 +10642,7 @@ export function historyToTurns(messages: HistoryMessage[]): Turn[] {
         content: m.content || '',
         timestamp: ts,
         ...(subagentRecovery ? { subagentRecovery } : {}),
+        ...(peerMessage ? { peerMessage } : {}),
       });
       continue;
     }

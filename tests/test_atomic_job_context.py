@@ -99,6 +99,17 @@ async def db(pg_dsn):
             )
             """
         )
+        await conn.execute(
+            """
+            CREATE TABLE peer_messages (
+                id uuid PRIMARY KEY,
+                recipient_kind text NOT NULL,
+                recipient_id uuid NOT NULL,
+                state text NOT NULL,
+                settled_at timestamptz
+            )
+            """
+        )
     try:
         yield database
     finally:

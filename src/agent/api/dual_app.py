@@ -53,6 +53,7 @@ from agent.agent import UniversalAgent
 from shared.runtime.core.loader import resolve_config_path
 from agent.core.phase import push_evidence_snapshot
 from shared.runtime.core.workspace_backend import completion_error_payload
+from shared.job_steering import queued_reply_key
 from shared.phase_boundary_approval import (
     PHASE_APPROVAL_CAPABILITY,
     PHASE_APPROVAL_KEY,
@@ -456,6 +457,11 @@ _guidance_inbox: Dict[str, List[Dict[str, Any]]] = {}
 # with a wall-clock floor so a stuck agent still sees it.
 _reply_inbox: Dict[str, List[Dict[str, Any]]] = {}
 
+# Messages of other running agents (``message_peer``), read from their own
+# table and carried in a field of their own. They reach the conversation the
+# same way, on the next tool-node pass, and leave the inbox once confirmed.
+_peer_inbox: Dict[str, List[Dict[str, Any]]] = {}
+
 
 def get_pending_guidance(job_id: str) -> List[Dict[str, Any]]:
     """Public helper for the worker graph: pending guidance for ``job_id``."""
@@ -464,7 +470,7 @@ def get_pending_guidance(job_id: str) -> List[Dict[str, Any]]:
 
 def get_queued_replies(job_id: str) -> List[Dict[str, Any]]:
     """Public helper for the worker graph: queued replies for ``job_id``."""
-    return list(_reply_inbox.get(job_id, []))
+    return [*_reply_inbox.get(job_id, []), *_peer_inbox.get(job_id, [])]
 
 
 def ack_guidance(
@@ -492,7 +498,14 @@ def ack_guidance(
                 kwargs["reply_threads"] = list(reply_threads)
             if reply_keys is not None:
                 kwargs["reply_keys"] = list(reply_keys)
-            await client.ack_job_guidance(job_id, **kwargs)
+            if not await client.ack_job_guidance(job_id, **kwargs):
+                return
+            left = [
+                entry
+                for entry in _peer_inbox.get(job_id, [])
+                if queued_reply_key(entry) not in set(reply_keys or ())
+            ]
+            _replace_inbox(_peer_inbox, job_id, left, "Peer messages")
         except Exception as e:
             logger.debug(f"Guidance ack for job {job_id} failed (will redeliver): {e}")
 
@@ -554,6 +567,7 @@ def _update_guidance_inbox(response: Dict[str, Any]) -> None:
         response.get("queued_replies"),
         "Queued replies",
     )
+    _replace_inbox(_peer_inbox, job_id, response.get("peer_messages"), "Peer messages")
 
 
 async def _handle_heartbeat_intents(response: Dict[str, Any]) -> None:
@@ -901,6 +915,7 @@ async def _reset_to_idle(
         # Guidance is job-scoped; anything unrendered is still pending in job
         # context on the orchestrator and will be redelivered on re-dispatch.
         _guidance_inbox.clear()
+        _peer_inbox.clear()
 
         if _pod_state == PodState.SESSION and not skip_session_cleanup:
             try:

@@ -159,6 +159,7 @@ from orchestrator.database.repositories.agent_memories import (
 from orchestrator.database.repositories.personal_memory import (
     PersonalMemoryRepository,
 )
+from orchestrator.database.repositories.peer_messages import read_by_job
 from orchestrator.database.repositories.past_sessions import (
     PastSessionScope,
     PastSessionsRepository,
@@ -15556,6 +15557,9 @@ class PostgresDB:
                         except ValueError:
                             pass
 
+                # Messages of other agents have a table of their own.
+                peers_read = await read_by_job(conn, uuid_val, reply_key_set)
+
                 ctx = row.get("context") or {}
                 if isinstance(ctx, str):
                     ctx = json_module.loads(ctx)
@@ -15638,7 +15642,7 @@ class PostgresDB:
                         moved += 1
 
                 if moved == 0:
-                    return 0
+                    return peers_read
 
                 await conn.execute(
                     "UPDATE jobs "
@@ -15656,7 +15660,7 @@ class PostgresDB:
                     uuid_val,
                     consumed_context_keys,
                 )
-                return moved
+                return moved + peers_read
 
     async def append_verification_round(
         self, job_id: str, record: Dict[str, Any]

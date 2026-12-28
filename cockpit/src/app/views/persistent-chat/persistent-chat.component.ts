@@ -228,6 +228,8 @@ const TOOL_LABELS: Record<string, string> = {
     message_agent: 'Messaging subagent',
     stop_agent: 'Stopping subagent',
     list_agents: 'Listing subagents',
+    list_peers: 'Looking for other agents',
+    message_peer: 'Messaging another agent',
 
     // Job lifecycle
     mark_complete: 'Marking complete',
@@ -265,6 +267,7 @@ const CATEGORY_NOUNS_ONE: Record<string, string> = {
     cloud: 'cloud op',
     communication: 'message',
     delegation: 'delegation',
+    peers: 'agent lookup',
     orchestrator: 'fleet op',
     evaluation: 'eval',
     agent_catalog: 'catalog lookup',
@@ -302,6 +305,7 @@ const CATEGORY_NOUNS: Record<string, string> = {
     cloud: 'cloud ops',
     communication: 'messages',
     delegation: 'delegations',
+    peers: 'agent lookups',
     orchestrator: 'fleet ops',
     evaluation: 'evals',
     agent_catalog: 'catalog lookups',
@@ -344,6 +348,7 @@ const CATEGORY_LABELS: Record<string, string> = {
     cloud: 'Cloud storage',
     communication: 'Communication',
     delegation: 'Delegating work',
+    peers: 'Other agents',
     orchestrator: 'Fleet management',
     evaluation: 'Evaluation',
 };
@@ -1736,6 +1741,16 @@ export function draftDefaultsRetryShown(isDraftSession: boolean, defaultsError: 
                       @if (r.retired) {
                         · {{ 'chat.system.subagentRecovery.retired' | transloco:{count: r.retired} }}
                       }
+                    </span>
+                  </div>
+                } @else if (turn.peerMessage; as peer) {
+                  <!-- Another running agent wrote. The rules the model gets
+                       around the message stay on hover. -->
+                  <div class="system-message" data-testid="peer-message" [attr.title]="turn.content">
+                    <app-icon size="sm" class="system-icon">forum</app-icon>
+                    <span class="peer-message">
+                      <span>{{ (peer.kind === 'unread' ? 'chat.system.peerUnread' : 'chat.system.peerMessage') | transloco: {from: peer.from} }}</span>
+                      <span class="peer-message-text">{{ peer.text }}</span>
                     </span>
                   </div>
                 } @else {

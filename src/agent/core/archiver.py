@@ -754,7 +754,11 @@ class LLMArchiver:
             is_context_injection,
             is_legacy_injection,
         )
-        from shared.runtime.core.message_markers import is_protected_message
+        from shared.runtime.core.message_markers import (
+            PERSIST_ROLE_EVENT,
+            PERSIST_ROLE_KEY,
+            is_protected_message,
+        )
 
         try:
             conversation = [m for m in messages if not isinstance(m, SystemMessage)]
@@ -787,6 +791,13 @@ class LLMArchiver:
                     "content": content,
                     "content_preview": self._truncate_string(content, 500),
                 }
+                if (
+                    getattr(msg, "additional_kwargs", {}).get(PERSIST_ROLE_KEY)
+                    == PERSIST_ROLE_EVENT
+                ):
+                    # A child's report or a message of another agent: nobody
+                    # typed it.
+                    input_entry["event"] = True
 
                 # Add tool-specific fields
                 if isinstance(msg, ToolMessage):

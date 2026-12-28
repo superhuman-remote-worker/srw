@@ -832,6 +832,19 @@
         margin: 0 auto;
       }
 
+      .peer-message {
+        display: flex;
+        flex-direction: column;
+        gap: 2px;
+        min-width: 0;
+        overflow-wrap: anywhere;
+      }
+
+      .peer-message-text {
+        color: var(--text-primary);
+        white-space: pre-wrap;
+      }
+
       .wake-cycle {
         width: fit-content;
         max-width: 100%;

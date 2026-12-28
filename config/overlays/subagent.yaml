@@ -131,6 +131,7 @@ tools:
   core: []
   canvas: []
   communication: []
+  peers: []
   # No memory of its own (memory.enabled: false below), so no memory_search.
   memory: []
   # No paid image generation on the floor; an entry that makes images
