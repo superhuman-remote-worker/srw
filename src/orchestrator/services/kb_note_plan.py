@@ -1,0 +1,519 @@
+"""Plan changes on one commit. Keep its files for version checks while the
+next operation sees the result of the previous one.
+"""
+
+from __future__ import annotations
+
+import json
+import unicodedata
+from collections import Counter
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass, field
+from typing import Any
+from urllib.parse import unquote
+
+from orchestrator.security.knowledge_access import KnowledgeApiError, KnowledgeBase
+from orchestrator.services import knowledge_bases as reads
+from orchestrator.services.kb_changes import Files
+from orchestrator.services.kb_history import History
+from orchestrator.services.kb_reindex import note_fields, parse_note_md
+from shared.runtime.knowledge.note_header import HeaderError, as_list, edit_header
+from shared.runtime.knowledge.note_links import Named, Names, repoint
+from shared.runtime.services.forge import git_blob_sha
+from shared.runtime.services.knowledge_store import NOTE_ID_MAX
+
+MAX_NOTE_BYTES = 1_000_000
+MAX_FILES = 500
+
+
+def is_note_path(path: str) -> bool:
+    return path.endswith(".md") and path.rsplit("/", 1)[-1] not in (
+        "index.md",
+        "log.md",
+    )
+
+
+def note_id_at(path: str, header: Mapping[str, Any]) -> str:
+    return str(header.get("id") or _stem(path))[:NOTE_ID_MAX]
+
+
+def keep_id(text: str, path: str, note_id: str) -> str:
+    try:
+        if note_id_at(path, parse_note_md(text)[0] or {}) == note_id:
+            return text
+        return edit_header(text, set={"id": note_id})
+    except HeaderError as error:
+        raise KnowledgeApiError(422, "invalid_header", str(error), path=path) from error
+
+
+def check_size(text: str) -> None:
+    size = len(text.encode("utf-8"))
+    if size > MAX_NOTE_BYTES:
+        raise KnowledgeApiError(
+            413,
+            "note_too_large",
+            f"A note holds at most {MAX_NOTE_BYTES // 1000} KB, this one would "
+            f"have {size // 1000 + 1}",
+        )
+
+
+@dataclass(frozen=True)
+class Source:
+    path: str
+    text: str
+    commit: str
+
+
+@dataclass
+class Desk:
+    """A restore keeps its source even if the destination must be planned again."""
+
+    kb: KnowledgeBase
+    dependencies: reads.KnowledgeBaseDependencies
+    batch: bool
+    sources: dict[tuple[str, str | None], Source] = field(default_factory=dict)
+    wanted: dict[str, set[str]] = field(default_factory=dict)
+
+    @property
+    def db(self) -> Any:
+        return self.dependencies.vector_db
+
+    async def note_or_none(self, note_id: str) -> dict[str, Any] | None:
+        try:
+            return await reads.get_note(
+                self.kb, note_id, dependencies=self.dependencies
+            )
+        except KnowledgeApiError:
+            return None
+
+
+@dataclass(frozen=True)
+class File:
+    path: str
+    version: str
+    text: str
+
+    @classmethod
+    def of(cls, path: str, text: str) -> File:
+        return cls(path, git_blob_sha(text.encode("utf-8")), text)
+
+
+@dataclass(frozen=True)
+class Step:
+    """Compare the same note on both sides, even if it changed paths."""
+
+    note_id: str
+    path: str
+    text: str | None
+    before: File | None = None
+    restored_from: str | None = None
+    moved_from: str | None = None
+    update_links: bool = False
+
+    @property
+    def unchanged(self) -> bool:
+        return bool(
+            self.before
+            and self.path == self.before.path
+            and self.text == self.before.text
+        )
+
+
+@dataclass(frozen=True)
+class FileChange:
+    """Git compares the same path on both sides, even if the note changed."""
+
+    path: str
+    before: File | None
+    after: File | None
+    old_id: str | None
+    note_id: str | None
+
+    @property
+    def operation(self) -> str:
+        if self.after is None:
+            return "delete"
+        return "create" if self.before is None else "update"
+
+
+@dataclass(frozen=True)
+class Plan:
+    changes: list[FileChange]
+    moves: dict[str, str]
+    restores: dict[str, str]
+    results: list[dict[str, Any]]
+    links: list[dict[str, Any]]
+    # Also needed when a single write changed nothing and the index is behind.
+    note: File | None
+
+    def outcome(self, batch: bool, commit: str | None = None) -> dict[str, Any]:
+        versions = {r["path"]: r["version"] for r in self.results if r["version"]}
+        versions.update(
+            {
+                c.path: c.after.version if c.after else None
+                for c in self.changes
+                if is_note_path(c.path)
+            }
+        )
+        common = {"commit": commit, "links_updated": self.links, "versions": versions}
+        if batch:
+            return {**common, "results": self.results}
+        result = self.results[0]
+        return {
+            **common,
+            "operation": "delete" if self.note is None else result["op"],
+            "note_id": result["id"],
+            "path": result["path"],
+            "version": result["version"],
+            "previous_version": result["previous_version"],
+            "moved_from": result["moved_from"],
+        }
+
+
+@dataclass(frozen=True)
+class Note:
+    id: str
+    title: str
+    status: str
+    aliases: tuple[str, ...]
+
+    @classmethod
+    def read(cls, file: File, note_id: str | None = None) -> Note:
+        header, body = parse_note_md(file.text)
+        fields = note_fields(file.path, header, body)
+        aliases = as_list((header or {}).get("aliases"))
+        return cls(
+            note_id or fields["note_id"],
+            fields["title"],
+            fields["status"],
+            tuple(map(str, aliases)),
+        )
+
+
+def _stem(path: str) -> str:
+    return path.rsplit("/", 1)[-1].removesuffix(".md")
+
+
+def _fold(name: str) -> str:
+    return unicodedata.normalize("NFC", name).casefold()
+
+
+def _parents(path: str) -> Iterable[str]:
+    while path := path.rpartition("/")[0]:
+        yield path
+
+
+class Branch:
+    """Read each original file at most once. Only touched paths need new text."""
+
+    def __init__(self, history: History, head: str, snapshot: Files):
+        self.history, self.head, self.versions = history, head, snapshot.versions
+        self.note_paths = snapshot.notes
+        self.originals: dict[str, File | None] = {}
+        self.edited: dict[str, File | None] = {}
+        self.files = set(self.versions)
+        self.directories = Counter(
+            folder for path in self.files for folder in _parents(path)
+        )
+        self.deleted: dict[str, File] = {}
+        self.notes: dict[str, Note] = {}
+        self.paths: dict[str, str] = {}
+        self.broken: set[str] = set()
+        self.previous_ids: dict[str, str | None] = {}
+        self.indexed: set[str] = set()
+        self.rewrites: dict[str, bool] = {}
+        self.restored: dict[str, str] = {}
+        self.origins: dict[str, str] = {}
+        self.results: list[dict[str, Any]] = []
+
+    async def prepare(self, wanted: Iterable[str], paths: Iterable[str]) -> None:
+        """A push can put any id in any file the index has not seen yet."""
+        unknown = set(self.note_paths)
+        rows = await self.history.dependencies.vector_db.fetch(
+            """SELECT path, note_id, title, status, (properties -> 'aliases')::text AS aliases,
+                      blob_sha FROM knowledge_index
+                WHERE kb_id = $1 AND path IS NOT NULL
+               UNION ALL
+               SELECT path, NULL, NULL, NULL, NULL, blob_sha FROM knowledge_skipped_files
+                WHERE kb_id = $1 AND reason LIKE 'invalid header:%'""",
+            self.history.kb.id,
+        )
+        for row in rows:
+            path = row["path"]
+            if path not in unknown or row["blob_sha"] != self.versions[path]:
+                continue
+            unknown.remove(path)
+            if note_id := row["note_id"]:
+                aliases = json.loads(row["aliases"]) if row["aliases"] else None
+                self.notes[path] = Note(
+                    note_id,
+                    row["title"],
+                    row["status"],
+                    tuple(map(str, as_list(aliases))),
+                )
+                self.paths[note_id] = path
+                self.indexed.add(path)
+            else:
+                self.broken.add(path)
+        requested = {self.paths[n] for n in wanted if n in self.paths}
+        await self._read(unknown | requested | self.note_paths.intersection(paths))
+        for path in sorted(unknown):
+            file = self.originals[path]
+            if file is None:
+                self.broken.add(path)
+                continue
+            try:
+                note = Note.read(file)
+            except ValueError:
+                self.broken.add(path)
+                continue
+            self.notes[path] = note
+            self.paths.setdefault(note.id, path)
+        self.start = self.notes.copy()
+        self.initial = self.paths.copy()
+
+    async def sources_at(
+        self, commit: str, wanted: set[str]
+    ) -> dict[tuple[str, str], Source]:
+        """Restoring many notes from one revision needs just one look at its tree."""
+        snapshot = self
+        if commit != self.head:
+            snapshot = Branch(self.history, commit, await self.history.files(commit))
+            await snapshot.prepare(wanted, ())
+        sources = {}
+        for note_id in wanted:
+            path = snapshot.initial.get(note_id)
+            if path and (file := snapshot.originals.get(path)):
+                sources[note_id, commit] = Source(path, file.text, commit)
+        return sources
+
+    async def _read(self, paths: Iterable[str]) -> None:
+        missing = sorted(set(paths) - self.originals.keys())
+        for path, text in (await self.history.texts(self.head, missing)).items():
+            file = File.of(path, text) if text is not None else None
+            if file and self.versions[path] != file.version:
+                raise reads.storage_unavailable()
+            self.originals[path] = file
+
+    async def file(self, path: str) -> File | None:
+        if path not in self.files:
+            return None
+        if path in self.edited:
+            return self.edited[path]
+        await self._read([path])
+        file = self.originals[path]
+        if file is None:
+            raise KnowledgeApiError(
+                422, "invalid_text", "This file is not readable text", path=path
+            )
+        return file
+
+    async def find(self, note_id: str) -> File:
+        path = self.paths.get(note_id)
+        if path and (file := await self.file(path)):
+            return file
+        if self.broken:
+            path = await self.history.broken_path(
+                self.head, self.broken, note_id, self.previous_ids
+            )
+            if path and (file := await self.file(path)):
+                try:
+                    parse_note_md(file.text)
+                except ValueError as error:
+                    raise KnowledgeApiError(
+                        422, "invalid_header", str(error)
+                    ) from error
+        raise KnowledgeApiError(
+            404, "not_found", f"There is no note '{note_id}' in this knowledge base"
+        )
+
+    def occupied(self, path: str) -> bool:
+        """A file cannot replace a directory or have files under it."""
+        return (
+            path in self.files
+            or self.directories[path] > 0
+            or any(folder in self.files for folder in _parents(path))
+        )
+
+    def version(self, note_id: str) -> str | None:
+        return self.versions.get(self.initial.get(note_id, ""))
+
+    def apply(self, op: str, step: Step, previous: str | None) -> None:
+        path, note_id = step.path, step.note_id
+        if step.before:
+            old = step.before.path
+            self.files.remove(old)
+            self.directories.subtract(_parents(old))
+            self.broken.discard(old)
+            self.notes.pop(old, None)
+            if self.paths.get(note_id) == old:
+                del self.paths[note_id]
+            self.edited[old] = None
+        if step.text is not None:
+            file = File.of(path, step.text)
+            self.files.add(path)
+            self.directories.update(_parents(path))
+            self.paths[note_id] = path
+            self.edited[path] = file
+            self.notes[path] = Note.read(file, note_id)
+            self.deleted.pop(note_id, None)
+            if step.restored_from:
+                self.restored[note_id] = step.restored_from
+            if step.moved_from:
+                self.origins.setdefault(
+                    note_id, self.initial.get(note_id, step.moved_from)
+                )
+                if not step.restored_from:
+                    self.rewrites[note_id] = step.update_links
+        else:
+            self.deleted[note_id] = step.before
+            self.origins.pop(note_id, None)
+            self.restored.pop(note_id, None)
+            self.rewrites.pop(note_id, None)
+        self.results.append(
+            {
+                "op": op,
+                "id": note_id,
+                "path": path,
+                "previous_version": previous,
+                "moved_from": step.moved_from,
+                "already_applied": step.unchanged,
+            }
+        )
+
+    async def _candidates(self, moves: dict[str, str]) -> set[str]:
+        """Include inbound links and names the new file could take from another note."""
+        names = {_fold(_stem(path)) for path in (*moves, *moves.values())}
+        for path in moves:
+            if source := self.start.get(path):
+                names.update(_fold(n) for n in (source.id, *source.aliases))
+        ids = set()
+        for path, note in self.start.items():
+            if path in moves or any(
+                _fold(n) in names for n in (_stem(path), note.id, *note.aliases)
+            ):
+                ids.add(note.id)
+        paths = {
+            p
+            for p in self.files
+            if p.lower().endswith(".md") and (p not in self.indexed or p in self.edited)
+        }
+        rows = await self.history.dependencies.vector_db.fetch(
+            """SELECT i.path, i.blob_sha, l.* FROM knowledge_index i
+                 LEFT JOIN knowledge_links l ON l.source_note_row = i.id
+                WHERE i.kb_id = $1 AND i.path IS NOT NULL""",
+            self.history.kb.id,
+        )
+        seen = set()
+        for row in rows:
+            path = row["path"]
+            if path not in self.files or row["blob_sha"] != self.versions.get(path):
+                continue
+            seen.add(path)
+            target = row["target_id"]
+            if not target:
+                continue
+            ref = row.get("target_ref") or target
+            if target in ids or _stem(_fold(unquote(ref))) in names:
+                paths.add(path)
+        return paths | ((self.indexed - seen) & self.files)
+
+    async def _links(self, moves: dict[str, str]) -> list[dict[str, Any]]:
+        if not moves:
+            return []
+        before = Names(
+            self.versions, (Named(p, n.id, n.aliases) for p, n in self.start.items())
+        )
+        after = Names(
+            self.files, (Named(p, n.id, n.aliases) for p, n in self.notes.items())
+        )
+        candidates = await self._candidates(moves)
+        await self._read(candidates - self.edited.keys())
+        origins = {new: old for old, new in moves.items()}
+        links = []
+        for path in sorted(candidates):
+            file = self.edited.get(path, self.originals.get(path))
+            if not file:
+                continue
+            changed = repoint(
+                file.text,
+                at=origins.get(path, path),
+                now_at=path,
+                before=before,
+                after=after,
+                moved=moves,
+            )
+            if changed == file.text:
+                continue
+            check_size(changed)
+            self.edited[path] = file = File.of(path, changed)
+            if path not in origins:
+                note = self.notes.get(path)
+                links.append(
+                    {
+                        "path": path,
+                        "id": note.id if note else None,
+                        "version": file.version,
+                    }
+                )
+        return links
+
+    async def finish(self) -> Plan:
+        """Collapse repeated changes to one change per path and one move per note."""
+        moves = {}
+        for note_id, old in self.origins.items():
+            path = self.paths[note_id]
+            # A temporary name used to free a path must not leave an id line.
+            if path == old:
+                continue
+            file = self.edited[path]
+            text = keep_id(file.text, path, note_id)
+            if text != file.text:
+                self.edited[path] = File.of(path, text)
+            # A new note may have used a path freed by a different move.
+            if (
+                note_id in self.initial
+                or note_id in self.restored
+                or old not in self.start
+            ):
+                moves[old] = path
+        links = await self._links(
+            {
+                old: new
+                for old, new in moves.items()
+                if self.rewrites.get(self.notes[new].id)
+            }
+        )
+        changes = []
+        for path, after in self.edited.items():
+            before = self.originals.get(path)
+            if before == after:
+                continue
+            old, new = self.start.get(path), self.notes.get(path)
+            changes.append(
+                FileChange(
+                    path,
+                    before,
+                    after,
+                    old.id if old else None,
+                    new.id if new else None,
+                )
+            )
+        if len(changes) > MAX_FILES:
+            raise KnowledgeApiError(
+                422,
+                "too_many_files",
+                f"This would change {len(changes)} files. The limit is {MAX_FILES}. "
+                "With update_links: false only the note moves",
+            )
+        note = None
+        for result in self.results:
+            note = None
+            if result["op"] not in ("delete", "delete_file"):
+                path = self.paths.get(result["id"])
+                if path:
+                    result["path"] = path
+                    note = self.edited[path]
+            result["version"] = note.version if note else None
+        restores = {self.paths[n]: sha for n, sha in self.restored.items()}
+        return Plan(changes, moves, restores, self.results, links, note)

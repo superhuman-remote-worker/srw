@@ -83,7 +83,7 @@ class Message:
     moves: list[tuple[str, str]]
 
     @classmethod
-    def read(cls, message: str) -> Message:
+    def read(cls, message: str, *, path: str | None = None) -> Message:
         """Only the final paragraph can carry SRW's lines."""
         lines = message.rstrip().splitlines()
         start = next(
@@ -94,6 +94,19 @@ class Message:
             name, colon, value = line.partition(":")
             if not colon or not name.startswith("SRW-"):
                 text.append(line)
+                continue
+            if name == "SRW-Restored" and value.lstrip().startswith("["):
+                try:
+                    pair = json.loads(value)
+                except (ValueError, RecursionError):
+                    continue
+                if (
+                    isinstance(pair, list)
+                    and len(pair) == 2
+                    and pair[0] == path
+                    and isinstance(pair[1], str)
+                ):
+                    fields[name] = pair[1]
                 continue
             fields[name] = value.strip()
             if name == "SRW-Moved":
@@ -269,14 +282,22 @@ class History(Git):
                     return path
                 if not note:
                     broken.add(path)
-        if report_invalid and broken:
-            # A broken header may predate a move or hide an explicit id.
-            for path in sorted(broken, key=lambda p: not p.endswith(f"/{note_id}.md"))[
-                :READERS
-            ]:
-                owner = await self._previous_id(commit, path)
-                if owner == note_id or (not owner and path.endswith(f"/{note_id}.md")):
-                    return path
+        if report_invalid:
+            return await self.broken_path(commit, broken, note_id, {})
+        return None
+
+    async def broken_path(
+        self, commit: str, broken: set[str], note_id: str, owners: dict[str, str | None]
+    ) -> str | None:
+        """A broken header may predate a move or hide an explicit id."""
+        for path in sorted(broken, key=lambda p: not p.endswith(f"/{note_id}.md"))[
+            :READERS
+        ]:
+            if path not in owners:
+                owners[path] = await self._previous_id(commit, path)
+            owner = owners[path]
+            if owner == note_id or (not owner and path.endswith(f"/{note_id}.md")):
+                return path
         return None
 
     async def live_notes(
@@ -453,7 +474,7 @@ class History(Git):
                 else:
                     was = await self._previous_id(parents[0], log.path) == note_id
                 if state.note_id == note_id:
-                    message = Message.read(state.commit["message"])
+                    message = Message.read(state.commit["message"], path=state.path)
                     origin = None if was else await self._origin(state, message)
                     change = "changed" if was else "created"
                     if message.restored:
@@ -570,12 +591,8 @@ class History(Git):
             raise _missing()
         return state
 
-    async def before_deletion(self, note_id: str) -> State:
-        head = await self.head()
-        if await self.find(note_id, head, (await self.files(head)).versions):
-            raise KnowledgeApiError(
-                422, "invalid_parameter", "Name a commit to restore an existing note"
-            )
+    async def before_deletion(self, note_id: str, head: str) -> State:
+        """The caller already checked that the note is absent at this head."""
         path = await self.last_path(note_id, head)
         async for position, version in self.walk(note_id, Log(head, path), 2):
             if isinstance(version, Version) and version.state.version:

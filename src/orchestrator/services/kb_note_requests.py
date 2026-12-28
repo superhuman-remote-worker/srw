@@ -12,18 +12,28 @@ from uuid import UUID
 from fastapi import Request
 
 from orchestrator.schemas.knowledge_bases import (
+    CreateOperation,
+    KnowledgeChanges,
     NoteChangeRequest,
     NoteCreate,
     NoteRestore,
+    Operation,
+    UpdateOperation,
 )
 from orchestrator.security.knowledge_access import KnowledgeApiError
 from orchestrator.services.kb_changes import FeedMemory
 from orchestrator.services.kb_history import commit_id
 from orchestrator.services.kb_note_commands import (
     MAX_NOTE_BYTES,
+    Batch,
     Change,
+    Command,
     Create,
+    Delete,
+    DeleteFile,
     Guard,
+    PutFile,
+    Refusal,
     Restore,
     TextEdit,
     version_required,
@@ -82,7 +92,7 @@ def guard(if_match: Optional[str], version: Optional[str] = None) -> Guard:
     return Guard(version or header or None)
 
 
-def creation(body: NoteCreate) -> Create:
+def creation(body: NoteCreate | CreateOperation) -> Create:
     if body.path and body.folder:
         raise _invalid("Send either path or folder")
     fields: dict[str, Any] = {
@@ -104,8 +114,14 @@ def creation(body: NoteCreate) -> Create:
     )
 
 
-def change(note_id: str, body: NoteChangeRequest, if_match: Optional[str]) -> Change:
+def change(
+    note_id: str, body: NoteChangeRequest | UpdateOperation, if_match: Optional[str]
+) -> Change:
     asked = body.model_fields_set
+    if body.path is not None and body.folder is not None:
+        raise _invalid("Send either path or folder")
+    if "update_links" in asked and body.path is None and body.folder is None:
+        raise _invalid("update_links needs a move")
     for name in ("title", "type", "status", "tags", "body"):
         if name in asked and getattr(body, name) is None:
             raise _invalid(f"{name} cannot be null; leave it out to keep it")
@@ -133,6 +149,9 @@ def change(note_id: str, body: NoteChangeRequest, if_match: Optional[str]) -> Ch
     return Change(
         note_id=note_id,
         guard=named,
+        path=body.path,
+        folder=body.folder,
+        update_links=body.update_links if "update_links" in asked else None,
         title=_one_line("title", body.title),
         body=body.body,
         edits=tuple(TextEdit(**edit.model_dump()) for edit in body.edits),
@@ -164,11 +183,48 @@ def restore(
     )
 
 
+def _operation(op: Operation, memory: FeedMemory) -> Command:
+    if op.op == "create":
+        return creation(op)
+    if op.op == "update":
+        return change(op.id, op, None)
+    if op.op == "restore":
+        body = NoteRestore(
+            commit=op.commit, version=op.version, id=op.as_id, path=op.path
+        )
+        return restore(op.id, body, None, memory)
+    named = guard(None, op.version)
+    if op.op == "delete":
+        return Delete(op.id, named)
+    if op.op == "put_file":
+        return PutFile(op.path, op.text, named)
+    return DeleteFile(op.path, named)
+
+
+def batch(body: KnowledgeChanges, memory: FeedMemory) -> Batch:
+    """Keep parameter refusals in order with those that need the branch."""
+    commands: list[Command | Refusal] = []
+    for op in body.operations:
+        try:
+            commands.append(_operation(op, memory))
+        except KnowledgeApiError as error:
+            if op.op == "create":
+                target = Create(op.title, "", path=op.path, folder=op.folder, id=op.id)
+            elif op.op == "update":
+                target = Change(op.id, path=op.path, folder=op.folder)
+            elif op.op == "restore":
+                target = Restore(op.id, memory, id=op.as_id, path=op.path)
+            else:
+                raise
+            commands.append(Refusal(error, target))
+    return Batch(commands, body.dry_run)
+
+
 def digest(
     route: str,
     kb_id: UUID,
     note_id: Optional[str],
-    body: NoteCreate | NoteChangeRequest | NoteRestore,
+    body: NoteCreate | NoteChangeRequest | NoteRestore | KnowledgeChanges,
     if_match: Optional[str] = None,
 ) -> str:
     """What makes two requests the same: everything but the key. Fields the
@@ -195,4 +251,4 @@ async def text_of(request: Request) -> str:
         raise _invalid("A note is UTF-8 text", "invalid_text") from error
 
 
-__all__ = ["change", "creation", "digest", "guard", "restore", "text_of"]
+__all__ = ["batch", "change", "creation", "digest", "guard", "restore", "text_of"]
