@@ -131,7 +131,7 @@ func (a *App) knowledgeCommand() *cobra.Command {
 	}
 	command.AddCommand(
 		a.knowledgeList(), a.knowledgeGet(), a.knowledgeSearch(),
-		a.knowledgeCreate(), a.knowledgeEdit(), a.knowledgeRemove(),
+		a.knowledgeCreate(), a.knowledgeEdit(), a.knowledgeMove(), a.knowledgeRemove(), a.knowledgeBatch(),
 		a.knowledgeHistory(), a.knowledgeRestore(), a.knowledgeDeleted(),
 	)
 	return command

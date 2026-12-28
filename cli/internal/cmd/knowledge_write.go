@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"path"
 	"strings"
 	"unicode/utf8"
 
@@ -213,6 +214,58 @@ func (a *App) knowledgeEdit() *cobra.Command {
 	return command
 }
 
+func (a *App) knowledgeMove() *cobra.Command {
+	var noLinks bool
+	var message, version string
+	command := &cobra.Command{
+		Use:   "mv KB NOTE PATH",
+		Short: "Move or rename a note and update its links",
+		Long: "Give the new file or end a folder with / to keep the file name. You can leave\n" +
+			"out knowledge/ and the .md ending. The note keeps its id. Links to and from\n" +
+			"the note are updated in the same commit unless you give --no-links.",
+		Example: "  srw kb mv Home shopping lists/\n" +
+			"  srw kb mv Home shopping lists/groceries --message 'Rename the shopping list'",
+		Args: exactArgs(3, "a knowledge base, a note's id and the new path"),
+		RunE: func(command *cobra.Command, args []string) error {
+			to := args[2]
+			if strings.TrimSpace(to) == "" || strings.HasPrefix(to, "/") {
+				return exit.Usagef("give a path within knowledge/, e.g. lists/shopping.md")
+			}
+			if !strings.HasPrefix(to, "knowledge/") {
+				to = "knowledge/" + to
+			}
+			body := map[string]any{}
+			if strings.HasSuffix(to, "/") {
+				body["folder"] = strings.TrimSuffix(to, "/")
+			} else {
+				switch path.Ext(to) {
+				case "":
+					to += ".md"
+				case ".md":
+				default:
+					return exit.Usagef("a note's file ends in .md; end a folder with /")
+				}
+				body["path"] = to
+			}
+			if noLinks {
+				body["update_links"] = false
+			}
+			if command.Flags().Changed("message") {
+				body["message"] = message
+			}
+			if command.Flags().Changed("version") {
+				body["version"] = version
+			}
+			return a.writeNote(command, args[0], args[1], routes.KnowledgeChange, body, "moved")
+		},
+	}
+	flags := command.Flags()
+	flags.BoolVar(&noLinks, "no-links", false, "Leave all links as they are")
+	flags.StringVar(&message, "message", "", "Commit message")
+	flags.StringVar(&version, "version", "", "Move it only if it still is this version")
+	return command
+}
+
 func (a *App) knowledgeRemove() *cobra.Command {
 	var yes bool
 	var version string
@@ -248,36 +301,40 @@ func (a *App) knowledgeRemove() *cobra.Command {
 	return command
 }
 
-// writeNote sends a change and prints what became of it. A change whose
-// answer is lost is sent again with the same key, which cannot do it twice.
 func (a *App) writeNote(command *cobra.Command, kb, note string, route routes.Route, body map[string]any, done string) error {
-	ctx := command.Context()
-	client, request, err := a.knowledgeRequest(ctx, route, kb, note)
-	if err != nil {
-		return err
-	}
-	key, err := newIdempotencyKey()
-	if err != nil {
-		return err
-	}
-	body["idempotency_key"] = key
-	request.Body = body
-	response, err := a.sendUntilAnswered(ctx, client, request)
+	response, err := a.sendKnowledgeWrite(command.Context(), route, kb, note, body)
 	if err != nil {
 		return err
 	}
 	return a.printWritten(response.Body, done)
 }
 
-// sendUntilAnswered repeats a request that carries an idempotency key while
-// its answer is lost.
-func (a *App) sendUntilAnswered(ctx context.Context, client *api.Client, request api.Request) (*api.Response, error) {
+// A lost answer can be requested again with the same key without doing the work twice.
+func (a *App) sendKnowledgeWrite(ctx context.Context, route routes.Route, kb, note string, body map[string]any) (*api.Response, error) {
+	client, request, err := a.knowledgeRequest(ctx, route, kb, note)
+	if err != nil {
+		return nil, err
+	}
+	request.Body = body
+	if body["dry_run"] == true {
+		request.Reads = true
+		return client.Send(ctx, request)
+	}
+	if body["idempotency_key"] == nil {
+		key, err := newIdempotencyKey()
+		if err != nil {
+			return nil, err
+		}
+		body["idempotency_key"] = key
+	}
 	response, err := client.Send(ctx, request)
 	var lost *exit.Error
 	if err == nil || !errors.As(err, &lost) || lost.Code != exit.Unknown {
 		return response, err
 	}
-	fmt.Fprintf(a.Err, "The answer did not arrive (%s). Asking again.\n", lost.Message)
+	if !a.errorsAsJSON() {
+		fmt.Fprintf(a.Err, "The answer did not arrive (%s). Asking again.\n", lost.Message)
+	}
 	for _, pause := range createPauses {
 		if err := a.sleep(ctx, pause); err != nil {
 			return nil, err
@@ -288,7 +345,7 @@ func (a *App) sendUntilAnswered(ctx context.Context, client *api.Client, request
 			return response, err
 		}
 	}
-	lost.Hint = "the change may have been made; look at the note before you try again"
+	lost.Hint = "the change may have been made; check the knowledge base before you try again"
 	return nil, lost
 }
 
@@ -301,15 +358,23 @@ func (a *App) printWritten(raw []byte, done string) error {
 		return output.Document(a.Out, format, raw)
 	}
 	var note struct {
-		ID      string `json:"id"`
-		Path    string `json:"path"`
-		Already bool   `json:"already_applied"`
+		ID      string            `json:"id"`
+		Path    string            `json:"path"`
+		Already bool              `json:"already_applied"`
+		Links   []json.RawMessage `json:"links_updated"`
 	}
 	if err := json.Unmarshal(raw, &note); err != nil || note.ID == "" {
 		return exit.New(exit.Unknown, "the server answered, but not with a note; look at `srw kb list`")
 	}
 	if format == output.Name {
 		fmt.Fprintln(a.Out, "note/"+note.ID)
+		return nil
+	}
+	if done == "moved" {
+		if note.Path == "" || note.Links == nil {
+			return exit.New(exit.Unknown, "the move's answer is incomplete; check the note and its links")
+		}
+		fmt.Fprintf(a.Out, "note/%s now at %s, links updated in %s\n", clean(note.ID), clean(note.Path), count(len(note.Links), "file", "files"))
 		return nil
 	}
 	if note.Already {

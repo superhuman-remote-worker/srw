@@ -350,6 +350,10 @@ srw kb search --mode exact --kb Home -- '- [ ]'         # every open item, with 
 srw kb create Home 'Summer party' --type plan --set due=2027-06-12 -f party.md
 srw kb edit Home shopping --old '- [ ] Milk' --new '- [x] Milk' --line
 srw kb edit Home shopping --append '- [ ] Soap' --section Drugstore
+srw kb mv Home shopping lists/                          # keep the file name
+srw kb mv Home shopping lists/groceries                 # rename it
+srw kb batch Home -f party.yaml --dry-run               # check the changes
+srw kb batch Home -f party.yaml --message 'Plan the party menu'
 
 srw kb history Home shopping --limit 5                  # the last five changes
 srw kb history Home shopping COMMIT                     # the text at that commit
@@ -365,6 +369,40 @@ An edit changes only what it names, in the newest text. `-f` replaces the whole
 text and needs `--version` or `--overwrite`. The same goes for restoring a note
 that still exists. Use the `version` from `srw kb get Home shopping -o json`
 for `VERSION`. With `--overwrite` you replace whatever is there.
+
+`srw kb mv` keeps the note's ID. End a folder with `/` to keep the file
+name too. `lists/groceries` means `knowledge/lists/groceries.md`. Use
+`knowledge/` to move a note back to the top folder. You can give a
+`--message` for the commit and a `--version` to move only the version you
+read. The command prints the new path and how many other files had
+[links updated](api.md#how-links-work). Use `-o json` to see which files,
+or `--no-links` to leave all links alone.
+
+`srw kb batch` reads one JSON or YAML file, or standard input with `-f -`.
+For example, save this as `party.yaml`.
+
+```yaml
+operations:
+  - op: create
+    title: Pie
+    folder: knowledge/recipes
+  - op: update
+    id: shopping
+    append: '- [ ] Flour'
+```
+
+The [operations](api.md#several-changes-at-once) run in order, in one
+commit. `--dry-run` checks them without writing anything. By default `srw`
+makes a new key each time you run the command. To repeat a batch safely,
+give the same `--idempotency-key` both times. Flags override
+`dry_run`, `message` and `idempotency_key` in the file.
+
+You get one line per operation, or the whole answer with `-o json` or
+`-o yaml`. With `-o name` you get `note/ID`, or `file/PATH` for a file
+without a note ID. If the server refuses the batch, nothing is written. For
+`operations_refused`, `srw` exits with code 1 and prints one line per
+failed operation on stderr, counting from 1. With `-o json`, `error.errors`
+gives the server's indexes, counting from 0.
 
 For `COMMIT`, copy the full ID from the `COMMIT` column of `srw kb history`.
 `FROM` gives the old path for a move and the source commit for a restore.
@@ -412,7 +450,7 @@ need an installation that runs VM workspaces.
 ## Output and exit codes
 
 Tables are for people. For a script, add `-o json`, `-o yaml` or `-o name`
-(`kind/id`, which every command accepts as input), or set `SRW_OUTPUT`. The
+(`kind/id`), or set `SRW_OUTPUT`. The
 format never depends on whether the output goes to a terminal.
 `validate`, `preview`, `apply` and `api` print JSON by default.
 
@@ -431,10 +469,11 @@ format never depends on whether the output goes to a terminal.
 | 10 | `wait`: the job stopped and needs a person |
 | 130 | Interrupted |
 
-`srw validate`, `srw preview`, `srw export` and `srw kb search` change nothing,
-so they never end with code 6: a lost connection is tried again, and then it is code 7.
+`srw validate`, `srw preview`, `srw export`, `srw kb search` and
+`srw kb batch --dry-run` change nothing. If the connection breaks, `srw`
+asks again. If it still gets no answer, it exits with code 7.
 
-Errors go to standard error: one line for a person, or
+Errors go to standard error, one line per issue for a person, or
 `{"error": {...}}` when the command's output is JSON.
 
 ## Token scopes per command
@@ -446,7 +485,7 @@ Errors go to standard error: one line for a person, or
 | `get sessions`, `record session/ID` | `chat:read` |
 | `record --project … --kind session` | `jobs:read` and `chat:read` |
 | `kb list`, `kb get`, `kb search`, `kb history`, `kb deleted` | `knowledge:read`, or `knowledge:read:ID` for one knowledge base |
-| `kb create`, `kb edit`, `kb rm`, `kb restore` | `knowledge:write` and also `knowledge:read` to look up a name, or `knowledge:write:ID` for one knowledge base, which includes reading |
+| `kb create`, `kb edit`, `kb mv`, `kb batch`, `kb rm`, `kb restore` | `knowledge:write` and also `knowledge:read` to look up a name, or `knowledge:write:ID` for one knowledge base, which includes reading |
 | `memory` | `memory:read`, or `memory:write` to change something; also `jobs:read` to name a project by its name |
 | `legion` | `jobs:read`; your sessions show only with `chat:read` as well |
 | `run`, `cancel`, `pause`, `resume`, `approve`, `delete job` | `jobs:write`; also `jobs:read` for names, id prefixes and `delete job` |

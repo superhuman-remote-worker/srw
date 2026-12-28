@@ -156,7 +156,7 @@ func Document(w io.Writer, format Format, raw []byte) error {
 }
 
 // Error prints a failure to stderr. The shape follows the effective output
-// format: one line for a person, or {"error": {...}} when the command's
+// format: one line per issue, or {"error": {...}} when the command's
 // output is JSON.
 func Error(w io.Writer, asJSON bool, err error) {
 	var coded *exit.Error
@@ -170,6 +170,9 @@ func Error(w io.Writer, asJSON bool, err error) {
 		}
 		if coded.Status != 0 {
 			body["status"] = coded.Status
+		}
+		if len(coded.Operations) > 0 {
+			body["errors"] = coded.Operations
 		}
 		if coded.Document != 0 {
 			body["document"] = coded.Document
@@ -185,6 +188,13 @@ func Error(w io.Writer, asJSON bool, err error) {
 		}
 		encoded, _ := json.Marshal(map[string]any{"error": body})
 		fmt.Fprintln(w, string(encoded))
+		return
+	}
+	if len(coded.Operations) > 0 {
+		for _, issue := range coded.Operations {
+			reason := strings.Join(strings.Fields(issue.Code+": "+issue.Message), " ")
+			fmt.Fprintf(w, "error: operation %d: %s\n", issue.Index+1, reason)
+		}
 		return
 	}
 	line := "error: " + coded.Message

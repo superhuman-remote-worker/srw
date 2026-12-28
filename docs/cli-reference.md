@@ -600,6 +600,35 @@ The token needs knowledge:read, and knowledge:write to change notes; or
 knowledge:read:ID or knowledge:write:ID for one knowledge base.
 ```
 
+## srw kb batch
+
+Make several changes in one commit.
+
+```text
+srw kb batch KB -f FILE [flags]
+```
+
+```text
+Give a JSON or YAML file with 1 to 200 entries in a list called operations.
+The server applies them in order. If it refuses the batch, srw names the
+operations that failed and writes nothing. Use --dry-run to check first.
+```
+
+| Flag | Meaning |
+|---|---|
+| `--dry-run` | Check the changes without writing them or using up the key |
+| `-f, --file string` | Read the changes from this JSON or YAML file, or from standard input with - |
+| `--idempotency-key string` | Repeat the same batch with the same key to recover a lost answer |
+| `--message string` | Commit message for all changes |
+
+Examples:
+
+```text
+  srw kb batch Home -f recipes.yaml --dry-run
+  srw kb batch Home -f recipes.yaml --message 'Sort the recipes'
+  echo '{"operations":[{"op":"create","title":"Soup"}]}' | srw kb batch Home -f -
+```
+
 ## srw kb create
 
 Create a note.
@@ -769,6 +798,33 @@ Examples:
   srw kb list
   srw kb list Home --tag family --sort title
   srw kb list Home --type plan --property 'due<=2027-01-31' --sort property.due
+```
+
+## srw kb mv
+
+Move or rename a note and update its links.
+
+```text
+srw kb mv KB NOTE PATH [flags]
+```
+
+```text
+Give the new file or end a folder with / to keep the file name. You can leave
+out knowledge/ and the .md ending. The note keeps its id. Links to and from
+the note are updated in the same commit unless you give --no-links.
+```
+
+| Flag | Meaning |
+|---|---|
+| `--message string` | Commit message |
+| `--no-links` | Leave all links as they are |
+| `--version string` | Move it only if it still is this version |
+
+Examples:
+
+```text
+  srw kb mv Home shopping lists/
+  srw kb mv Home shopping lists/groceries --message 'Rename the shopping list'
 ```
 
 ## srw kb restore
