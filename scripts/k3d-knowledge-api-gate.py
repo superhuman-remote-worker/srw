@@ -26,6 +26,8 @@ Phases:
             a copy kept from it ends as the list of files
   history   move, delete and restore a note, read old texts, follow 130 commits
             and keep private files out of history
+  structure rename a recipe with 20 links, move a folder of 30 notes, refuse,
+            preview and repeat batches, time 200 creates and move during a push
   cleanup   delete the project; revoke the tokens
 
   .venv/bin/python scripts/k3d-knowledge-api-gate.py             # the plan
@@ -104,6 +106,10 @@ def revoke_sql(gate_id: str) -> str:
 
 #: A push from a checkout of the repository. It runs in the orchestrator's pod,
 #: which has git and the forge's address; the credentials stay there.
+PUSH_COMMAND = (
+    f"kubectl --context={CONTEXT} -n {NAMESPACE} exec -i "
+    "deploy/srw-orchestrator -c orchestrator -- sh"
+).split()
 PUSH = """
 set -e
 export GIT_TERMINAL_PROMPT=0
@@ -130,12 +136,8 @@ exit 1
 
 
 def push(repo: str, work: str, message: str = "A push") -> list[str]:
-    command = f"kubectl --context={CONTEXT} -n {NAMESPACE} exec -i"
     done = subprocess.run(
-        [
-            *command.split(),
-            *"deploy/srw-orchestrator -c orchestrator -- sh -s".split(),
-        ],
+        [*PUSH_COMMAND, "-s"],
         input=PUSH % {"repo": repo, "work": work, "message": shlex.quote(message)},
         capture_output=True,
         text=True,
@@ -854,6 +856,300 @@ class Gate:
         )
         self.check("invalid cursor", refused["detail"]["code"] == "invalid_cursor")
 
+    async def structure(self) -> None:
+        notes, feed = f"{self.base}/notes", f"{self.base}/changes"
+        recipe = f"{notes}/tart"
+        old, new = "knowledge/baking/tart.md", "knowledge/baking/pastry.md"
+        cards = [f"card-{n:02}" for n in range(30)]
+        styles = (
+            "[[tart]]",
+            "![[tart#Fruit|Fillings]]",
+            "[[baking/tart.md]]",
+            '[Recipe](../baking/tart.md#Fruit "Fillings")',
+            "[Pie](</knowledge/baking/tart.md>)",
+        )
+        bodies = {
+            name: f"# {name}\n\n{styles[n % len(styles)] if n < 20 else 'Drinks'}\n\n"
+            "Plates\nCups\nSpoons\nNapkins\n"
+            for n, name in enumerate(cards)
+        }
+
+        async def changes(since="now"):
+            return await self.ask(
+                "GET", feed, 200, "read the feed", params={"since": since, "limit": 500}
+            )
+
+        async def batch(label, operations, status=200, **options):
+            return await self.ask(
+                "POST", feed, status, label, json={"operations": operations, **options}
+            )
+
+        started = await batch(
+            "a recipe, 20 cards that link to it and 10 others",
+            [
+                {
+                    "op": "create",
+                    "id": "tart",
+                    "title": "Tart",
+                    "path": old,
+                    "body": "## Fruit\n",
+                }
+            ]
+            + [
+                {
+                    "op": "create",
+                    "id": name,
+                    "title": name,
+                    "folder": "knowledge/cards",
+                    "body": body,
+                }
+                for name, body in bodies.items()
+            ],
+        )
+        before = await changes()
+        moved = await self.ask(
+            "PATCH", recipe, 200, "rename the recipe", json={"path": new}
+        )
+        commit = moved["commit"]
+        updated = {u["id"]: (u["path"], u["version"]) for u in moved["links_updated"]}
+        self.check(
+            "only the 20 linking cards changed",
+            moved["moved_from"] == old
+            and moved["path"] == new
+            and len(moved["links_updated"]) == 20
+            and set(updated) == set(cards[:20]),
+            moved,
+        )
+        after = await changes(before["cursor"])
+        told = [
+            (c["id"], c["path"], c["version"], c["moved_from"])
+            for c in after["changes"]
+        ]
+        self.check(
+            "the feed carries the move and exactly those versions",
+            not after["more"]
+            and all(c["change"] == "changed" for c in after["changes"])
+            and sorted(told)
+            == sorted(
+                [("tart", new, moved["version"], old)]
+                + [(k, path, version, None) for k, (path, version) in updated.items()]
+            ),
+            told,
+        )
+        listed = await self.ask(
+            "GET",
+            notes,
+            200,
+            "read the new texts and links",
+            params={"include": "body,links", "limit": 500},
+        )
+        by_id = {n["id"]: n for n in listed["notes"]}
+        incoming = by_id["tart"]["links"]
+        self.check(
+            "all 20 links still reach the recipe and none is open",
+            by_id["tart"]["body"] == "## Fruit\n"
+            and incoming["in"] == 20
+            and {n["id"] for n in incoming["incoming"]} == set(cards[:20])
+            and all(
+                by_id[name]["body"] == body.replace("tart", "pastry")
+                and by_id[name]["links"]["open"] == 0
+                and [n["id"] for n in by_id[name]["links"]["outgoing"]]
+                == (["tart"] if name in updated else [])
+                for name, body in bodies.items()
+            ),
+            incoming,
+        )
+        history = await self.ask(
+            "GET", f"{recipe}/versions", 200, "the recipe's history"
+        )
+        self.check(
+            "one move back to the original recipe",
+            history["cursor"] is None
+            and [
+                (v["commit"], v["change"], v["path"], v["moved_from"])
+                for v in history["versions"]
+            ]
+            == [(commit, "moved", new, old), (started["commit"], "created", old, None)],
+            history,
+        )
+        for name, (path, version) in updated.items():
+            page = await self.http.get(f"{notes}/{name}/versions", headers=self.app)
+            versions = page.json()["versions"]
+            self.check(
+                f"{name} changed in the same commit",
+                [v["commit"] for v in versions] == [commit, started["commit"]]
+                and (versions[0]["path"], versions[0]["version"]) == (path, version),
+                versions,
+            )
+
+        moves = [
+            {"op": "update", "id": name, "folder": "knowledge/tables"} for name in cards
+        ]
+        refused = await batch(
+            "two independent mistakes",
+            [
+                moves[0],
+                {"op": "delete", "id": "missing-card"},
+                {**moves[2], "version": "0" * 40},
+            ],
+            422,
+        )
+        detail = refused["detail"]
+        self.check(
+            "both errors are named and no operation landed",
+            detail["code"] == "operations_refused"
+            and sorted((e["index"], e["status"], e["code"]) for e in detail["errors"])
+            == [(1, 404, "not_found"), (2, 412, "version_changed")]
+            and await changes()
+            == {"changes": [], "more": False, "cursor": after["cursor"]},
+            detail,
+        )
+        key = f"{self.gate_id}-tables"
+        preview = await batch(
+            "preview the folder move", moves, dry_run=True, idempotency_key=key
+        )
+        self.check(
+            "a preview writes nothing",
+            preview["dry_run"]
+            and preview["commit"] is None
+            and (await changes())["cursor"] == after["cursor"],
+            preview,
+        )
+        done = await batch("move all 30 cards", moves, idempotency_key=key)
+        moved_cards = await changes(after["cursor"])
+        expected = [
+            (
+                name,
+                f"knowledge/tables/{name}.md",
+                f"knowledge/cards/{name}.md",
+                by_id[name]["version"],
+            )
+            for name in cards
+        ]
+        self.check(
+            "the preview, result and feed agree on all 30 moves",
+            done["commit"]
+            and not done["repeated"]
+            and not done["dry_run"]
+            and preview["results"] == done["results"]
+            and not moved_cards["more"]
+            and all(
+                [(r["id"], r["path"], r["moved_from"], r["version"]) for r in rows]
+                == expected
+                for rows in (done["results"], moved_cards["changes"])
+            ),
+            moved_cards,
+        )
+        repeated = await batch("repeat with the same key", moves, idempotency_key=key)
+        self.check(
+            "the same commit and no second write",
+            repeated["repeated"]
+            and repeated["commit"] == done["commit"]
+            and repeated["results"] == done["results"]
+            and (await changes())["cursor"] == moved_cards["cursor"],
+            repeated,
+        )
+
+        orders = [
+            {"op": "create", "title": f"Order {i}", "body": f"{i} pies\n"}
+            for i in range(200)
+        ]
+        began = time.monotonic()
+        bulk = await batch("200 orders", orders)
+        seconds = time.monotonic() - began
+        arrived = await changes(moved_cards["cursor"])
+        self.check(
+            f"200 notes in {seconds:.2f} s (pending {bulk['pending']})",
+            bulk["commit"]
+            and not arrived["more"]
+            and len(arrived["changes"]) == 200
+            and [r["id"] for r in bulk["results"]] == [f"order-{i}" for i in range(200)]
+            and {c["id"]: c["version"] for c in arrived["changes"]}
+            == {r["id"]: r["version"] for r in bulk["results"]},
+            arrived,
+        )
+        await self.move_during_push(
+            bodies[cards[0]].replace("tart", "pastry"), arrived["cursor"]
+        )
+
+    async def move_during_push(self, body: str, cursor: str) -> None:
+        recipe = f"{self.base}/notes/tart"
+        change = {"path": "knowledge/baking/pudding.md"}
+        # Finish cloning and editing before starting the move. Leave room for a rebase.
+        script = PUSH % {
+            "repo": self.repo,
+            "work": "echo Forks >> knowledge/tables/card-00.md\necho ready\nread go",
+            "message": "Forks",
+        }
+        process = await asyncio.create_subprocess_exec(
+            *PUSH_COMMAND,
+            "-c",
+            script,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        try:
+            if await asyncio.wait_for(process.stdout.readline(), 60) != b"ready\n":
+                raise RuntimeError("could not prepare the push")
+            response, (out, err) = await asyncio.gather(
+                self.http.patch(recipe, headers=self.app, json=change),
+                asyncio.wait_for(process.communicate(b"go\n"), 60),
+            )
+            if process.returncode:
+                raise RuntimeError("push failed: " + err.decode().strip())
+            pushed = out.decode().splitlines()[0]
+        finally:
+            if process.returncode is None:
+                process.kill()
+                await process.wait()
+        self.check(
+            "move while a card changes in Git",
+            response.status_code in (200, 409, 503),
+            response.text,
+        )
+        raced = await self.ask(
+            "GET",
+            f"{self.base}/changes",
+            200,
+            "read both writers' changes",
+            params={"since": cursor},
+        )
+        if response.status_code != 200:
+            self.check(
+                "only the pushed card changed",
+                [c["id"] for c in raced["changes"]] == ["card-00"]
+                and not raced["more"],
+                raced,
+            )
+            current = await self.ask(
+                "GET", recipe, 200, "a refused move left the recipe alone"
+            )
+            self.check(
+                "still at the old path",
+                current["path"] == "knowledge/baking/pastry.md",
+                current,
+            )
+            move = await self.ask("PATCH", recipe, 200, "retry the move", json=change)
+        else:
+            move = response.json()
+        path = f"{self.base}/notes/card-00"
+        card = await self.ask(
+            "GET", path, 200, "the card after both commits", params={"include": "links"}
+        )
+        history = await self.ask(
+            "GET", f"{path}/versions", 200, "both edits in history"
+        )
+        self.check(
+            "the pushed line and the new link both survived",
+            card["body"] == body.replace("pastry", "pudding") + "Forks\n"
+            and card["links"]["open"] == 0
+            and [n["id"] for n in card["links"]["outgoing"]] == ["tart"]
+            and {v["commit"] for v in history["versions"][:2]}
+            == {pushed, move["commit"]},
+            (card, history),
+        )
+
     async def cleanup(self) -> None:
         if self.project:
             response = await self.http.delete(
@@ -875,6 +1171,7 @@ async def run(args: argparse.Namespace) -> int:
             gate.read,
             gate.changes,
             gate.history,
+            gate.structure,
         ):
             print(f"-- {phase.__name__}")
             await phase()

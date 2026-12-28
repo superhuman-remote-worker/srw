@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, field_validator
 
 NoteStatus = Literal["active", "resolved", "superseded", "archived"]
 SearchMode = Literal["hybrid", "words", "exact", "regex"]
+Version = Annotated[str, Field(min_length=1, max_length=64, pattern=r"\S")]
 
 
 class NoteFilters(BaseModel):
@@ -68,16 +69,23 @@ class _CommitRequest(BaseModel):
     )
 
 
-class NoteRestore(_CommitRequest):
-    """Bring back a previous file, optionally as a new note."""
+class _Fields(BaseModel):
+    model_config = ConfigDict(extra="forbid")
 
+
+class _Restore(_Fields):
     commit: str | None = None
-    version: str | None = Field(None, max_length=64)
-    id: str | None = None
+    version: Version | None = None
     path: str | None = None
 
 
-class _NoteWrite(_CommitRequest):
+class NoteRestore(_Restore, _CommitRequest):
+    """Bring back a previous file, optionally as a new note."""
+
+    id: str | None = None
+
+
+class _NoteWrite(_Fields):
     """What creating and changing a note have in common."""
 
     description: str | None = Field(None, max_length=1000)
@@ -93,9 +101,7 @@ class _NoteWrite(_CommitRequest):
     )
 
 
-class NoteCreate(_NoteWrite):
-    """Body of ``POST …/notes``."""
-
+class _Create(_NoteWrite):
     title: str = Field(..., min_length=1, max_length=300)
     body: str = Field("", description="The text below the header, stored as sent")
     type: str | None = None
@@ -117,8 +123,8 @@ class NoteTextEdit(BaseModel):
 
     old: str = Field(..., min_length=1)
     new: str
-    all: bool = False
-    whole_line: bool = Field(
+    all: StrictBool = False
+    whole_line: StrictBool = Field(
         False,
         description=(
             "Compare complete lines. An empty new removes the line, and a line that "
@@ -127,12 +133,13 @@ class NoteTextEdit(BaseModel):
     )
 
 
-class NoteChangeRequest(_NoteWrite):
-    """Body of ``PATCH …/notes/{note_id}``: only what is sent changes."""
+class _Change(_NoteWrite):
+    path: str | None = None
+    folder: str | None = None
+    update_links: StrictBool = True
 
-    version: str | None = Field(
+    version: Version | None = Field(
         None,
-        max_length=64,
         description="The version you read; refused with 412 if it is another now",
     )
     title: str | None = Field(None, min_length=1, max_length=300)
@@ -150,7 +157,67 @@ class NoteChangeRequest(_NoteWrite):
     )
 
 
+class NoteCreate(_Create, _CommitRequest):
+    """Body of ``POST …/notes``."""
+
+
+class NoteChangeRequest(_Change, _CommitRequest):
+    """Only the fields sent in the patch change."""
+
+
+class CreateOperation(_Create):
+    op: Literal["create"]
+
+
+class UpdateOperation(_Change):
+    op: Literal["update"]
+    id: str
+
+
+class RestoreOperation(_Restore):
+    op: Literal["restore"]
+    id: str
+    as_id: str | None = None
+
+
+class DeleteOperation(_Fields):
+    op: Literal["delete"]
+    id: str
+    version: Version | None = None
+
+
+class PutFileOperation(_Fields):
+    op: Literal["put_file"]
+    path: str
+    text: str
+    version: Version | None = None
+
+
+class DeleteFileOperation(_Fields):
+    op: Literal["delete_file"]
+    path: str
+    version: Version | None = None
+
+
+Operation = Annotated[
+    CreateOperation
+    | UpdateOperation
+    | RestoreOperation
+    | DeleteOperation
+    | PutFileOperation
+    | DeleteFileOperation,
+    Field(discriminator="op"),
+]
+
+
+class KnowledgeChanges(_CommitRequest):
+    operations: list[Operation] = Field(min_length=1, max_length=200)
+    dry_run: StrictBool = False
+
+
 __all__ = [
+    "KnowledgeChanges",
+    "Operation",
     "KnowledgeSearch",
     "NoteChangeRequest",
     "NoteCreate",

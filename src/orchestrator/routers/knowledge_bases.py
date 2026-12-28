@@ -19,6 +19,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, Header, Query, Request, Response
 
 from orchestrator.schemas.knowledge_bases import (
+    KnowledgeChanges,
     KnowledgeSearch,
     NoteChangeRequest,
     NoteCreate,
@@ -327,6 +328,30 @@ async def delete_note(
         commands.Delete(note_id, kb_note_requests.guard(if_match)),
         kb,
         actor=commands.Actor.of(user),
+        dependencies=dependencies.service,
+    )
+
+
+@router.post("/bases/{kb_id}/changes")
+async def apply_changes(
+    request: Request,
+    kb_id: str,
+    body: KnowledgeChanges,
+    dependencies: KnowledgeBasesDependencies = Depends(
+        get_knowledge_bases_dependencies
+    ),
+) -> dict[str, Any]:
+    """Apply the operations in order in one commit, or check them with dry_run."""
+    user, kb = await require_knowledge_base(
+        request, dependencies.store, kb_id, need="write"
+    )
+    return await commands.run(
+        kb_note_requests.batch(body, dependencies.feeds),
+        kb,
+        actor=commands.Actor.of(user),
+        message=body.message,
+        idempotency_key=body.idempotency_key,
+        digest=kb_note_requests.digest("batch", kb.id, None, body),
         dependencies=dependencies.service,
     )
 

@@ -255,13 +255,7 @@ class FilesCommit:
 
 
 class GitHubClient:
-    """KB-sized GitHub API client with the native Gitea client's call shape.
-
-    The KB writer commits exactly one note at a time, so GitHub's single-file
-    Contents API is sufficient. Multi-file writes are rejected explicitly:
-    implementing those atomically would require the Git Data API and is a
-    separate design decision.
-    """
+    """Keep the KB writer's calls the same on GitHub and Gitea."""
 
     def __init__(self, target: ForgeRepo) -> None:
         if target.forge != "github":
@@ -427,13 +421,11 @@ class GitHubClient:
     async def commit_files(
         self, repo_name: str, branch: str, files: list[dict], message: str
     ) -> FilesCommit:
-        """Commit one file, as :meth:`GiteaClient.commit_files` does several.
-
-        The Contents API takes one file per commit; more than one is refused
-        without asking.
-        """
-        if not self._matches_repo(repo_name) or len(files) != 1:
-            return FilesCommit("refused", detail="one file per commit on GitHub")
+        """Contents handles one file. Several need one fast-forward of the branch."""
+        if not self._matches_repo(repo_name) or not files:
+            return FilesCommit("refused", detail="missing files or wrong repository")
+        if len(files) > 1:
+            return await self._commit_tree(repo_name, branch, files, message)
         (file,) = files
         path = self._content_path(str(file["path"]))
         if path is None:
@@ -463,6 +455,95 @@ class GitHubClient:
             "refused" if refused else "unknown",
             detail=f"status {response.status_code}",
         )
+
+    async def _commit_tree(
+        self, repo: str, branch: str, files: list[dict], message: str
+    ) -> FilesCommit:
+        ref = self._ref_segment(branch)
+        paths = {f.get("path") for f in files}
+        if (
+            not ref
+            or len(paths) != len(files)
+            or not all(map(self._content_path, paths))
+        ):
+            return FilesCommit("refused", detail="invalid branch or paths")
+        head = await self.get_branch_head_sha(repo, branch)
+        if not head or not self._ref_segment(head):
+            return FilesCommit("unknown", detail="cannot read head")
+        git = f"{self._repo_api()}/git"
+        updating = False
+        try:
+            async with httpx.AsyncClient(
+                headers=self._headers(), timeout=30.0, transport=_transport
+            ) as client:
+                response = await client.get(
+                    f"{git}/trees/{_encode_ref(head)}", params={"recursive": "1"}
+                )
+                response.raise_for_status()
+                base = response.json()
+                if base.get("truncated") or not base["sha"]:
+                    return FilesCommit("unknown", detail="incomplete tree")
+                entries = {item["path"]: item for item in base["tree"]}
+                changes = []
+                for file in files:
+                    path, operation = file["path"], file["operation"]
+                    old = entries.get(path)
+                    if operation == "create":
+                        if old is not None or file.get("sha"):
+                            return FilesCommit("refused", detail="path exists")
+                    elif (
+                        operation not in ("update", "delete")
+                        or not old
+                        or old["type"] != "blob"
+                        or not file.get("sha")
+                        or old["sha"] != file["sha"]
+                    ):
+                        return FilesCommit("refused", detail="version changed")
+                    entry = {
+                        "path": path,
+                        "type": "blob",
+                        "mode": old["mode"] if old else "100644",
+                    }
+                    if operation == "delete":
+                        entry["sha"] = None
+                    else:
+                        entry["content"] = base64.b64decode(
+                            file["content_b64"], validate=True
+                        ).decode("utf-8")
+                    changes.append(entry)
+                response = await client.post(
+                    f"{git}/trees", json={"base_tree": base["sha"], "tree": changes}
+                )
+                response.raise_for_status()
+                tree = response.json()["sha"]
+                response = await client.post(
+                    f"{git}/commits",
+                    json={"message": message, "parents": [head], "tree": tree},
+                )
+                response.raise_for_status()
+                commit = response.json()["sha"]
+                if not commit:
+                    return FilesCommit("unknown", detail="missing commit id")
+                updating = True
+                response = await client.patch(
+                    f"{git}/refs/heads/{ref}", json={"sha": commit, "force": False}
+                )
+                if response.status_code == 200:
+                    return FilesCommit("committed", commit_sha=commit)
+                status = (
+                    "refused" if response.status_code in (404, 409, 422) else "unknown"
+                )
+                return FilesCommit(status, detail=f"status {response.status_code}")
+        except (
+            httpx.HTTPError,
+            KeyError,
+            TypeError,
+            ValueError,
+            AttributeError,
+        ) as exc:
+            return FilesCommit(
+                "unanswered" if updating else "unknown", detail=type(exc).__name__
+            )
 
     async def get_commits(
         self,

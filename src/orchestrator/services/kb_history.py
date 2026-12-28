@@ -65,6 +65,13 @@ def _note_path(path: str) -> bool:
     )
 
 
+def note_path_rank(path: str, note_id: str, indexed: str | None) -> int:
+    """Keep the indexed owner of a duplicate id while its file still claims it."""
+    if path == indexed:
+        return 0
+    return 1 if path.endswith(f"/{note_id}.md") else 2
+
+
 def _uuid(value: str | None) -> str | None:
     try:
         return str(UUID(value)) if value else None
@@ -83,7 +90,7 @@ class Message:
     moves: list[tuple[str, str]]
 
     @classmethod
-    def read(cls, message: str) -> Message:
+    def read(cls, message: str, *, path: str | None = None) -> Message:
         """Only the final paragraph can carry SRW's lines."""
         lines = message.rstrip().splitlines()
         start = next(
@@ -94,6 +101,19 @@ class Message:
             name, colon, value = line.partition(":")
             if not colon or not name.startswith("SRW-"):
                 text.append(line)
+                continue
+            if name == "SRW-Restored" and value.lstrip().startswith("["):
+                try:
+                    pair = json.loads(value)
+                except (ValueError, RecursionError):
+                    continue
+                if (
+                    isinstance(pair, list)
+                    and len(pair) == 2
+                    and pair[0] == path
+                    and isinstance(pair[1], str)
+                ):
+                    fields[name] = pair[1]
                 continue
             fields[name] = value.strip()
             if name == "SRW-Moved":
@@ -226,9 +246,10 @@ class History(Git):
 
     async def _locations(
         self, files: Mapping[str, str]
-    ) -> tuple[dict[str, str], set[str], set[str]]:
+    ) -> tuple[dict[str, str], set[str], set[str], dict[str, str]]:
         """A matching blob makes the index reliable even for an older tree."""
         known = {}
+        previous = {}
         unknown = {p for p in files if _note_path(p)}
         broken = set()
         rows = await self.dependencies.vector_db.fetch(
@@ -247,7 +268,9 @@ class History(Git):
                     known[row["note_id"]] = path
                 else:
                     broken.add(path)
-        return known, unknown, broken
+            elif row["note_id"]:
+                previous[row["note_id"]] = path
+        return known, unknown, broken, previous
 
     async def find(
         self,
@@ -258,25 +281,35 @@ class History(Git):
         report_invalid: bool = False,
     ) -> str | None:
         """Only unindexed blobs can hide an id behind an unexpected filename."""
-        known, unknown, broken = await self._locations(files)
+        known, unknown, broken, previous = await self._locations(files)
         if note_id in known:
             return known[note_id]
-        likely = {p for p in unknown if p.endswith(f"/{note_id}.md")}
-        for group in (likely, unknown - likely):
-            for path, text in (await self.texts(commit, sorted(group))).items():
+        groups = [[], [], []]
+        for path in sorted(unknown):
+            groups[note_path_rank(path, note_id, previous.get(note_id))].append(path)
+        for group in groups:
+            for path, text in (await self.texts(commit, group)).items():
                 note, _ = identify(path, text)
                 if note and note[0] == note_id:
                     return path
                 if not note:
                     broken.add(path)
-        if report_invalid and broken:
-            # A broken header may predate a move or hide an explicit id.
-            for path in sorted(broken, key=lambda p: not p.endswith(f"/{note_id}.md"))[
-                :READERS
-            ]:
-                owner = await self._previous_id(commit, path)
-                if owner == note_id or (not owner and path.endswith(f"/{note_id}.md")):
-                    return path
+        if report_invalid:
+            return await self.broken_path(commit, broken, note_id, {})
+        return None
+
+    async def broken_path(
+        self, commit: str, broken: set[str], note_id: str, owners: dict[str, str | None]
+    ) -> str | None:
+        """A broken header may predate a move or hide an explicit id."""
+        for path in sorted(broken, key=lambda p: not p.endswith(f"/{note_id}.md"))[
+            :READERS
+        ]:
+            if path not in owners:
+                owners[path] = await self._previous_id(commit, path)
+            owner = owners[path]
+            if owner == note_id or (not owner and path.endswith(f"/{note_id}.md")):
+                return path
         return None
 
     async def live_notes(
@@ -284,7 +317,7 @@ class History(Git):
     ) -> tuple[list[str], list[str], dict[str, str]]:
         """Keep the live set even if a rebuild clears the index during paging."""
         files = await self.files(commit)
-        known, unknown, broken = await self._locations(files.versions)
+        known, unknown, broken, _ = await self._locations(files.versions)
         for path, text in (await self.texts(commit, unknown)).items():
             note, _ = identify(path, text)
             if note:
@@ -453,7 +486,7 @@ class History(Git):
                 else:
                     was = await self._previous_id(parents[0], log.path) == note_id
                 if state.note_id == note_id:
-                    message = Message.read(state.commit["message"])
+                    message = Message.read(state.commit["message"], path=state.path)
                     origin = None if was else await self._origin(state, message)
                     change = "changed" if was else "created"
                     if message.restored:
@@ -570,12 +603,8 @@ class History(Git):
             raise _missing()
         return state
 
-    async def before_deletion(self, note_id: str) -> State:
-        head = await self.head()
-        if await self.find(note_id, head, (await self.files(head)).versions):
-            raise KnowledgeApiError(
-                422, "invalid_parameter", "Name a commit to restore an existing note"
-            )
+    async def before_deletion(self, note_id: str, head: str) -> State:
+        """The caller already checked that the note is absent at this head."""
         path = await self.last_path(note_id, head)
         async for position, version in self.walk(note_id, Log(head, path), 2):
             if isinstance(version, Version) and version.state.version:

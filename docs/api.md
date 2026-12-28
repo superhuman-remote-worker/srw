@@ -68,7 +68,8 @@ installation's `release_version`, `source_revision`, the
 `cockpit_url`. `job_idempotency_key: true` there says that creating a job
 takes an [`idempotency_key`](#repeat-a-creation-safely), and `knowledge_api`
 lists what the [knowledge base routes](#knowledge-bases) can do (`read`,
-`write`, `changes`, `history`). An installation without them has no such field.
+`write`, `changes`, `history`, `move`, `batch`). An installation without them
+has no such field.
 `GET /api/users/me/capabilities` returns what its owner may use (the resolved
 grants). These routes work with any token.
 
@@ -87,7 +88,7 @@ A token with the `admin` scope can be rotated only while you are an admin.
 | `chat:read` | Reading sessions, their message history and their run records; with `jobs:read`, your sessions in the legion and the archived model requests of your sessions. |
 | `chat:write` | Starting sessions and sending messages. |
 | `knowledge:read` | Listing, reading and searching [knowledge notes](#knowledge-bases), reading their [history](#history-and-undo), listing deleted notes and reading sources and citations. |
-| `knowledge:write` | [Creating, changing and deleting notes](#write-notes), [restoring them](#history-and-undo) and rebuilding the index. |
+| `knowledge:write` | [Creating, changing, moving and deleting notes](#write-notes), [several changes at once](#several-changes-at-once), [restoring notes](#history-and-undo) and rebuilding the index. |
 | `memory:read` | Reading your own notes, and [the memories](#memories) of your projects and officers. |
 | `memory:write` | Changing your own notes, and making and changing the memories you may write. |
 | `resources:write` | Applying manifests and deleting stored resources: the configuration of your own account and of projects you can edit. This changes what later jobs run. A manifest that contains a Job also needs `jobs:write`; one that contains a Project also needs `projects:write`. |
@@ -1318,12 +1319,13 @@ project's ID, a connected one the connector's.
 | `GET /api/knowledge/bases/{id}/notes/{note}/versions` | [The note's history](#history-and-undo), newest first. |
 | `GET /api/knowledge/bases/{id}/deleted` | Deleted notes you can bring back. |
 | `POST /api/knowledge/bases/{id}/notes` | [Create a note](#write-notes). |
-| `PATCH`, `DELETE /api/knowledge/bases/{id}/notes/{note}` | Change or delete one. |
+| `PATCH`, `DELETE /api/knowledge/bases/{id}/notes/{note}` | [Change, move or delete a note](#write-notes). |
 | `POST /api/knowledge/bases/{id}/notes/{note}/restore` | [Bring back a deleted note or an earlier version](#history-and-undo). |
 | `GET /api/knowledge/bases/{id}/files` | Every file in the repository's knowledge folder. |
 | `GET`, `PUT`, `DELETE /api/knowledge/bases/{id}/files/{path}` | [A note's Markdown file](#notes-as-files). `GET` also takes `?commit=…`. |
 | `POST /api/knowledge/search` | Search one, several or all of your knowledge bases. |
 | `GET /api/knowledge/bases/{id}/changes` | [What changed](#follow-changes) since you last asked. |
+| `POST /api/knowledge/bases/{id}/changes` | [Make several changes in one commit](#several-changes-at-once). |
 | `POST /api/knowledge/bases/{id}/reindex` | Look at the repository now. Needs `knowledge:write`. |
 
 Reading needs `knowledge:read`, everything that changes something
@@ -1363,7 +1365,8 @@ you cannot reach answers `404`, as if it did not exist.
   `status: proposal` reads `"status": "active"` and
   `"properties": {"status": "proposal"}`. `type_derived` is true when the file
   names no type and SRW took it from a tag or the folder.
-- `version` changes when the file changes.
+- `version` changes when the file's contents change. Moving it can leave
+  `version` the same.
 - `modified_at` is when the file last changed in Git, not what its header says.
   In a connected knowledge base it is the date in the header, or when SRW first
   saw the note.
@@ -1371,8 +1374,11 @@ you cannot reach answers `404`, as if it did not exist.
   `next_attempt_at`), or `off` when the installation has no embedding model. A
   note is found by its words as soon as it is stored, and by its meaning once
   this is `ready`.
-- `include=links` adds the names of the notes on both ends: `outgoing`,
-  `incoming`, and `unresolved` for links that lead to no note.
+- `include=links` adds `outgoing` and `incoming` for links between notes.
+  The index counts each target once per note, even if you link to it
+  several ways.
+  `unresolved` lists the targets of [links](#how-links-work) that lead to
+  no note, as written, without the heading or label.
 
 ### List notes
 
@@ -1439,9 +1445,9 @@ Only `title` is needed. `body` is stored as you send it. `type`, `status`,
 `description`, `tags`, `aliases` and `superseded_by` are fields SRW understands;
 everything else goes into `properties`. The note's id is made from the title and
 its file is `knowledge/<id>.md`, unless you send `id`, `folder` or `path`. If a
-note has that id, the answer is `409 id_exists` with that note in it. A note
-that is archived or superseded does not hold its title: the new one gets an id
-of its own.
+note has that id, the answer is `409 id_exists` with that note in
+`detail.note`. A note that is archived or superseded does not hold its title:
+the new one gets an id of its own.
 
 Change a note with `PATCH …/notes/{note}`. Send only what should change:
 
@@ -1453,6 +1459,9 @@ Change a note with `PATCH …/notes/{note}`. Send only what should change:
 | `edits` | A list of `{"old": …, "new": …}`. `old` must stand in the text once; `"all": true` replaces it everywhere. With `"whole_line": true` both are complete lines, and an empty `new` removes the line. |
 | `append`, `prepend` | Text for the end, or for the place below the title, on lines of its own. With `section`, the name of a heading, it goes there. |
 | `body` | Replace the whole text. Needs `version`. |
+| `path` or `folder` | [Move the note](#move-or-rename-a-note). Give a new file name with `path` or keep the name with `folder`. |
+| `update_links` | On a move, update links to keep them pointing to the same files. The default is `true`. |
+| `version` | Change the note only if it still has this version. |
 
 All of it is applied together or not at all, to the newest text. What somebody
 else changed since you read the note stays. To tick an item in a list, say just
@@ -1470,11 +1479,14 @@ header `If-Match`. If the note has another version by now, nothing is written,
 and the answer is `412 version_changed` with the current note in
 `detail.note`: apply your change to it and send it again. `"*"` replaces
 whatever is there. You can name a version with any other change too.
+An empty `version` gets `422`.
 
 **The answer** is the note as it is afterwards, also for a token that has only
 `knowledge:write`, with `commit`, `previous_version`, `repeated` and
-`already_applied`. It comes when the change
-is in Git and can be found by its words, never after waiting for an embedding.
+`already_applied`. `moved_from` is the old path or `null` if the note stayed
+where it was. `links_updated` lists the other files whose links changed.
+SRW writes to Git first. The index can still be catching up, especially
+after a change to many files. SRW does not wait for embeddings.
 When the repository does not answer, it is `503 storage_unavailable` with
 `Retry-After`, and the message says whether the change may have been made. SRW
 does not try it again later on its own.
@@ -1484,19 +1496,266 @@ that version. You can [bring it back](#history-and-undo).
 
 **Only the project's owner** may add or remove the tags `ready` and
 `parallel-safe`, which release a ticket for work, and change or delete the
-charter. Others get `403 owner_only`.
+charter. Others get `403 owner_only`. An editor can move a note even when
+that updates a link to it in the charter or in a `ready` ticket.
+
+#### Move or rename a note
+
+To rename `knowledge/recipes/soup.md` and put it in another folder, send
+
+```bash
+curl -X PATCH "$SRW/api/knowledge/bases/$KB/notes/soup" \
+     -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+     -d '{"path": "knowledge/menus/Pea soup.md"}'
+```
+
+Send `{"folder": "knowledge/menus"}` instead to keep `soup.md`. You can
+change the note in the same request. A move alone needs no `version`.
+The note keeps its ID. SRW adds an `id:` line to the header if the new
+file name would change it, creating the header if needed.
+
+Changing only the case of the name is a move. Giving the current path
+changes nothing. A file already at the new path means `409 path_exists`.
+Use a [note path](#notes-as-files). Dots are fine, as in `pie.v2.md`.
+Leave `[`, `]`, `#`, `^` and `|` out of every part of the new path,
+including the folders. A name ending in `.md.md` is also refused
+(`422 invalid_path`). Giving both `folder` and `path`, or `update_links`
+without a move, gets `422 invalid_parameter`.
+
+The move and all link edits go into one commit, on Gitea and GitHub alike.
+The answer includes these fields if the move also changed a party plan and
+the list of recipes in `index.md`.
+
+```json
+{
+  "id": "soup",
+  "path": "knowledge/menus/Pea soup.md",
+  "moved_from": "knowledge/recipes/soup.md",
+  "links_updated": [
+    {"id": null, "path": "knowledge/index.md", "version": "148b…"},
+    {"id": "party", "path": "knowledge/party.md", "version": "eb73…"}
+  ]
+}
+```
+
+Each entry gives the file's new `version`. Its `id` is `null` for a file
+that is not a note. `links_updated` leaves out the moved note itself.
+With `"update_links": false`, a single move leaves all links alone,
+including those in the moved note. A commit can change at most 500 files.
+The old and new paths each count as one. If you get `422 too_many_files`,
+the message gives the count. You can move the note alone with
+`"update_links": false` and fix the links yourself.
+
+#### How links work
+
+SRW looks for a target in this order and stops at the first match. It
+ignores case and treats equivalent Unicode spellings alike.
+
+1. **Path.** For a `[[target]]` with a slash and for every Markdown link,
+   SRW tries a path relative to the file containing the link, then a path
+   from the repository root (`knowledge/…` or `/knowledge/…`), then one
+   from the knowledge folder. A path in `[[…]]` can also be the last part
+   of just one file's path. If a Markdown path ending in `.md` misses,
+   SRW tries the file name alone. A path that leads outside the knowledge
+   folder is never looked up by name or changed. For example, `../docs/pie.md`
+   in `knowledge/party.md` stays as written when you move `knowledge/pie.md`.
+2. **File name.** Leave off `.md`. Other dots are part of the name, so
+   `[[pie.v2]]` can point to `pie.v2.md`. If several names match, SRW
+   prefers a file in the linking file's folder or below it, then the shortest
+   path, then the first in alphabetical order. An exact match of upper and
+   lower case gets no preference.
+3. **ID.** The target is a note's ID.
+4. **Alias.** Exactly one note lists the target in its header's `aliases`.
+
+For the move above, these are links in `knowledge/party.md` before and
+after. Suppose the note has the alias `starter`.
+
+```text
+Before                                    After
+[[soup]]                                  [[Pea soup]]
+[[soup#Stock|Base]]                       [[Pea soup#Stock|Base]]
+[[soup\|Base]]                            [[Pea soup\|Base]]
+![[recipes/soup]]                         ![[menus/Pea soup]]
+[[knowledge/recipes/soup.md]]             [[knowledge/menus/Pea soup.md]]
+[[starter]]                               [[starter]]
+related: [soup]                           related: [Pea soup]
+[Base](./recipes/soup.md#Stock "Soup")    [Base](./menus/Pea%20soup.md#Stock "Soup")
+[Soup](<recipes/soup.md>)                 [Soup](<menus/Pea soup.md>)
+```
+
+SRW checks every Markdown file under `knowledge/`, including `index.md`,
+`log.md` and files with unreadable headers. It updates links to the note,
+links in the note itself and links that would otherwise point to the wrong
+file because of the new name. For example, a picture beside the old file
+stays there. In the moved note, `![Bowl](bowl.png)` becomes
+`![Bowl](../recipes/bowl.png)`. Links to other files, such as `[[bowl.png]]`,
+use the path and name rules but do not count as links between notes.
+
+SRW leaves a link alone if it still finds the same file by the same rule
+or an earlier one. It updates a path that would now work only by file
+name, and a file name that would now work only as an ID, as with `[[soup]]`
+above. If the new name alone would be ambiguous, SRW gives the path from
+the knowledge folder.
+
+Relative Markdown links must also work in other programs. For example,
+`[Soup](./recipes/soup.md)` in `knowledge/menus/list.md` might have worked
+only because SRW found `soup.md` by name. If you rename the recipe to
+`knowledge/recipes/stew.md`, the link becomes `[Soup](../recipes/stew.md)`.
+Paths starting with `/` or `knowledge/` keep that start. SRW keeps headings,
+labels, titles, `.md`, angle brackets and percent encoding where used.
+It changes no other text or line endings.
+
+In the header, SRW updates links in `related` (including bare names) and
+in your own fields. It never rewrites links in `id`, `title`, `type`,
+`description`, `tags`, `status`, `superseded_by`, `aliases`, `created`,
+`modified`, `updated`, `ready_at`, `job` or `branch`. A value shared by
+several fields through a YAML anchor stays as it is. If a link edit would
+spoil the YAML or change another value, the header stays as it was.
+
+SRW leaves unresolved links, links within a page (`[[#Stock]]` or `#Stock`)
+and external addresses (including `mailto:` and `//…`) alone. It never
+changes a link in inline code or a fenced code block. The index counts
+such examples, so one can show up in `unresolved` after a move.
 
 #### Repeat a write safely
 
 When a connection breaks, you cannot know whether the change was made. Send an
-`idempotency_key` of your choice when you create, change or restore a note.
-The same request with the same key is done once, and a repeat answers with the note and
-`"repeated": true`. The same key with another request gets
+`idempotency_key` of your choice when you create, change, move or restore a
+note, or send a batch. If you lose the answer or get `503 storage_unavailable`
+saying the change may have been written, send the same request with the
+same key. If the change already landed, you get its answer with
+`"repeated": true`. Using a new key can apply the change twice.
+The same key with another request gets
 `409 idempotency_key_reused`. A key belongs to your user and is kept for 30
-days. A delete needs none: the second one answers `404`.
+days. A single delete needs none. The second one answers `404`.
 
-`message` sets the commit message. SRW adds lines that say which account made
-the change and through which door.
+Use 1 to 200 characters for the key. `message` sets the commit message
+(up to 2,000 characters). SRW adds lines that say which account made
+the change and how.
+
+#### Several changes at once
+
+Send 1 to 200 operations to `POST /api/knowledge/bases/{id}/changes`.
+For example, move a recipe and add an ingredient to the shopping list.
+
+```json
+{
+  "message": "Plan the party menu",
+  "idempotency_key": "party-menu-1",
+  "operations": [
+    {"op": "update", "id": "pie", "path": "knowledge/recipes/apple-pie.md"},
+    {"op": "update", "id": "shopping", "append": "- [ ] Flour"}
+  ]
+}
+```
+
+SRW applies the operations in order. Each sees what the earlier ones did.
+You can create a note and then edit it, or move it and then change its
+text. A `version` always names what you read **before the batch**. If you
+append to a note and then replace its `body`, give the version you read
+before the append. The usual rules for replacing a whole text still apply.
+
+| `op` | What to send |
+|---|---|
+| `create` | The fields for [creating a note](#write-notes), including `title`. |
+| `update` | The note's `id` and the fields for `PATCH`. Use `path` or `folder` to move it. |
+| `delete` | The note's `id` and, if you want to check it, `version`. |
+| `restore` | The original `id` and the [restore fields](#history-and-undo). Use `as_id` for a copy's new ID. |
+| `put_file` | `path` and the whole file as `text`. Without `version` this only creates. To replace a file give its `version` or `"*"` for whatever is there. |
+| `delete_file` | `path` and, if you want to check it, `version`. |
+
+Give `message` and `idempotency_key` once for the whole batch. Use only
+`true` or `false` for `dry_run` and `update_links`. Other values, unknown
+operations and unknown fields get `422`. Each note can hold up to 1 MB.
+All changes go into one commit or none do. The limit of 500 files includes
+files whose links change.
+
+SRW updates links once, in the final texts, using the names from before
+the batch. Each move has its own `update_links`. If you move the menu
+with `false`, that move leaves links to and from the menu alone. If you
+also move the pie recipe with `true`, SRW updates links to the recipe
+even in the menu. `links_updated` leaves out every note moved in the batch.
+
+Here is the answer if the move also changed a link in `party.md`.
+
+```json
+{
+  "commit": "8fc251949677d7e3a58f6ef427cb6035bf92fb88",
+  "dry_run": false,
+  "repeated": false,
+  "pending": false,
+  "results": [
+    {
+      "op": "update", "id": "pie", "path": "knowledge/recipes/apple-pie.md",
+      "version": "4daa…", "previous_version": "27f1…",
+      "moved_from": "knowledge/pie.md", "already_applied": false
+    },
+    {
+      "op": "update", "id": "shopping", "path": "knowledge/shopping.md",
+      "version": "cf52…", "previous_version": "11c8…",
+      "moved_from": null, "already_applied": false
+    }
+  ],
+  "links_updated": [
+    {"id": "party", "path": "knowledge/party.md", "version": "031a…"}
+  ]
+}
+```
+
+You get one result per operation, in order. Several operations on the same
+note show its final state. A deletion has `"version": null`. For a file
+that cannot be read as a note, `id` is `null`. If nothing changed in the
+end, `commit` is `null`. SRW indexes up to 25 changed files
+one by one. For more, it checks the repository as a whole. When `pending`
+is true, the index does not have all the changes yet.
+
+To check the batch first, add `"dry_run": true` beside `operations`. You
+get the same checks and results with `"commit": null`. Nothing is written
+and the key stays unused. Leave out `dry_run` to make the changes.
+
+**If the batch is refused**, nothing is written. For example, suppose
+`jam` is missing and `knowledge/party.md` is taken. You send
+
+```json
+{
+  "operations": [
+    {"op": "update", "id": "jam", "append": "Add sugar."},
+    {"op": "delete", "id": "jam"},
+    {"op": "update", "id": "pie", "path": "knowledge/party.md"}
+  ]
+}
+```
+
+You get `422 operations_refused`.
+
+```json
+{
+  "detail": {
+    "code": "operations_refused",
+    "message": "Some operations cannot be applied",
+    "errors": [
+      {
+        "index": 0, "status": 404, "code": "not_found",
+        "message": "There is no note 'jam' in this knowledge base"
+      },
+      {
+        "index": 2, "status": 409, "code": "path_exists",
+        "message": "There is a file at knowledge/party.md already",
+        "path": "knowledge/party.md"
+      }
+    ]
+  }
+}
+```
+
+`index` starts at zero. Each error gives the status, code and message of
+the single request, without the current note. SRW skips later operations
+on a note or path it already refused. That is why the delete has no entry.
+
+**Known limits.** A link someone adds while you move a note can stay
+unresolved. So can a link to a name that exists only between two operations
+in a batch. If two notes swap paths, the [change feed](#follow-changes)
+lists both as `changed` with `moved_from` set to `null`.
 
 ### Notes as files
 
@@ -1511,9 +1770,11 @@ An editor that keeps whole files can work with them directly. `GET
 | `If-Match: *` | Replace whatever is there. |
 
 Without one of them an existing file is not replaced (`428 version_required`).
-A path begins with `knowledge/` and ends with `.md`. A header that cannot be
-read is refused, and so is one that gives the note another `id`. A note holds
-at most 1 MB.
+A path begins with `knowledge/` and ends with `.md`. Use up to 400
+characters for the whole path and up to 120 for each part. Leave no part
+empty or starting with a dot. The names `index.md` and `log.md` are reserved.
+A header that cannot be read is refused, and so is one that gives the note
+another `id`. A note holds at most 1 MB.
 
 `GET /api/knowledge/bases/{id}/files` lists what is in Git now: `path`, `size`,
 `version`, and `kind` (`note` or `file`). A note has its `note_id`. When a
@@ -1565,7 +1826,7 @@ ten.
 
 | `change` | Meaning |
 |---|---|
-| `changed` | The file is new, or has another `version`. `moved_from` names the path it had before; nothing is there any more. |
+| `changed` | The file is new, moved or has another `version`. `moved_from` gives the old path when it is now vacant. |
 | `deleted` | The file is gone. |
 | `unreadable` | The file is there but cannot be read as a note; `error` says why. Do not delete your copy. |
 
@@ -1580,7 +1841,8 @@ To keep a copy:
    example because the repository was replaced. Begin again without `since`, and
    drop what is not in that answer.
 
-An entry can name a `version` you have already. Then there is nothing to do.
+An entry can name a `version` you have already. You can reuse the text, but
+check the path too. The file may have moved.
 
 To show a filtered list instead, first ask for a cursor with `since=now`, then
 load the list, and load it again when something changes. In this order nothing
@@ -1642,7 +1904,8 @@ start again.
 | `restored` | `restored_from` gives the commit whose state came back. |
 | `deleted` | `path` gives the last path. Both `version` and `title` are `null`. |
 
-Without an `id:` line, the filename gives the note its ID. If you push a
+An [API move](#move-or-rename-a-note) keeps the ID. Without an `id:` line,
+the file name gives the note its ID. If you push a
 rename that changes that ID, the new history starts with `moved` and
 `moved_from` gives the old path. Look up the deleted ID for earlier changes.
 A copy made by restoring to a new `id` starts its own history with `restored`.
@@ -1773,7 +2036,7 @@ request field has the wrong type or falls outside its allowed range, you get
 | `410` | `cursor_unknown` |
 | `412`, `428` | `version_changed`, `version_required` |
 | `413` | `note_too_large` |
-| `422` | `invalid_parameter`, `invalid_cursor`, `invalid_pattern`, `search_too_slow`, `edit_no_match`, `edit_not_unique`, `section_not_found`, `section_not_unique`, `invalid_header`, `invalid_text`, `invalid_path`, `invalid_id`, `id_fixed`, `reserved_field` |
+| `422` | `invalid_parameter`, `invalid_cursor`, `invalid_pattern`, `search_too_slow`, `edit_no_match`, `edit_not_unique`, `section_not_found`, `section_not_unique`, `invalid_header`, `invalid_text`, `invalid_path`, `invalid_id`, `id_fixed`, `reserved_field`, `too_many_files`, `operations_refused` |
 | `501`, `503` | `not_supported_here`, `storage_unavailable` |
 
 A token without the scope, or limited to other knowledge bases, gets plain

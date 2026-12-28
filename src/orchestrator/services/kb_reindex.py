@@ -42,16 +42,9 @@ from shared.runtime.knowledge.chunker import (
     chunk_note,
     embedding_version_for_service,
 )
+from shared.runtime.knowledge.gardener import parse_note_md
 from shared.runtime.knowledge.note_header import body_line, header_json, split_note
-
-# _internal_link_targets is the same body-markdown link parser the dead-link lint
-# rule uses (external URLs / anchors / images excluded, `.md` basename returned) —
-# reused here so the link table and the linter agree on what a "link" is.
-from shared.runtime.knowledge.gardener import (
-    _internal_link_targets,
-    frontmatter_link_targets,
-    parse_note_md,
-)
+from shared.runtime.knowledge.note_links import link_targets
 
 from orchestrator.services.kb_forge import kb_client_for_repo
 
@@ -157,7 +150,7 @@ async def _native_kb_datasource_ref(
 # Bump when OKF parsing semantics change independently of the chunker. The
 # watermark pipeline stamp also includes the normalized root, while chunk rows
 # retain the embedding-only version used to filter query vectors.
-OKF_PARSER_VERSION = "okf-parser-v1"
+OKF_PARSER_VERSION = "okf-parser-v2"
 
 # OKF reserved filenames — generated navigation/history, never indexed
 # (mirrors gardener._RESERVED; index.md carries no frontmatter by spec).
@@ -551,6 +544,7 @@ async def index_single_note(
     job_id: Optional[uuid.UUID] = None,
     changed_at: Optional[datetime] = None,
     keep_vectors: bool = True,
+    root_path: str = "knowledge",
 ) -> NoteIndexOutcome:
     """Store ONE note in the disposable index: its text, words and links.
 
@@ -583,7 +577,7 @@ async def index_single_note(
     outcome for unparseable frontmatter, which is not an error here.
     """
     try:
-        fm, body = parse_note_md(text)
+        fm, body = await asyncio.to_thread(parse_note_md, text)
     except ValueError as exc:
         return NoteIndexOutcome(status="malformed", detail=str(exc))
 
@@ -606,7 +600,7 @@ async def index_single_note(
             body=body,
             blob_sha=blob_sha,
             chunks=chunks,
-            links=_internal_link_targets(body) + frontmatter_link_targets(fm),
+            links=await asyncio.to_thread(link_targets, text),
             embedding_version=embedding_stamp,
             expected=expected,
             movable_paths=movable_paths,
@@ -615,6 +609,7 @@ async def index_single_note(
             body_line=body_line(text),
             changed_at=changed_at,
             keep_vectors=keep_vectors,
+            root_path=root_path,
         )
     except Exception as exc:
         raise NoteIndexError(exc, note_id) from exc
@@ -1164,6 +1159,7 @@ async def _reindex_kb_unlocked(
     )
     if (
         wm is not None
+        and wm.status == "ready"
         and wm.indexed_commit == head
         and wm.pipeline_version == current_version
         and headers_read
@@ -1275,6 +1271,7 @@ async def _read_indexed_headers(
     kb_id: uuid.UUID,
     current_map: Dict[str, str],
     indexed_now: Set[str],
+    root_path: str,
 ) -> None:
     """Store what the headers of already indexed notes say, once per KB.
 
@@ -1333,6 +1330,7 @@ async def _read_indexed_headers(
                 blob_sha=sha,
                 embedding_stamp=embedding_stamp,
                 expected=sha,
+                root_path=root_path,
             )
             continue
         fields = await asyncio.to_thread(read_header, path, text)
@@ -1489,7 +1487,9 @@ async def _reindex_snapshot(
         if path not in indexed_map:
             return
         try:
-            if await store.delete_kb_note(kb_id, path, expected=indexed_map[path]):
+            if await store.delete_kb_note(
+                kb_id, path, expected=indexed_map[path], defer_links=True
+            ):
                 deleted += 1
         except Exception as exc:
             logger.warning("kb_reindex[%s]: delete error on %s: %s", kb_id, path, exc)
@@ -1522,6 +1522,7 @@ async def _reindex_snapshot(
                     expected=indexed_map.get(path),
                     movable_paths=delete_paths,
                     keep_vectors=keep_vectors,
+                    root_path=root_path,
                 )
             except NoteIndexError as err:
                 if err.note_id:
@@ -1625,6 +1626,15 @@ async def _reindex_snapshot(
     except Exception as exc:
         logger.warning("kb_reindex[%s]: reconcile pass skipped: %s", kb_id, exc)
 
+    # A writer may have stored every changed blob already, or a previous
+    # run may have stopped between storing the files and resolving links.
+    try:
+        await store.resolve_note_links(kb_id, root_path=root_path)
+    except Exception as exc:
+        logger.warning("kb_reindex[%s]: resolving links failed: %s", kb_id, exc)
+        errors += 1
+        note_errors.append(f"links: {exc}")
+
     covered = head if errors == 0 and not moved else previous_indexed_commit
     if errors == 0:
         await store.upsert_watermark(
@@ -1668,6 +1678,7 @@ async def _reindex_snapshot(
                 kb_id=kb_id,
                 current_map=current_map,
                 indexed_now=indexed_now,
+                root_path=root_path,
             )
         except Exception as exc:
             logger.warning(

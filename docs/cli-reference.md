@@ -600,6 +600,35 @@ The token needs knowledge:read, and knowledge:write to change notes; or
 knowledge:read:ID or knowledge:write:ID for one knowledge base.
 ```
 
+## srw kb batch
+
+Make several changes in one commit.
+
+```text
+srw kb batch KB -f FILE [flags]
+```
+
+```text
+Give a JSON or YAML file with 1 to 200 entries in a list called operations.
+The server applies them in order. If it refuses the batch, srw names the
+operations that failed and writes nothing. Use --dry-run to check first.
+```
+
+| Flag | Meaning |
+|---|---|
+| `--dry-run` | Check the changes without writing them or using up the key |
+| `-f, --file string` | Read the changes from this JSON or YAML file, or from standard input with - |
+| `--idempotency-key string` | Repeat the same change with this key to recover a lost answer (default: a new key per run) |
+| `--message string` | Commit message for all changes |
+
+Examples:
+
+```text
+  srw kb batch Home -f recipes.yaml --dry-run
+  srw kb batch Home -f recipes.yaml --message 'Sort the recipes'
+  echo '{"operations":[{"op":"create","title":"Soup"}]}' | srw kb batch Home -f -
+```
+
 ## srw kb create
 
 Create a note.
@@ -619,6 +648,7 @@ says so and creates nothing.
 | `-f, --file string` | Read the text from this file, or from standard input with - |
 | `--folder string` | Folder for the note, e.g. knowledge/recipes |
 | `--id string` | The note's id, instead of one made from the title |
+| `--idempotency-key string` | Repeat the same change with this key to recover a lost answer (default: a new key per run) |
 | `--message string` | Commit message |
 | `--set stringArray` | A header field of your own, NAME=VALUE; NAME= removes it; can be repeated |
 | `--status string` | active, resolved, superseded or archived |
@@ -674,6 +704,7 @@ changed in the meantime stays too.
 | `--append string` | Text for the end of the note, on a line of its own |
 | `--description string` | One sentence that says what is in the note |
 | `-f, --file string` | Replace the whole text with this file, or standard input with - |
+| `--idempotency-key string` | Repeat the same change with this key to recover a lost answer (default: a new key per run) |
 | `--line` | --old and --new are complete lines; an empty --new removes the line |
 | `--message string` | Commit message |
 | `--new string` | What to put in its place |
@@ -771,6 +802,34 @@ Examples:
   srw kb list Home --type plan --property 'due<=2027-01-31' --sort property.due
 ```
 
+## srw kb mv
+
+Move or rename a note and update its links.
+
+```text
+srw kb mv KB NOTE PATH [flags]
+```
+
+```text
+Give the new file or end a folder with / to keep the file name. You can leave
+out knowledge/ and the .md ending, even in a name like test.v2. The note keeps
+its id. Links are updated in the same commit unless you give --no-links.
+```
+
+| Flag | Meaning |
+|---|---|
+| `--idempotency-key string` | Repeat the same change with this key to recover a lost answer (default: a new key per run) |
+| `--message string` | Commit message |
+| `--no-links` | Leave all links as they are |
+| `--version string` | Move it only if it still is this version |
+
+Examples:
+
+```text
+  srw kb mv Home shopping lists/
+  srw kb mv Home shopping lists/groceries --message 'Rename the shopping list'
+```
+
 ## srw kb restore
 
 Bring back a deleted note or an earlier version.
@@ -791,6 +850,7 @@ note and the original stays as it is.
 | Flag | Meaning |
 |---|---|
 | `--id string` | Create a new note with this id beside the original |
+| `--idempotency-key string` | Repeat the same change with this key to recover a lost answer (default: a new key per run) |
 | `--message string` | Commit message |
 | `--overwrite` | Replace whatever text is there |
 | `--path string` | Where to put a deleted or new note, e.g. knowledge/lists/shopping.md |

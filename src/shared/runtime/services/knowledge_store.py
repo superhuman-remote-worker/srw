@@ -36,6 +36,7 @@ Usage:
     ```
 """
 
+import asyncio
 import hashlib
 import json
 import logging
@@ -43,10 +44,13 @@ import uuid
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple, Union
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple, Union
 
 from shared.backlog_tags import strip_machine_tags
+from shared.runtime.knowledge.note_header import as_list
+from shared.runtime.knowledge.note_links import Link, Named, Names
 from shared.runtime.services.knowledge_queries import (
+    LINK_TARGET_SQL,
     NOTE_COLUMNS,
     SHOWN_NOTE_TYPE_SQL,
     NoteFilter,
@@ -66,11 +70,9 @@ from shared.runtime.services.knowledge_related import RelatedNotes, walk_related
 logger = logging.getLogger(__name__)
 
 
-# Every stored note identifier is VARCHAR(100): knowledge_index.note_id and
-# .superseded_by, knowledge_links.source_id and .target_id. Ingest clamps ids to
-# this bound (kb_reindex._NOTE_ID_MAX), so anything longer could never resolve to
-# a note and must not be handed to Postgres unclamped.
+# knowledge_index.note_id, superseded_by and knowledge_links.source_id.
 NOTE_ID_MAX = 100
+
 
 # Consecutive `partial` sweeps carrying the same error fingerprint before the
 # wedge detector alarms (spec WP3, H3). Bound as a parameter into the
@@ -406,6 +408,69 @@ class GrepMatch:
     line: str
     before: List[str]
     after: List[str]
+
+
+def _link_rows(
+    source_note_row: uuid.UUID,
+    kb_id: uuid.UUID,
+    source_id: str,
+    targets: Iterable[Link | str],
+    rel_type: str,
+) -> list[tuple[Any, ...]]:
+    source_id = str(source_id)[:NOTE_ID_MAX]
+    rows = []
+    seen = set()
+    for target in targets:
+        if isinstance(target, str):
+            target = Link(target, False)
+        # A dotted wiki name may turn out to be a note, even on a later write.
+        spelling = (target.ref, target.markdown)
+        if spelling in seen or (target.markdown and not target.looks_like_note):
+            continue
+        seen.add(spelling)
+        rows.append(
+            (
+                source_note_row,
+                kb_id,
+                source_id,
+                target.ref[:NOTE_ID_MAX],
+                rel_type,
+                target.ref,
+                target.markdown,
+                target.key,
+            )
+        )
+    return rows
+
+
+def _link_names(
+    rows: Sequence[Any], changed: Iterable[str] | None, root_path: str
+) -> tuple[Callable, list[str], list[str]]:
+    """Build the lookup once and select references that could change."""
+    by_id = {}
+    changed_names = set(changed or ())
+    keys = {Link(name, False).key for name in changed_names}
+    for path, note_id, raw in rows:
+        aliases = tuple(str(a) for a in as_list(json.loads(raw))) if raw else ()
+        by_id[note_id] = Named(path, note_id, aliases)
+        if path in changed_names or note_id in changed_names:
+            changed_names.add(note_id)
+            keys.update(Link(name, False).key for name in (path, note_id, *aliases))
+    ids = {n.path: n.id for n in by_id.values()}
+    names = Names(ids, by_id.values(), root=root_path)
+
+    def resolve(links: Sequence[Any]) -> list[tuple[uuid.UUID, str]]:
+        result = []
+        for row_id, source, target, ref, markdown in links:
+            if source not in by_id:
+                continue
+            path = names.path_of(ref, at=by_id[source].path, markdown=markdown)
+            resolved = ids[path] if path else ref[:NOTE_ID_MAX]
+            if resolved != target:
+                result.append((row_id, resolved))
+        return result
+
+    return resolve, list(changed_names), list(keys)
 
 
 class KnowledgeStore:
@@ -1612,7 +1677,7 @@ class KnowledgeStore:
         body: str,
         blob_sha: str,
         chunks: Sequence[Any],
-        links: List[str],
+        links: Sequence[Link | str],
         embedding_version: Optional[str],
         expected: Any = ANY_VERSION,
         movable_paths: Optional[List[str]] = None,
@@ -1621,6 +1686,7 @@ class KnowledgeStore:
         body_line: Optional[int] = None,
         changed_at: Optional[datetime] = None,
         keep_vectors: bool = True,
+        root_path: str = "knowledge",
     ) -> StoredNote:
         """Store everything about one note that needs no embedding server.
 
@@ -1787,7 +1853,11 @@ class KnowledgeStore:
                 source_note_row=note_row,
                 kb_id=kb_id,
                 source_id=fields["note_id"],
-                targets=links,
+                targets=(
+                    link
+                    for link in links
+                    if isinstance(link, str) or link.inside(path, root_path)
+                ),
                 conn=conn,
             )
         return StoredNote(stored=True, blob_sha=blob_sha, embedded=embedded)
@@ -1956,14 +2026,20 @@ class KnowledgeStore:
                 return total
 
     async def delete_kb_note(
-        self, kb_id: uuid.UUID, path: str, *, expected: Any = ANY_VERSION
+        self,
+        kb_id: uuid.UUID,
+        path: str,
+        *,
+        expected: Any = ANY_VERSION,
+        defer_links: bool = False,
     ) -> bool:
         """Remove a note by ``(kb_id, path)``; its chunks cascade away.
 
         The reindexer calls this for notes that vanished from the git tree. The
         ``ON DELETE CASCADE`` on ``knowledge_chunks.note_row`` reaps the chunk rows.
         With ``expected`` only a row that still holds that version goes; one
-        that was written since stays. Returns True if a row was deleted.
+        that was written since stays. Only the sweep defers link resolution
+        until it has applied all deletions. Returns True if a row was deleted.
         """
         guard, args = "", [kb_id, path]
         if expected is not ANY_VERSION:
@@ -1977,6 +2053,8 @@ class KnowledgeStore:
             """,
             *args,
         )
+        if result is not None and not defer_links:
+            await self.resolve_note_links(kb_id, {path})
         return result is not None
 
     async def reconcile_orphans(
@@ -2038,46 +2116,14 @@ class KnowledgeStore:
         source_note_row: uuid.UUID,
         kb_id: uuid.UUID,
         source_id: str,
-        targets: List[str],
+        targets: Iterable[Link | str],
         rel_type: str = "references",
         conn: Any = None,
     ) -> int:
-        """Replace a note's outbound link edges wholesale (slice-3 PR4c).
-
-        The files-canonical successor to the Neo4j relationship edges: the
-        reindexer extracts body markdown link targets and rewrites this note's
-        edge set (delete all + re-insert in one transaction, mirroring
-        :meth:`replace_note_chunks`),
-        so :meth:`walk_related_notes` has a link table to walk. Targets are
-        stored as slugs and resolved to note rows at read time — a link to a
-        not-yet-indexed note is kept, and dead links simply fall out of the
-        read-time join. Repeated targets collapse to one edge.
-        Returns the number of edges written.
-        """
-        source_id = str(source_id)[:NOTE_ID_MAX]
-        seen: set = set()
-        rows: List[Tuple[Any, ...]] = []
-        for target in targets:
-            # Clamp BEFORE the dedupe so two targets differing only past the
-            # bound collapse into the single edge they would both resolve to.
-            #
-            # Unclamped, a long `[[wikilink]]` raised "value too long for type
-            # character varying(100)" here. Because links are written *before*
-            # stamp_note_indexed, that left the note unstamped, so every
-            # subsequent sweep retried it and failed identically — 17 notes in
-            # the Better Resavio archive looped this way indefinitely, holding
-            # the whole KB at `partial` while the other 2618 were fine.
-            #
-            # Truncating costs no reachability: walk_related_notes resolves
-            # target_id against knowledge_index.note_id, which ingest already
-            # clamps to the same bound, so an over-long target could never have
-            # matched a note. It gains some — a target written out in full now
-            # matches the note whose id was clamped on the way in.
-            target = str(target)[:NOTE_ID_MAX]
-            if target in seen:
-                continue
-            seen.add(target)
-            rows.append((source_note_row, kb_id, source_id, target, rel_type))
+        """Keep distinct spellings even when they currently name the same file."""
+        rows = await asyncio.to_thread(
+            _link_rows, source_note_row, kb_id, source_id, targets, rel_type
+        )
 
         async def write(active: Any) -> None:
             await active.execute(
@@ -2087,8 +2133,9 @@ class KnowledgeStore:
             await active.executemany(
                 """
                 INSERT INTO knowledge_links
-                    (source_note_row, kb_id, source_id, target_id, rel_type)
-                VALUES ($1, $2, $3, $4, $5)
+                    (source_note_row, kb_id, source_id, target_id, rel_type,
+                     target_ref, target_markdown, target_key)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
                 """,
                 rows,
             )
@@ -2099,6 +2146,57 @@ class KnowledgeStore:
             async with self.db.acquire() as own, own.transaction():
                 await write(own)
         return len(rows)
+
+    async def resolve_note_links(
+        self,
+        kb_id: uuid.UUID,
+        changed: Iterable[str] | None = None,
+        *,
+        root_path: str = "knowledge",
+    ) -> int:
+        """Reconsider changed names and their sources, or the whole graph."""
+        async with self.db.acquire() as conn, conn.transaction():
+            # A sweep and a writer can finish together. Serialize their reads
+            # and updates so an older name map cannot be applied last.
+            await conn.execute(
+                "SELECT pg_advisory_xact_lock(hashtextextended('links:' || $1, 0))",
+                str(kb_id),
+            )
+            notes = await conn.fetch(
+                """SELECT path, note_id, (properties -> 'aliases')::text AS aliases
+                   FROM knowledge_index WHERE kb_id = $1 AND path IS NOT NULL""",
+                kb_id,
+            )
+            resolve, ids, keys = await asyncio.to_thread(
+                _link_names, notes, changed, root_path
+            )
+            # Include open links: deleting one of two holders of an alias
+            # can make that alias unique. Its old owner is already gone.
+            links = await conn.fetch(
+                """SELECT id, source_id, target_id, COALESCE(target_ref, target_id), target_markdown
+                   FROM knowledge_links
+                   WHERE kb_id = $1
+                     AND ($2::text[] IS NULL OR source_id = ANY($2)
+                          OR target_id = ANY($2) OR target_key = ANY($3::text[])
+                          OR target_key IS NULL
+                          OR target_id NOT IN (
+                              SELECT note_id FROM knowledge_index
+                              WHERE kb_id = $1 AND path IS NOT NULL
+                          ))""",
+                kb_id,
+                ids if changed is not None else None,
+                keys,
+            )
+            changes = await asyncio.to_thread(resolve, links)
+            if changes:
+                await conn.execute(
+                    """UPDATE knowledge_links AS l
+                       SET target_ref = COALESCE(l.target_ref, l.target_id), target_id = v.target
+                       FROM unnest($1::uuid[], $2::text[]) AS v(id, target)
+                       WHERE l.id = v.id AND l.target_id <> v.target""",
+                    *zip(*changes),
+                )
+            return len(changes)
 
     async def walk_related_notes(
         self,
@@ -2327,23 +2425,26 @@ class KnowledgeStore:
     async def list_link_targets(self, kb_id: uuid.UUID) -> Dict[str, List[str]]:
         """Each note's stored link targets in one knowledge base, by source id.
 
-        The index keeps a note's body but not its front matter, so the targets
-        of its ``related:`` list exist only here. ``kb_lint`` reads them to lint
-        the index the way the files would lint. Targets are unresolved, so a
-        dead one is listed too; each note's targets are sorted.
+        ``kb_lint`` uses the resolved ids and the names of open links to
+        reconstruct a note's related field.
         """
         rows = await self.db.fetch(
-            """
-            SELECT source_id, target_id
-            FROM knowledge_links
-            WHERE kb_id = $1
-            ORDER BY source_id, target_id
+            f"""
+            SELECT DISTINCT l.source_id, {LINK_TARGET_SQL} AS target_id
+            FROM knowledge_links l
+            LEFT JOIN knowledge_index t ON t.kb_id = l.kb_id
+                AND t.note_id = l.target_id AND t.path IS NOT NULL
+            WHERE l.kb_id = $1
+            ORDER BY l.source_id, target_id
             """,
             kb_id,
         )
         links: Dict[str, List[str]] = {}
         for row in rows:
-            links.setdefault(str(row["source_id"]), []).append(str(row["target_id"]))
+            if row["target_id"] is not None:
+                links.setdefault(str(row["source_id"]), []).append(
+                    str(row["target_id"])
+                )
         return links
 
     async def get_inbound_links(

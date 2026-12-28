@@ -126,6 +126,9 @@ class FakeIndex:
         }
         return StoredNote(True, blob_sha)
 
+    async def resolve_note_links(self, kb_id, changed):
+        return 0
+
     async def find_note_id_owner(self, kb_id, note_id):
         return next(
             (row for row in self.rows.values() if row["note_id"] == note_id), None
