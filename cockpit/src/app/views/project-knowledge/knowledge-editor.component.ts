@@ -13,6 +13,7 @@ import {Base, FileEntry, NOTE_TYPES, Note, STATUSES} from '../../core/models/kno
 import {KnowledgeService} from '../../core/services/knowledge.service';
 import {AppButtonComponent} from '../../ui/button';
 import {AppInputComponent} from '../../ui/input';
+import {AppPresetChipsComponent} from '../../ui/preset-chips';
 import {AppSelectComponent} from '../../ui/select';
 import {AppTextareaComponent} from '../../ui/textarea';
 import {KnowledgeBodyComponent} from './knowledge-body.component';
@@ -24,7 +25,7 @@ import {NoteDraft} from './note-draft';
 @Component({
   selector: 'app-knowledge-editor',
   changeDetection: ChangeDetectionStrategy.OnPush,
-  imports: [RouterLink, TranslocoPipe, AppInputComponent, AppSelectComponent, AppTextareaComponent,
+  imports: [RouterLink, TranslocoPipe, AppInputComponent, AppPresetChipsComponent, AppSelectComponent, AppTextareaComponent,
     AppButtonComponent, KnowledgeBodyComponent, KnowledgeCompareComponent],
   templateUrl: './knowledge-editor.component.html',
   styleUrl: './knowledge.scss',
@@ -57,7 +58,7 @@ export class KnowledgeEditorComponent implements OnInit {
   private readonly host = inject<ElementRef<HTMLElement>>(ElementRef);
   readonly base = input.required<Base>();
   readonly note = input.required<Note | null>();
-  readonly cancel = output<void>();
+  readonly cancelled = output<void>();
   readonly saved = output<Note>();
   readonly current = output<Note>();
   readonly draft = new NoteDraft();
@@ -92,6 +93,13 @@ export class KnowledgeEditorComponent implements OnInit {
       }
     }
     return [...folders].sort();
+  });
+  readonly folderChoices = computed(() => {
+    const typed = this.draft.value().folder;
+    const all = this.folders();
+    const fitting = all.filter(folder => folder.startsWith(typed));
+    return (fitting.length > 1 || !all.includes(typed) ? fitting : all).slice(0, 8)
+      .map(folder => ({value: folder, label: folder}));
   });
   readonly suggest = signal(false);
   readonly suggestions = computed(() => {

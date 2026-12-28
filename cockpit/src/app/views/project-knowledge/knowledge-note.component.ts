@@ -93,7 +93,7 @@ import {KnowledgeMoveComponent} from './knowledge-move.component';
           @if (extra().length) {
             <details>
               <summary class="quiet">{{ 'knowledge.fields' | transloco }}</summary>
-              <table>
+              <table class="app-table">
                 @for (field of extra(); track field[0]) {
                   <tr><th scope="row">{{ field[0] }}</th>
                     <td>{{ typeof field[1] === 'string' ? field[1] : (field[1] | json) }}</td></tr>
@@ -124,7 +124,7 @@ import {KnowledgeMoveComponent} from './knowledge-move.component';
         <app-knowledge-history [note]="n" [writing]="busy()" (restoring)="restoring($event)"
           (changed)="changed.emit($event)" (reload)="reload.emit()" />
       }
-      @if (moving()) { <app-knowledge-move [note]="n" (cancel)="closeMove()" (moved)="closeMove(); changed.emit($event)" /> }
+      @if (moving()) { <app-knowledge-move [note]="n" (cancelled)="closeMove()" (moved)="closeMove(); changed.emit($event)" /> }
     </div>
   `,
 })

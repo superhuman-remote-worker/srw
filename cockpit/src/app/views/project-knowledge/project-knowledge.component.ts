@@ -32,7 +32,7 @@ import {KnowledgeNoteComponent} from './knowledge-note.component';
       </div>
     } @else if (base(); as b) {
       @if (editing()) {
-        <app-knowledge-editor [base]="b" [note]="note()" (cancel)="cancel()" (current)="note.set($event)" (saved)="saved($event)" />
+        <app-knowledge-editor [base]="b" [note]="note()" (cancelled)="cancel()" (current)="note.set($event)" (saved)="saved($event)" />
       } @else if (noteId()) {
         @if (note(); as n) {
           <app-knowledge-note [note]="n" [filesSupported]="!!b.limits?.file_bytes" (edit)="editing.set(true)"

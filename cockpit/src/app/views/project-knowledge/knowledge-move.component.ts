@@ -18,7 +18,7 @@ import {message} from './knowledge-error';
   styleUrl: './knowledge.scss',
   template: `
     <app-dialog [open]="true" [title]="'knowledge.move' | transloco" [closeLabel]="'knowledge.close' | transloco"
-      [closable]="!busy()" [closeOnBackdrop]="!busy()" [closeOnEsc]="!busy()" (closed)="cancel.emit()">
+      [closable]="!busy()" [closeOnBackdrop]="!busy()" [closeOnEsc]="!busy()" (closed)="cancelled.emit()">
       <div class="stack">
         <div>
           <label for="kb-path">{{ 'knowledge.path' | transloco }}</label>
@@ -27,7 +27,7 @@ import {message} from './knowledge-error';
         <app-checkbox [(checked)]="links" [disabled]="busy()">{{ 'knowledge.changeLinks' | transloco }}</app-checkbox>
         @if (error()) { <p class="error" role="alert">{{ error() }}</p> }
       </div>
-      <app-button appDialogActions variant="secondary" [disabled]="busy()" (clicked)="cancel.emit()">{{ 'knowledge.cancel' | transloco }}</app-button>
+      <app-button appDialogActions variant="secondary" [disabled]="busy()" (clicked)="cancelled.emit()">{{ 'knowledge.cancel' | transloco }}</app-button>
       <app-button appDialogActions [loading]="busy()" [disabled]="!path() || path() === note().path" (clicked)="move()">{{ 'knowledge.apply' | transloco }}</app-button>
     </app-dialog>
   `,
@@ -39,7 +39,7 @@ export class KnowledgeMoveComponent implements OnInit {
   private readonly destroyRef = inject(DestroyRef);
   readonly note = input.required<Note>();
   readonly moved = output<Note>();
-  readonly cancel = output<void>();
+  readonly cancelled = output<void>();
   readonly path = signal('');
   readonly links = signal(true);
   readonly error = signal('');

@@ -2,7 +2,7 @@
   <div class="row editor-head">
     <h2>{{ (draft.original() ? 'knowledge.editNote' : 'knowledge.new') | transloco }}</h2>
     <div class="row end">
-      <app-button variant="secondary" [disabled]="busy()" (clicked)="cancel.emit()">{{ 'knowledge.cancel' | transloco }}</app-button>
+      <app-button variant="secondary" [disabled]="busy()" (clicked)="cancelled.emit()">{{ 'knowledge.cancel' | transloco }}</app-button>
       <app-button class="save" [loading]="busy()" [disabled]="!canSave() || !!draft.conflict() || !!draft.retry()"
         (clicked)="save()">{{ (recovering() ? 'knowledge.saveNew' : 'knowledge.save') | transloco }}</app-button>
     </div>
@@ -121,11 +121,10 @@
         @if (!draft.original()) {
           <div>
             <label for="kb-folder">{{ 'knowledge.folder' | transloco }}</label>
-            <app-input inputId="kb-folder" listId="kb-folders" [value]="v.folder" [invalid]="field() === 'folder'"
+            <app-input inputId="kb-folder" [value]="v.folder" [invalid]="field() === 'folder'"
               (valueChange)="draft.update({folder:$event})" />
-            <datalist id="kb-folders">
-              @for (folder of folders(); track folder) { <option [value]="folder"></option> }
-            </datalist>
+            <app-preset-chips class="suggestions" [options]="folderChoices()" [value]="v.folder" [disabled]="locked()"
+              [ariaLabel]="'knowledge.folder' | transloco" (picked)="draft.update({folder:$event})" />
             @if (field() === 'folder') { <p class="error" role="alert">{{ error() }}</p> }
           </div>
         }
