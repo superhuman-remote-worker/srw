@@ -134,10 +134,11 @@ class Link:
 
 # A destination span excludes its punctuation, fragment, title and display text.
 TOKEN = re.compile(
-    r"(?P<code>^```.*?^```|^~~~.*?^~~~|`[^`\n]*`)"
+    r"(?P<code>^```.*?^```|^~~~.*?^~~~|`[^`\n]*`"
+    r"|\r?\n[ \t]*\r?\n(?:(?: {4}|\t)[^\n]*(?:\n|$))+)"
     r"|(?P<embed>!)?(?:\[\[(?P<wiki>[^\]\n]+)\]\]"
-    r"|\[[^\]\n]*\]\((?:<(?P<angle>[^>\n]+)>|(?P<bare>(?:[^\s()]|\([^()\s]*\))+))"
-    r'(?: "[^\n"]*")?\))',
+    r"|\[[^\]\n]*\]\((?:<(?P<angle>[^>\n]+)>|(?P<bare>(?:\\[()]|[^\\\s()]|\([^()\s]*\))+))"
+    r"""(?:[ \t]+(?:"[^\n"]*"|'[^\n']*'|\([^\n()]*\)))?\))""",
     re.M | re.S,
 )
 
@@ -173,8 +174,12 @@ class Hit:
     outside: bool = False
 
 
+def destination(ref):
+    return unquote(re.sub(r"\\([()])", r"\1", ref))
+
+
 def relative(source, ref):
-    return path.normpath(path.join(path.dirname(source), unquote(ref)))
+    return path.normpath(path.join(path.dirname(source), destination(ref)))
 
 
 class Book:
@@ -201,7 +206,7 @@ class Book:
         return next(p for p, s in self.ids.items() if s == name)
 
     def resolve(self, source, link):
-        ref = unquote(link.ref)
+        ref = destination(link.ref)
         plain = link.markdown and not ref.lower().endswith(".md")
         if link.markdown or "/" in ref:
             local = relative(source, link.ref)
@@ -369,36 +374,114 @@ def substitute(data, edits):
     return text.encode()
 
 
+@dataclass
+class Item:
+    """Keep the original blob attached to an object as its path changes."""
+
+    original: str | None
+    path: str
+    note_id: str | None
+    deleted: bool = False
+
+    def previous_version(self, before):
+        return version(before.tree[self.original]) if self.original else None
+
+
+@dataclass
+class Result:
+    item: Item
+    moved_from: str | None
+    same_path: bool
+
+    def fields(self, before, after):
+        item = self.item
+        data = None if item.deleted else after.tree[item.path]
+        fields = {
+            "path": item.path,
+            "previous_version": item.previous_version(before),
+            "version": version(data) if data is not None else None,
+            "moved_from": self.moved_from,
+        }
+        if item.note_id is None:
+            fields["size"] = len(data) if data is not None else None
+        if self.same_path:
+            fields["already_applied"] = True
+        return fields
+
+
+def refusal(book, items, p, dest, op):
+    guard = op.get("version")
+    if guard and guard != "*":
+        if p not in items or guard != items[p].previous_version(book):
+            return 412, "version_changed"
+    if dest and is_note(dest) != is_note(p):
+        return 422, "invalid_path"
+    if dest or op["op"] == "put_file":
+        key = fold(dest or p)
+        if any(q != p and fold(q) == key for q in items):
+            return 409, "path_exists"
+    return None
+
+
 class Transition:
     """Map old paths to final paths, even when a batch reuses a temporary name."""
 
     def __init__(self, book, step):
         self.before = book
         self.enabled = set()
-        origin = {p: p for p in book.tree}
+        self.results = []
+        self.error = None
+        self.repairs = {}
+        items = {p: Item(p, p, book.ids.get(p)) for p in book.tree}
         draft = book.tree.copy()
-        for op in [] if step.error else step.ops:
+        for index, op in enumerate(step.ops):
             kind = op["op"]
-            p = Book(draft).locate(op["id"]) if "id" in op else op["path"]
+            p = (
+                next(p for p, it in items.items() if it.note_id == op["id"])
+                if "id" in op
+                else op["path"]
+            )
+            dest = op.get("path") if kind == "update" else op.get("to")
+            item = items.get(p)
+            if step.route != "push":
+                if error := refusal(book, items, p, dest, op):
+                    self.error = (index, *error)
+                    break
             if kind == "put_file":
                 draft[p] = as_bytes(op["text"])
+                if item is None:
+                    items[p] = item = Item(None, p, Book({p: draft[p]}).ids.get(p))
             elif kind in ("delete", "delete_file"):
                 del draft[p]
-                origin.pop(p, None)
+                items.pop(p).deleted = True
             else:
                 if "body" in op:
                     draft[p] = (split_note(draft[p])[0] + op["body"]).encode()
-                dest = op.get("to") if kind == "move_file" else op.get("path")
                 if dest and dest != p:
                     assert dest not in draft, dest
                     draft[dest] = draft.pop(p)
-                    old = origin.pop(p)
-                    origin[dest] = old
-                    if step.route != "push" and op.get("update_links", True):
-                        self.enabled.add(old)
-        self.dest = {old: new for new, old in origin.items()}
+                    items[dest] = items.pop(p)
+                    item.path = dest
+                    if (
+                        item.original
+                        and step.route != "push"
+                        and op.get("update_links", True)
+                    ):
+                        self.enabled.add(item.original)
+            self.results.append(
+                Result(item, p if dest and dest != p else None, dest == p)
+            )
+        assert (self.error[1:] if self.error else None) == step.error, (
+            step.label,
+            self.error,
+        )
+        if self.error:
+            self.draft = book
+            self.results.clear()
+            return
+        self.dest = {item.original: p for p, item in items.items() if item.original}
+        self.enabled = {p for p in self.enabled if p in self.dest and p != self.dest[p]}
         self.draft = Book(draft)
-        self.repairs = {}
         moved_to = {self.dest[p] for p in self.enabled}
         disabled = {p for p, q in self.dest.items() if p != q and p not in self.enabled}
         for old in sorted(book.ids.keys() & self.dest.keys()):
@@ -680,6 +763,195 @@ def steps(rng, files, current):
                 yield Step(label + " add", [put(extra, data)], "single")
 
 
+def slots(rng, suffix):
+    names = rng.sample(["pot", "plate", "cup", "tray"], 4)
+    return [ROOT + "tools/" + name + suffix for name in names]
+
+
+def reused_paths(seed, rng, *, stale=False):
+    """The last operation guards the occupant, even at a recycled path."""
+    notes = seed % 2 == 1
+    a, b, c, d = slots(rng, ".md" if notes else ".png")
+    first = note("broth", "Soup\n") if notes else PNG + b"a"
+    second = note("toast", "Bread\n") if notes else PNG + b"b"
+    tree = {
+        a: first,
+        b: second,
+        MENU: note("menu", f"[Soup]({a.removeprefix(ROOT)})\n"),
+    }
+    prefix = [rng.choice([move(a, c), remove(a)]), move(b, a)]
+    action = (seed // 2) % 3
+    last = [
+        remove(a),
+        put(a, note("toast", "More\n").decode() if notes else "More"),
+        move(a, d),
+    ][action]
+    error = None
+    if stale:
+        label = "stale"
+        last["version"] = version(first)
+        error = (412, "version_changed")
+    elif seed // 6 % 2 == 0:
+        label = "current"
+        last["version"] = version(second)
+    else:
+        label = "by path"
+        if last["op"] == "put_file":
+            last["version"] = "*"
+    actions = [Step(f"{label} {last['op']}", [*prefix, last], error=error)]
+    if not stale and last["op"] == "move_file":
+        actions.append(Step("delete at a new path", [move(d, b), remove(b)]))
+    return tree, actions
+
+
+def stale_guards(seed, rng):
+    return reused_paths(seed, rng, stale=True)
+
+
+def crowded_batch(seed, rng):
+    """Many writes share four paths. Pick guards from the pre-batch blobs."""
+    notes = seed % 2 == 1
+    a, b, c, d = slots(rng, ".md" if notes else ".canvas")
+    tree = {
+        a: note("broth", "Soup\n") if notes else b"first",
+        d: note("toast", "Toast\n") if notes else b"second",
+        MENU: note(
+            "menu", f"[A]({a.removeprefix(ROOT)}) [D]({d.removeprefix(ROOT)})\n"
+        ),
+    }
+    chain = [move(a, b), move(b, b), move(b, c)]
+    paths = {c: a, d: d}
+    ids = Book(tree).ids
+    batch = []
+    count = rng.randint(8, 12)
+    for i in range(count):
+        src = rng.choice(sorted(paths))
+        origin = paths[src]
+        guard = version(tree[origin])
+        choice = rng.randrange(5)
+        if i == count - 1 and choice == 2:
+            batch.append(remove(src, version=guard))
+        elif choice == 0:
+            batch.append(move(src, src, version=guard))
+        elif choice == 1:
+            text = f"Batch {i}\n"
+            if notes:
+                text = note(ids[origin], text).decode()
+            batch.append(put(src, text, version=guard))
+        else:
+            dst = rng.choice(sorted({a, b, c, d} - paths.keys()))
+            if notes and choice == 2:
+                batch.append(update(ids[origin], path=dst, version=guard))
+            else:
+                batch.append(move(src, dst, version=guard))
+            paths[dst] = paths.pop(src)
+    return tree, [
+        Step("same path", [move(a, a), move(d, d)]),
+        Step("chain", chain),
+        Step("crowded batch", batch),
+    ]
+
+
+def equivalent_paths(seed, rng):
+    """Check equivalence against the paths still occupied at each operation."""
+    suffix = ".md" if seed % 2 else ".png"
+    taken = ROOT + "Grün" + suffix
+    variant = ROOT + ("gRÜN" if seed % 4 < 2 else "Gru\u0308n") + suffix
+    other, spare, third, fresh = slots(rng, suffix)
+    tree = {
+        taken: note("leaf", "Leaf") if is_note(taken) else b"leaf",
+        other: note("cup", "Cup") if is_note(other) else b"cup",
+        third: note("pot", "Pot") if is_note(third) else b"pot",
+    }
+    free = remove(taken) if seed % 8 < 4 else move(taken, spare)
+    take = rng.choice(
+        [
+            move(other, variant),
+            put(variant, note("tea", "Tea").decode() if is_note(variant) else "Tea"),
+        ]
+    )
+    route = "single" if seed // 8 % 2 == 0 else "batch"
+    ops = []
+    target = taken
+    if route == "batch" and seed // 16 % 2:
+        folder = fresh.removesuffix(suffix) + "/"
+        ops.append(move(variant, folder + path.basename(variant)))
+        target = folder + path.basename(taken)
+    if seed // 4 % 2 == 0:
+        ops.append(move(third, target))
+    else:
+        ops.append(
+            put(target, note("pear", "Pear").decode() if is_note(target) else "Pear")
+        )
+    return tree, [
+        Step("rename self", [move(taken, variant)], "single"),
+        Step("restore spelling", [move(variant, taken)]),
+        Step("freed name", [free, take]),
+        Step(f"occupied {route} {ops[-1]['op']}", ops, route, (409, "path_exists")),
+    ]
+
+
+LINK_CASES = (
+    "index-nul",
+    "index-gif",
+    "log-nul",
+    "log-gif",
+    "upper-nul",
+    "upper-gif",
+    "header",
+    "escape",
+    "single-title",
+    "paren-title",
+    "indented",
+)
+
+
+def link_cases(seed, rng):
+    kind = LINK_CASES[seed % len(LINK_CASES)]
+    src = ROOT + ("bowl(new).png" if kind == "escape" else "bowl.png")
+    text = "Soup\n"
+    header = ""
+    tree = {src: PNG}
+    if kind == "header":
+        header = (
+            "padding: "
+            + ("x" * 66000)
+            + "\ntitle: '[[bowl.png]]'\ncover: '![[bowl.png]]'\n"
+        )
+        text = "[Plate](bowl.png)\n"
+    elif kind == "escape":
+        text = r"![a](bowl\(new\).png)" + "\n"
+    elif kind == "single-title":
+        text = "![a](bowl.png 'Soup')\n"
+    elif kind == "paren-title":
+        text = "![a](bowl.png (Soup))\n"
+    elif kind == "indented":
+        text = "Soup\n\n    ![a](bowl.png)\n    ![[bowl.png]]\n\n[Plate](bowl.png)\n"
+    else:
+        name, marker = kind.split("-")
+        filename = {"index": "index.md", "log": "log.md", "upper": "X.MD"}[name]
+        prefix = b"GIF89a" if marker == "gif" else b"raw\0"
+        tree[ROOT + filename] = prefix + b"\n![[bowl.png]] [Bowl](bowl.png)\n"
+        text = "![a](bowl.png)\n"
+    dest = rng.choice([ROOT + "tray.png", ROOT + "pics/hot bowl.png"])
+    ops = [move(src, dest)]
+    route = rng.choice(["batch", "single"])
+    if (
+        kind in {"escape", "single-title", "paren-title", "indented"}
+        and seed // len(LINK_CASES) % 2
+    ):
+        ops.insert(
+            0, update("menu", body=text, version=version(note("menu", "Soup\n")))
+        )
+        route = "batch"
+        text = "Soup\n"
+    tree[MENU] = note("menu", text, header)
+    return tree, [
+        Step(kind, ops, route),
+        Step(kind + " return", [move(dest, src)]),
+    ]
+
+
 def diff(expected, actual, context):
     if expected == actual:
         return
@@ -709,6 +981,19 @@ def diff(expected, actual, context):
     pytest.fail(f"{context}: expected {expected!r}, got {actual!r}")
 
 
+async def write(api, token, method, url, status, **kwargs):
+    headers = {"Authorization": "Bearer " + token, **kwargs.pop("headers", {})}
+    response = await api.http.request(
+        method, "/api/knowledge" + url, headers=headers, **kwargs
+    )
+    if response.status_code != status:
+        message = f"{method} {url}: expected {status}, got {response.status_code}"
+        if response.is_error:
+            message += " " + response.text[:240]
+        pytest.fail(message)
+    return response.json()
+
+
 async def execute(api, token, transition, step):
     before = transition.before.tree
     after = transition.draft.tree
@@ -727,10 +1012,11 @@ async def execute(api, token, transition, step):
         )
         return
     if step.route == "batch":
-        result = await api.ask(
+        result = await write(
+            api,
+            token,
             "POST",
             FEED,
-            token,
             422 if step.error else 200,
             json={"operations": step.ops},
         )
@@ -738,17 +1024,17 @@ async def execute(api, token, transition, step):
             detail = result["detail"]
             assert detail["code"] == "operations_refused"
             (error,) = detail["errors"]
-            assert (error["index"], error["status"], error["code"]) == (1, *step.error)
-        else:
-            assert len(result["results"]) == len(step.ops)
-            assert result["commit"] == api.forge.repos[REPO].commits[-1].sha
-        return
+            assert (error["index"], error["status"], error["code"]) == transition.error
+            return
+        return result
     (op,) = step.ops
     status = step.error[0] if step.error else 200
     kind = op["op"]
     if kind == "update":
         body = {k: v for k, v in op.items() if k not in ("op", "id")}
-        answer = await api.ask("PATCH", f"{NOTES}/{op['id']}", token, status, json=body)
+        answer = await write(
+            api, token, "PATCH", f"{NOTES}/{op['id']}", status, json=body
+        )
     else:
         p = op["path"]
         guard = {"If-Match": f'"{op["version"]}"'} if "version" in op else {}
@@ -762,35 +1048,61 @@ async def execute(api, token, transition, step):
                 guard = {"If-None-Match": "*"}
         if method == "PATCH":
             kw["json"] = {k: v for k, v in op.items() if k in ("to", "update_links")}
-        answer = await api.ask(
-            method, f"{FILES}/{quote(p)}", token, status, headers=guard, **kw
+        answer = await write(
+            api, token, method, f"{FILES}/{quote(p)}", status, headers=guard, **kw
         )
-        if not step.error and not is_note(p):
-            if p in before:
-                assert (
-                    answer["previous_version"] == version(before[p])
-                    and answer["previous_commit"]
-                )
-                old = await api.http.get(
-                    f"/api/knowledge{FILES}/{quote(p)}",
-                    params={"commit": answer["previous_commit"]},
-                    headers={"Authorization": "Bearer " + token},
-                )
-                assert old.status_code == 200, old.content[:150]
-                diff(before[p], old.content, f"undo {p}")
-            else:
-                assert (
-                    answer["previous_commit"] is None
-                    and answer["previous_version"] is None
-                )
-            dest = op.get("to", p)
-            assert answer["version"] == (
-                version(after[dest]) if dest in after else None
-            )
     if step.error:
         assert answer["detail"]["code"] == step.error[1], answer["detail"]
-    else:
-        assert answer["commit"] == api.forge.repos[REPO].commits[-1].sha
+        return
+    return answer
+
+
+async def check_results(api, token, transition, step, after, answer, history):
+    repo = api.forge.repos[REPO]
+    changed = transition.before.tree != after.tree
+    diff(repo.commits[-1].sha if changed else None, answer["commit"], "commit")
+    batch = step.route == "batch"
+    rows = answer["results"] if batch else [answer]
+    diff(len(step.ops), len(rows), "results")
+    checked = set()
+    for i, (op, expected, row) in enumerate(
+        zip(step.ops, transition.results, rows, strict=True)
+    ):
+        item = expected.item
+        fields = expected.fields(transition.before, after)
+        if batch:
+            fields.update(op=op["op"], id=item.note_id)
+        elif item.note_id is not None:
+            fields["id"] = item.note_id
+            if item.deleted:
+                fields["deleted"] = True
+                assert row.get("version") is None
+                fields.pop("version")
+        else:
+            assert "previous_commit" in row
+        label = f"result {i} {op['op']} at {item.path}"
+        diff(fields, {k: row[k] for k in fields if k in row}, label)
+        if item.original is None:
+            diff(None, row.get("previous_commit"), label + " previous_commit")
+            continue
+        # Notes and batch rows can omit the undo commit. Their baseline is the old head.
+        commit = row.get("previous_commit", history[-1])
+        assert commit in history, (label, "previous_commit", commit)
+        key = (item.original, commit)
+        if key in checked:
+            continue
+        checked.add(key)
+        old = await api.http.get(
+            f"/api/knowledge{FILES}/{quote(item.original)}",
+            params={"commit": commit},
+            headers={"Authorization": "Bearer " + token},
+        )
+        assert old.status_code == 200, (label, old.content[:150])
+        diff(
+            transition.before.tree[item.original],
+            old.content,
+            f"{label} undo {item.original}",
+        )
 
 
 class Reader:
@@ -838,7 +1150,7 @@ class Reader:
             )
 
 
-async def walk(api, seed, files, count):
+async def walk(api, seed, files=True, count=STEPS, scenario=None):
     rng = random.Random(seed)
     repo = api.forge.repos[REPO]
     owner = next(
@@ -848,9 +1160,15 @@ async def walk(api, seed, files, count):
     )
     token = api.people.token(owner, f"knowledge:write:{HOME}")
     reader = Reader()
-    book = Book(kitchen(files))
+    if scenario:
+        tree, actions = scenario(seed, rng)
+        book = Book({PRIVATE: b"private\n", **tree})
+    else:
+        book = Book(kitchen(files))
+        actions = steps(rng, files, lambda: book)
     number = 0
-    label = "initial"
+    setup = f" ({actions[0].label})" if scenario else ""
+    label = "initial" + setup
     try:
         notes = {p: data for p, data in book.tree.items() if is_note(p) or p == PRIVATE}
         api.forge.push(
@@ -859,25 +1177,34 @@ async def walk(api, seed, files, count):
         )
         await reader.check(api, token, Book(notes), files)
         if files:
-            label = "push pictures and reports"
+            label = "push pictures and reports" + setup
             api.forge.push(
                 REPO, {p: data for p, data in book.tree.items() if p not in notes}
             )
             diff(book.tree, {p: api.forge.raw(REPO, p) for p in repo.files}, "tree")
             await reader.check(api, token, book, files)
-        for number, step in enumerate(steps(rng, files, lambda: book), 1):
+        for number, step in enumerate(actions, 1):
             if number > count:
                 break
             label = step.label
             transition = Transition(book, step)
-            commits = len(repo.commits)
-            await execute(api, token, transition, step)
-            assert len(repo.commits) == commits + (0 if step.error else 1)
+            history = [commit.sha for commit in repo.commits]
+            answer = await execute(api, token, transition, step)
             actual = {
                 p: api.forge.raw(REPO, p) if files else as_bytes(data)
                 for p, data in repo.files.items()
             }
-            book = transition.verify(actual)
+            after = transition.verify(actual)
+            diff(
+                int(after.tree != book.tree),
+                len(repo.commits) - len(history),
+                "commit count",
+            )
+            if answer is not None:
+                await check_results(
+                    api, token, transition, step, after, answer, history
+                )
+            book = after
             await reader.check(api, token, book, files)
     except BaseException as exc:
         exc.add_note(f"seed {seed}, step {number}: {label}")
@@ -893,6 +1220,16 @@ async def test_note_walk(api):
 @pytest.mark.parametrize("seed", SEEDS, ids=lambda n: f"seed-{n}")
 async def test_files_walk(api, seed):
     await walk(api, seed, True, STEPS)
+
+
+INTERACTIONS = (reused_paths, stale_guards, crowded_batch, equivalent_paths, link_cases)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scenario", INTERACTIONS, ids=lambda f: f.__name__)
+@pytest.mark.parametrize("seed", SEEDS, ids=lambda n: f"seed-{n}")
+async def test_file_interactions(api, seed, scenario):
+    await walk(api, seed, scenario=scenario)
 
 
 def test_model():
@@ -936,6 +1273,54 @@ def test_model_markdown_file_fallback():
         Hit(None),
         Hit(None),
     ]
+
+
+def test_model_batch_versions_follow_the_object():
+    a, b, c = [ROOT + name for name in ("bowl.md", "cup.md", "pot.md")]
+    first, second = note("bowl", "Soup"), note("cup", "Tea")
+    book = Book({a: first, b: second})
+    prefix = [move(a, c), move(c, c), move(b, a)]
+    bad = Step(
+        "old guard",
+        [*prefix, remove(a, version=version(first))],
+        error=(412, "version_changed"),
+    )
+    refused = Transition(book, bad)
+    assert refused.error == (3, 412, "version_changed")
+    assert refused.verify(book.tree).tree == book.tree
+
+    text = note("cup", "Water")
+    last = put(a, text.decode(), version=version(second))
+    change = Transition(book, Step("replace", [*prefix, last]))
+    after = change.verify({c: first, a: text})
+    rows = [r.fields(book, after) for r in change.results]
+    assert [r["moved_from"] for r in rows] == [a, None, b, None]
+    assert rows[1]["already_applied"]
+    assert [r["previous_version"] for r in rows] == [version(first)] * 2 + [
+        version(second)
+    ] * 2
+    assert [r["version"] for r in rows] == [version(first)] * 2 + [version(text)] * 2
+
+
+def test_model_markdown_escapes_titles_and_code():
+    body = (
+        r"![a](bowl\(new\).png 'Soup')"
+        "\n[Plate](bowl.png (Tea))\n\n    ![b](bowl.png)\n"
+    )
+    pic = ROOT + "bowl(new).png"
+    plain = ROOT + "bowl.png"
+    book = Book({MENU: note("menu", body), pic: PNG, plain: PNG})
+    assert [(t["ref"], t["path"]) for t in book.targets(MENU)] == [
+        (r"bowl\(new\).png", pic),
+        ("bowl.png", plain),
+    ]
+    step = Step("rename", [move(pic, ROOT + "tray.png"), move(plain, ROOT + "cup.png")])
+    change = Transition(book, step)
+    expected = "![a](tray.png 'Soup')\n[Plate](cup.png (Tea))\n\n    ![b](bowl.png)\n"
+    change.verify({**change.draft.tree, MENU: note("menu", expected)})
+    for wrong in (expected.replace("Soup", "Tea"), expected.replace("bowl", "cup")):
+        with pytest.raises(pytest.fail.Exception):
+            change.verify({**change.draft.tree, MENU: note("menu", wrong)})
 
 
 @pytest.mark.parametrize(
@@ -1064,13 +1449,20 @@ def test_model_repairs_a_captured_fallback():
 
 @pytest.mark.parametrize("seed", SEEDS, ids=lambda n: f"seed-{n}")
 def test_model_walk(seed):
-    book = Book(kitchen(True))
-    for number, step in enumerate(steps(random.Random(seed), True, lambda: book), 1):
-        if number > STEPS:
-            break
-        try:
-            transition = Transition(book, step)
-            book = transition.verify(transition.example())
-        except (Exception, pytest.fail.Exception) as exc:
-            exc.add_note(f"seed {seed}, step {number}: {step.label}")
-            raise
+    for scenario in (None, *INTERACTIONS):
+        rng = random.Random(seed)
+        if scenario:
+            tree, actions = scenario(seed, rng)
+            book = Book(tree)
+        else:
+            book = Book(kitchen(True))
+            actions = steps(rng, True, lambda: book)
+        for number, step in enumerate(actions, 1):
+            if number > STEPS:
+                break
+            try:
+                transition = Transition(book, step)
+                book = transition.verify(transition.example())
+            except (Exception, pytest.fail.Exception) as exc:
+                exc.add_note(f"seed {seed}, step {number}: {step.label}")
+                raise
