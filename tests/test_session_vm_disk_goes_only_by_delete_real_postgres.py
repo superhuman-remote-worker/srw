@@ -199,7 +199,9 @@ async def _an_operator_deletes_its_vm(
     controller = ControllerFake(identity)
     controller.owns_disk = owns_disk
     manager, reconciler, _saves = _build(db, controller)
-    now = manager._clock()
+    # Start on a whole second so advancing the fake clock by exactly one TTL
+    # cannot round the elapsed time down and keep the cached probe alive.
+    now = 1000.0
     manager._clock = lambda: now
     await controller.query_status(str(thread), entity_type="thread")
     if owns_disk:
