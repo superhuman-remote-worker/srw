@@ -229,11 +229,9 @@ describe('MemoryPick', () => {
     expect(text()).toContain(P.nobody);
   });
 
-  it("sends an officer's half to the officer", () => {
+  it("offers a choice on an officer's half and says that it counts for both", () => {
     const {element, text} = mount({mode: 'officer', initial: {id: 'n', name: 'night-shift', deleted: false}});
-    expect(element.querySelector('select')).toBeNull();
-    expect(text()).toContain('night-shift');
+    expect(element.querySelector<HTMLSelectElement>('select')?.value).toBe('n');
     expect(text()).toContain(P.officer);
-    expect(element.querySelector('a')?.getAttribute('href')).toBe('/projects/p1?tab=officers');
   });
 });

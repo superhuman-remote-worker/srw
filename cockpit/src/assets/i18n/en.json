@@ -2500,8 +2500,7 @@
     "wasDeleted": "This memory was deleted.",
     "sessionFixed": "Stays the same for this session.",
     "sessionDeleted": "This memory was deleted. The session goes on without one.",
-    "officer": "An officer has one memory for both of its automations. It is set on the officer.",
-    "toOfficers": "Open the officers"
+    "officer": "An officer has one memory for both of its automations. A change here counts for both."
   },
   "projectMemories": {
     "title": "Memories",

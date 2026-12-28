@@ -874,12 +874,17 @@ describe('automation network', () => {
       expect(saved(null)).toHaveProperty('memory', null);
     });
 
-    it("is never sent for an officer's half, which refuses it", () => {
+    it("is the officer's on one of its halves, and only sent when it changes", () => {
       const {component, automationsServiceMock} = setup();
-      component.openEditor({...scheduled, officer: 'night-shift', officer_role: 'worker', memory: anna} as Automation);
-      pick(component, null);
+      const half = {...scheduled, officer: 'night-shift', officer_role: 'worker', memory: anna} as Automation;
+      component.openEditor(half);
+      pick(component, anna);
       component.saveEditor();
       expect(automationsServiceMock.update.mock.calls[0][1]).not.toHaveProperty('memory');
+      component.openEditor(half);
+      pick(component, {id: 'b', name: 'Ben'});
+      component.saveEditor();
+      expect(automationsServiceMock.update.mock.calls[1][1]).toMatchObject({memory: 'b'});
     });
 
     it('saves nothing while a new one is named and not made', () => {
@@ -1305,7 +1310,7 @@ describe('live automation rendering', () => {
     expect(rows[2]).not.toContain('Memory');
   });
 
-  it("hands the memory to the list of connectors: a choice, but an officer's to look at", () => {
+  it("hands the memory to the list of connectors, and says when it is an officer's", () => {
     const {fixture, component, host} = mount();
     const open = (over: Record<string, unknown>, readOnly = false) => {
       component.openEditor({id: 'a-1', trigger_type: 'cron', cron_expr: '0 3 * * *', timezone: 'UTC', name: 'x', expert: 'scholar',

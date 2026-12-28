@@ -1,7 +1,6 @@
 import {
   ChangeDetectionStrategy, Component, Injector, Signal, computed, effect, input, linkedSignal, signal, untracked,
 } from '@angular/core';
-import {RouterLink} from '@angular/router';
 import {TranslocoPipe} from '@jsverse/transloco';
 import type {WorkMemory} from '../../core/models/api.model';
 import {ErrorMessageService} from '../../core/services/error-message.service';
@@ -11,8 +10,8 @@ import {memoryReasonKey} from './memory-note.component';
 import {NewMemory, NewMemoryComponent} from './new-memory.component';
 
 /** What the row does: `choose` where work is started, `session` in a running
- *  one (fixed for its life), `officer` on one of an officer's automations
- *  (both halves have the memory that is set on the officer). */
+ *  one (fixed for its life), `officer` on one of an officer's automations,
+ *  where a choice is the officer's and counts for both. */
 export type MemoryPickMode = 'choose' | 'session' | 'officer';
 
 /** What a pick reads of the form it stands in. */
@@ -86,7 +85,7 @@ export class MemoryPick {
   ) {
     this.fresh = new NewMemory(injector);
     effect(() => {
-      const project = this.mode() === 'choose' ? this.project() : null;
+      const project = this.mode() === 'session' ? null : this.project();
       untracked(() => {
         if (project) this.load();
       });
@@ -112,7 +111,7 @@ export class MemoryPick {
   readonly value = computed(() => (this.naming() ? NEW : (this.picked()?.id ?? '')));
 
   choose(value: string): void {
-    if (this.mode() !== 'choose') return;
+    if (this.mode() === 'session') return;
     if (value === NEW) {
       this.fresh.type('');
       this.naming.set(true);
@@ -158,17 +157,17 @@ export class MemoryPick {
   selector: 'app-memory-pick',
   standalone: true,
   changeDetection: ChangeDetectionStrategy.OnPush,
-  imports: [RouterLink, TranslocoPipe, AppIconComponent, NewMemoryComponent],
+  imports: [TranslocoPipe, AppIconComponent, NewMemoryComponent],
   template: `
     @let memory = pick().picked();
     @let initial = pick().initial();
-    <div class="row" [class.selected]="pick().mode() === 'choose' ? memory && !pick().naming() : initial && !initial.deleted" data-testid="memory-pick">
+    <div class="row" [class.selected]="pick().mode() === 'session' ? initial && !initial.deleted : memory && !pick().naming()" data-testid="memory-pick">
       <app-icon size="md" class="icon">psychology</app-icon>
       <span class="info">
         <span class="name">{{ 'memoryPick.title' | transloco }}</span>
         <span class="desc">{{ 'memoryPick.hint' | transloco }}</span>
       </span>
-      @if (pick().mode() !== 'choose') {
+      @if (pick().mode() === 'session') {
         <span class="fixed" data-testid="memory-fixed">
           @if (initial) {
             {{ (initial.deleted ? 'memoryPick.deleted' : 'memoryPick.named') | transloco: {name: initial.name} }}
@@ -199,15 +198,10 @@ export class MemoryPick {
       @case ('session') {
         <p class="note">{{ (initial?.deleted ? 'memoryPick.sessionDeleted' : 'memoryPick.sessionFixed') | transloco }}</p>
       }
-      @case ('officer') {
-        <p class="note" data-testid="memory-of-officer">
-          {{ 'memoryPick.officer' | transloco }}
-          @if (pick().project(); as project) {
-            <a [routerLink]="['/projects', project]" [queryParams]="{tab: 'officers'}">{{ 'memoryPick.toOfficers' | transloco }}</a>
-          }
-        </p>
-      }
       @default {
+        @if (pick().mode() === 'officer') {
+          <p class="note" data-testid="memory-of-officer">{{ 'memoryPick.officer' | transloco }}</p>
+        }
         @if (pick().naming() && pick().project(); as project) {
           <app-new-memory class="note" [form]="pick().fresh" [projectId]="project"
             takenKey="projectMemories.new.useTaken"

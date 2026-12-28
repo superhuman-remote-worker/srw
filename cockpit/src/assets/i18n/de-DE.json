@@ -2500,8 +2500,7 @@
     "wasDeleted": "Dieses Gedächtnis wurde gelöscht.",
     "sessionFixed": "Bleibt für diese Sitzung gleich.",
     "sessionDeleted": "Dieses Gedächtnis wurde gelöscht. Die Sitzung läuft ohne eines weiter.",
-    "officer": "Ein Offizier hat ein Gedächtnis für seine beiden Automationen. Es wird beim Offizier festgelegt.",
-    "toOfficers": "Offiziere öffnen"
+    "officer": "Ein Offizier hat ein Gedächtnis für seine beiden Automationen. Eine Änderung hier gilt für beide."
   },
   "projectMemories": {
     "title": "Gedächtnisse",

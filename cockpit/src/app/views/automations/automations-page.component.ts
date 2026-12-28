@@ -863,9 +863,8 @@ export class AutomationsPageComponent implements OnInit {
       body.config_override = config;
     }
     if (e.networkTier !== e.storedNetworkTier) body.network_tier = e.networkTier;
-    // An officer has one memory for both halves, set on the officer: a PATCH
-    // of one of them refuses the field.
-    const memory = original?.officer ? undefined : this.additionalPicker()?.getMemory?.();
+    // On an officer's half this is the officer's memory, for both.
+    const memory = this.additionalPicker()?.getMemory?.();
     if (memory !== undefined && (memory?.id ?? null) !== (original?.memory?.id ?? null)) body.memory = memory?.id ?? null;
     if (e.triggerType === 'cron') {
       if (cron.split(/\s+/).length !== 5) {
