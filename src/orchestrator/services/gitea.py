@@ -16,9 +16,9 @@ import re
 import secrets
 import shlex
 import tempfile
-from pathlib import Path
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Optional
 from urllib.parse import quote, unquote, urlparse
 from uuid import UUID
@@ -27,7 +27,14 @@ import httpx
 
 from shared.commit_turns import CommitTurns
 from shared.repo_path_safety import REPO_NAME_RE, check_repo_path_shape
-from shared.runtime.services.forge import FileRead, FilesCommit, commit_page
+from shared.runtime.services.forge import (
+    BlobRead,
+    FileRead,
+    FilesCommit,
+    commit_page,
+    file_content,
+    stream_file_json,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -1147,7 +1154,8 @@ class GiteaClient:
     ) -> FilesCommit:
         """Commit files together, each with the version it replaces.
 
-        ``files`` are ``{"path", "operation", "content_b64", "sha"}`` with the
+        Give raw bytes in content or a base64 string in content_b64.
+        Each file has a path, an optional sha and the
         operation ``create``, ``update`` or ``delete``. All of them land in one
         commit or none does. Unlike :meth:`change_files` the forge's answer is
         kept. A path that would not stay in the repository raises
@@ -1162,7 +1170,7 @@ class GiteaClient:
                 "operation": file["operation"],
                 "path": file["path"],
                 **(
-                    {"content": file["content_b64"]}
+                    {"content": file_content(file)}
                     if file["operation"] != "delete"
                     else {}
                 ),
@@ -1174,7 +1182,11 @@ class GiteaClient:
             async with self._turn(repo_name, branch):
                 resp = await self._get_client().post(
                     self._repo_api_url(repo_name, "contents"),
-                    json={"branch": branch, "message": message, "files": entries},
+                    headers={"Content-Type": "application/json"},
+                    content=stream_file_json(
+                        {"branch": branch, "message": message, "files": entries}
+                    ),
+                    timeout=30.0,
                 )
         except httpx.HTTPError as e:
             return FilesCommit("unanswered", detail=type(e).__name__)
@@ -1437,7 +1449,26 @@ class GiteaClient:
             logger.warning(f"Failed to list {path or '/'} in {repo_name}: {e}")
             return None
 
-    # -- One text file with a verdict (personal memory, §4.1) ----------------
+    # -- Single files with a verdict ------------------------------------------
+
+    async def read_blob(
+        self, repo_name: str, path: str, *, ref: str, version: str, max_bytes: int
+    ) -> BlobRead:
+        """Only the raw route serves files larger than Gitea's blob limit."""
+        if not self._initialized:
+            return BlobRead("unavailable")
+        url = self._repo_api_url(repo_name, "raw", encode_repo_path(path))
+        try:
+            async with self._get_client().stream(
+                "GET",
+                url,
+                params={"ref": ref},
+                headers={"Accept-Encoding": "identity"},
+                timeout=30.0,
+            ) as response:
+                return await BlobRead.from_response(response, version, max_bytes)
+        except httpx.HTTPError:
+            return BlobRead("unavailable")
 
     async def read_text_file(
         self,

@@ -21,6 +21,80 @@ os.environ.setdefault("MCP_TRANSPORT", "stdio")
 from mcp_server import server as _mcp_server_mod  # noqa: E402
 
 
+@pytest.mark.asyncio
+async def test_knowledge_conflict_names_the_existing_note_without_its_text(monkeypatch):
+    from fastmcp import Client
+
+    def taken(request):
+        return httpx.Response(
+            409,
+            json={
+                "detail": {
+                    "code": "id_exists",
+                    "message": "There is a note 'soup' already",
+                    "note": {
+                        "id": "soup",
+                        "title": "Herbs",
+                        "version": "mint",
+                        "body": "Chop.",
+                    },
+                }
+            },
+        )
+
+    server = _mcp_server_mod
+    async with (
+        server.AsyncCockpitClient(
+            "http://srw", transport=httpx.MockTransport(taken)
+        ) as client,
+        Client(server.mcp) as mcp,
+    ):
+        monkeypatch.setattr(server, "_get_client", lambda: client)
+        result = await mcp.call_tool(
+            "update_knowledge_note",
+            {"project_id": "garden", "note_id": "soup", "add_tags": ["warm"]},
+            raise_on_error=False,
+        )
+        assert result.is_error
+        text = result.content[0].text
+        for expected in ("id_exists", "already", "Herbs", "mint", "get_knowledge_note"):
+            assert expected in text
+        assert "Chop." not in text
+
+
+@pytest.mark.asyncio
+async def test_knowledge_tools_report_plain_refusals_and_lost_answers(monkeypatch):
+    from fastmcp import Client
+
+    def respond(request):
+        if request.method == "GET":
+            return httpx.Response(403, json={"detail": "Missing knowledge scope"})
+        raise httpx.ReadTimeout("Lost answer")
+
+    server = _mcp_server_mod
+    async with (
+        server.AsyncCockpitClient(
+            "http://srw", transport=httpx.MockTransport(respond)
+        ) as client,
+        Client(server.mcp) as mcp,
+    ):
+        monkeypatch.setattr(server, "_get_client", lambda: client)
+        for tool, args, expected in (
+            ("list_knowledge_notes", {}, "Missing knowledge scope"),
+            (
+                "update_knowledge_note",
+                {"note_id": "soup", "status": "active"},
+                "may have been written",
+            ),
+            ("reindex_knowledge", {}, "get_knowledge_summary"),
+        ):
+            result = await mcp.call_tool(
+                tool, {"project_id": "garden", **args}, raise_on_error=False
+            )
+            assert result.is_error
+            assert expected in result.content[0].text
+
+
 def test_ambiguous_mutation_is_not_labeled_as_confirmed_failure():
     error = _mcp_server_mod.MutationOutcomeUnknown("POST", "/api/jobs")
 
@@ -970,40 +1044,17 @@ async def test_update_datasource_tool_reports_each_notice():
 
 
 @pytest.mark.asyncio
-async def test_reindex_summary_reports_skipped_duplicates():
-    """Final review, Important 2b. The reindexer counts notes it declined to
-    index because another path already holds the id; the summary omitted the
-    number, so a partially-indexed vault read as a clean run — the notes are
-    simply absent from search with nothing saying why."""
-    mock_client = AsyncMock()
-    mock_client.reindex_knowledge.return_value = {
-        "status": "ok",
-        "indexed_commit": "abcdef1234567890",
-        "full": False,
-        "upserted": 12,
-        "deleted": 1,
-        "skipped": 3,
-        "skipped_duplicates": 2,
-        "errors": 0,
-    }
-
-    with patch.object(_mcp_server_mod, "_get_client", return_value=mock_client):
-        result = await _mcp_server_mod.reindex_knowledge("project-1")
-
-    assert "skipped: 3" in result
-    assert "skipped_duplicates: 2" in result
-    assert "errors: 0" in result
-
-
-@pytest.mark.asyncio
-async def test_reindex_summary_defaults_skipped_duplicates_for_older_payloads():
-    mock_client = AsyncMock()
-    mock_client.reindex_knowledge.return_value = {"status": "ok"}
-
-    with patch.object(_mcp_server_mod, "_get_client", return_value=mock_client):
-        result = await _mcp_server_mod.reindex_knowledge("project-1")
-
-    assert "skipped_duplicates: 0" in result
+@pytest.mark.parametrize("full", [True, False])
+async def test_reindex_reports_scheduling(full):
+    client = AsyncMock()
+    client.reindex_knowledge.return_value = {"status": "scheduled"}
+    with patch.object(_mcp_server_mod, "_get_client", return_value=client):
+        result = await _mcp_server_mod.reindex_knowledge("project-1", full=full)
+    client.reindex_knowledge.assert_awaited_once_with("project-1", full=full)
+    assert ("Full" if full else "Incremental") in result
+    assert "scheduled" in result
+    assert "get_knowledge_summary" in result
+    assert "skipped" not in result
 
 
 @pytest.mark.asyncio

@@ -22,6 +22,7 @@ from uuid import UUID
 
 import httpx
 from fastmcp import FastMCP
+from fastmcp.exceptions import ToolError
 from starlette.responses import JSONResponse
 
 # Shared-surface imports resolve through the installed package in every environment.
@@ -280,7 +281,7 @@ def _format_action_error(
 # first (status "planned": only them) and cancel_job takes their ID.
 # "25": schedule_job takes as_me, for a running agent that plans its own next
 # run; a person's token is refused.
-MCP_TOOL_SCHEMA_REVISION = "25"
+MCP_TOOL_SCHEMA_REVISION = "26"
 _tool_schema_cache: tuple[list[dict[str, Any]], str] | None = None
 
 
@@ -1430,7 +1431,40 @@ async def get_thread_log(
 # =============================================================================
 
 
+def _knowledge_errors(function):
+    """Keep the KB refusal and the MCP error flag across all seven tools."""
+
+    @functools.wraps(function)
+    async def invoke(*args, **kwargs):
+        try:
+            return await function(*args, **kwargs)
+        except httpx.HTTPStatusError as error:
+            response = error.response
+            try:
+                payload = response.json()
+            except ValueError:
+                payload = None
+            detail = payload.get("detail") if isinstance(payload, dict) else None
+            raise ToolError(
+                fmt.format_knowledge_error(
+                    response.status_code, detail, response.headers.get("Retry-After")
+                )
+            ) from None
+        except MutationOutcomeUnknown as error:
+            if error.method == "POST":
+                raise ToolError(
+                    "The refresh may have started. Check with get_knowledge_summary."
+                ) from None
+            raise ToolError(
+                "The change may have been written. Check with get_knowledge_note "
+                "before trying again."
+            ) from None
+
+    return invoke
+
+
 @mcp_tool
+@_knowledge_errors
 async def get_knowledge_summary(project_id: str) -> str:
     """Get knowledge base summary statistics for a project.
 
@@ -1449,6 +1483,7 @@ async def get_knowledge_summary(project_id: str) -> str:
 
 
 @mcp_tool
+@_knowledge_errors
 async def list_knowledge_notes(
     project_id: str,
     note_type: str | None = None,
@@ -1461,16 +1496,17 @@ async def list_knowledge_notes(
     """List knowledge notes for a project with optional filters.
 
     Shows note previews with type, status, tags, and confidence scores.
-    Use get_knowledge_note to read full content of a specific note.
+    job_id selects the job that created the note, from the job field in its header.
+    Use get_knowledge_note to read the full text.
 
     Args:
         project_id: Project UUID
-        note_type: Filter by type (insight, decision, pattern, issue, etc.).
+        note_type: Filter by type (plan, decision, learning, issue, etc.).
             A note whose file names no type is found by the one its tag or
             folder suggests, and marked "derived": it is no backlog ticket.
         status: Filter by status (active, resolved, superseded, archived)
         tag: Filter by tag
-        job_id: Filter by originating job UUID
+        job_id: UUID of the job that created the note (header field job)
         limit: Max results (1-200, default 50)
         offset: Pagination offset (default 0)
 
@@ -1491,11 +1527,13 @@ async def list_knowledge_notes(
 
 
 @mcp_tool
+@_knowledge_errors
 async def get_knowledge_note(project_id: str, note_id: str) -> str:
     """Get a single knowledge note with full content and relationships.
 
     Returns the complete note including content, metadata, tags, keywords,
-    confidence score, and the notes it links to or is linked from.
+    confidence score, the job that created it if recorded in the header,
+    and links in both directions.
 
     Args:
         project_id: Project UUID
@@ -1510,6 +1548,7 @@ async def get_knowledge_note(project_id: str, note_id: str) -> str:
 
 
 @mcp_tool
+@_knowledge_errors
 async def search_knowledge(
     project_id: str,
     query: str,
@@ -2269,6 +2308,7 @@ async def unlink_datasource_from_project(project_id: str, datasource_id: str) ->
 
 
 @mcp_tool
+@_knowledge_errors
 async def update_knowledge_note(
     project_id: str,
     note_id: str,
@@ -2299,90 +2339,39 @@ async def update_knowledge_note(
         add_tags=add_tags,
         remove_tags=remove_tags,
     )
-    s = result.get("status", "unknown")
-    return f"Knowledge note {note_id} updated ({s})."
+    action = "already up to date" if result.get("already_applied") else "updated"
+    return f"Knowledge note {note_id} {action}.\n{fmt.format_knowledge_note_detail(result, include_body=False)}"
 
 
 @mcp_tool
+@_knowledge_errors
 async def delete_knowledge_note(project_id: str, note_id: str) -> str:
-    """Permanently delete a knowledge note from both PostgreSQL and Neo4j.
-
-    This is irreversible.
+    """Delete a note. You can restore it under Deleted notes in the Cockpit.
 
     Args:
         project_id: Project UUID
         note_id: Note ID
-
-    Returns:
-        Deletion confirmation
     """
     client = _get_client()
     result = await client.delete_knowledge_note(project_id, note_id)
-    s = result.get("status", "unknown")
-    return f"Knowledge note {note_id} deleted ({s})."
-
-
-@mcp_tool
-async def export_knowledge(project_id: str) -> str:
-    """Export a project's knowledge base as Obsidian-compatible markdown.
-
-    Each note becomes a .md file with YAML frontmatter and wikilink
-    relationships. Requires Neo4j to be available.
-
-    Args:
-        project_id: Project UUID
-
-    Returns:
-        Export summary with path and note count
-    """
-    client = _get_client()
-    result = await client.export_knowledge(project_id)
-    path = result.get("path", "unknown")
-    count = result.get("note_count", 0)
-    name = result.get("project_name", "")
     return (
-        f"Knowledge base exported for project '{name}'.\n"
-        f"  Notes exported: {count}\n"
-        f"  Export path: {path}\n"
-        f"  Format: Obsidian-compatible markdown with YAML frontmatter"
+        f"Deleted {note_id} at {result['path']} (version {result['previous_version']}). "
+        "You can restore it under Deleted notes in the Cockpit."
     )
 
 
 @mcp_tool
+@_knowledge_errors
 async def reindex_knowledge(project_id: str, full: bool = False) -> str:
-    """Rebuild/refresh a project KB's chunk index from its vault repo.
-
-    The `kb reindex --full` operator hatch (OKF KB slice 3): incremental by
-    default (only notes whose git blob changed re-embed, via the per-KB commit
-    watermark); `full=True` re-embeds the whole vault — use after an embedding
-    model/chunker change or to recover a corrupt index.
+    """Schedule an index refresh. Check progress with get_knowledge_summary.
 
     Args:
         project_id: Project UUID
-        full: Re-embed every note instead of only changed blobs
-
-    Returns:
-        Reindex summary (status, commit,
-        upserted/deleted/skipped/skipped_duplicates/errors)
+        full: Re-embed every note instead of only changed files
     """
-    client = _get_client()
-    result = await client.reindex_knowledge(project_id, full=full)
-    status = result.get("status", "unknown")
-    commit = (result.get("indexed_commit") or "")[:12]
-    # `skipped_duplicates` is the reindexer's own counter for notes it declined
-    # to index because another path already holds the id. Omitting it made a
-    # partially-indexed vault read as a clean run: the notes are simply absent
-    # from search with nothing in the summary to say why. `.get` with a default
-    # so an older endpoint payload still renders.
-    return (
-        f"KB reindex: {status} (commit {commit or 'n/a'}, "
-        f"full={result.get('full', False)}).\n"
-        f"  Upserted: {result.get('upserted', 0)}, "
-        f"deleted: {result.get('deleted', 0)}, "
-        f"skipped: {result.get('skipped', 0)}, "
-        f"skipped_duplicates: {result.get('skipped_duplicates', 0)}, "
-        f"errors: {result.get('errors', 0)}"
-    )
+    result = await _get_client().reindex_knowledge(project_id, full=full)
+    kind = "Full" if full else "Incremental"
+    return f"{kind} knowledge index refresh {result['status']}. Check progress with get_knowledge_summary."
 
 
 # =============================================================================

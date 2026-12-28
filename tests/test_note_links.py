@@ -10,7 +10,6 @@ import pytest
 from shared.runtime.knowledge.note_header import parse_note
 from shared.runtime.knowledge.note_links import Named, Names, link_targets, repoint
 
-
 HERE = "knowledge/party/menu.md"
 SOUP = "knowledge/recipes/soup.md"
 NEW = "knowledge/food/Pea soup.md"
@@ -367,9 +366,19 @@ def test_unquoted_lists_folded_names_and_escaped_quotes():
     assert move(text, {SOUP: NEW}) == text.replace("soup", "Pea soup")
 
 
-def test_a_case_change_without_a_collision_needs_no_edit():
-    text = "[[soup]] [Soup](../recipes/soup.md)"
-    assert move(text, {SOUP: "knowledge/recipes/Soup.md"}) is text
+def test_case_only_rename_keeps_relative_markdown_exact_and_wiki_unchanged():
+    text = "[[soup]] [Soup](../recipes/soup.md#Salt)"
+    assert move(text, {SOUP: "knowledge/recipes/Soup.md"}) == (
+        "[[soup]] [Soup](../recipes/Soup.md#Salt)"
+    )
+
+
+def test_a_moved_note_has_its_wrong_case_links_repaired():
+    photo = "knowledge/party/bowl.png"
+    text = "![Bowl](bowl.png) [Other](BOWL.PNG) ![[bowl.png]]"
+    assert move(
+        text, {HERE: "knowledge/Party/menu.md"}, extra=[Named(photo, "bowl")]
+    ) == ("![Bowl](../party/bowl.png) [Other](../party/bowl.png) ![[bowl.png]]")
 
 
 def test_a_relative_markdown_link_keeps_its_label_title_and_heading():
@@ -496,3 +505,67 @@ def test_a_move_uses_the_connected_root(root):
         after=Names([at, new], [], root=root),
         moved={old: new},
     ) == text.replace("food/soup", "dishes/broth")
+
+
+def test_embedded_destinations_keep_spelling_without_heading_or_width():
+    from shared.runtime.knowledge.note_links import body_links
+
+    links = body_links(
+        '![Bowl|300](<soup bowl.png#top> "Hot") ![[bowl.png|300]] '
+        "[[bowl.png#part]] [Bowl](soup%20bowl.png) `![[sample]]`"
+    )
+    assert [(t.ref, t.markdown, t.embed, t.code) for t in links] == [
+        ("soup bowl.png", True, True, False),
+        ("bowl.png", False, True, False),
+        ("bowl.png", False, False, False),
+        ("soup%20bowl.png", True, False, False),
+        ("sample", False, True, True),
+    ]
+
+
+def test_a_markdown_file_link_keeps_its_new_extension():
+    old, new = "knowledge/party/guide.pdf", "knowledge/party/index.md"
+    assert (
+        repoint(
+            "[Read](guide.pdf#page=3)",
+            at=HERE,
+            now_at=HERE,
+            before=Names([HERE, old], []),
+            after=Names([HERE, new], []),
+            moved={old: new},
+        )
+        == "[Read](index.md#page=3)"
+    )
+
+
+def test_markdown_escapes_and_alternate_titles():
+    for ref, name in [
+        (r"bowl\(new\).png", "bowl(new).png"),
+        (r"cup\[1\].png", "cup[1].png"),
+        (r"cup\#1.png", "cup#1.png"),
+        ("bowl.png", "bowl.png"),
+    ]:
+        path = "knowledge/party/" + name
+        for title in ("", " 'bowl'", " (caption)"):
+            text = f"![Dish]({ref}#Salt{title})"
+            assert link_targets(text)[0].ref == ref
+            assert (
+                move(
+                    text, {path: "knowledge/party/new.png"}, extra=[Named(path, "bowl")]
+                )
+                == f"![Dish](new.png#Salt{title})"
+            )
+
+
+def test_unambiguous_indented_code_only():
+    link = "[[soup]]"
+    changed = move(link, {SOUP: NEW})
+    assert changed != link
+    for indent in ("    ", "\t", "  \t"):
+        for prefix in ("", "Soup\n\n"):
+            text = prefix + indent + link + "\n" + indent + link
+            assert move(text, {SOUP: NEW}) == text
+        for prefix in ("Soup\n", "- Soup\n\n", "1. Soup\n\n", "> Soup\n\n", "> "):
+            assert (
+                move(prefix + indent + link, {SOUP: NEW}) == prefix + indent + changed
+            )

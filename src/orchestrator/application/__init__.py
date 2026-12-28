@@ -67,6 +67,7 @@ from orchestrator.services.infrastructure_metering.bootstrap import (
 )
 from orchestrator.services.job_dispatcher import JobDispatchState
 from orchestrator.services.kb_changes import FeedMemory
+from orchestrator.services.kb_files import FileBudget
 from orchestrator.services.kb_embedder import KbEmbedder
 from shared.commit_turns import CommitTurns
 from orchestrator.services.kb_task_registry import KbDatasourceTaskRegistry
@@ -208,6 +209,7 @@ def build_application_resources(
         kb_embedder=KbEmbedder(),
         kb_write_turns=CommitTurns(),
         kb_feeds=FeedMemory(),
+        kb_file_budget=FileBudget(),
         cloud_task_registry=CloudTaskRegistry(),
         project_repair_state=ProjectRepairState(),
         stateless_workspace_ensure_registry=StatelessWorkspaceEnsureRegistry(),

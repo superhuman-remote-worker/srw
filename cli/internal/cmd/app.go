@@ -37,8 +37,7 @@ type App struct {
 
 	// StdinIsTerminal says whether a person can be asked something.
 	StdinIsTerminal bool
-	// StdoutIsTerminal says whether a person reads the output. It decides
-	// presentation only (short ids), never the format.
+	// StdoutIsTerminal says whether a person reads the output.
 	StdoutIsTerminal bool
 	// TerminalWidth is the width in columns of the terminal stdout writes
 	// to; 0 when stdout is not a terminal or its width is unknown. Like
@@ -68,6 +67,7 @@ type App struct {
 		caFile       string
 		insecureHTTP bool
 		output       string
+		json         bool
 	}
 	// started is set once a command's own code runs. An error before that
 	// is a usage error: an unknown command, a bad flag, a wrong argument.
@@ -196,6 +196,12 @@ const annotationOutput = "srw/default-output"
 // format is the output format asked for: -o, else SRW_OUTPUT.
 func (a *App) format() (output.Format, error) {
 	value := a.flags.output
+	if a.flags.json {
+		if value != "" && value != "json" {
+			return output.Default, exit.Usagef("--json cannot be combined with another output format")
+		}
+		return output.JSON, nil
+	}
 	if value == "" {
 		value = a.Getenv("SRW_OUTPUT")
 	}

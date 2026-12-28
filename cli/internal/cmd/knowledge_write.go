@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"path"
 	"regexp"
 	"strings"
 	"unicode/utf8"
@@ -223,14 +224,16 @@ func (a *App) knowledgeMove() *cobra.Command {
 	var noLinks bool
 	var message, version string
 	command := &cobra.Command{
-		Use:   "mv KB NOTE PATH",
-		Short: "Move or rename a note and update its links",
-		Long: "Give the new file or end a folder with / to keep the file name. You can leave\n" +
-			"out knowledge/ and the .md ending, even in a name like test.v2. The note keeps\n" +
-			"its id. Links are updated in the same commit unless you give --no-links.",
+		Use:   "mv KB NOTE_OR_PATH PATH",
+		Short: "Move or rename a note or file and update its links",
+		Long: "Give a note id or a path starting with knowledge/. End the destination with /\n" +
+			"to keep the file name. You can leave out knowledge/ on the destination.\n" +
+			"With a note id you can also leave out .md. The note keeps its id.\n" +
+			"Links are updated in the same commit unless you give --no-links.",
 		Example: "  srw kb mv Home shopping lists/\n" +
-			"  srw kb mv Home shopping lists/groceries --message 'Rename the shopping list'",
-		Args: exactArgs(3, "a knowledge base, a note's id and the new path"),
+			"  srw kb mv Home shopping lists/groceries --message 'Rename the shopping list'\n" +
+			"  srw kb mv Garden knowledge/bowl.png pictures/",
+		Args: exactArgs(3, "a knowledge base, a note id or file path and the new path"),
 		RunE: func(command *cobra.Command, args []string) error {
 			to := args[2]
 			if strings.TrimSpace(to) == "" || strings.HasPrefix(to, "/") {
@@ -240,7 +243,17 @@ func (a *App) knowledgeMove() *cobra.Command {
 				to = "knowledge/" + to
 			}
 			body := map[string]any{}
-			if strings.HasSuffix(to, "/") {
+			route := routes.KnowledgeChange
+			if strings.HasPrefix(args[1], "knowledge/") {
+				if command.Flags().Changed("version") && !knowledgeVersion(version) {
+					return exit.Usagef("--version needs the version you read")
+				}
+				route = routes.KnowledgeMoveFile
+				if strings.HasSuffix(to, "/") {
+					to += path.Base(args[1])
+				}
+				body["to"] = to
+			} else if strings.HasSuffix(to, "/") {
 				body["folder"] = strings.TrimSuffix(to, "/")
 			} else {
 				if !strings.HasSuffix(to, ".md") {
@@ -257,7 +270,7 @@ func (a *App) knowledgeMove() *cobra.Command {
 			if command.Flags().Changed("version") {
 				body["version"] = version
 			}
-			return a.writeNote(command, args[0], args[1], routes.KnowledgeChange, body, "moved")
+			return a.writeNote(command, args[0], args[1], route, body, "moved")
 		},
 	}
 	knowledgeKeyFlag(command)
@@ -272,29 +285,34 @@ func (a *App) knowledgeRemove() *cobra.Command {
 	var yes bool
 	var version string
 	command := &cobra.Command{
-		Use:     "rm KB NOTE",
+		Use:     "rm KB NOTE_OR_PATH",
 		Aliases: []string{"delete"},
-		Short:   "Delete a note",
-		Long: "Delete a note. On a terminal srw asks first; elsewhere it needs --yes. The text\n" +
-			"stays in the history of the knowledge base's repository.",
-		Args: exactArgs(2, "a knowledge base and a note's id"),
+		Short:   "Delete a note or file",
+		Long: "Give a note id or a path starting with knowledge/. On a terminal srw asks\n" +
+			"first. Elsewhere it needs --yes. The contents stay in Git history.",
+		Example: "  srw kb rm Garden knowledge/pictures/bowl.png --yes --json",
+		Args:    exactArgs(2, "a knowledge base and a note id or file path"),
 		RunE: func(command *cobra.Command, args []string) error {
-			if command.Flags().Changed("version") && version == "" {
+			if command.Flags().Changed("version") && !knowledgeVersion(version) {
 				return exit.Usagef("--version needs the version you read")
 			}
+			route, kind := routes.KnowledgeDelete, "note"
+			if strings.HasPrefix(args[1], "knowledge/") {
+				route, kind = routes.KnowledgeDeleteFile, "file"
+			}
 			if !yes {
-				if err := a.confirm(fmt.Sprintf("Delete the note %q in %s?", args[1], args[0])); err != nil {
+				if err := a.confirm(fmt.Sprintf("Delete the %s %q in %s?", kind, args[1], args[0])); err != nil {
 					return err
 				}
 			}
-			client, request, err := a.knowledgeRequest(command.Context(), routes.KnowledgeDelete, args[0], args[1])
+			client, request, err := a.knowledgeRequest(command.Context(), route, args[0], args[1])
 			if err != nil {
 				return err
 			}
 			if version != "" {
 				request.Header = http.Header{"If-Match": {`"` + version + `"`}}
 			}
-			response, err := client.Send(command.Context(), request)
+			response, err := a.sendKnowledgeWrite(command.Context(), client, request)
 			if err != nil {
 				return err
 			}
@@ -330,6 +348,11 @@ func (a *App) writeKnowledge(command *cobra.Command, route routes.Route, kb, not
 	client, request, err := a.knowledgeRequest(ctx, route, kb, note)
 	if err != nil {
 		return err
+	}
+	if route == routes.KnowledgeBatch && batchNeedsFiles(body) {
+		if err := a.requireKnowledgeFiles(ctx, client); err != nil {
+			return err
+		}
 	}
 	request.Reads = body["dry_run"] == true
 	if !request.Reads && key == "" {
@@ -367,7 +390,7 @@ func (a *App) sendKnowledgeWrite(ctx context.Context, client *api.Client, reques
 		(strings.Contains(lost.Message, "may have been written") || strings.Contains(lost.Message, "idempotency key is still at work")) {
 		lost.Code = exit.Unknown
 	}
-	if lost.Code != exit.Unknown {
+	if lost.Code != exit.Unknown || request.Method == http.MethodPut || request.Method == http.MethodDelete {
 		return response, err
 	}
 	if !a.errorsAsJSON() {
@@ -391,32 +414,45 @@ func (a *App) printWritten(raw []byte, done string) error {
 	if err != nil {
 		return err
 	}
-	if format == output.JSON || format == output.YAML {
-		return output.Document(a.Out, format, raw)
-	}
-	var note struct {
+	var answer struct {
 		ID      string            `json:"id"`
+		Kind    string            `json:"kind"`
 		Path    string            `json:"path"`
 		Already bool              `json:"already_applied"`
 		Links   []json.RawMessage `json:"links_updated"`
 	}
-	if err := json.Unmarshal(raw, &note); err != nil || note.ID == "" {
-		return exit.New(exit.Unknown, "the server answered, but not with a note; look at `srw kb list`")
+	if err := json.Unmarshal(raw, &answer); err != nil ||
+		(answer.ID == "" && (answer.Path == "" || answer.Kind != "file" && done != "deleted")) {
+		return exit.New(exit.Unknown, "the change may have been written. Check the knowledge base")
+	}
+	if done == "moved" && (answer.Path == "" || answer.Links == nil) {
+		return exit.New(exit.Unknown, "the move's answer is incomplete. Check the file and its links")
+	}
+	if format == output.JSON || format == output.YAML {
+		return output.Document(a.Out, format, raw)
+	}
+	name := "note/" + clean(answer.ID)
+	location := " (" + clean(answer.Path) + ")"
+	if answer.Kind == "file" || answer.ID == "" {
+		name, location = "file/"+clean(answer.Path), ""
 	}
 	if format == output.Name {
-		fmt.Fprintln(a.Out, "note/"+note.ID)
+		fmt.Fprintln(a.Out, name)
 		return nil
 	}
 	if done == "moved" {
-		if note.Path == "" || note.Links == nil {
-			return exit.New(exit.Unknown, "the move's answer is incomplete; check the note and its links")
+		if answer.ID != "" {
+			name += " now at " + clean(answer.Path)
 		}
-		fmt.Fprintf(a.Out, "note/%s now at %s, links updated in %s\n", clean(note.ID), clean(note.Path), count(len(note.Links), "file", "files"))
+		fmt.Fprintf(a.Out, "%s, links updated in %s\n", name, count(len(answer.Links), "file", "files"))
 		return nil
 	}
-	if note.Already {
+	if answer.Already {
 		done = "said so already"
+		if answer.Kind == "file" {
+			done = "already applied"
+		}
 	}
-	fmt.Fprintf(a.Out, "note/%s %s (%s)\n", note.ID, done, note.Path)
+	fmt.Fprintf(a.Out, "%s %s%s\n", name, done, location)
 	return nil
 }

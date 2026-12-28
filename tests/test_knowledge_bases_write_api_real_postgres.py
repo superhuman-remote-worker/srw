@@ -55,6 +55,39 @@ async def _code(api, method, path, expect, /, **more) -> str:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "original, change, expected",
+    [
+        ("Stir.\n", {"body": "# Ingredients\n\nStir.\n"}, "# Ingredients\n\nStir.\n"),
+        ("# Soup\n", {"body": "# Herbs\r\nChop.\r\n\r\n"}, "# Herbs\r\nChop.\r\n\r\n"),
+        ("# Soup\n", {"body": "See below.\n# Soup\n"}, "See below.\n# Soup\n"),
+        ("# Soup\n", {"edits": [{"old": "Soup", "new": "Herbs"}]}, "# Herbs\n"),
+        ("# Soup\n", {"body": "# Soup\r\nStir.\r\n"}, "# Menu\r\nStir.\r\n"),
+        ("# Soup\n", {"append": "Stir."}, "# Menu\n\nStir.\n"),
+        ("---\ntitle: Soup\n---\n# Soup\n", {"body": "# Soup\nStir."}, "# Soup\nStir."),
+        ("Stir.\n", {"body": "---\ntitle: Herbs\n---\n"}, "---\ntitle: Herbs\n---\n"),
+        ("---\ntitle: Soup\n---", {"body": "# Ingredients\n"}, "# Ingredients\n"),
+        ("---\ntitle:\n---\n# Soup\n", {"body": "# Soup\nSalt."}, "# Soup\nSalt."),
+    ],
+)
+async def test_rename_keeps_the_submitted_text(api, original, change, expected):
+    path = "knowledge/soup.md"
+    api.forge.write_outside(REPO, path, original)
+    result = await _send(
+        api,
+        "PATCH",
+        f"{BASE}/notes/soup",
+        title="Menu",
+        version=_version(original),
+        **change,
+    )
+    assert result["title"] == "Menu"
+    assert result["body"] == expected
+    header = "" if expected.startswith("# Menu") else "---\ntitle: Menu\n---\n"
+    assert api.forge.text(REPO, path) == header + expected
+
+
+@pytest.mark.asyncio
 async def test_a_new_note_is_stored_as_sent_and_found_at_once(api):
     api.embeddings.down = True
     made = await _send(

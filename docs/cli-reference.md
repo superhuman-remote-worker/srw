@@ -13,7 +13,7 @@ reading. For installing, logging in and a first walkthrough, see
 
 ## Global flags
 
-These work with every command.
+On `srw kb download`, `-o` names a destination. Use `--json` for JSON output.
 
 | Flag | Meaning |
 |---|---|
@@ -590,15 +590,19 @@ Examples:
 
 ## srw kb
 
-Read, search and change the notes of knowledge bases.
+Work with notes and files in knowledge bases.
 
 ```text
-A project keeps its notes in a knowledge base; others can be connected to read
-from. Name one by its name or its id.
+Name a knowledge base by its name or id. A project stores notes and other
+files in Git. You can also read notes from a connected knowledge base.
 
-The token needs knowledge:read, and knowledge:write to change notes; or
-knowledge:read:ID or knowledge:write:ID for one knowledge base.
+The token needs knowledge:read to read and knowledge:write to make changes.
+For one knowledge base use knowledge:read:ID or knowledge:write:ID.
 ```
+
+| Flag | Meaning |
+|---|---|
+| `--json` | Print the result as JSON |
 
 ## srw kb batch
 
@@ -682,6 +686,33 @@ Examples:
   srw kb deleted Home
 ```
 
+## srw kb download
+
+Copy a file from a knowledge base to this machine.
+
+```text
+srw kb download KB PATH [flags]
+```
+
+```text
+Give a path from srw kb files. The file keeps its name in the current folder
+unless you give -o. Use -o - to pipe the bytes to another command.
+With --json, a download to disk prints the destination, version and size.
+```
+
+| Flag | Meaning |
+|---|---|
+| `--commit string` | Read the file at this commit |
+| `--force` | Replace an existing local file |
+| `-o, --output string` | Local file, folder or - for standard output |
+
+Examples:
+
+```text
+  srw kb download Garden knowledge/pictures/bowl.png
+  srw kb download Garden knowledge/soup.md --commit COMMIT -o - | less
+```
+
 ## srw kb edit
 
 Change the text or the fields of a note.
@@ -725,6 +756,25 @@ Examples:
   srw kb edit Home shopping --old '- [ ] Milk' --new '- [x] Milk' --line
   srw kb edit Home shopping --append '- [ ] Soap' --section Drugstore
   srw kb edit Home shopping --status resolved --set due=
+```
+
+## srw kb files
+
+List notes and other files in Git.
+
+```text
+srw kb files KB [PREFIX] [flags]
+```
+
+| Flag | Meaning |
+|---|---|
+| `--no-headers` | Leave the table's header line out |
+
+Examples:
+
+```text
+  srw kb files Garden
+  srw kb files Garden knowledge/pictures/ --json
 ```
 
 ## srw kb get
@@ -804,16 +854,17 @@ Examples:
 
 ## srw kb mv
 
-Move or rename a note and update its links.
+Move or rename a note or file and update its links.
 
 ```text
-srw kb mv KB NOTE PATH [flags]
+srw kb mv KB NOTE_OR_PATH PATH [flags]
 ```
 
 ```text
-Give the new file or end a folder with / to keep the file name. You can leave
-out knowledge/ and the .md ending, even in a name like test.v2. The note keeps
-its id. Links are updated in the same commit unless you give --no-links.
+Give a note id or a path starting with knowledge/. End the destination with /
+to keep the file name. You can leave out knowledge/ on the destination.
+With a note id you can also leave out .md. The note keeps its id.
+Links are updated in the same commit unless you give --no-links.
 ```
 
 | Flag | Meaning |
@@ -828,6 +879,7 @@ Examples:
 ```text
   srw kb mv Home shopping lists/
   srw kb mv Home shopping lists/groceries --message 'Rename the shopping list'
+  srw kb mv Garden knowledge/bowl.png pictures/
 ```
 
 ## srw kb restore
@@ -866,21 +918,27 @@ Examples:
 
 ## srw kb rm
 
-Delete a note.
+Delete a note or file.
 
 ```text
-srw kb rm KB NOTE [flags]
+srw kb rm KB NOTE_OR_PATH [flags]
 ```
 
 ```text
-Delete a note. On a terminal srw asks first; elsewhere it needs --yes. The text
-stays in the history of the knowledge base's repository.
+Give a note id or a path starting with knowledge/. On a terminal srw asks
+first. Elsewhere it needs --yes. The contents stay in Git history.
 ```
 
 | Flag | Meaning |
 |---|---|
 | `--version string` | Delete it only if it still is this version |
 | `-y, --yes` | Do not ask |
+
+Examples:
+
+```text
+  srw kb rm Garden knowledge/pictures/bowl.png --yes --json
+```
 
 ## srw kb search
 
@@ -915,6 +973,32 @@ Examples:
   srw kb search 'how do we renew certificates'
   srw kb search --kb Home --mode exact -- '- [ ]'
   srw kb search --tag recipe --mode words soup
+```
+
+## srw kb upload
+
+Store a file or a complete Markdown note.
+
+```text
+srw kb upload KB FILE [PATH] [flags]
+```
+
+```text
+Create knowledge/<file name> or give a full path under knowledge/. End a
+folder with / to keep the file name. To replace a file, give its version
+from srw kb files or use --replace.
+```
+
+| Flag | Meaning |
+|---|---|
+| `--replace` | Replace whatever is there |
+| `--version string` | Replace only this version |
+
+Examples:
+
+```text
+  srw kb upload Garden bowl.png knowledge/pictures/
+  srw kb upload Garden soup.md --version VERSION
 ```
 
 ## srw legion

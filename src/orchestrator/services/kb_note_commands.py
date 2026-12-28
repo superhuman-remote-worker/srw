@@ -7,18 +7,19 @@ Design: knowledge-base/knowledge/features/knowledge_base_api.md §5.6, §6.2.
 from __future__ import annotations
 
 import asyncio
-import base64
 import json
 import logging
 from collections.abc import Mapping
-from dataclasses import dataclass
+from contextlib import nullcontext
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from typing import Any, Optional
 
 from orchestrator.security.knowledge_access import KnowledgeApiError, KnowledgeBase
-from orchestrator.services import kb_materialize, kb_write_requests
+from orchestrator.services import kb_graph, kb_materialize, kb_write_requests
 from orchestrator.services import knowledge_bases as reads
 from orchestrator.services.kb_changes import FeedMemory
+from orchestrator.services.kb_files import NeedCapacity
 from orchestrator.services.kb_history import History
 from orchestrator.services.kb_note_operations import (
     Batch,
@@ -28,6 +29,7 @@ from orchestrator.services.kb_note_operations import (
     Delete,
     DeleteFile,
     Guard,
+    MoveFile,
     PutFile,
     Refusal,
     Restore,
@@ -39,12 +41,14 @@ from orchestrator.services.kb_note_operations import (
 )
 from orchestrator.services.kb_note_plan import (
     MAX_NOTE_BYTES,
+    Asset,
     Blob,
     Branch,
     Desk,
     File,
     FileChange,
     Plan,
+    is_note_path,
     note_id_at,
 )
 from orchestrator.services.kb_reindex import NoteIndexError
@@ -175,12 +179,18 @@ async def _find_commit(
         page += 1
 
 
-def _payload(change: FileChange) -> dict[str, str]:
-    file = {"path": change.path, "operation": change.operation}
-    if change.after:
-        file["content_b64"] = base64.b64encode(change.after.text.encode()).decode(
-            "ascii"
-        )
+async def _payload(change: FileChange, history: History, head: str) -> dict[str, Any]:
+    file: dict[str, Any] = {"path": change.path, "operation": change.operation}
+    after = change.after
+    if isinstance(after, Asset):
+        if change.reuses_blob(history.ref.forge):
+            file["blob"] = after.version
+        else:
+            file["content"] = await after.read(
+                history, head, history.dependencies.knowledge_file_max_bytes
+            )
+    elif after:
+        file["content"] = after.text.encode()
     if change.before:
         file["sha"] = change.before.version
     return file
@@ -221,7 +231,7 @@ async def _commit(
 ) -> tuple[Plan | None, dict[str, Any]]:
     """Check for a late commit after reading the next tree, before applying edits again."""
     client, ref = history.client, history.ref
-    saved = request.planned or {}
+    saved = request.planned if request.planned is not None else {}
     since = saved.get("since")
     outcomes = saved.get("attempts", {})
     sent = {}
@@ -230,17 +240,31 @@ async def _commit(
         if attempt:
             await kb_materialize.pause_before_attempt(attempt)
             history = History(desk.kb, ref, client, desk.dependencies, FeedMemory())
-        head = await history.head()
-        files = await history.files(head)
-        if (sent or request.planned) and (
-            landed := await _find_commit(history, request, since, outcomes, sent)
-        ):
-            return landed
-        branch = Branch(history, head, files)
-        plan = await make_plan(command, desk, branch)
+        try:
+            head = await history.head()
+            files = await history.files(head)
+            if (sent or request.planned) and (
+                landed := await _find_commit(history, request, since, outcomes, sent)
+            ):
+                return landed
+            branch = Branch(history, head, files)
+            plan = await make_plan(command, desk, branch)
+        except KnowledgeApiError as error:
+            if error.status_code != 503:
+                raise
+            if unanswered or request.planned:
+                raise _Unsure from error
+            raise reads.storage_unavailable(
+                "The repository did not answer. Nothing was written."
+            ) from error
         outcome = plan.outcome(desk.batch)
         if not plan.changes or (isinstance(command, Batch) and command.dry_run):
             return plan, outcome
+        transfer = desk.dependencies.transfer
+        if transfer:
+            await desk.dependencies.hold(
+                2 * transfer.body_size + plan.write_cost(ref.forge)
+            )
         await _before_delete(plan, desk, history)
         since = since or head
         key = kb_write_requests.request_digest(
@@ -253,21 +277,18 @@ async def _commit(
             }
         )
         outcomes[key] = outcome
-        sent[key] = plan
-        await kb_write_requests.note_plan(
-            desk.dependencies.store,
-            request,
-            {
-                "since": since,
-                "now": desk.now.isoformat(),
-                "generated_ids": desk.generated_ids,
-                "attempts": outcomes,
-            },
+        sent = {key: plan}
+        saved.update(
+            since=since,
+            now=desk.now.isoformat(),
+            generated_ids=desk.generated_ids,
+            attempts=outcomes,
         )
+        await kb_write_requests.note_plan(desk.dependencies.store, request, saved)
         done = await client.commit_files(
             ref.repo,
             ref.branch,
-            [_payload(c) for c in plan.changes],
+            [await _payload(c, history, head) for c in plan.changes],
             commit_message(plan, actor, request, message, batch=desk.batch),
         )
         if done.status == "committed" and done.commit_sha:
@@ -275,6 +296,12 @@ async def _commit(
         unanswered |= done.status in ("unanswered", "committed")
         if landed := await _find_commit(history, request, since, outcomes, sent):
             return landed
+        if isinstance(command, Delete) and command.pin_first_version:
+            command = Delete(
+                command.note_id,
+                Guard(outcome["previous_version"]),
+                indexed_path=outcome["path"],
+            )
         logger.info(
             "kb-write: commit in %s not taken (%s), attempt %d",
             desk.kb.id,
@@ -316,13 +343,21 @@ async def _catch_up(desk: Desk) -> bool:
 
 
 async def _store(plan: Plan, desk: Desk) -> bool:
+    try:
+        return await _store_index(plan, desk)
+    finally:
+        kb_graph.schedule(desk.dependencies, desk.kb.id, plan.changes)
+
+
+async def _store_index(plan: Plan, desk: Desk) -> bool:
     """Release old paths before storing the notes that take their place."""
-    if len(plan.changes) > 25:
+    notes = [c for c in plan.changes if is_note_path(c.path)]
+    if len(notes) > 25:
         return await _catch_up(desk)
     store = KnowledgeStore(db=desk.db, embedding_service=None)
     for blob in plan.obsolete:
         await store.delete_kb_note(desk.kb.id, blob.path, expected=blob.version)
-    for change in plan.changes:
+    for change in notes:
         if not change.before:
             continue
         if not change.after and not change.old_id:
@@ -343,7 +378,7 @@ async def _store(plan: Plan, desk: Desk) -> bool:
         await store.delete_pathless_note(desk.kb.id, change.old_id)
     destinations = {new for _, new in plan.moves.values()}
     pending = False
-    for change in sorted(plan.changes, key=lambda c: c.path not in destinations):
+    for change in sorted(notes, key=lambda c: c.path not in destinations):
         if change.after and change.note_id:
             pending |= await _store_text(
                 desk, change.path, change.after.text, change.before
@@ -372,6 +407,24 @@ async def _store_text(
     return not result["indexed"] or result.get("links_pending", False)
 
 
+async def _release(
+    db: Any, request: WriteRequest, deadline: float, *, uncertain: bool
+) -> None:
+    """A durable plan remains available for takeover if the pool is busy."""
+    if not request.key:
+        return
+    try:
+        async with asyncio.timeout_at(
+            min(deadline, asyncio.get_running_loop().time() + 2)
+        ):
+            if uncertain:
+                await kb_write_requests.let_go(db, request)
+            else:
+                await kb_write_requests.give_back(db, request)
+    except TimeoutError:
+        logger.warning("kb-write: key cleanup timed out for %s", request.id)
+
+
 async def run(
     command: Command | Batch,
     kb: KnowledgeBase,
@@ -384,7 +437,10 @@ async def run(
 ) -> dict[str, Any]:
     """The same deadline covers waiting, planning, committing and indexing."""
     dry = isinstance(command, Batch) and command.dry_run
-    deadline = asyncio.get_running_loop().time() + DEADLINE_SECONDS
+    started = dependencies.transfer.started if dependencies.transfer else None
+    end = (started or asyncio.get_running_loop().time()) + DEADLINE_SECONDS
+    cleanup = min(2, DEADLINE_SECONDS / 10) if idempotency_key and not dry else 0
+    deadline = end - cleanup
     request = None
     try:
         async with asyncio.timeout_at(deadline):
@@ -407,15 +463,25 @@ async def run(
             try:
                 if not isinstance(command, Batch):
                     check_archive(kb, command)
-                return await _run(command, desk, actor, message, request, deadline)
+                transfer = dependencies.transfer
+                with transfer.write() if transfer and not dry else nullcontext():
+                    return await _run(command, desk, actor, message, request, deadline)
             except KnowledgeApiError as error:
-                await kb_write_requests.give_back(dependencies.store, request)
-                if not desk.batch and error.status_code == 412:
+                await _release(dependencies.store, request, end, uncertain=False)
+                if (
+                    not desk.batch
+                    and error.status_code == 412
+                    and "file" not in error.detail
+                ):
                     raise await _version_changed(command, desk) from None
                 raise
+    except asyncio.CancelledError:
+        if request:
+            await _release(dependencies.store, request, end, uncertain=True)
+        raise
     except (TimeoutError, _Unsure):
         if request:
-            await kb_write_requests.let_go(dependencies.store, request)
+            await _release(dependencies.store, request, end, uncertain=True)
         if dry or not request:
             raise reads.storage_unavailable() from None
         raise reads.storage_unavailable(
@@ -424,11 +490,11 @@ async def run(
             + (
                 "send the same request again to find out"
                 if idempotency_key
-                else "read the note before you send it again"
+                else "read the file before you send it again"
             )
         ) from None
     except NoteIndexError as error:
-        await kb_write_requests.give_back(dependencies.store, request)
+        await _release(dependencies.store, request, end, uncertain=False)
         raise reads.storage_unavailable(
             "Cannot record the note before deletion"
         ) from error
@@ -444,28 +510,46 @@ async def _run(
 ) -> dict[str, Any]:
     dependencies = desk.dependencies
     ref, client = await reads.repository(desk.kb, dependencies)
-    history = History(desk.kb, ref, client, dependencies, FeedMemory())
-    turns = dependencies.turns
-    async with turns.take(f"{ref.repo}@{ref.branch}", patience=TURN_SECONDS) as mine:
-        if not mine:
-            raise reads.storage_unavailable(
-                "Too many changes are waiting here. Try again soon"
-            )
-        plan, outcome = await _commit(
-            command, desk, history, actor=actor, request=request, message=message
-        )
-        if isinstance(command, Batch) and command.dry_run:
-            return _batch_answer(outcome, dry_run=True)
-        if not desk.batch:
-            await kb_write_requests.finish(dependencies.store, request, outcome)
-            if plan is None:
-                return await _answer_again(desk, outcome, deadline)
-        pending = await _index(desk, outcome, deadline, plan)
-        if desk.batch:
-            await kb_write_requests.finish(
-                dependencies.store, request, {**outcome, "pending": pending}
-            )
-            return _batch_answer(outcome, repeated=plan is None, pending=pending)
+    transfer = dependencies.transfer
+    request = replace(request, planned=request.planned or {})
+    while True:
+        try:
+            async with dependencies.turns.take(
+                f"{ref.repo}@{ref.branch}", patience=TURN_SECONDS
+            ) as mine:
+                if not mine:
+                    raise reads.storage_unavailable(
+                        "Too many changes are waiting here. Try again soon"
+                    )
+                history = History(desk.kb, ref, client, dependencies, FeedMemory())
+                with transfer.on_branch() if transfer else nullcontext():
+                    plan, outcome = await _commit(
+                        command,
+                        desk,
+                        history,
+                        actor=actor,
+                        request=request,
+                        message=message,
+                    )
+                if isinstance(command, Batch) and command.dry_run:
+                    return _batch_answer(outcome, dry_run=True)
+                if not desk.batch:
+                    await kb_write_requests.finish(dependencies.store, request, outcome)
+                    if plan is None:
+                        return await _answer_again(desk, outcome, deadline)
+                pending = await _index(desk, outcome, deadline, plan)
+                if desk.batch:
+                    await kb_write_requests.finish(
+                        dependencies.store, request, {**outcome, "pending": pending}
+                    )
+                    return _batch_answer(
+                        outcome, repeated=plan is None, pending=pending
+                    )
+                break
+        except NeedCapacity as need:
+            amount = need.size
+        # Drop the exception and its plan before waiting. The next turn reads HEAD again.
+        await transfer.wait_for_plan(dependencies.file_budget, amount)
     return await _answer(desk, outcome, plan.note)
 
 
@@ -477,6 +561,8 @@ async def _index(
     budget = asyncio.timeout_at(deadline - 0.05)
     try:
         async with budget:
+            if outcome["commit"] and not versions:
+                return False
             if plan is not None:
                 if await _store(plan, desk):
                     return True
@@ -502,6 +588,10 @@ async def _index(
     except Exception:
         logger.exception("kb-write: index of %s is behind", desk.kb.id)
         return True
+    finally:
+        # A sweep must not race this batch to insert the same new notes.
+        if outcome["commit"] and (not versions or outcome.get("refresh")):
+            reads.look_at_git(desk.kb, after_write=True, dependencies=desk.dependencies)
 
 
 def _batch_answer(
@@ -524,6 +614,8 @@ def _batch_answer(
 async def _answer(
     desk: Desk, outcome: Mapping[str, Any], file: File | None
 ) -> dict[str, Any]:
+    if outcome.get("kind") == "file":
+        return _file_answer(outcome, repeated=False)
     written = _written(outcome, repeated=False)
     if file is None:
         return {
@@ -536,6 +628,18 @@ async def _answer(
     if not note or note["version"] != file.version or note["path"] != file.path:
         note = desk.note_from_file(file)
     return {**note, **written}
+
+
+def _file_answer(outcome: Mapping[str, Any], *, repeated: bool) -> dict[str, Any]:
+    return {
+        "kind": "file",
+        "path": outcome["path"],
+        "version": outcome["version"],
+        "size": outcome["size"],
+        "previous_commit": outcome["previous_commit"],
+        **({"deleted": True} if outcome["operation"] == "delete" else {}),
+        **_written(outcome, repeated=repeated),
+    }
 
 
 def _written(outcome: Mapping[str, Any], *, repeated: bool) -> dict[str, Any]:
@@ -557,8 +661,10 @@ async def _answer_again(
         return _batch_answer(
             outcome, repeated=True, pending=await _index(desk, outcome, deadline)
         )
-    if outcome.get("links_updated"):
+    if outcome.get("links_updated") or outcome.get("kind") == "file":
         await _index(desk, outcome, deadline)
+    if outcome.get("kind") == "file":
+        return _file_answer(outcome, repeated=True)
     written = _written(outcome, repeated=True)
     gone = {"id": outcome["note_id"], "path": outcome["path"], "deleted": True}
     if outcome["operation"] == "delete":
@@ -631,6 +737,7 @@ __all__ = [
     "Delete",
     "DeleteFile",
     "Guard",
+    "MoveFile",
     "PutFile",
     "Restore",
     "TextEdit",

@@ -86,7 +86,7 @@ _JOBS = _Family("jobs:read", "jobs:write")
 _CHAT = _Family("chat:read", "chat:write")
 _KNOWLEDGE = _Family("knowledge:read", "knowledge:write")
 _MEMORY = _Family("memory:read", "memory:write")
-# POST-shaped reads: a search or bulk export changes nothing.
+# A search uses POST and needs only read access.
 _KNOWLEDGE_READ = _Family("knowledge:read", "knowledge:read")
 # What a job is created against (projects, experts, skills, models,
 # datasources, manifests): readable by a job reader, changed only as the
@@ -275,9 +275,9 @@ _RULES: tuple[_Rule, ...] = (
     _prefix(f"{_PROJECT}/memories", _MEMORY),
     # -- Knowledge ----------------------------------------------------------
     _exact(KNOWLEDGE_SEARCH, _KNOWLEDGE_READ),
+    _exact(f"{KNOWLEDGE_BASE}/files/{{path:path}}", _KNOWLEDGE),
     _prefix(KNOWLEDGE_BASES, _KNOWLEDGE),
     _exact(f"{_PROJECT}/knowledge/search", _KNOWLEDGE_READ),
-    _exact(f"{_PROJECT}/knowledge/export", _KNOWLEDGE_READ),
     _prefix(f"{_PROJECT}/knowledge", _KNOWLEDGE),
     _prefix(f"{_PROJECT}/memory", _KNOWLEDGE),
     _prefix(f"{_JOB}/citations", _KNOWLEDGE),

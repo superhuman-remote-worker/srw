@@ -193,6 +193,21 @@ class PutFileOperation(_Fields):
     version: Version | None = None
 
 
+class _MoveFile(_Fields):
+    to: str
+    update_links: StrictBool = True
+    version: Version | None = None
+
+
+class FileMove(_MoveFile, _CommitRequest):
+    """Move a file and optionally update links to it."""
+
+
+class MoveFileOperation(_MoveFile):
+    op: Literal["move_file"]
+    path: str
+
+
 class DeleteFileOperation(_Fields):
     op: Literal["delete_file"]
     path: str
@@ -204,6 +219,7 @@ Operation = Annotated[
     | UpdateOperation
     | RestoreOperation
     | DeleteOperation
+    | MoveFileOperation
     | PutFileOperation
     | DeleteFileOperation,
     Field(discriminator="op"),
@@ -216,6 +232,7 @@ class KnowledgeChanges(_CommitRequest):
 
 
 __all__ = [
+    "FileMove",
     "KnowledgeChanges",
     "Operation",
     "KnowledgeSearch",

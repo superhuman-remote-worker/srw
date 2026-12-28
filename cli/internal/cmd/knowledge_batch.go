@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"unicode/utf8"
@@ -62,6 +63,25 @@ func (a *App) knowledgeBatch() *cobra.Command {
 	flags.StringVar(&message, "message", "", "Commit message for all changes")
 	knowledgeKeyFlag(command)
 	return command
+}
+
+// A batch of notes alone can run on a server without file support.
+func batchNeedsFiles(body map[string]any) bool {
+	operations, _ := body["operations"].([]any)
+	for _, raw := range operations {
+		op, _ := raw.(map[string]any)
+		switch op["op"] {
+		case "move_file":
+			return true
+		case "put_file", "delete_file":
+			name, _ := op["path"].(string)
+			base := path.Base(name)
+			if !strings.HasSuffix(base, ".md") || base == "index.md" || base == "log.md" {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (a *App) readBatch(file string) (map[string]any, error) {

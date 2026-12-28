@@ -25,14 +25,16 @@ import shutil
 import signal
 import socket
 import stat
+import sys
 import tarfile
 import tempfile
+from bisect import bisect_left
 from collections.abc import AsyncIterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path, PurePosixPath
 from types import TracebackType
-from typing import AsyncContextManager, Protocol
+from typing import Any, AsyncContextManager, Protocol
 from urllib.parse import quote, quote_plus, urlsplit
 
 logger = logging.getLogger(__name__)
@@ -41,7 +43,7 @@ logger = logging.getLogger(__name__)
 class KnowledgeGitSnapshot(Protocol):
     """An immutable view of a knowledge repository at one git ref."""
 
-    async def list_tree(self) -> list[dict[str, str]]:
+    async def list_tree(self) -> list[dict[str, Any]]:
         """Return safe Markdown blobs as ``{path, type, sha}`` entries."""
 
     async def get_file(self, path: str) -> str | None:
@@ -764,18 +766,13 @@ def _safe_markdown_path(path: str, root_path: str) -> bool:
 
 #: How far :meth:`_GiteaSnapshot.last_changes` looks back: 20,000 commits.
 _MAX_COMMIT_PAGES = 400
+_ARCHIVE_EXTRA_BYTES = 50 * 1024 * 1024
+_READ_AHEAD_BYTES = 16 * 1024 * 1024
+_READERS = 8
 
 
 class _GiteaSnapshot:
-    """Snapshot over the native ``GiteaClient``.
-
-    Reads default to one REST ``contents/`` call per file. ``prefetch()``
-    switches bulk reads to a single ``archive/<ref>.tar.gz`` download served
-    from a local temp file — callers with a large planned batch (the
-    reindexer) use it to avoid the per-file N+1 that was the measured
-    dominant Gitea load (~11k sequential ``contents/`` calls/day). Single
-    or few-file readers skip it and keep the cheap per-file path.
-    """
+    """Use one archive for bulk reads unless it brings too much other data."""
 
     def __init__(self, client: object, repo_name: str, ref: str) -> None:
         self._client = client
@@ -784,20 +781,63 @@ class _GiteaSnapshot:
         self._archive: tarfile.TarFile | None = None
         self._archive_members: dict[str, tarfile.TarInfo] | None = None
         self._archive_path: str | None = None
+        self._archive_failed = False
+        self._blobs: dict[str, dict] | None = None
+        self._notes: list[str] | None = None
+        self._readers = asyncio.Semaphore(_READERS)
+        self._batch = asyncio.Lock()
+        self._ahead: dict[str, str | None] = {}
+        self._ahead_bytes = 0
 
-    async def list_tree(self) -> list[dict[str, str]]:
+    async def list_tree(self) -> list[dict[str, Any]]:
         tree = await self._client.list_tree(self._repo_name, self._ref)
         if tree is None:
             raise KnowledgeGitSourceError("Gitea tree read failed")
+        self._blobs = {e["path"]: e for e in tree if e.get("type") == "blob"}
         return tree
 
-    async def prefetch(self) -> bool:
-        """Bulk-load this snapshot's tree as one archive download.
+    async def _prefer_files(self) -> bool:
+        """The feed can ask for a bulk read before listing this snapshot."""
+        from orchestrator.services.kb_files import MAX_NOTE_BYTES
+        from orchestrator.services.kb_reindex import knowledge_blob_map
 
-        Never raises and is idempotent; on failure subsequent ``get_file``
-        calls simply stay on the per-file REST path.
-        """
-        if self._archive_members is not None:
+        if self._blobs is None:
+            try:
+                await self.list_tree()
+            except Exception:
+                # The archive can still work when the tree cannot be listed.
+                return False
+        blobs = self._blobs or {}
+        notes = knowledge_blob_map(list(blobs.values()))
+        extra = 0
+        small = []
+        for path, entry in blobs.items():
+            size = entry.get("size")
+            if not isinstance(size, int) or size < 0:
+                # Do not speculate about the size of an unlisted attachment.
+                if path not in notes:
+                    extra = _ARCHIVE_EXTRA_BYTES + 1
+                continue
+            if (
+                path in notes
+                and entry.get("mode") != "120000"
+                and size <= MAX_NOTE_BYTES
+            ):
+                small.append(path)
+            else:
+                extra += size
+        if extra <= _ARCHIVE_EXTRA_BYTES:
+            return False
+        self._notes = sorted(small)
+        return True
+
+    async def prefetch(self) -> bool:
+        """Prepare bulk reads. A failed archive leaves single reads available."""
+        if self._archive_members is not None or self._notes is not None:
+            return True
+        if self._archive_failed:
+            return False
+        if await self._prefer_files():
             return True
         fd, path = tempfile.mkstemp(prefix="kb-archive-", suffix=".tar.gz")
         os.close(fd)
@@ -822,6 +862,7 @@ class _GiteaSnapshot:
             ok = False
         finally:
             if not ok:
+                self._archive_failed = True
                 with contextlib.suppress(OSError):
                     os.unlink(path)
         return ok
@@ -851,17 +892,85 @@ class _GiteaSnapshot:
             return None
 
     async def get_file(self, path: str) -> str | None:
+        if (self._blobs or {}).get(path, {}).get("mode") == "120000":
+            return None
         if self._archive_members is not None:
             return await asyncio.to_thread(self._read_from_archive, path)
+        if self._notes is not None:
+            return await self._read_ahead(path)
+        reader = getattr(self._client, "get_file_content", None)
+        if callable(reader):
+            async with self._readers:
+                return await reader(self._repo_name, path, ref=self._ref)
+        if await self.prefetch() and self._archive_members is not None:
+            return await asyncio.to_thread(self._read_from_archive, path)
+        return await self._read_one(path)
+
+    async def _read_one(self, path: str) -> str | None:
+        async with self._readers:
+            return await self._read_text(path)
+
+    async def _read_text(self, path: str) -> str | None:
+        from orchestrator.services.kb_files import READ_LIMIT, storage_unavailable
+
+        entry = (self._blobs or {}).get(path)
+        if not entry or entry.get("mode") == "120000":
+            return None
+        read = getattr(self._client, "read_blob", None)
+        if read is not None:
+            size = entry.get("size")
+            limit = size if isinstance(size, int) and size >= 0 else READ_LIMIT
+            result = await read(
+                self._repo_name,
+                path,
+                ref=self._ref,
+                version=entry["sha"],
+                max_bytes=min(limit, READ_LIMIT),
+            )
+            if result.status == "found":
+                try:
+                    return result.data.decode()
+                except UnicodeDecodeError:
+                    return None
+            if result.status == "too_large" and limit > READ_LIMIT:
+                return None
+            raise storage_unavailable()
         reader = getattr(self._client, "get_file_content", None)
         if callable(reader):
             return await reader(self._repo_name, path, ref=self._ref)
-        # GitHub's approved KB API surface uses tree + tarball and deliberately
-        # does not add one Contents-API GET per changed note. Download lazily
-        # for a small incremental run; large runs already call prefetch().
-        if await self.prefetch():
-            return await asyncio.to_thread(self._read_from_archive, path)
-        return None
+        read_text = getattr(self._client, "read_text_file", None)
+        if not read_text:
+            return None
+        result = await read_text(self._repo_name, path, ref=self._ref)
+        if result.status in ("found", "unreadable"):
+            return result.text if result.status == "found" else None
+        raise storage_unavailable()
+
+    async def _read_ahead(self, path: str) -> str | None:
+        """The indexer requests notes in path order, one at a time."""
+        async with self._batch:
+            if path in self._ahead:
+                text = self._ahead.pop(path)
+                self._ahead_bytes -= sys.getsizeof(text)
+                return text
+            notes = self._notes or []
+            start = bisect_left(notes, path)
+            if start == len(notes) or notes[start] != path:
+                return await self._read_one(path)
+            paths = [p for p in notes[start : start + _READERS] if p not in self._ahead]
+            first, *rest = await asyncio.gather(
+                *(self._read_one(p) for p in paths), return_exceptions=True
+            )
+            for other, text in zip(paths[1:], rest, strict=True):
+                if isinstance(text, BaseException):
+                    continue
+                size = sys.getsizeof(text)
+                if self._ahead_bytes + size <= _READ_AHEAD_BYTES:
+                    self._ahead[other] = text
+                    self._ahead_bytes += size
+            if isinstance(first, BaseException):
+                raise first
+            return first
 
     def _read_from_archive(self, path: str) -> str | None:
         member = (self._archive_members or {}).get(path)
@@ -910,7 +1019,10 @@ class _GiteaSnapshot:
         return found
 
     def close(self) -> None:
-        """Release the archive file handle and delete the temp file."""
+        """Release cached text and the archive."""
+        self._ahead.clear()
+        self._ahead_bytes = 0
+        self._blobs = self._notes = None
         if self._archive is not None:
             with contextlib.suppress(Exception):
                 self._archive.close()

@@ -9,8 +9,6 @@ import {afterEach, describe, expect, it, vi} from 'vitest';
 import {
   Datasource,
   Job,
-  KnowledgeNoteDetail,
-  KnowledgeRelationship,
   NetworkDefaults,
   ProjectDatasource,
   ProjectMemberRole,
@@ -119,7 +117,6 @@ function createComponent(
     getProjectRepositories: vi.fn().mockReturnValue(of([])),
     ensureProjectRepoAccess: vi.fn().mockReturnValue(of(null)),
     attachProjectKnowledgeRepository: vi.fn().mockReturnValue(of({status: 'attached'})),
-    getKnowledgeSummary: vi.fn().mockReturnValue(of(null)),
     getProject: vi.fn().mockReturnValue(
       of(
         opts.userRole
@@ -184,7 +181,7 @@ describe('Project officer navigation', () => {
   });
 });
 
-describe('Project memories navigation', () => {
+describe('Project tab navigation', () => {
   const ID = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
 
   function route({component, api}: ReturnType<typeof createComponent>, start: Record<string, string>) {
@@ -220,6 +217,24 @@ describe('Project memories navigation', () => {
     component.ngOnDestroy();
   });
 
+  it('follows note addresses and waits for navigation before leaving knowledge', () => {
+    const made = createComponent();
+    const {component} = made;
+    const {query, navigate} = route(made, {tab: 'knowledge', note: 'soup'});
+    component.ngOnInit();
+    expect(component.activeTab()).toBe('knowledge');
+    expect(component.openKnowledgeNote()).toBe('soup');
+    query.next(convertToParamMap({tab: 'knowledge', note: 'peas'}));
+    expect(component.openKnowledgeNote()).toBe('peas');
+    component.selectTab('jobs');
+    expect(navigate).toHaveBeenCalledWith([], expect.objectContaining({queryParams: {tab: 'jobs'}}));
+    expect(component.activeTab()).toBe('knowledge');
+    query.next(convertToParamMap({}));
+    expect(component.activeTab()).toBe('overview');
+    expect(component.openKnowledgeNote()).toBeNull();
+    component.ngOnDestroy();
+  });
+
   it('drops the address of a linked tab when another is picked by hand', () => {
     const made = createComponent();
     const {component} = made;
@@ -230,7 +245,7 @@ describe('Project memories navigation', () => {
     navigate.mockClear();
     query.next(convertToParamMap({}));
     component.selectTab('knowledge');
-    expect(navigate).not.toHaveBeenCalled();
+    expect(navigate).toHaveBeenCalledWith([], expect.objectContaining({queryParams: {tab: 'knowledge'}}));
   });
 });
 
@@ -417,119 +432,6 @@ describe('ProjectDetailPageComponent job outcomes', () => {
     } as Job;
 
     expect(component.effectiveJobStatus(job)).toBe('blocked_undelivered');
-  });
-});
-
-
-describe('ProjectDetailPageComponent knowledge note controls', () => {
-  // Mirrors the server gates (routers/knowledge.py, D9): a viewer reads, an
-  // editor changes or deletes, the owner alone touches the charter.
-  function asMember(role: 'viewer' | 'editor' | 'owner' | null) {
-    const created = createComponent();
-    created.component.members.set(
-      role ? [{project_id: 'project-a', user_id: 'user-1', role, joined_at: ''}] : [],
-    );
-    return created;
-  }
-
-  it('hides note status and delete from a viewer', () => {
-    const {component} = asMember('viewer');
-
-    expect(component.canEditKnowledgeNote({note_type: 'issue'})).toBe(false);
-  });
-
-  it('shows them to an editor, except on the charter', () => {
-    const {component} = asMember('editor');
-
-    expect(component.canEditKnowledgeNote({note_type: 'issue'})).toBe(true);
-    expect(component.canEditKnowledgeNote({note_type: 'charter'})).toBe(false);
-  });
-
-  it('lets the owner change the charter', () => {
-    const {component} = asMember('owner');
-
-    expect(component.canEditKnowledgeNote({note_type: 'charter'})).toBe(true);
-  });
-
-  it('lets an admin through without a membership', () => {
-    const {component, currentUser} = asMember(null);
-    currentUser.set({id: 'user-1', is_admin: true});
-
-    expect(component.canEditKnowledgeNote({note_type: 'charter'})).toBe(true);
-  });
-});
-
-describe('ProjectDetailPageComponent knowledge note links', () => {
-  function rel(overrides: Partial<KnowledgeRelationship> = {}): KnowledgeRelationship {
-    return {type: 'references', target: 'n2', ...overrides};
-  }
-
-  function noteWith(
-    relationships: KnowledgeRelationship[],
-    total?: number,
-  ): KnowledgeNoteDetail {
-    return {
-      note_id: 'n1',
-      relationships,
-      ...(total === undefined ? {} : {relationships_total: total}),
-    } as KnowledgeNoteDetail;
-  }
-
-  it('labels a link by its direction with a key the template translates', () => {
-    const {component} = createComponent();
-    // The template pipes the key, so a language switch never shows a key
-    // asked for before its file has loaded.
-    const translate = vi.spyOn(
-      (component as unknown as {transloco: TranslocoService}).transloco,
-      'translate',
-    );
-
-    expect(component.relationshipLabel(rel({direction: 'outgoing'}))).toBe(
-      'projectDetail.knowledge.linkOutgoing',
-    );
-    expect(component.relationshipLabel(rel({direction: 'incoming'}))).toBe(
-      'projectDetail.knowledge.linkIncoming',
-    );
-    expect(component.relationshipLabel(rel({direction: 'both'}))).toBe(
-      'projectDetail.knowledge.linkBoth',
-    );
-    expect(translate).not.toHaveBeenCalled();
-  });
-
-  it('falls back to the link type without a direction', () => {
-    const {component} = createComponent();
-
-    // No key: the template prints the link type itself.
-    expect(component.relationshipLabel({type: 'SUPPORTS', target: 'n2'})).toBeNull();
-  });
-
-  it('counts the links that are not listed', () => {
-    const {component} = createComponent();
-    const listed = Array.from({length: 100}, (_, i) => rel({target: `t${i}`}));
-
-    expect(component.relationshipsNotShown(noteWith(listed, 725))).toBe(625);
-  });
-
-  it('counts nothing as hidden without a total', () => {
-    const {component} = createComponent();
-    const listed = [rel({target: 'a'}), rel({target: 'b'}), rel({target: 'c'})];
-
-    expect(component.relationshipsNotShown(noteWith(listed))).toBe(0);
-  });
-
-  it('has the four texts in both languages', () => {
-    type Texts = {projectDetail: {knowledge: Record<string, string>}};
-    const enText = (en as Texts).projectDetail.knowledge;
-    const deText = (de as Texts).projectDetail.knowledge;
-
-    expect(enText['linkOutgoing']).toBe('links to');
-    expect(enText['linkIncoming']).toBe('linked from');
-    expect(enText['linkBoth']).toBe('both ways');
-    expect(enText['relationshipsMore']).toBe('and {{count}} more');
-    expect(deText['linkOutgoing']).toBe('verweist auf');
-    expect(deText['linkIncoming']).toBe('verlinkt von');
-    expect(deText['linkBoth']).toBe('gegenseitig');
-    expect(deText['relationshipsMore']).toBe('und {{count}} weitere');
   });
 });
 

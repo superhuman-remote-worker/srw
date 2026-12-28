@@ -191,20 +191,23 @@ def edit_text(
 _FIRST_H1 = re.compile(r"^#[ \t]+(.+?)[ \t\r]*$", re.MULTILINE)
 
 
-def set_title(text: str, title: str) -> str:
-    """The file with this title, written where the old one was read from.
-
-    That is the ``title:`` line, else the first ``#`` heading. A note that was
-    called after its file gets a ``title:`` line.
-    """
+def set_title(text: str, title: str, *, body: str | None = None) -> str:
+    """Rename the original title without replacing a heading supplied by the caller."""
     parts = split_note(text)
-    if not load_header(parts.header).get("title"):
-        heading = _FIRST_H1.search(parts.body)
-        if heading:
-            body = parts.body
-            body = body[: heading.start(1)] + title + body[heading.end(1) :]
-            return text[: len(text) - len(parts.body)] + body
-    return edit_header(text, set={"title": title})
+    header = text[: len(text) - len(parts.body)]
+    if "title" not in load_header(parts.header):
+        original = _FIRST_H1.search(parts.body)
+        heading = original if body is None else _FIRST_H1.match(body)
+        if original and heading and heading.group(1) == original.group(1):
+            content = parts.body if body is None else body
+            return (
+                header + content[: heading.start(1)] + title + content[heading.end(1) :]
+            )
+    if body is None:
+        return edit_header(text, set={"title": title})
+    if body and header and not header.endswith("\n"):
+        header += parts.line_end
+    return edit_header(header, set={"title": title}) + body
 
 
 def new_note(body: str, fields: dict[str, Any]) -> str:

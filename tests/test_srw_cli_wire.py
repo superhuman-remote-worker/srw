@@ -1,5 +1,5 @@
 """The built ``srw`` binary against the real manifest, identity, version, run
-record, legion and planned-job routes.
+record, knowledge, legion and planned-job routes.
 
 The Go client is written against an API without typed responses, so nothing
 but a real request shows when the two drift apart. These cases run the binary
@@ -11,6 +11,7 @@ sees: exit codes, tables and messages, not only ``-o json``.
 
 from __future__ import annotations
 
+import base64
 import json
 import urllib.request
 from uuid import uuid4
@@ -857,6 +858,72 @@ def test_notes_are_created_changed_and_deleted(srw, installation, user, knowledg
     reader = installation.token(user, "knowledge:read")
     refused = srw(reader, "kb", "create", "Home", "x")
     assert refused.code == 3 and "knowledge:write" in refused.err
+
+
+def test_knowledge_picture_round_trip(srw, installation, user, knowledge, tmp_path):
+    project, _ = knowledge
+    token = installation.token(user, f"knowledge:write:{project}")
+    reader = installation.token(user, f"knowledge:read:{project}")
+    picture = tmp_path / "bowl.png"
+    picture.write_bytes(
+        base64.b64decode(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk"
+            "+A8AAQUBAScY42YAAAAASUVORK5CYII="
+        )
+    )
+    old, new = "knowledge/bowl.png", "knowledge/pictures/bowl.png"
+    upload = ("kb", "upload", project, str(picture), "--json")
+    made = srw(token, *upload)
+    assert made.code == 0, made.err
+    stored = json.loads(made.out)
+    assert stored["kind"] == "file" and stored["path"] == old
+    assert stored["size"] == picture.stat().st_size
+    version = stored["version"]
+    duplicate = srw(token, *upload)
+    assert duplicate.code == 0 and json.loads(duplicate.out)["already_applied"]
+    picture.write_bytes(picture.read_bytes() + b"changed")
+    taken = srw(token, *upload)
+    assert taken.code == 5 and json.loads(taken.err)["error"]["status"] == 412
+    picture.write_bytes(picture.read_bytes().removesuffix(b"changed"))
+    again = srw(token, *upload, "--version", version)
+    assert again.code == 0 and json.loads(again.out)["already_applied"]
+    listed = srw(reader, "kb", "files", project, "knowledge/bowl", "-o", "json")
+    assert listed.code == 0, listed.err
+    [entry] = json.loads(listed.out)["items"]
+    assert entry["path"] == old and entry["version"] == version
+
+    copy = tmp_path / "copy.png"
+    download = ("kb", "download", project, old, "-o", str(copy))
+    fetched = srw(reader, *download)
+    assert fetched.code == 0, fetched.err
+    assert copy.read_bytes() == picture.read_bytes()
+    assert srw(reader, *download).code != 0
+
+    linked = srw(token, "kb", "edit", project, "party", "--append", "![Bowl](bowl.png)")
+    assert linked.code == 0, linked.err
+    move = ("kb", "mv", project, old, "pictures/", "--json")
+    assert srw(token, *move, "--version", "0" * 40).code == 5
+    moved = srw(token, *move, "--version", version)
+    assert moved.code == 0, moved.err
+    result = json.loads(moved.out)
+    assert result["path"] == new and result["moved_from"] == old
+    assert [link["id"] for link in result["links_updated"]] == ["party"]
+    assert (
+        "![Bowl](pictures/bowl.png)" in srw(reader, "kb", "get", project, "party").out
+    )
+
+    delete = ("kb", "rm", project, new, "--version", version, "--yes", "--json")
+    assert srw(reader, *delete).code == 3
+    gone = srw(token, *delete)
+    assert gone.code == 0, gone.err
+    deleted = json.loads(gone.out)
+    assert deleted["deleted"] and deleted["previous_version"] == version
+    fetch = ("kb", "download", project, new, "-o", str(copy), "--force")
+    assert srw(reader, *fetch).code == 4
+    copy.write_bytes(b"other")
+    past = srw(reader, *fetch, "--commit", deleted["previous_commit"])
+    assert past.code == 0, past.err
+    assert copy.read_bytes() == picture.read_bytes()
 
 
 def test_knowledge_move_keeps_the_id_and_updates_links(

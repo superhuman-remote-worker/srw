@@ -63,6 +63,14 @@ class KnowledgeBase:
         """Whether this caller could change notes in an active project."""
         return self.connector is None and self.may("write")
 
+    def require_project(self) -> None:
+        if self.connector is not None:
+            raise KnowledgeApiError(
+                501,
+                "not_supported_here",
+                "A connected knowledge base can be listed, read and searched only",
+            )
+
     def may(self, need: Need) -> bool:
         """Whether the role, and the token if it is limited, cover ``need``."""
         if need == "read":
@@ -152,7 +160,12 @@ async def _find(user: dict[str, Any], db: Any, kb_id: str) -> KnowledgeBase | No
 
 
 async def require_knowledge_base(
-    request: Request, db: Any, kb_id: str, *, need: Need = "read"
+    request: Request,
+    db: Any,
+    kb_id: str,
+    *,
+    need: Need = "read",
+    project_only: bool = False,
 ) -> tuple[dict[str, Any], KnowledgeBase]:
     """The caller and the knowledge base, or the refusal that fits.
 
@@ -160,6 +173,8 @@ async def require_knowledge_base(
     """
     user = await require_approved_user(request, db)
     kb = await _find(user, db, kb_id)
+    if kb is not None and project_only:
+        kb.require_project()
     if kb is not None and kb.may(need):
         return user, kb
     if kb is None:

@@ -16,7 +16,7 @@ import json
 import re
 import uuid
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
 
@@ -24,7 +24,13 @@ import asyncpg
 
 from orchestrator.schemas.knowledge_bases import KnowledgeSearch, NoteFilters
 from orchestrator.security.knowledge_access import KnowledgeApiError, KnowledgeBase
-from orchestrator.services import kb_materialize
+from orchestrator.services.kb_files import (
+    MAX_NOTE_BYTES,
+    MB,
+    FileBudget,
+    Transfer,
+    storage_unavailable,
+)
 from orchestrator.services import knowledge_index as kb_index
 from orchestrator.services.kb_forge import KbForgeConfigurationError, kb_client_for_repo
 from orchestrator.services.kb_reindex import knowledge_blob_map, resolve_kb_repo
@@ -67,6 +73,13 @@ class KnowledgeBaseDependencies:
     knowledge_index: kb_index.KnowledgeIndexDependencies
     #: This application's waiting lines for writing, one per branch.
     turns: CommitTurns
+    knowledge_file_max_bytes: int = 25 * MB
+    file_budget: FileBudget = field(default_factory=FileBudget)
+    transfer: Transfer | None = None
+
+    async def hold(self, size: int) -> None:
+        if self.transfer:
+            await self.transfer.reserve(self.file_budget, size)
 
 
 # =============================================================================
@@ -633,6 +646,10 @@ async def get_base(
         (counts["notes"], counts["embedded"], counts["failed"]) if counts else (0, 0, 0)
     )
     answer = _base_json(kb, counts, mark)
+    answer["limits"] = {
+        "note_bytes": MAX_NOTE_BYTES,
+        "file_bytes": dependencies.knowledge_file_max_bytes,
+    }
     state = answer.pop("state")
     answer["index"] = {
         "state": state,
@@ -668,7 +685,11 @@ async def refresh(
 
 
 def look_at_git(
-    kb: KnowledgeBase, *, full: bool = False, dependencies: KnowledgeBaseDependencies
+    kb: KnowledgeBase,
+    *,
+    full: bool = False,
+    after_write: bool = False,
+    dependencies: KnowledgeBaseDependencies,
 ) -> asyncio.Task[dict[str, Any]]:
     """Have the index of a project's own knowledge base take in what is new.
 
@@ -676,6 +697,7 @@ def look_at_git(
     failed has the status ``failed``.
     """
     index = dependencies.knowledge_index
+    logger = dependencies.logger
 
     async def run() -> dict[str, Any]:
         try:
@@ -683,9 +705,11 @@ def look_at_git(
                 str(kb.id), force_full=full, dependencies=index
             )
         except Exception:
-            dependencies.logger.exception("knowledge API: reindex of %s failed", kb.id)
+            logger.exception("knowledge API: reindex of %s failed", kb.id)
             return {"status": "failed"}
 
+    if after_write:
+        return index.tasks.refresh_after_write(str(kb.id), run)
     return index.tasks.schedule(str(kb.id), run(), name=f"kb-reindex-{str(kb.id)[:8]}")
 
 
@@ -694,27 +718,11 @@ def look_at_git(
 # =============================================================================
 
 
-def storage_unavailable(message: str = "") -> KnowledgeApiError:
-    error = KnowledgeApiError(
-        503,
-        "storage_unavailable",
-        message
-        or "The repository of this knowledge base does not answer. Try again soon",
-    )
-    error.headers = {"Retry-After": "5"}
-    return error
-
-
 async def repository(
     kb: KnowledgeBase, dependencies: KnowledgeBaseDependencies
 ) -> tuple[Any, Any]:
     """The project's repository and the client that reads it."""
-    if kb.connector is not None:
-        raise KnowledgeApiError(
-            501,
-            "not_supported_here",
-            "A connected knowledge base can be listed, read and searched only",
-        )
+    kb.require_project()
     ref = await resolve_kb_repo(dependencies.store, str(kb.id))
     if ref is None:
         raise KnowledgeApiError(
@@ -789,19 +797,6 @@ async def list_files(
     return {"files": files, "total": len(files)}
 
 
-async def read_file(
-    kb: KnowledgeBase, path: str, *, dependencies: KnowledgeBaseDependencies
-) -> tuple[str, str]:
-    """A note's file as Git has it now, and its version."""
-    ref, client = await repository(kb, dependencies)
-    text = await kb_materialize.read_file(client, ref, path)
-    if text is None:
-        if await client.list_tree(ref.repo, ref.branch) is None:
-            raise storage_unavailable()
-        raise KnowledgeApiError(404, "not_found", f"There is no file at {path}")
-    return text, kb_materialize.git_blob_sha(text.encode("utf-8"))
-
-
 __all__ = [
     "KnowledgeBaseDependencies",
     "NoteListRequest",
@@ -814,7 +809,7 @@ __all__ = [
     "look_at_git",
     "note_filter",
     "note_json",
-    "read_file",
+    "storage_unavailable",
     "parse_note_list",
     "refresh",
     "repository",

@@ -30,14 +30,10 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Set, Tuple
 from urllib.parse import urlparse
+from weakref import WeakValueDictionary
 
-from shared.runtime.services.forge import parse_owner_repo
-from shared.runtime.services.knowledge_store import (
-    ANY_VERSION,
-    WEDGE_STREAK_THRESHOLD,
-)
+from orchestrator.services.kb_forge import kb_client_for_repo
 from shared.backlog_tags import normalize_tags
-
 from shared.runtime.knowledge.chunker import (
     chunk_note,
     embedding_version_for_service,
@@ -45,8 +41,11 @@ from shared.runtime.knowledge.chunker import (
 from shared.runtime.knowledge.gardener import parse_note_md
 from shared.runtime.knowledge.note_header import body_line, header_json, split_note
 from shared.runtime.knowledge.note_links import link_targets
-
-from orchestrator.services.kb_forge import kb_client_for_repo
+from shared.runtime.services.forge import parse_owner_repo
+from shared.runtime.services.knowledge_store import (
+    ANY_VERSION,
+    WEDGE_STREAK_THRESHOLD,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -150,7 +149,7 @@ async def _native_kb_datasource_ref(
 # Bump when OKF parsing semantics change independently of the chunker. The
 # watermark pipeline stamp also includes the normalized root, while chunk rows
 # retain the embedding-only version used to filter query vectors.
-OKF_PARSER_VERSION = "okf-parser-v2"
+OKF_PARSER_VERSION = "okf-parser-v3"
 
 # OKF reserved filenames — generated navigation/history, never indexed
 # (mirrors gardener._RESERVED; index.md carries no frontmatter by spec).
@@ -790,21 +789,14 @@ def _combined_advisory(
     return part[:2000] if part else None
 
 
-_kb_locks: Dict[uuid.UUID, asyncio.Lock] = {}
+_kb_locks: WeakValueDictionary[
+    tuple[asyncio.AbstractEventLoop, uuid.UUID], asyncio.Lock
+] = WeakValueDictionary()
 
 
 def _kb_lock(kb_id: uuid.UUID) -> asyncio.Lock:
-    """Per-KB serialization for reindex runs (PR3.1).
-
-    Two post-merge triggers ~30s apart ran concurrent full rebuilds against the
-    same KB on dev (interleaved chunk delete+insert batches). All in-process
-    entry points (post-merge trigger, sweeper tick, operator endpoint) funnel
-    through :func:`reindex_kb`, so an asyncio lock suffices — the sweeper is
-    leader-gated and loop advances run on the leader. The second replica's
-    operator endpoint can still race in theory; the up-to-date short-circuit
-    under the lock makes the overlap window one HEAD read.
-    """
-    return _kb_locks.setdefault(kb_id, asyncio.Lock())
+    """Share a lock among active sweeps on this loop. PostgreSQL orders other loops."""
+    return _kb_locks.setdefault((asyncio.get_running_loop(), kb_id), asyncio.Lock())
 
 
 @asynccontextmanager

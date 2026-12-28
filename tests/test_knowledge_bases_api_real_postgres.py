@@ -211,6 +211,7 @@ async def test_a_knowledge_base_and_its_files(api):
         "member": True,
         "archived": False,
         "access": {"can_edit": True, "can_delete": True},
+        "limits": {"note_bytes": 1_000_000, "file_bytes": 25 * 1024 * 1024},
         "notes": 3,
         "types": {"plan": 2, "decision": 1},
         "statuses": {"active": 2, "archived": 1},

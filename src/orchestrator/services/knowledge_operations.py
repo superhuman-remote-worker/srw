@@ -1,45 +1,26 @@
-"""Project knowledge-base reads and commands.
-
-The canonical store for a project's knowledge is its KB git repo; the
-``knowledge_index`` table in the vector pool is a projection of it and Neo4j is
-an optional derived graph. Every mutation here therefore goes through the git
-boundary first (``orchestrator.services.kb_materialize``) and only then
-projects, which is why the write paths answer 409 ``pending_sync`` rather than
-mutating the index behind a failed commit.
-
-A note's links come from the link table; a failed link read costs the links,
-not the note.
-"""
+"""Read project notes and serve internal knowledge operations."""
 
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 import uuid
-from dataclasses import dataclass
-from datetime import datetime, timezone
-from pathlib import Path
-from typing import TYPE_CHECKING, Any, Awaitable, Callable, Mapping
+from dataclasses import dataclass, field
+from typing import Any
 
 from fastapi import HTTPException
 
 from orchestrator.schemas.knowledge import (
     KnowledgeDeleteRequest,
     KnowledgeMaterializeRequest,
-    KnowledgeNoteUpdate,
     KnowledgeProjectionRequest,
     KnowledgeSearchRequest,
 )
-from orchestrator.services.kb_reindex import derived_note_type
+from orchestrator.services.knowledge_bases import KnowledgeBaseDependencies
 from orchestrator.services.knowledge_projection import KnowledgeGraphHandle
-from shared.backlog_tags import OFFICER_ONLY_TAGS, normalize_tag
+from shared.commit_turns import CommitTurns
 from shared.runtime.knowledge.note_changes import NoteChange
 from shared.runtime.services.knowledge_store import SHOWN_NOTE_TYPE_SQL, json_object
-
-if TYPE_CHECKING:  # pragma: no cover - import cycle-free typing only
-    from orchestrator.services.kb_note_commands import Actor
-    from orchestrator.services.knowledge_index import KnowledgeIndexDependencies
 
 # The note view lists at most this many direct links; the answer's
 # ``relationships_total`` counts them all.
@@ -51,21 +32,11 @@ QUERY_EMBEDDING_TIMEOUT_SECONDS = 5.0
 
 
 @dataclass(frozen=True)
-class KnowledgeOperationDependencies:
-    """Collaborators for the project knowledge reads and commands.
+class KnowledgeOperationDependencies(KnowledgeBaseDependencies):
+    """Both HTTP surfaces share the same branch queue and optional graph."""
 
-    ``store`` is ``postgres_db`` (projection ledger + KB repo resolution),
-    ``vector_db`` the pgvector pool holding ``knowledge_index``, and
-    ``knowledge_index`` the nested dependency value for
-    :mod:`orchestrator.services.knowledge_index`.
-    """
-
-    store: Any
-    vector_db: Any
-    gitea_client: Any
-    logger: Any
-    graph: KnowledgeGraphHandle
-    knowledge_index: KnowledgeIndexDependencies
+    graph: KnowledgeGraphHandle | None = None
+    turns: CommitTurns = field(default_factory=CommitTurns, kw_only=True)
 
 
 # =============================================================================
@@ -517,293 +488,6 @@ async def search_knowledge(
         raise HTTPException(status_code=500, detail=str(e)) from e
 
 
-async def _not_owner() -> bool:
-    return False
-
-
-def _charter_forbidden() -> HTTPException:
-    return HTTPException(
-        status_code=403, detail="Only the project owner can change the charter note"
-    )
-
-
-async def _editable_note(
-    dependencies: KnowledgeOperationDependencies,
-    project_id: str,
-    note_id: str,
-    owner_authority: Callable[[], Awaitable[bool]],
-) -> Mapping[str, Any] | None:
-    """Check charter authority before opening a write intent."""
-    async with dependencies.vector_db.acquire() as conn:
-        row = await conn.fetchrow(
-            "SELECT note_id, note_type, path FROM knowledge_index "
-            "WHERE project_id = $1 AND note_id = $2 "
-            "ORDER BY path IS NULL LIMIT 1",
-            project_id,
-            note_id,
-        )
-    if row and row.get("note_type") == "charter" and not await owner_authority():
-        raise _charter_forbidden()
-    return row
-
-
-async def update_knowledge_note(
-    project_id: str,
-    note_id: str,
-    body: KnowledgeNoteUpdate,
-    *,
-    dependencies: KnowledgeOperationDependencies,
-    actor: Actor | None = None,
-    owner_authority: Callable[[], Awaitable[bool]] = _not_owner,
-) -> dict[str, Any]:
-    """Update a knowledge note's status or tags (the router requires editor).
-
-    ``owner_authority`` answers whether the caller holds the project's owner
-    authority (owner or admin). It is asked only when the request adds or
-    removes an officer-only tag or targets a charter note; without it, both
-    are refused (403). ``ready`` arms backlog dispatch and the charter steers
-    the project's officer, so neither is an editor's call (D9).
-    """
-    valid_statuses = {"active", "resolved", "superseded", "archived"}
-    if body.status and body.status not in valid_statuses:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Invalid status '{body.status}'. Must be one of: {valid_statuses}",
-        )
-
-    if not (body.status or body.add_tags or body.remove_tags):
-        return {"status": "no_changes"}
-
-    requested_tags = {
-        normalize_tag(str(tag))
-        for tag in [*(body.add_tags or []), *(body.remove_tags or [])]
-    }
-    officer_tags = sorted(requested_tags & OFFICER_ONLY_TAGS)
-    if officer_tags and not await owner_authority():
-        raise HTTPException(
-            status_code=403,
-            detail=(
-                f"Only the project owner can add or remove the {', '.join(officer_tags)} "
-                "tag: it controls backlog dispatch"
-            ),
-        )
-
-    materialization: dict[str, Any] | None = None
-    try:
-        row = await _editable_note(dependencies, project_id, note_id, owner_authority)
-        if not row:
-            raise HTTPException(
-                status_code=404,
-                detail=f"Note '{note_id}' not found in project '{project_id}'",
-            )
-
-        from orchestrator.services.kb_materialize import (
-            materialize_knowledge_metadata_update,
-        )
-
-        materialization = await materialize_knowledge_metadata_update(
-            postgres_db=dependencies.store,
-            gitea_client=dependencies.gitea_client,
-            project_id=project_id,
-            slug=note_id,
-            actor=actor,
-            status=body.status,
-            add_tags=body.add_tags,
-            remove_tags=body.remove_tags,
-            # Where the row says the file is: a nested note, or one whose id
-            # is not its filename, is changed in place (G14).
-            path_hint=row.get("path"),
-        )
-        if materialization.get("canonical_state") != "canonical":
-            raise HTTPException(
-                status_code=409,
-                detail={
-                    "status": "pending_sync",
-                    "reason": materialization.get("reason"),
-                    "retry_state": materialization.get("retry_state"),
-                    "intent_id": materialization.get("intent_id"),
-                },
-            )
-
-        required_metadata = []
-        if body.status:
-            required_metadata.append("canonical_status")
-        if body.add_tags or body.remove_tags:
-            required_metadata.extend(("canonical_tags", "canonical_ready_at"))
-        if materialization.get("canonical_metadata_complete") is not True or any(
-            field not in materialization for field in required_metadata
-        ):
-            raise HTTPException(
-                status_code=409,
-                detail={
-                    "status": "pending_sync",
-                    "reason": materialization.get("reason")
-                    or "canonical-metadata-unavailable",
-                    "retry_state": materialization.get("retry_state"),
-                    "intent_id": materialization.get("intent_id"),
-                },
-            )
-
-        async with dependencies.vector_db.acquire() as conn:
-            updates = []
-            params: list[Any] = [project_id, note_id]
-            idx = 3
-
-            if body.status:
-                canonical_status = materialization["canonical_status"]
-                if canonical_status is None:
-                    raise HTTPException(
-                        status_code=409,
-                        detail={
-                            "status": "pending_sync",
-                            "reason": "canonical-status-unavailable",
-                            "retry_state": materialization.get("retry_state"),
-                            "intent_id": materialization.get("intent_id"),
-                        },
-                    )
-                updates.append(f"status = ${idx}")
-                params.append(str(canonical_status))
-                idx += 1
-                if materialization.get("blob_sha"):
-                    # The next kb_update sends the row's blob as its
-                    # precondition. A row indexed from another blob keeps it,
-                    # so the reindexer still sees the outside edit.
-                    updates.append(
-                        f"blob_sha = CASE WHEN blob_sha = ${idx} "
-                        f"THEN ${idx + 1} ELSE blob_sha END"
-                    )
-                    params.extend(
-                        (
-                            materialization.get("replaced_blob_sha"),
-                            materialization["blob_sha"],
-                        )
-                    )
-                    idx += 2
-
-            if body.add_tags or body.remove_tags:
-                canonical_tags = materialization["canonical_tags"]
-                if not isinstance(canonical_tags, list):
-                    raise HTTPException(
-                        status_code=409,
-                        detail={
-                            "status": "pending_sync",
-                            "reason": "canonical-tags-invalid",
-                            "retry_state": materialization.get("retry_state"),
-                            "intent_id": materialization.get("intent_id"),
-                        },
-                    )
-                raw_ready_at = materialization["canonical_ready_at"]
-                if isinstance(raw_ready_at, datetime):
-                    canonical_ready_at = raw_ready_at
-                elif raw_ready_at is None:
-                    canonical_ready_at = None
-                else:
-                    raise HTTPException(
-                        status_code=409,
-                        detail={
-                            "status": "pending_sync",
-                            "reason": "canonical-ready-at-invalid",
-                            "retry_state": materialization.get("retry_state"),
-                            "intent_id": materialization.get("intent_id"),
-                        },
-                    )
-                if canonical_ready_at is not None and canonical_ready_at.tzinfo is None:
-                    canonical_ready_at = canonical_ready_at.replace(tzinfo=timezone.utc)
-                updates.append(f"tags = ${idx}::text[]")
-                params.append([str(tag) for tag in canonical_tags])
-                idx += 1
-                updates.append(f"ready_at = ${idx}::timestamptz")
-                params.append(canonical_ready_at)
-                idx += 1
-                # A file without a type goes by its tags, and with a status
-                # change in the same request the sweep has no reason to read
-                # it again.
-                updates.append(
-                    "derived_type = CASE WHEN derived_type IS NULL THEN NULL "
-                    f"ELSE ${idx} END"
-                )
-                params.append(
-                    derived_note_type(
-                        str(row.get("path") or ""),
-                        [str(tag) for tag in canonical_tags],
-                    )
-                )
-                idx += 1
-
-            updates.append(f"properties = ${idx}::text::jsonb")
-            properties = materialization.get("canonical_properties")
-            params.append(None if properties is None else json.dumps(properties))
-            idx += 1
-            updates.append("modified_at = NOW()")
-            set_clause = ", ".join(updates)
-            projected = await conn.fetchval(
-                f"UPDATE knowledge_index SET {set_clause} "
-                f"WHERE project_id = $1 AND note_id = $2 RETURNING note_id",
-                *params,
-            )
-            if projected is None:
-                raise RuntimeError("knowledge projection row disappeared")
-
-        # Neo4j is an optional derived graph. The durable projection leg is the
-        # pgvector index above because the canonical Git reindexer can rebuild
-        # it. Do not leave the intent permanently pending for an optional graph
-        # outage the reindexer cannot repair.
-        kg = dependencies.graph.get()
-        if kg:
-            try:
-                update_kwargs: dict[str, Any] = {}
-                if body.status:
-                    update_kwargs["status"] = str(materialization["canonical_status"])
-                if body.add_tags:
-                    update_kwargs["add_tags"] = body.add_tags
-                if body.remove_tags:
-                    update_kwargs["remove_tags"] = body.remove_tags
-                # Only agent-written notes have a graph copy (the reindexer
-                # never writes Neo4j), so a miss is the normal case for a
-                # hand-written note, not a failure.
-                if update_kwargs and not kg.update_note(
-                    project_id, note_id, **update_kwargs
-                ):
-                    dependencies.logger.debug(
-                        "Neo4j has no copy of %s; nothing to update", note_id
-                    )
-            except Exception as e:
-                dependencies.logger.warning(
-                    "Neo4j update failed for %s: %s", note_id, e
-                )
-
-        projection = await dependencies.store.finish_knowledge_projection(
-            str(materialization["intent_id"]),
-            project_id=project_id,
-            synced=True,
-        )
-        if projection is None:
-            raise RuntimeError("knowledge projection ledger did not converge")
-
-        return {
-            "status": "updated",
-            "canonical_state": "canonical",
-            "projection_state": "synced",
-            "intent_id": materialization.get("intent_id"),
-        }
-    except HTTPException:
-        raise
-    except Exception as e:
-        if materialization and materialization.get("intent_id"):
-            try:
-                await dependencies.store.finish_knowledge_projection(
-                    str(materialization["intent_id"]),
-                    project_id=project_id,
-                    synced=False,
-                    error=str(e),
-                )
-            except Exception:
-                dependencies.logger.exception(
-                    "failed to persist knowledge projection failure"
-                )
-        raise HTTPException(status_code=500, detail=str(e)) from e
-
-
 async def indexed_note_path(
     vector_db: Any, project_id: str, note_id: str
 ) -> str | None:
@@ -821,87 +505,6 @@ async def indexed_note_path(
             "indexed path lookup failed for %s/%s", project_id, note_id, exc_info=True
         )
         return None
-
-
-async def delete_knowledge_note(
-    project_id: str,
-    note_id: str,
-    *,
-    actor: Actor,
-    dependencies: KnowledgeOperationDependencies,
-    owner_authority: Callable[[], Awaitable[bool]] = _not_owner,
-) -> dict[str, Any]:
-    """Remove the file before dropping the note from the indexes."""
-    from orchestrator.services.kb_materialize import materialize_knowledge_note_delete
-    from shared.runtime.services.knowledge_store import KnowledgeStore
-
-    store = KnowledgeStore(db=dependencies.vector_db, embedding_service=None)
-    try:
-        row = await _editable_note(dependencies, project_id, note_id, owner_authority)
-        reason = {
-            "cockpit": "deleted from the cockpit",
-            "api": "deleted through the API",
-            "mcp": "deleted through MCP",
-        }[actor.via]
-        result = await materialize_knowledge_note_delete(
-            postgres_db=dependencies.store,
-            gitea_client=dependencies.gitea_client,
-            project_id=project_id,
-            slug=note_id,
-            actor=actor,
-            owner_authority=owner_authority,
-            reason=reason,
-            store=store,
-            path_hint=row.get("path") if row else None,
-        )
-    except HTTPException:
-        raise
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e)) from e
-
-    status, reason = result.get("status"), result.get("reason")
-    if status == "failed":
-        if reason == "owner-only":
-            raise _charter_forbidden()
-        if reason == "frontmatter-id-mismatch":
-            raise HTTPException(
-                status_code=404,
-                detail=f"Note '{note_id}' not found in project '{project_id}'",
-            )
-        raise HTTPException(
-            status_code=409 if reason == "precondition-failed" else 502,
-            detail=f"Note '{note_id}' was not removed from the knowledge repo ({reason}).",
-        )
-    if status == "skipped" and reason not in {"absent", "already-canonical", "no-repo"}:
-        raise HTTPException(
-            status_code=409,
-            detail=f"Note '{note_id}' delete is still in progress ({reason}).",
-        )
-    file_removed = status == "committed"
-    row_deleted = bool(result.get("row_deleted"))
-    if not file_removed and not row_deleted and reason in {"absent", "no-repo"}:
-        raise HTTPException(
-            status_code=404,
-            detail=f"Note '{note_id}' not found in project '{project_id}'",
-        )
-
-    # Delete from Neo4j if available (optional projection; best-effort).
-    kg = dependencies.graph.get()
-    if kg:
-        try:
-            kg._db.execute_write(
-                "MATCH (n:Note {project_id: $pid, id: $nid}) DETACH DELETE n",
-                {"pid": project_id, "nid": note_id},
-            )
-        except Exception as e:
-            dependencies.logger.warning(f"Neo4j delete failed for {note_id}: {e}")
-
-    return {
-        "status": "deleted",
-        "file_removed": file_removed,
-        "row_deleted": row_deleted,
-        "path": result.get("path"),
-    }
 
 
 async def delete_knowledge_note_internal(
@@ -931,84 +534,3 @@ async def delete_knowledge_note_internal(
         expected_blob_sha=body.expected_blob_sha,
         store=store,
     )
-
-
-async def export_knowledge(
-    project_id: str,
-    project: dict[str, Any],
-    *,
-    dependencies: KnowledgeOperationDependencies,
-) -> dict[str, Any]:
-    """Export project knowledge base as Obsidian-compatible markdown files.
-
-    F5: member-only. Same access requirement as the per-note read endpoint
-    — the bulk export is equivalent to scraping the list and getting each
-    note individually, so a tighter gate wouldn't close a real gap.
-    """
-    kg = dependencies.graph.get()
-    if not kg:
-        raise HTTPException(
-            status_code=503,
-            detail="Neo4j not available — cannot export knowledge base",
-        )
-
-    try:
-        import tempfile
-
-        export_dir = Path(tempfile.mkdtemp(prefix="kb_export_"))
-        notes = kg.get_all_notes_for_export(project_id)
-
-        for note in notes:
-            # Build frontmatter
-            fm_lines = ["---"]
-            fm_lines.append(f"id: {note['id']}")
-            fm_lines.append(f"type: {note['type']}")
-            if note.get("tags"):
-                fm_lines.append(f"tags: [{', '.join(note['tags'])}]")
-            if note.get("keywords"):
-                fm_lines.append(f"keywords: [{', '.join(note['keywords'])}]")
-            if note.get("confidence"):
-                fm_lines.append(f"confidence: {note['confidence']}")
-            fm_lines.append(f"status: {note.get('status', 'active')}")
-            if note.get("job_id"):
-                fm_lines.append(f"job_id: {note['job_id']}")
-            if note.get("phase"):
-                fm_lines.append(f"phase: {note['phase']}")
-            if note.get("created"):
-                fm_lines.append(f"created: {note['created']}")
-            if note.get("modified"):
-                fm_lines.append(f"modified: {note['modified']}")
-            fm_lines.append("---")
-            fm_lines.append("")
-
-            # Title and content
-            fm_lines.append(f"# {note.get('title', note['id'])}")
-            fm_lines.append("")
-            if note.get("content"):
-                fm_lines.append(note["content"])
-                fm_lines.append("")
-
-            # Relationships as wikilinks
-            if note.get("relationships"):
-                by_type: dict[str, list[str]] = {}
-                for rel in note["relationships"]:
-                    rtype = rel.get("type", "REFERENCES")
-                    target = rel.get("target", "")
-                    by_type.setdefault(rtype, []).append(target)
-                for rtype, targets in by_type.items():
-                    links = ", ".join(f"[[{t}]]" for t in targets)
-                    fm_lines.append(f"**{rtype}:** {links}")
-
-            file_name = f"{note['id']}.md"
-            (export_dir / file_name).write_text("\n".join(fm_lines), encoding="utf-8")
-
-        return {
-            "status": "exported",
-            "path": str(export_dir),
-            "note_count": len(notes),
-            "project_name": project.get("name", ""),
-        }
-    except HTTPException:
-        raise
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e)) from e

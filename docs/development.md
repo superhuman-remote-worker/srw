@@ -88,6 +88,12 @@ $EDITOR .env
 Do not commit `.env`, copied values files, kube Secrets, tokens, or private
 deployment overlays.
 
+For [knowledge base files](api.md#files-and-pictures), `KNOWLEDGE_FILE_MAX_MB`
+sets the upload limit. Helm uses `orchestrator.knowledgeFileMaxMb` (1 to 100,
+default 25). The local `scripts/k3d-knowledge-api-gate.py` check expects
+the default and an ingress that passes the oversized request through to SRW
+so it can check the error message.
+
 ## Reach cluster databases
 
 Application database Services are ClusterIP-only. Forward them to the host:

@@ -463,7 +463,6 @@ async def test_refused_combinations_in_a_batch(api):
         "invalid_parameter",
         "invalid_header",
         "version_not_found",
-        "invalid_path",
     ]
     assert not api.forge.commit_calls
 

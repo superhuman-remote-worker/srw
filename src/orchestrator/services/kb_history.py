@@ -18,11 +18,13 @@ from datetime import datetime, timezone
 from uuid import UUID
 
 from orchestrator.security.knowledge_access import KnowledgeApiError, KnowledgeBase
+from orchestrator.services import kb_files
 from orchestrator.services import knowledge_bases as reads
 from orchestrator.services.kb_changes import (
     COMMIT,
     READERS,
     FeedMemory,
+    Files,
     Git,
     decode_cursor,
     encode_cursor,
@@ -635,16 +637,20 @@ class History(Git):
             "commit": commit,
         }
 
-    async def read_file(self, path: str, commit: str) -> tuple[str, str]:
-        files = await self.files(commit)
-        if path not in files.notes:
-            raise _missing()
-        text = (await self.texts(commit, [path]))[path]
-        if text is None:
-            raise KnowledgeApiError(
-                422, "invalid_text", "This file is not readable text", path=path
-            )
-        return text, files.versions[path]
+    async def file_at(self, path: str, commit: str | None) -> tuple[str, Files]:
+        """Resolve the branch once so the version and bytes agree."""
+        ref = commit_id(commit) if commit is not None else await self.head()
+        try:
+            files = await self.files(ref)
+        except KnowledgeApiError as error:
+            if error.detail["code"] == "version_not_found":
+                raise kb_files.missing(path) from None
+            raise
+        if path not in files.versions:
+            raise kb_files.missing(path)
+        if files.modes.get(path) == "120000":
+            raise kb_files.invalid_link(path)
+        return ref, files
 
 
 async def history(

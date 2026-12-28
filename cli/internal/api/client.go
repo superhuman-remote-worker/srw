@@ -155,7 +155,9 @@ type Request struct {
 	Query  url.Values
 	Body   any
 	// RawBody is sent as it is, with ContentType; it wins over Body.
-	RawBody     []byte
+	RawBody []byte
+	// Upload streams a file in a single PUT. The caller closes the file.
+	Upload      *io.SectionReader
 	ContentType string
 	Header      http.Header
 	// NoTimeout drops the per-request deadline (wait, logs -f).
@@ -181,6 +183,9 @@ func (r Request) isRead() bool {
 func (c *Client) Do(ctx context.Context, request Request) (*Response, error) {
 	if err := checkPath(request.Path); err != nil {
 		return nil, err
+	}
+	if request.Upload != nil && (request.Method != http.MethodPut || request.Reads || request.Body != nil || request.RawBody != nil) {
+		return nil, exit.Usagef("an upload needs a PUT with no other body")
 	}
 	payload := request.RawBody
 	contentType := request.ContentType
@@ -262,12 +267,17 @@ func (c *Client) outgoing(ctx context.Context, request Request, payload []byte, 
 	target.Path = strings.TrimRight(c.base.Path, "/") + request.Path
 	target.RawQuery = request.Query.Encode()
 	var body io.Reader
-	if payload != nil {
+	if request.Upload != nil && request.Upload.Size() != 0 {
+		body = request.Upload
+	} else if payload != nil {
 		body = bytes.NewReader(payload)
 	}
 	outgoing, err := http.NewRequestWithContext(ctx, request.Method, target.String(), body)
 	if err != nil {
 		return nil, wrote, err
+	}
+	if request.Upload != nil {
+		outgoing.ContentLength = request.Upload.Size()
 	}
 	for name, values := range request.Header {
 		for _, value := range values {
