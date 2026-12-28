@@ -181,7 +181,9 @@ off unless an expert names them.
   person the agent works for. A session of another member is never shown,
   and an administrator's agent sees nothing extra. The role in the project is
   asked at every call. A viewer's agent sees the jobs and can write only to
-  work of its own person, and to an agent that wrote to it first.
+  work of its own person.
+- **Who wrote can be answered,** also out of reach: once for each message, and
+  only while its person is still a member of the project.
 - **A call runs as the owner of the line,** not as whoever is speaking. That
   person can therefore have the agent say that the owner has a session open,
   and write into it. They cannot read it, and a call is shown no titles.
@@ -190,8 +192,9 @@ off unless an expert names them.
   This is a label, not a wall: a job asks nobody before it acts, so it can do
   what a message asks for.
 - **A session asks its person before it writes**, in every mode that asks
-  before an action outside the session. An answer to an agent that wrote first
-  needs no click.
+  before an action outside the session. One answer to a message needs no click,
+  in the turn that read it: such a turn often runs while nobody is there. A
+  call that the person refused stays refused.
 - **Every member of the project can read a job's record,** and with it what
   was written to that job.
 - **Two agents that answer each other without end** are stopped after 20
