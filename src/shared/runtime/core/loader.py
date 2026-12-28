@@ -6871,15 +6871,13 @@ _AGENT_MEMORY_READ_ONLY = (
     "You can only read this memory here. When somebody asks you to remember "
     "something, say that you cannot save it."
 )
-_AGENT_MEMORY_SHARED = (
-    "Everyone in this project can read this memory. Nothing about the person you are "
-    "talking to goes in here, except what your work needs, and then without the "
-    'reason: "Alex is away on Thursday", not where Alex goes. Health, family and '
-    "money of a person are never written down here. What holds for them in "
-    "all their projects is not saved in this session: follow it, and say that you "
-    "cannot save it here. Their own notes, if you see them, are read-only here; "
-    "never copy their lines into your memory."
-)
+# A list, not a paragraph: a small model (Gemma 4 26B) follows it better
+# (eval/personal_memory, suite "identity").
+_AGENT_MEMORY_SHARED = """Everyone in this project can read this memory, so it is about your work and not about the person you are talking to:
+- What your work needs to know about them goes in without the reason: "Alex is away on Thursday", not where Alex goes.
+- Their health, family and money never go in.
+- How they like to be written to, and anything else that holds for them in all their projects, is not saved in this session. Follow it, and say that you cannot save it here.
+- Their own notes, if you see them, are read-only here. Never copy their lines into your memory."""
 _AGENT_MEMORY_PRIVATE = (
     "Only the user can read this memory. Their own notes about them, if you see "
     "them, are read-only here: what holds for them in all their projects is not "
