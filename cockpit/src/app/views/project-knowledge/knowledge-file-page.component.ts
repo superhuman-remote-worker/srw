@@ -91,6 +91,12 @@ import {canPreview, KnowledgeFile, KnowledgeFileQueue} from './knowledge-file';
                 <dd>{{ entry.path }}</dd>
                 <dt class="quiet">{{ 'knowledge.type' | transloco }}</dt>
                 <dd>{{ entry.media_type || file.name.split('.').pop() }}</dd>
+                @if (entry.index; as index) {
+                  <dt class="quiet">{{ 'knowledge.pictureSearch' | transloco }}</dt>
+                  <dd>{{ ('knowledge.pictureState.' + index.embedding) | transloco }}
+                    @if (index.error) { <p>{{ index.error }}</p> }
+                  </dd>
+                }
                 <dt class="quiet">{{ 'knowledge.size' | transloco }}</dt>
                 <dd>{{ formatBytes(entry.size, i18n.getActiveLang()) || ('knowledge.unknownValue' | transloco) }}</dd>
                 <dt class="quiet">{{ 'knowledge.changed' | transloco }}</dt>

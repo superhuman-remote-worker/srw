@@ -3,7 +3,7 @@ import {ChangeDetectionStrategy, Component, computed, DestroyRef, inject, input,
 import {RouterLink} from '@angular/router';
 import {TranslocoPipe} from '@jsverse/transloco';
 import {Subscription, catchError, map, of, throwError} from 'rxjs';
-import {Base, FileHit, NOTE_TYPES, NoteCard, STATUSES} from '../../core/models/knowledge.model';
+import {Base, FileEntry, FileHit, NOTE_TYPES, NoteCard, STATUSES} from '../../core/models/knowledge.model';
 import {Filters, KnowledgeService, SearchResult} from '../../core/services/knowledge.service';
 import {stripMarkdown} from '../../core/util/strip-markdown';
 import {AppButtonComponent} from '../../ui/button';
@@ -90,6 +90,26 @@ import {KnowledgeFileResultsComponent} from './knowledge-file-results.component'
             <option value="title">{{ 'knowledge.title' | transloco }}</option>
           </app-select>
         </div>
+      }
+      @let pictures = base().index.files;
+      @if (pictures === null) {
+        <p class="quiet">{{ 'knowledge.connectedPictures' | transloco }}</p>
+      } @else if (pictures) {
+        @if (pictures.outside) {
+          <p class="quiet">{{ 'knowledge.outsidePictures' | transloco:{model: pictures.model} }}</p>
+        }
+        @let waiting = (pictures.pending === 1 ? 'knowledge.waitingOne' : 'knowledge.waitingPictures') | transloco:{count: pictures.pending};
+        @if (pictures.failed) {
+          <details class="quiet" #issues (toggle)="showReasons(issues.open)">
+            <summary>{{ pictures.pending ? waiting + (pictures.failed === 1 ? '. ' : ', ') : '' }}{{ (pictures.failed === 1 ? 'knowledge.failedOne' : pictures.pending ? 'knowledge.alsoFailed' : 'knowledge.failedPictures') | transloco:{count: pictures.failed} }}</summary>
+            @if (reasons() === null) { <p>{{ 'knowledge.failed' | transloco }}</p> }
+            @for (file of reasons(); track file.path) {
+              <p><a [routerLink]="['/projects', base().id]" [queryParams]="{tab:'knowledge', file:file.path}">{{ file.path }}</a> {{ file.index?.error }}</p>
+            }
+          </details>
+        } @else if (pictures.pending) {
+          <p class="quiet">{{ waiting }}</p>
+        }
       }
       @let skipped = base().index.skipped;
       @if (skipped.length) {
@@ -181,6 +201,9 @@ export class KnowledgeListComponent implements OnChanges {
   private readonly api = inject(KnowledgeService);
   private request?: Subscription;
   private moreFiles?: Subscription;
+  private reasonRequest?: Subscription;
+  private reasonsOpen = false;
+  readonly reasons = signal<FileEntry[] | null>([]);
   readonly base = input.required<Base>();
   readonly create = output<void>();
   readonly deleted = output<void>();
@@ -226,10 +249,24 @@ export class KnowledgeListComponent implements OnChanges {
     inject(DestroyRef).onDestroy(() => {
       this.request?.unsubscribe();
       this.moreFiles?.unsubscribe();
+      this.reasonRequest?.unsubscribe();
     });
   }
 
+  showReasons(open: boolean) {
+    this.reasonsOpen = open;
+    this.reasonRequest?.unsubscribe();
+    this.reasons.set([]);
+    if (open) {
+      this.reasonRequest = this.api.files(this.base().id).subscribe({
+        next: files => this.reasons.set(files.filter(f => f.index?.embedding === 'failed')),
+        error: () => this.reasons.set(null),
+      });
+    }
+  }
+
   ngOnChanges() {
+    this.showReasons(this.reasonsOpen && !!this.base().index.files?.failed);
     this.filesOnly.set(!this.base().notes && !!this.query.trim());
     if (!this.base().notes) this.filters = {};
     this.load();
@@ -282,7 +319,7 @@ export class KnowledgeListComponent implements OnChanges {
     const query = more ? '' : this.query.trim();
     if (query !== this.searchTerm) this.hitSort.set('relevance');
     this.searchTerm = query;
-    if (!query && this.base().notes === 0) {
+    if (!query && this.base().notes === 0 && this.base().index.files !== null) {
       this.request = this.api.files(base, 'links').pipe(
         catchError(err => [404, 422].includes(err.status) ? of([]) : throwError(() => err)),
       ).subscribe({

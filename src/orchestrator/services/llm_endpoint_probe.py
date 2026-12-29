@@ -25,6 +25,7 @@ flips it to ``vision`` before committing).
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from functools import partial
 from typing import Any
 
 import math
@@ -427,6 +428,7 @@ async def probe_picture_model(
     tls_pin: TlsPin | None,
     model: str,
     recipe: str | None,
+    record_usage=None,
     timeout: float = 10.0,
 ) -> ProbeResult:
     """Check that the server reads pictures and embeds questions in the same space."""
@@ -447,8 +449,19 @@ async def probe_picture_model(
         **httpx_client_kwargs(tls_pin, asynchronous=True),
     ) as client:
         for what, item in _picture_test_inputs(prefix):
+            result = None
             try:
                 response = await client.post(url, json={"model": model, "input": item})
+                try:
+                    result = response.json()
+                except ValueError:
+                    if response.is_success:
+                        return ProbeResult(
+                            False,
+                            response.status_code,
+                            "The server did not return JSON.",
+                            shown,
+                        )
             except httpx.TimeoutException:
                 return ProbeResult(
                     False, None, "The server did not answer in time.", shown
@@ -457,6 +470,9 @@ async def probe_picture_model(
                 return ProbeResult(
                     False, None, f"The server did not answer: {exc}", shown
                 )
+            finally:
+                if record_usage:
+                    await record_usage(result, what == "pictures")
             status = response.status_code
             if not response.is_success:
                 reason = (
@@ -471,11 +487,7 @@ async def probe_picture_model(
                     shown,
                 )
             try:
-                vector = single_vector(response.json())
-            except ValueError:
-                return ProbeResult(
-                    False, status, "The server did not return JSON.", shown
-                )
+                vector = single_vector(result)
             except EmbeddingInvalidVectorError as exc:
                 return ProbeResult(False, status, str(exc), shown)
             size = len(vector)
@@ -529,7 +541,11 @@ async def probe_picture_model(
 
 
 async def measure_embedding_row(
-    store: Any, row: dict[str, Any], *, endpoint: dict[str, Any] | None = None
+    store: Any,
+    row: dict[str, Any],
+    *,
+    endpoint: dict[str, Any] | None = None,
+    usage_ledger=None,
 ) -> ProbeResult:
     """Only a successful test can replace the stored length."""
     from orchestrator.services import endpoint_tls
@@ -558,8 +574,13 @@ async def measure_embedding_row(
 
     model = row.get("served_model_id") or row["model_id"]
     if "media_embedding" in row.get("capabilities", []):
+        from orchestrator.services.usage_ledger import record_picture_usage
+
         facts = (row.get("params_json") or {}).get("embedding", {})
         result = await probe_picture_model(
+            record_usage=partial(record_picture_usage, usage_ledger, row["model_id"])
+            if usage_ledger
+            else None,
             base_url=base_url,
             api_key=key,
             tls_pin=pin,
@@ -580,9 +601,11 @@ async def measure_embedding_row(
     return result
 
 
-async def embedding_pin_problem(store: Any, row: dict[str, Any]) -> str | None:
+async def embedding_pin_problem(
+    store: Any, row: dict[str, Any], *, usage_ledger=None
+) -> str | None:
     """Allow a temporary outage. Refuse an incompatible model."""
-    result = await measure_embedding_row(store, row)
+    result = await measure_embedding_row(store, row, usage_ledger=usage_ledger)
     if not result.ok and "media_embedding" in row.get("capabilities", []):
         if result.status in (400, 415, 422) or (
             result.status and 200 <= result.status < 300

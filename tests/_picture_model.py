@@ -68,7 +68,8 @@ class PictureModel:
     half_read (simulate a truncated upload), swapped, invalid or multiple.
     """
 
-    def __init__(self, failure=None):
+    def __init__(self, failure=None, *, bind=("127.0.0.1", 0)):
+        self.bind = bind
         self.failure = failure
         self.calls = []
         self.delay = 11
@@ -96,7 +97,7 @@ class PictureModel:
                 except (BrokenPipeError, ConnectionResetError):
                     pass
 
-        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.server = ThreadingHTTPServer(self.bind, Handler)
         self.base_url = f"http://127.0.0.1:{self.server.server_port}/v1"
         self.thread = threading.Thread(
             target=self.server.serve_forever, args=(0.02,), daemon=True

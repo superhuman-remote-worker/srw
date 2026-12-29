@@ -73,6 +73,8 @@ def knowledge_index_dependencies(
             resources,
         ),
         wake_embedder=resources.kb_embedder.wake,
+        wake_picture_embedder=resources.kb_picture_embedder.wake,
+        usage_ledger=resources.usage_ledger,
     )
 
 

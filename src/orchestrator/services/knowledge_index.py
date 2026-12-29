@@ -19,6 +19,7 @@ from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from functools import partial
 from typing import Any
 from uuid import UUID
 
@@ -37,6 +38,8 @@ class KnowledgeIndexDependencies:
     inject_system_kb_embedding_profile: Callable[..., Awaitable[Any]]
     #: Tells this application's ``kb_embedder`` that a note was stored.
     wake_embedder: Callable[[], None] = lambda: None
+    wake_picture_embedder: Callable[[], None] = lambda: None
+    usage_ledger: Any = None
 
 
 PICTURE_EDGE = 1024
@@ -66,9 +69,22 @@ async def build_kb_picture_service(
     await dependencies.inject_system_kb_embedding_profile(
         env, model_id=model_id, capability="media_embedding"
     )
-    return _service_from_profile(
+    service = _service_from_profile(
         dependencies, env, (row.get("params_json") or {}).get("embedding") or {}
     )
+    if service:
+        service.display_label = row.get("display_label") or model_id
+        _meter_pictures(service, dependencies)
+    return service
+
+
+def _meter_pictures(service, dependencies):
+    from orchestrator.services.usage_ledger import record_picture_usage
+
+    if ledger := getattr(dependencies, "usage_ledger", None):
+        service.record_usage = partial(
+            record_picture_usage, ledger, service.catalog_model
+        )
 
 
 async def build_kb_embedding_service(
@@ -89,7 +105,18 @@ async def build_kb_embedding_service(
         await dependencies.inject_system_kb_embedding_profile(env)
     else:
         await dependencies.inject_system_kb_embedding_profile(env, model_id=model_id)
-    return _service_from_profile(dependencies, env)
+    service = _service_from_profile(dependencies, env)
+    # A shared query may go through the text service instead of the picture one.
+    if (
+        service
+        and getattr(dependencies, "usage_ledger", None) is not None
+        and (
+            await dependencies.store.get_default_llm_model("media_embedding")
+            == service.catalog_model
+        )
+    ):
+        _meter_pictures(service, dependencies)
+    return service
 
 
 def _service_from_profile(
@@ -369,6 +396,8 @@ async def reindex_project_kb(
         force_full=force_full,
     )
     dependencies.wake_embedder()
+    if result.get("status") in {"completed", "partial"}:
+        dependencies.wake_picture_embedder()
     if result.get("status") in {"completed", "up-to-date"}:
         # A successful rebuild is also the recovery path for a canonical Git
         # mutation whose direct projection failed.  The scheduled sweep

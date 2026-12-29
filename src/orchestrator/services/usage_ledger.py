@@ -150,6 +150,38 @@ class UsageEvent:
     details: Dict[str, Any] = field(default_factory=dict)
 
 
+async def record_picture_usage(
+    ledger: UsageLedger,
+    model: str,
+    result: object,
+    picture: bool,
+    project_id: str | None = None,
+) -> None:
+    """One event for each picture, question or model check, including refusals."""
+    usage = result.get("usage") if isinstance(result, dict) else None
+    tokens = (
+        (usage.get("prompt_tokens") or usage.get("total_tokens"))
+        if isinstance(usage, dict)
+        else None
+    )
+    counted = type(tokens) is int and tokens > 0
+    event = UsageEvent(
+        category="llm",
+        resource=model,
+        quantity=tokens if counted else 1,
+        unit=PROMPT_TOKEN_UNIT if counted else ("picture" if picture else "query"),
+        source="orchestrator",
+        source_id=uuid.uuid4().hex,
+        ts=datetime.now(timezone.utc),
+        project_id=project_id,
+        details={"via": "kb_picture" if picture else "kb_picture_query"},
+    )
+    try:
+        await ledger.record_events([event])
+    except Exception:
+        logger.exception("Could not record picture model usage")
+
+
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _STRICT_USAGE_EVENT_FIELDS = (
     "ts",

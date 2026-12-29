@@ -175,7 +175,7 @@ async def compute_readiness(db: Any) -> dict[str, Any]:
 
 
 async def auto_pin_required_defaults(
-    db: Any, *, checked_embeddings: set[str] | None = None
+    db: Any, *, checked_embeddings: set[str] | None = None, usage_ledger=None
 ) -> list[tuple[str, str]]:
     """Pin a default for each required capability that has rows but no pin.
 
@@ -205,7 +205,9 @@ async def auto_pin_required_defaults(
                 checked_embeddings and model_id in checked_embeddings
             ):
                 break
-            problem = await embedding_pin_problem(db, candidate)
+            problem = await embedding_pin_problem(
+                db, candidate, usage_ledger=usage_ledger
+            )
             if not problem:
                 break
             logger.error("Cannot pin embedding model %s. %s", model_id, problem)
@@ -227,7 +229,7 @@ async def auto_pin_required_defaults(
 
 
 async def try_auto_pin_required_defaults(
-    db: Any, *, checked_embeddings: set[str] | None = None
+    db: Any, *, checked_embeddings: set[str] | None = None, usage_ledger=None
 ) -> list[tuple[str, str]]:
     """:func:`auto_pin_required_defaults` for write paths that must not fail.
 
@@ -237,7 +239,7 @@ async def try_auto_pin_required_defaults(
     """
     try:
         return await auto_pin_required_defaults(
-            db, checked_embeddings=checked_embeddings
+            db, checked_embeddings=checked_embeddings, usage_ledger=usage_ledger
         )
     except Exception:
         logger.warning("auto-pinning required default models failed", exc_info=True)

@@ -235,6 +235,7 @@ class ModelCatalogService:
     settings_for_family: Callable[[str, str], Any]
     family_detector: Callable[[str], FamilyDetection]
     reasoning_capability: Callable[[str], dict[str, Any]]
+    usage_ledger: Any = None
 
     async def _provenance_context(
         self,
@@ -538,7 +539,9 @@ class ModelCatalogService:
         return out
 
     async def _auto_pin_after_save(self, row: dict[str, Any]) -> dict[str, Any]:
-        pinned = await try_auto_pin_required_defaults(self.store)
+        pinned = await try_auto_pin_required_defaults(
+            self.store, usage_ledger=self.usage_ledger
+        )
         if ("embedding", row["model_id"]) in pinned:
             # The pin may have saved a measured length after the write.
             return await self.store.get_model(str(row["id"])) or row
@@ -819,7 +822,9 @@ class ModelCatalogService:
             raise HTTPException(status_code=404, detail="Catalog row not found")
         if body.access == "everyone" and existing.get("access") == "restricted":
             # An opened row may give a required capability its first default.
-            await try_auto_pin_required_defaults(self.store)
+            await try_auto_pin_required_defaults(
+                self.store, usage_ledger=self.usage_ledger
+            )
         return _jsonable_access(access)
 
     async def delete_catalog_model(self, catalog_id: str) -> dict[str, Any]:
@@ -896,7 +901,9 @@ class ModelCatalogService:
         if capability == "embedding" or "media_embedding" in (
             row.get("capabilities") or ()
         ):
-            result = await measure_embedding_row(self.store, row, endpoint=endpoint)
+            result = await measure_embedding_row(
+                self.store, row, endpoint=endpoint, usage_ledger=self.usage_ledger
+            )
         elif endpoint is not None:
             pin = endpoint_tls.probe_pin(endpoint)
             result = await self.probe(

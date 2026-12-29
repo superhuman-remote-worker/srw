@@ -36,7 +36,7 @@ from orchestrator.services.kb_files import (
     Transfer,
     storage_unavailable,
 )
-from orchestrator.services import knowledge_index as kb_index
+from orchestrator.services import kb_pictures, knowledge_index as kb_index
 from orchestrator.services.kb_forge import KbForgeConfigurationError, kb_client_for_repo
 from orchestrator.services.kb_reindex import knowledge_blob_map, resolve_kb_repo
 from shared.commit_turns import CommitTurns
@@ -332,6 +332,14 @@ async def embedding_service(dependencies: KnowledgeBaseDependencies) -> Any | No
         )
     except Exception as exc:
         dependencies.logger.warning("knowledge API: no embedding service: %s", exc)
+        return None
+
+
+async def picture_service(dependencies: KnowledgeBaseDependencies) -> Any | None:
+    try:
+        return await kb_index.build_kb_picture_service(dependencies.knowledge_index)
+    except Exception as exc:
+        dependencies.logger.warning("knowledge API: no picture service: %s", exc)
         return None
 
 
@@ -914,6 +922,9 @@ async def get_base(
         "failed": failed,
         "pending": notes - embedded - failed,
         "skipped": [{"path": r["path"], "reason": r["reason"]} for r in skipped],
+        "files": None
+        if kb.connector is not None
+        else await kb_pictures.summary(db, kb.id, await picture_service(dependencies)),
     }
     for kind in ("types", "statuses", "tags"):
         answer[kind] = {r["name"]: r["n"] for r in groups if r["kind"] == kind}
@@ -1022,6 +1033,10 @@ async def list_files(
             kb.id,
         )
     }
+    service = await picture_service(dependencies)
+    pictures = await kb_pictures.file_rows(
+        db, kb.id, kb_index.picture_stamp(service) if service else None
+    )
     markdown = knowledge_blob_map(tree, ROOT)
     files = []
     for entry in tree:
@@ -1044,6 +1059,10 @@ async def list_files(
             file["pending"] = reason is None and (
                 row is None or row["blob_sha"] != version
             )
+        elif state := kb_pictures.file_state(
+            path, version, pictures, service is not None
+        ):
+            file["index"] = state
         files.append(file)
     if links:
         other = [file for file in files if file["kind"] == "file"]

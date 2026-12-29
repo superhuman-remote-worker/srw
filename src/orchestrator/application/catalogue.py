@@ -112,6 +112,7 @@ def model_catalog_dependencies(
             settings_for_family=loader.bundled_settings_for_family,
             family_detector=family_matcher.detect_family,
             reasoning_capability=loader.reasoning_capability,
+            usage_ledger=resources.usage_ledger,
         ),
         require_admin=functools.partial(access_composition.require_admin, resources),
         require_approved_user=approved_user,

@@ -994,7 +994,10 @@ class ProviderCatalogService:
             **origin,
         )
         if outcome.created:
-            await try_auto_pin_required_defaults(self.store)
+            await try_auto_pin_required_defaults(
+                self.store,
+                usage_ledger=getattr(self.knowledge_index, "usage_ledger", None),
+            )
         return outcome.to_public()
 
     async def list_provider_defaults(self) -> dict[str, str | None]:
@@ -1031,12 +1034,18 @@ class ProviderCatalogService:
         if body.model:
             row = await self._refuse_an_unusable_default(kind, body.model)
             if kind in ("embedding", "media_embedding"):
-                problem = await embedding_pin_problem(self.store, row)
+                problem = await embedding_pin_problem(
+                    self.store,
+                    row,
+                    usage_ledger=getattr(self.knowledge_index, "usage_ledger", None),
+                )
                 if problem:
                     raise HTTPException(status_code=400, detail=problem)
         await self.store.set_default_llm_model(
             kind, body.model or None, updated_by=str(admin.get("id")), source=SOURCE_UI
         )
+        if kind == "media_embedding" and self.knowledge_index:
+            self.knowledge_index.wake_picture_embedder()
         return {"kind": kind, "model": await self.store.get_default_llm_model(kind)}
 
     async def _refuse_an_unusable_voice(self, kind: str, expert_id: str) -> None:
@@ -1110,7 +1119,11 @@ class ProviderCatalogService:
             if body.text != body.pictures:
                 rows.append(pictures)
         for row in rows:
-            if problem := await embedding_pin_problem(self.store, row):
+            if problem := await embedding_pin_problem(
+                self.store,
+                row,
+                usage_ledger=getattr(self.knowledge_index, "usage_ledger", None),
+            ):
                 raise HTTPException(status_code=400, detail=problem)
 
         state = await self.embedding_choice(body.text, body.pictures)
@@ -1122,6 +1135,8 @@ class ProviderCatalogService:
                 await self.store.set_default_llm_model(
                     kind, model, updated_by=str(admin["id"]), source=SOURCE_UI
                 )
+        if self.knowledge_index:
+            self.knowledge_index.wake_picture_embedder()
         return state
 
     async def embedding_choice(
