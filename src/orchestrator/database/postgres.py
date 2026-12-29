@@ -24437,9 +24437,9 @@ class PostgresDB:
         directly for that Pod captures it, and only when the owner's workspace
         record names the same namespace and no other Pod. A Job's record that
         names no namespace yet is enough: its Pod was never published. Passed
-        for every Job, and for a Session for the give-back of a restore Pod
-        that did not start; without it the record names no location, and a
-        later Delete of the owner has nothing to compare.
+        for every Job, and for a Session for a start or a restore whose Pod
+        was given back with the storage kept; without it the record names no
+        location, and a later Delete of the owner has nothing to compare.
         """
 
         if type(allow_existing_terminal_intent) is not bool:
@@ -51799,7 +51799,6 @@ class PostgresDB:
             or not isinstance(cleanups, list)
             or len(cleanups) != 1
             or source.get("startup_protocol_version") != 1
-            or source.get("startup_state") != "attention"
             or candidate.pvc_uid is None
             or candidate.service_uid is None
         ):
@@ -51984,11 +51983,11 @@ class PostgresDB:
             )
             != retained["seed_configmap_uid"]
             or creation["startup_protocol_version"] != 1
-            or creation["startup_state"] != "attention"
-            or creation["scheduled_at"]
-            != datetime.fromisoformat(retained["scheduled_at"])
-            or creation["startup_attention_at"]
-            != datetime.fromisoformat(retained["startup_attention_at"])
+            or any(
+                creation[clock]
+                != (retained[clock] and datetime.fromisoformat(retained[clock]))
+                for clock in ("scheduled_at", "startup_attention_at")
+            )
             or str(predecessor["thread_runtime_generation"])
             != retained["predecessor_generation"]
             or str(predecessor["runtime_incarnation"])
@@ -53534,7 +53533,13 @@ class PostgresDB:
                         work["queue_state"] == "leased"
                         or (
                             work["pending_input"]
-                            and retained_startup_attention is None
+                            # One that missed its deadline ends without the
+                            # question, although a claim could replace its Pod.
+                            and (
+                                retained_startup_attention is None
+                                or retained_startup_attention["startup_attention_at"]
+                                is None
+                            )
                             and not work["held_tool_input"]
                         )
                         or work["pending_control"]

@@ -901,17 +901,18 @@ def _is_given_back_restore_creation(reservation: Mapping[str, Any]) -> bool:
     )
 
 
-def _is_given_back_missed_start(reservation: Mapping[str, Any]) -> bool:
-    """A Session's first or later start that missed its time, cancelled as a
-    deletion that keeps the storage: by ``give_back_missed_stateless_start`` or
-    by an End. Its cleanup record needs the Pod's location as well: the next
-    start finds the kept volume by it, and a Delete the end of this Pod."""
+def _is_given_back_start(reservation: Mapping[str, Any]) -> bool:
+    """A Session's first or later start that never got ready, cancelled as a
+    deletion that keeps the storage: it missed its time or its Pod stopped, and
+    another Pod takes its place. Its cleanup record needs the Pod's location as
+    well: the next start finds the kept volume by it, and a Delete the end of
+    this Pod. (The record of an End is there already and gets its location at
+    the capture.)"""
 
     return (
         reservation.get("owner_kind") == "thread"
         and reservation.get("operation_kind") == "create"
         and reservation.get("scope") == "workspace_container"
-        and reservation.get("startup_state") == "attention"
         and reservation.get("cancel_target_disposition") == "deleted"
         and reservation.get("cancel_resource_policy") == "preserve"
         and reservation.get("runtime_incarnation") is not None
@@ -12132,8 +12133,9 @@ class ContainerProvisioner:
         """Reconcile one freshly claimed cancellation, independent of sweeps.
 
         The cleanup record that a Job's creation, or a Session's given-back
-        restore creation, is handed to carries the Pod's names, whichever path
-        converts it (:func:`_is_given_back_restore_creation`, ruling P2-R21).
+        start or restore, is handed to carries the Pod's names, whichever path
+        converts it (:func:`_is_given_back_start`,
+        :func:`_is_given_back_restore_creation`, ruling P2-R21).
         """
 
         if self._db is None:
@@ -12264,7 +12266,7 @@ class ContainerProvisioner:
         resource_location = (
             self.workspace_cleanup_location(owner)
             if _is_given_back_restore_creation(reservation)
-            or _is_given_back_missed_start(reservation)
+            or _is_given_back_start(reservation)
             or (
                 owner.kind == "job"
                 and reservation.get("scope") == "workspace_container"

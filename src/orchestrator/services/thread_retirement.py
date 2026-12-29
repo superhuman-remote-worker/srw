@@ -1570,7 +1570,9 @@ async def reconcile_stateless_thread_retirement(
                 _ROW_ID.sub("<id>", str(exc)),
             )
             if (
-                initial_creation is not None or unpublished_creation is not None
+                initial_creation is not None
+                or retained_startup_attention is not None
+                or unpublished_creation is not None
             ) and await _turn_waits_for_the_start(postgres_db, thread_id):
                 raise _workspace_still_starting() from exc
             raise HTTPException(
@@ -1599,7 +1601,7 @@ async def reconcile_stateless_thread_retirement(
                     _files_of_a_busy_session(
                         preflight_metadata, resumable=not refused_on_volume
                     )
-                    if permanent
+                    if permanent or ahead_of_permanent_delete
                     else {}
                 ),
             },

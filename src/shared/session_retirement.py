@@ -199,7 +199,12 @@ def unpublished_creation_retirement_authority(value: Any) -> dict[str, Any]:
 
 
 def retained_startup_attention_retirement_authority(value: Any) -> dict[str, Any]:
-    """Parse one retained G2 attention End; this never grants Ready authority."""
+    """Parse the End of one retained G2; this never grants Ready authority.
+
+    G2 is a start that is not Ready. Its clocks say how far it got: without
+    ``startup_attention_at`` it was still open, without ``scheduled_at`` its
+    Pod had no node.
+    """
 
     fields = {
         "version",
@@ -253,8 +258,12 @@ def retained_startup_attention_retirement_authority(value: Any) -> dict[str, Any
             ) from exc
     if not isinstance(result["namespace"], str) or not result["namespace"].strip():
         raise RuntimeError("retained startup attention namespace is malformed")
+    if result["scheduled_at"] is None and result["startup_attention_at"] is not None:
+        raise RuntimeError("retained startup attention clock is malformed")
     for field in ("scheduled_at", "startup_attention_at"):
         raw = result[field]
+        if raw is None:
+            continue
         try:
             at = datetime.fromisoformat(raw)
             if at.tzinfo is None or at.utcoffset() is None:
