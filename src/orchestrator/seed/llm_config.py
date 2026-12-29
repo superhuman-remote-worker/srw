@@ -118,7 +118,9 @@ import yaml
 from orchestrator.database.postgres import PostgresDB
 from orchestrator.security.crypto import credential_fingerprint
 from orchestrator.services.live.line_voices import DEFAULT_KINDS, default_setting
+from orchestrator.services.llm_endpoint_probe import embedding_pin_problem
 from orchestrator.services.readiness import try_auto_pin_required_defaults
+from shared.embedding_recipes import embedding_row_problem
 from shared.helm_provenance import (
     AUTO_PIN_BREADCRUMB,
     RECONCILE_MANIFEST_KEY,
@@ -260,6 +262,7 @@ _CAPABILITY_ENUM = (
     "rerank",
     "live_voice",
     "image_generation",
+    "media_embedding",
 )
 
 # Default-model pins the payload's ``defaults`` map may set — one
@@ -374,6 +377,9 @@ class SeedReport:
     defaults_refused: list[tuple[str, str, str]] = field(default_factory=list)
     manifest: dict[str, list[str]] = field(default_factory=empty_manifest)
     manifest_written: bool = False
+    # Address and model changes can coincide in one upgrade. Probe the
+    # final route once, including rows whose default pin did not change.
+    _embedding_rechecks: set[str] = field(default_factory=set)
 
     def log(self) -> None:
         logger.info(
@@ -598,6 +604,15 @@ async def _seed_endpoints(
                 source=SOURCE_HELM,
                 helm_value_hash=declared_hash,
             )
+            if existing.get("base_url") != base_url or (
+                transport_kind and existing.get("transport_kind") != transport_kind
+            ):
+                attached = await db.list_models(
+                    provider_kind="endpoint",
+                    provider_ref=endpoint_id,
+                    capabilities=["embedding", "media_embedding"],
+                )
+                report._embedding_rechecks.update(r["model_id"] for r in attached)
             _record_reconcile(report, "systemEndpoints", label, existing.get("source"))
             logger.info("reconciled system endpoint %s (%s)", label, base_url)
         else:
@@ -830,6 +845,7 @@ async def _apply_model_row(
     entry is reconciled, in which case a differing row is rewritten to the
     declared fields and stamped ``source='helm'``.
     """
+    from orchestrator.schemas.model_catalog import exclusive_capability_problem
     from orchestrator.services.openrouter_pricing import (
         ROW_PRICES_KEY,
         row_prices_problem,
@@ -849,7 +865,9 @@ async def _apply_model_row(
         report.models_skipped.append((report_key, model_id))
         return
     params = fields.get("params_json") or {}
-    problem = row_prices_problem(params.get(ROW_PRICES_KEY))
+    problem = exclusive_capability_problem(
+        fields["capabilities"]
+    ) or row_prices_problem(params.get(ROW_PRICES_KEY))
     if problem is None and params.get(REQUEST_FIELDS_KEY) is not None:
         problem = request_fields_row_problem(
             {
@@ -864,6 +882,8 @@ async def _apply_model_row(
         )
     if problem is None and params.get(ROW_KEY) is not None:
         problem = row_problem(params[ROW_KEY], fields.get("capabilities"))
+    if problem is None and "embedding" in params:
+        problem = embedding_row_problem(params["embedding"], fields.get("capabilities"))
     if problem:
         # What Admin → Models refuses to save, the values cannot bring in.
         logger.error(
@@ -968,6 +988,22 @@ async def _apply_model_row(
         report.models_skipped.append((report_key, model_id))
         logger.info("catalog row %s matches the declared value — skipped", model_id)
         return
+    if {"embedding", "media_embedding"} & set(fields["capabilities"]):
+        if current.get("served_model_id") != fields.get("served_model_id"):
+            report._embedding_rechecks.add(model_id)
+        elif model_id not in report._embedding_rechecks:
+            # Merge only after hashing the declaration. A length learned
+            # from the provider is not a change to the Helm values.
+            previous = (current.get("params_json") or {}).get("embedding") or {}
+            if "dimensions" in previous:
+                params = fields["params_json"] or {}
+                fields["params_json"] = {
+                    **params,
+                    "embedding": {
+                        **params.get("embedding", {}),
+                        "dimensions": previous["dimensions"],
+                    },
+                }
     await db.update_model(
         str(current["id"]),
         source=SOURCE_HELM,
@@ -1136,6 +1172,13 @@ async def _seed_defaults(
                 capability,
             )
             continue
+        if kind in ("embedding", "media_embedding") and holder is not None:
+            report._embedding_rechecks.discard(model)
+            problem = await embedding_pin_problem(db, holder, kind=kind)
+            if problem:
+                logger.error("Skipping default %s model %s. %s", kind, model, problem)
+                report.defaults_refused.append((kind, model, problem))
+                continue
         await db.set_default_llm_model(
             kind,
             model,
@@ -1240,9 +1283,28 @@ async def seed(
     # Last on purpose: catalog rows seeded above are visible to the pin check.
     if defaults:
         await _seed_defaults(db, defaults, report)
-    # After the declared defaults, so a declared pin always wins.
+    # Revalidate changed routes before automatic selection: an oversized
+    # model may have been replaced by one we can use (or vice versa).
+    for model in sorted(report._embedding_rechecks):
+        row = await db.find_model_by_model_id(model)
+        if (
+            row
+            and row["enabled"]
+            and {"embedding", "media_embedding"} & set(row["capabilities"])
+        ):
+            pictures = "media_embedding" in row["capabilities"] and (
+                "embedding" not in row["capabilities"]
+                or await db.get_default_llm_model("media_embedding") == model
+            )
+            problem = await embedding_pin_problem(
+                db, row, kind="media_embedding" if pictures else "embedding"
+            )
+            if problem:
+                logger.error("Cannot use embedding model %s. %s", model, problem)
     if auto_pin:
-        report.defaults_auto_pinned = await try_auto_pin_required_defaults(db)
+        report.defaults_auto_pinned = await try_auto_pin_required_defaults(
+            db, checked_embeddings=report._embedding_rechecks
+        )
     if record_manifest:
         await _write_manifest(db, report)
     return report

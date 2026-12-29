@@ -1,4 +1,5 @@
 import {ChangeDetectionStrategy, Component, OnInit, inject, signal} from '@angular/core';
+import {TranslocoPipe} from '@jsverse/transloco';
 import {ActivatedRoute} from '@angular/router';
 import {SidebarToggleComponent} from '../../../shell/sidebar-toggle/sidebar-toggle.component';
 import {AppTabNavComponent, AppTabNavItemComponent} from '../../../ui/tab-nav';
@@ -30,6 +31,7 @@ function resolveTab(raw: string | null): AdminModelsTab | null {
   standalone: true,
   changeDetection: ChangeDetectionStrategy.OnPush,
   imports: [
+    TranslocoPipe,
     SidebarToggleComponent,
     AppTabNavComponent,
     AppTabNavItemComponent,
@@ -42,12 +44,10 @@ function resolveTab(raw: string | null): AdminModelsTab | null {
       <div class="admin-container">
         <div class="page-header">
           <app-sidebar-toggle />
-          <h1 class="page-title">Models</h1>
+          <h1 class="page-title">{{ 'admin.nav.models' | transloco }}</h1>
         </div>
         <p class="page-desc">
-          Provider keys, system endpoints, the model catalog, and default-model
-          assignments — managed in one place. Covers every model the system
-          calls, not just chat: vision, speech and embeddings live here too.
+          {{ 'admin.providers.desc' | transloco }}
         </p>
 
         <app-tab-nav
@@ -55,9 +55,9 @@ function resolveTab(raw: string | null): AdminModelsTab | null {
           [value]="tab()"
           (valueChange)="onTabChange($event)"
         >
-          <app-tab-nav-item value="providers">Providers</app-tab-nav-item>
-          <app-tab-nav-item value="catalog">Catalog</app-tab-nav-item>
-          <app-tab-nav-item value="defaults">Defaults</app-tab-nav-item>
+          <app-tab-nav-item value="providers">{{ 'admin.providers.title' | transloco }}</app-tab-nav-item>
+          <app-tab-nav-item value="catalog">{{ 'admin.catalog.tab' | transloco }}</app-tab-nav-item>
+          <app-tab-nav-item value="defaults">{{ 'settings.nav.defaults' | transloco }}</app-tab-nav-item>
         </app-tab-nav>
 
         <div class="tab-content">
@@ -108,6 +108,10 @@ function resolveTab(raw: string | null): AdminModelsTab | null {
       gap: 4px;
       margin-bottom: 16px;
       border-bottom: 1px solid var(--border-color);
+    }
+    @media (max-width: 576px) {
+      .admin-page { padding: 16px; }
+      .admin-models-tabs app-tab-nav-item { padding-inline: 12px; }
     }
     .tab-panel {
       display: block;

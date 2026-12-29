@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import logging
 import uuid
 from dataclasses import dataclass, field
@@ -16,7 +15,11 @@ from orchestrator.schemas.knowledge import (
     KnowledgeProjectionRequest,
     KnowledgeSearchRequest,
 )
-from orchestrator.services.knowledge_bases import KnowledgeBaseDependencies
+from orchestrator.services.knowledge_bases import (
+    KnowledgeBaseDependencies,
+    search_embeddings,
+    search_file_index,
+)
 from orchestrator.services.knowledge_projection import KnowledgeGraphHandle
 from shared.commit_turns import CommitTurns
 from shared.runtime.knowledge.note_changes import NoteChange
@@ -391,22 +394,6 @@ async def record_knowledge_projection(
     return result
 
 
-class _TimedEmbeddings:
-    """The embedding service with a limit on how long a query may wait for it.
-
-    A person sits in front of this search. The provider client waits minutes for
-    a stuck server; ``search_chunks`` turns the timeout into a search by words.
-    """
-
-    def __init__(self, service: Any):
-        self._service = service
-
-    async def embed(self, text: str) -> list[float]:
-        return await asyncio.wait_for(
-            self._service.embed(text), QUERY_EMBEDDING_TIMEOUT_SECONDS
-        )
-
-
 async def search_knowledge(
     project_id: str,
     body: KnowledgeSearchRequest,
@@ -424,28 +411,36 @@ async def search_knowledge(
     not among its hits, closed ones above all, get up to a quarter of the places.
     ``mode`` is ``words`` when no embedding model answered, else ``hybrid``.
     """
-    from orchestrator.services.knowledge_index import build_kb_embedding_service
     from shared.runtime.knowledge.chunker import embedding_version_for_service
     from shared.runtime.services.knowledge_store import KnowledgeStore
 
     query = body.query.strip()
     if not query:
-        return {"notes": [], "query": body.query, "total": 0, "mode": "words"}
+        return {
+            "notes": [],
+            "files": [],
+            "files_notice": None,
+            "pending_files": 0,
+            "query": body.query,
+            "total": 0,
+            "mode": "words",
+        }
+    note, picture = await search_embeddings(
+        dependencies,
+        query,
+        notes=True,
+        files=True,
+        hybrid=True,
+        timeout=QUERY_EMBEDDING_TIMEOUT_SECONDS,
+    )
+    service = note.service if note else None
     try:
-        service = await build_kb_embedding_service(
-            dependencies=dependencies.knowledge_index
-        )
-    except Exception as e:
-        dependencies.logger.warning(
-            "Knowledge search in project %s runs by words only: %s", project_id, e
-        )
-        service = None
-    try:
+        kb_ids = [uuid.UUID(str(project_id))]
         found = await KnowledgeStore(
             db=dependencies.vector_db,
-            embedding_service=_TimedEmbeddings(service) if service else None,
+            embedding_service=note,
         ).search_chunks(
-            [uuid.UUID(str(project_id))],
+            kb_ids,
             query,
             embedding_version=(
                 embedding_version_for_service(service) if service else None
@@ -478,8 +473,12 @@ async def search_knowledge(
             d.pop("embedding", None)
             d.pop("search_doc", None)
             notes.append(d)
+        files = await search_file_index(
+            dependencies.vector_db, kb_ids, query, mode="hybrid", picture=picture
+        )
         return {
             "notes": notes,
+            **files.answer(),
             "query": body.query,
             "total": len(notes),
             "mode": "words" if getattr(found, "lexical_fallback", False) else "hybrid",

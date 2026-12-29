@@ -1,4 +1,5 @@
 import {ChangeDetectionStrategy, Component, computed, DestroyRef, DOCUMENT, effect, ElementRef, inject, Injector, OnInit, signal, viewChild} from '@angular/core';
+import {EmbeddingFieldsComponent, EmbeddingSettings} from './embedding-fields.component';
 import {tlsView} from '../providers/admin-providers.tls-pin';
 import {takeUntilDestroyed} from '@angular/core/rxjs-interop';
 import {TranslocoPipe, TranslocoService} from '@jsverse/transloco';
@@ -194,6 +195,7 @@ function hintsToCapabilities(
     'rerank',
     'live_voice',
     'image_generation',
+    'media_embedding',
   ];
   const isKnown = (v: string): v is CatalogCapability =>
     known.includes(v as CatalogCapability);
@@ -338,7 +340,7 @@ export function mergeRoutingProtocol(
 }
 
 /** Capabilities every user may use whatever a row's access says (decision 4). */
-const ACCESS_EXEMPT: ReadonlySet<CatalogCapability> = new Set<CatalogCapability>(['embedding', 'rerank']);
+const ACCESS_EXEMPT: ReadonlySet<CatalogCapability> = new Set<CatalogCapability>(['embedding', 'media_embedding', 'rerank']);
 
 /** A row takes an access setting unless its only capabilities are embedding/rerank. */
 export function accessApplies(m: Pick<CatalogModel, 'capabilities'>): boolean {
@@ -392,6 +394,9 @@ export function toggledCapabilities(
   if (checked) {
     if (EXCLUSIVE_CAPABILITIES.includes(capability)) next.clear();
     else for (const exclusive of EXCLUSIVE_CAPABILITIES) next.delete(exclusive);
+    if (capability === 'media_embedding') {
+      for (const c of next) if (c !== 'embedding') next.delete(c);
+    } else if (capability !== 'embedding') next.delete('media_embedding');
     next.add(capability);
   } else {
     next.delete(capability);
@@ -426,6 +431,7 @@ export interface CatalogEditDraft {
   voice: string;
   /** The request fields as typed (JSON); empty for none. */
   requestFields: string;
+  embedding?: EmbeddingSettings;
 }
 
 /** The row's voice, as `params_json.voice` keeps it ('' when there is none). */
@@ -485,6 +491,15 @@ export function catalogEditPatch(
         typed.fields,
       );
     }
+  }
+  const previous = row.params_json?.['embedding'];
+  const takesEmbeddings = capabilities.includes('media_embedding') || capabilities.includes('embedding');
+  const settings = takesEmbeddings ? draft.embedding ?? previous : undefined;
+  if ((!takesEmbeddings && previous) || JSON.stringify(settings ?? {}) !== JSON.stringify(previous ?? {})) {
+    const params = {...(patch.params_json === undefined ? row.params_json : patch.params_json)};
+    if (settings && Object.keys(settings).length) params['embedding'] = settings;
+    else delete params['embedding'];
+    patch.params_json = Object.keys(params).length ? params : null;
   }
   return Object.keys(patch).length ? patch : null;
 }
@@ -552,6 +567,7 @@ export function reasoningStarveWarning(ctx: number | null): string | null {
   standalone: true,
   changeDetection: ChangeDetectionStrategy.OnPush,
   imports: [
+    EmbeddingFieldsComponent,
     HelmManagedBadgeComponent,
     TranslocoPipe,
     AppButtonComponent,
@@ -657,7 +673,7 @@ export function reasoningStarveWarning(ctx: number | null): string | null {
                     <span class="col-capability">
                       <span class="cap-badges">
                         @for (cap of rowCapabilities(m); track cap) {
-                          <app-badge tone="neutral" size="xs">{{ cap }}</app-badge>
+                          <app-badge tone="neutral" size="xs">{{ cap === 'media_embedding' ? ('admin.catalog.embedding.role' | transloco) : cap }}</app-badge>
                         }
                       </span>
                     </span>
@@ -809,7 +825,7 @@ export function reasoningStarveWarning(ctx: number | null): string | null {
                   }
                 </app-select>
               </app-form-field>
-              @if (selectedIsEndpoint()) {
+              @if (selectedIsEndpoint() && !formCapabilities().includes('media_embedding')) {
                 <app-form-field label="API shape">
                   <app-select
                     [value]="formClientProtocol()"
@@ -822,22 +838,27 @@ export function reasoningStarveWarning(ctx: number | null): string | null {
                   </app-select>
                 </app-form-field>
               }
-              <app-form-field label="Capabilities">
+              <app-form-field [label]="'admin.catalog.edit.capabilities' | transloco">
                 <fieldset class="cap-fieldset" [disabled]="creating()">
                   @for (c of capabilities; track c) {
                     <label class="cap-checkbox">
                       <app-checkbox
                         size="sm"
                         [checked]="formCapabilities().includes(c)"
-                        [ariaLabel]="c"
+                        [ariaLabel]="c === 'media_embedding' ? ('admin.catalog.embedding.role' | transloco) : c"
                         (changed)="toggleFormCapability(c, $event)"
                       />
-                      <span>{{ c }}</span>
+                      <span>{{ c === 'media_embedding' ? ('admin.catalog.embedding.role' | transloco) : c }}</span>
                     </label>
                   }
                 </fieldset>
               </app-form-field>
             </div>
+
+            @if (formCapabilities().includes('embedding') || formCapabilities().includes('media_embedding')) {
+              <app-embedding-fields prefix="add" [(settings)]="formEmbedding"
+                [pictures]="formCapabilities().includes('media_embedding')" [disabled]="creating()" />
+            }
 
             @if (selectedEndpointRef(); as endpointRef) {
               <div class="discover-pane" #discoverPane>
@@ -1484,10 +1505,10 @@ export function reasoningStarveWarning(ctx: number | null): string | null {
                         <app-checkbox
                           size="sm"
                           [checked]="editCapabilities().includes(c)"
-                          [ariaLabel]="c"
+                          [ariaLabel]="c === 'media_embedding' ? ('admin.catalog.embedding.role' | transloco) : c"
                           (changed)="toggleEditCapability(c, $event)"
                         />
-                        <span>{{ c }}</span>
+                        <span>{{ c === 'media_embedding' ? ('admin.catalog.embedding.role' | transloco) : c }}</span>
                       </label>
                     }
                   </fieldset>
@@ -1496,6 +1517,11 @@ export function reasoningStarveWarning(ctx: number | null): string | null {
               <p class="field-hint">
                 {{ (editCapabilitiesLocked() ? 'admin.catalog.edit.capabilitiesLocked' : 'admin.catalog.edit.capabilitiesHint') | transloco }}
               </p>
+
+              @if (editCapabilities().includes('embedding') || editCapabilities().includes('media_embedding')) {
+                <app-embedding-fields prefix="edit" [(settings)]="editEmbedding"
+                  [pictures]="editCapabilities().includes('media_embedding')" [disabled]="editSaving()" />
+              }
 
               @if (editTakesFamily()) {
                 <app-form-field [label]="'admin.catalog.edit.family' | transloco">
@@ -2417,6 +2443,7 @@ export class AdminCatalogComponent implements OnInit {
   readonly formProviderKey = signal('');
   // Default to ['chat', 'auxiliary'] — chat-capable LLMs always serve
   // auxiliary unless the operator explicitly unchecks it.
+  readonly formEmbedding = signal<EmbeddingSettings>({});
   readonly formCapabilities = signal<CatalogCapability[]>(['chat', 'auxiliary']);
   readonly formModelId = signal('');
   /** Upstream name when it differs from the model ID; empty = send the ID. */
@@ -2853,6 +2880,8 @@ export class AdminCatalogComponent implements OnInit {
     reasoningStarveWarning(this.formContextWindow()),
   );
 
+  readonly invalidPictureRoles = computed(() => this.formCapabilities().includes('media_embedding')
+    && this.formCapabilities().some(c => c !== 'embedding' && c !== 'media_embedding'));
   readonly liveVoiceSelected = computed(() => this.formCapabilities().includes('live_voice'));
   readonly imageGenerationSelected = computed(() => this.formCapabilities().includes('image_generation'));
   /** live_voice and image_generation are each a row's only capability. */
@@ -3118,7 +3147,7 @@ export class AdminCatalogComponent implements OnInit {
       (this.researchCapabilitiesSelected() || this.liveVoiceSelected() ||
         this.imageGenerationSelected() || !!this.formFamily().trim()) &&
       !this.researchConfigurationError() &&
-      this.liveVoiceExclusive() &&
+      this.liveVoiceExclusive() && !this.invalidPictureRoles() &&
       this.formCapabilities().length > 0
     );
   }
@@ -3227,6 +3256,10 @@ export class AdminCatalogComponent implements OnInit {
       this.formError.set('Select at least one capability.');
       return;
     }
+    if (this.invalidPictureRoles()) {
+      this.formError.set(this.transloco.translate('admin.catalog.embedding.onlyWithText'));
+      return;
+    }
     if (!this.liveVoiceExclusive()) {
       this.formError.set(this.transloco.translate(
         this.imageGenerationSelected()
@@ -3256,6 +3289,11 @@ export class AdminCatalogComponent implements OnInit {
       params['provider'] = this.formImageAdapter();
       params['ops'] = ['generate', 'edit'];
     }
+    if (capabilities.includes('media_embedding')) {
+      params['embedding'] = {api: 'content', ...this.formEmbedding()};
+    } else if (capabilities.includes('embedding') && Object.keys(this.formEmbedding()).length) {
+      params['embedding'] = this.formEmbedding();
+    }
     if (pricingId) params['pricing_id'] = pricingId;
     if (requestFields.fields) params['request_fields'] = requestFields.fields;
     if (this.researchCapabilitiesSelected()) {
@@ -3271,7 +3309,7 @@ export class AdminCatalogComponent implements OnInit {
     const candidate = this.subscriptionModels().find((m) => m.id === modelId) ?? null;
     if (candidate) {
       Object.assign(params, importedParams(candidate), voice && candidate.params ? {voice} : {});
-    } else if (this.selectedIsEndpoint()) {
+    } else if (this.selectedIsEndpoint() && !capabilities.includes('media_embedding')) {
       // A plain endpoint has no discovery routing: the admin's pick is the model's API shape.
       params['routing'] = {client_protocol: this.formClientProtocol()};
     }
@@ -3297,6 +3335,7 @@ export class AdminCatalogComponent implements OnInit {
       .subscribe({
         next: (created) => {
           this.addedWithWarnings.set(created?.request_fields_warnings?.length ? created : null);
+          this.formEmbedding.set({});
           this.formRequestFields.set('');
           this.formModelId.set('');
           this.formServedModelId.set('');
@@ -3444,6 +3483,7 @@ export class AdminCatalogComponent implements OnInit {
   readonly editRow = signal<CatalogModel | null>(null);
   readonly editLabel = signal('');
   readonly editServedModelId = signal('');
+  readonly editEmbedding = signal<EmbeddingSettings>({});
   readonly editCapabilities = signal<CatalogCapability[]>([]);
   readonly editFamily = signal('');
   /** The context window as typed ("200k", "200000"); empty = family default. */
@@ -3521,6 +3561,7 @@ export class AdminCatalogComponent implements OnInit {
     this.editLabel.set(m.display_label);
     this.editServedModelId.set(m.served_model_id ?? '');
     this.editCapabilities.set([...(m.capabilities ?? [])]);
+    this.editEmbedding.set((m.params_json?.['embedding'] as EmbeddingSettings) ?? {});
     this.editFamily.set(m.family);
     // The stored count as it is: a compact form would not always parse back
     // to the same number (128000 shows as "128k", which reads as 131072).
@@ -3573,6 +3614,7 @@ export class AdminCatalogComponent implements OnInit {
       contextWindow: this.editContextWindow(),
       voice: this.editVoice(),
       requestFields: this.editRequestFields(),
+      embedding: this.editEmbedding(),
     });
     if (!patch) {
       this.editRow.set(null);
@@ -3622,6 +3664,8 @@ export class AdminCatalogComponent implements OnInit {
     this.models.testModel(id).subscribe({
       next: (result) => {
         this.testResults.update((curr) => ({...curr, [id]: result}));
+        if (result.ok && this.models.models().find(m => m.id === id)?.capabilities
+          .some(c => c === 'embedding' || c === 'media_embedding')) this.models.loadModels();
         this.testing.set(null);
       },
       error: () => this.testing.set(null),

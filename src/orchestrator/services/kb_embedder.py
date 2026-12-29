@@ -51,10 +51,12 @@ def retry_delay(attempts: int) -> float:
 
 
 async def _embed_note(store: Any, service: Any, stamp: str, note: dict) -> bool:
-    """Embed what one note still lacks. False when its text has changed."""
+    """Embed what one note still lacks. False if the claim or chunks changed."""
     chunks = await store.list_chunks_to_embed(note["id"], stamp)
-    for start in range(0, len(chunks), DEFAULT_MAX_EMBED_BATCH):
-        part = chunks[start : start + DEFAULT_MAX_EMBED_BATCH]
+    # A slow server may never finish a full batch before the deadline.
+    batch_size = max(1, DEFAULT_MAX_EMBED_BATCH >> (note["embed_attempts"] - 1))
+    for start in range(0, len(chunks), batch_size):
+        part = chunks[start : start + batch_size]
         vectors = await asyncio.wait_for(
             service.embed_batch(
                 [
@@ -72,13 +74,16 @@ async def _embed_note(store: Any, service: Any, stamp: str, note: dict) -> bool:
         )
         stored = await store.store_chunk_vectors(
             note["id"],
-            note["blob_sha"],
+            note["embed_after"],
             stamp,
-            [(chunk["id"], vector) for chunk, vector in zip(part, vectors)],
+            [
+                (chunk["id"], vector)
+                for chunk, vector in zip(part, vectors, strict=True)
+            ],
         )
         if not stored:
             return False
-    return await store.finish_note_embedding(note["id"], note["blob_sha"], stamp)
+    return await store.finish_note_embedding(note["id"], note["embed_after"], stamp)
 
 
 async def embed_due_notes(
@@ -93,7 +98,8 @@ async def embed_due_notes(
     failures = 0
     for position, note in enumerate(notes):
         try:
-            await _embed_note(store, service, stamp, note)
+            if not await _embed_note(store, service, stamp, note):
+                await store.release_notes_to_embed([note])
             failures = 0
         except Exception as exc:
             failures += 1
@@ -110,64 +116,24 @@ async def embed_due_notes(
                 reason[:300],
             )
             await store.defer_note_embedding(
-                note["id"], note["blob_sha"], delay, reason[:500]
+                note["id"], note["embed_after"], delay, reason[:500]
             )
             if failures >= _FAILURES_IN_A_ROW:
-                await store.release_notes_to_embed(
-                    [n["id"] for n in notes[position + 1 :]]
-                )
+                await store.release_notes_to_embed(notes[position + 1 :])
                 return len(notes), True
     return len(notes), False
 
 
-class KbEmbedder:
+class EmbedderBell:
     """The worker of one application, and the bell a write rings for it."""
 
     def __init__(self) -> None:
         self._bell: Optional[asyncio.Event] = None
 
     def wake(self) -> None:
-        """A note was stored. Does nothing while no loop runs here."""
+        """New work is available. Does nothing while no loop runs here."""
         if self._bell is not None:
             self._bell.set()
-
-    async def run(
-        self,
-        store: Any,
-        shutdown: asyncio.Event,
-        *,
-        embedding_service_factory: Callable[[], Awaitable[Any]],
-    ) -> None:
-        """Embed until shutdown.
-
-        The embedding service is resolved anew for every busy spell, so a model
-        chosen in Admin → Models counts without a restart. Without one the
-        notes wait; reading and searching by words go on.
-        """
-        self._bell = asyncio.Event()
-        logger.info("KB embedder started (poll=%ds)", POLL_SECONDS)
-        try:
-            while not shutdown.is_set():
-                self._bell.clear()
-                pause = POLL_SECONDS
-                try:
-                    if await store.has_notes_to_embed():
-                        service = await embedding_service_factory()
-                        while service is not None and not shutdown.is_set():
-                            claimed, down = await embed_due_notes(store, service)
-                            if down or not claimed:
-                                # The next write must not start the same wait
-                                # for a dead server at once.
-                                pause = 2 * POLL_SECONDS if down else pause
-                                break
-                        if service is None:
-                            pause = 4 * POLL_SECONDS
-                except Exception:
-                    logger.exception("kb_embedder: round failed")
-                await self._rest(shutdown, pause, wakeable=pause == POLL_SECONDS)
-        finally:
-            self._bell = None
-        logger.info("KB embedder stopped")
 
     async def _rest(
         self, shutdown: asyncio.Event, seconds: float, *, wakeable: bool
@@ -186,4 +152,45 @@ class KbEmbedder:
             await asyncio.gather(*waits, return_exceptions=True)
 
 
-__all__ = ["KbEmbedder", "embed_due_notes", "retry_delay"]
+class KbEmbedder(EmbedderBell):
+    async def run(
+        self,
+        store: Any,
+        shutdown: asyncio.Event,
+        *,
+        embedding_service_factory: Callable[[], Awaitable[Any]],
+    ) -> None:
+        """Embed until shutdown.
+
+        The embedding service is resolved anew before every round, so a model
+        chosen in Admin → Models counts without a restart. Without one the
+        notes wait; reading and searching by words go on.
+        """
+        self._bell = asyncio.Event()
+        logger.info("KB embedder started (poll=%ds)", POLL_SECONDS)
+        try:
+            while not shutdown.is_set():
+                self._bell.clear()
+                pause = POLL_SECONDS
+                try:
+                    if await store.has_notes_to_embed():
+                        while not shutdown.is_set():
+                            service = await embedding_service_factory()
+                            if service is None:
+                                pause = 4 * POLL_SECONDS
+                                break
+                            claimed, down = await embed_due_notes(store, service)
+                            if down or not claimed:
+                                # The next write must not start the same wait
+                                # for a dead server at once.
+                                pause = 2 * POLL_SECONDS if down else pause
+                                break
+                except Exception:
+                    logger.exception("kb_embedder: round failed")
+                await self._rest(shutdown, pause, wakeable=pause == POLL_SECONDS)
+        finally:
+            self._bell = None
+        logger.info("KB embedder stopped")
+
+
+__all__ = ["EmbedderBell", "KbEmbedder", "embed_due_notes", "retry_delay"]

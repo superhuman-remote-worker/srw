@@ -31,8 +31,12 @@ from shared.runtime.services.knowledge_store import KnowledgeRecord, KnowledgeSt
 def _make_store():
     """Create a KnowledgeStore with mocked db and embedding_service."""
     mock_db = AsyncMock()
+    mock_db.acquire = MagicMock()
+    mock_db.acquire.return_value.__aenter__.return_value = mock_db
+    mock_db.transaction = MagicMock()
     mock_embed = AsyncMock()
     mock_embed.embed = AsyncMock(return_value=[0.1, 0.2, 0.3])
+    mock_embed.embed_query = AsyncMock(return_value=[0.1, 0.2, 0.3])
     store = KnowledgeStore(db=mock_db, embedding_service=mock_embed)
     return store, mock_db, mock_embed
 
@@ -406,7 +410,7 @@ class TestUpsertNotePriorityCoalesceSentinel:
         assert "COALESCE($18, 1)" in insert_call[0][0]
         # $18 is still bound as None -- the VALUES-list COALESCE (not Python)
         # is what turns it into 1 for the genuinely-new row.
-        assert insert_call[0][-1] is None
+        assert insert_call[0][18] is None
 
     @pytest.mark.asyncio
     async def test_insert_branch_on_conflict_preserves_existing_not_excluded(self):
@@ -589,26 +593,6 @@ class TestHybridSearch:
         mock_db.fetch.assert_not_called()
 
     @pytest.mark.asyncio
-    async def test_single_project_uses_single_function(self):
-        store, mock_db, _ = _make_store()
-        mock_db.fetch.return_value = []
-
-        await store.hybrid_search(project_id=uuid.uuid4(), query="test")
-        query = mock_db.fetch.call_args[0][0]
-        assert "knowledge_hybrid_search" in query
-
-    @pytest.mark.asyncio
-    async def test_multi_project_uses_multi_function(self):
-        store, mock_db, _ = _make_store()
-        mock_db.fetch.return_value = []
-
-        await store.hybrid_search(
-            project_ids=[uuid.uuid4(), uuid.uuid4()], query="test"
-        )
-        query = mock_db.fetch.call_args[0][0]
-        assert "knowledge_multi_project_hybrid_search" in query
-
-    @pytest.mark.asyncio
     async def test_project_ids_takes_priority(self):
         store, mock_db, _ = _make_store()
         mock_db.fetch.return_value = []
@@ -616,8 +600,7 @@ class TestHybridSearch:
         pid = uuid.uuid4()
         pids = [uuid.uuid4(), uuid.uuid4()]
         await store.hybrid_search(project_id=pid, project_ids=pids, query="test")
-        query = mock_db.fetch.call_args[0][0]
-        assert "multi_project" in query
+        assert mock_db.fetch.call_args.args[3] == pids
 
     @pytest.mark.asyncio
     async def test_calls_embed_for_query(self):
@@ -625,7 +608,7 @@ class TestHybridSearch:
         mock_db.fetch.return_value = []
 
         await store.hybrid_search(project_id=uuid.uuid4(), query="search term")
-        mock_embed.embed.assert_called_once_with("search term")
+        mock_embed.embed_query.assert_awaited_once_with("search term")
 
     @pytest.mark.asyncio
     async def test_returns_knowledge_records(self):

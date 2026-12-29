@@ -569,3 +569,22 @@ def test_unambiguous_indented_code_only():
             assert (
                 move(prefix + indent + link, {SOUP: NEW}) == prefix + indent + changed
             )
+
+
+def test_picture_labels_use_the_visible_text_of_both_destinations():
+    links = link_targets(
+        "[![Plan](small.png)](big.png) ![[a.png|300]] ![[a.png|300x200]] "
+        "[[a.png|300]] ![[a.png#top|One   two|three]] ![](none.png) "
+        "[Long \n line](b.pdf) " + "[a\0\ud800" + "x" * 510 + "](c.pdf)"
+    )
+    assert [(link.ref, link.label) for link in links] == [
+        ("small.png", "Plan"),
+        ("big.png", "Plan"),
+        ("a.png", None),
+        ("a.png", None),
+        ("a.png", "300"),
+        ("a.png", "One two|three"),
+        ("none.png", None),
+        ("b.pdf", "Long line"),
+        ("c.pdf", "a\ufffd\ufffd" + "x" * 497),
+    ]

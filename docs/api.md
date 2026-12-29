@@ -68,9 +68,12 @@ installation's `release_version`, `source_revision`, the
 `cockpit_url`. `job_idempotency_key: true` there says that creating a job
 takes an [`idempotency_key`](#repeat-a-creation-safely), and `knowledge_api`
 lists what the [knowledge base routes](#knowledge-bases) can do (`read`,
-`write`, `changes`, `history`, `move`, `batch`, `files`). Check for `files` before
-using [files and pictures](#files-and-pictures). Older servers may omit
-`knowledge_api` entirely.
+`write`, `changes`, `history`, `move`, `batch`, `files`, `pictures`). Check for
+`files` before using [files and pictures](#files-and-pictures) and for
+`pictures` before sending `kind` in a [search](#search). This flag tells you
+the server supports file results. Check `index.files.embedding` on the
+project's knowledge base to see if picture search is enabled. Older servers
+may omit `knowledge_api` entirely.
 `GET /api/users/me/capabilities` returns what its owner may use (the resolved
 grants). These routes work with any token.
 
@@ -1304,6 +1307,53 @@ On `409 Conflict`, fetch the connector again and reconcile the edits before
 retrying. The separate `policy_revision` tracks availability and sharing.
 The linked connector manifest mirrors the selection as `spec.toolSelection`.
 
+## Search models for knowledge bases
+
+Admins can read both defaults with `GET /api/admin/providers/embedding`.
+To preview the effect of a change, append `?text=notes-model&pictures=photo-model`
+or just `?text=notes-model` for text only. A preview makes no model requests.
+
+`PUT /api/admin/providers/embedding` tests only newly selected roles and saves
+both defaults in one transaction. Keeping the text model and clearing pictures
+makes no model requests. Both fields are required.
+
+```json
+{"text": "notes-model", "pictures": "photo-model"}
+```
+
+Use `"pictures": null` for text only. For one model, send the same ID twice.
+It must have both roles. GET and PUT return the same shape.
+
+```json
+{
+  "text": "notes-model",
+  "pictures": "photo-model",
+  "mode": "two",
+  "pictures_outside": true,
+  "pictures_waiting": 120,
+  "notes": {"notes": 2140, "knowledge_bases": 12, "waiting": 5}
+}
+```
+
+The mode is `text`, `two` or `one`. An unset pin is `null`. The destination
+flag is `null` if no picture model is selected or its address cannot be
+resolved. For a saved choice, `pictures_waiting` counts picture files still
+waiting for a vector across all bases. It is zero when picture search is off
+and `null` for a picture preview or an unavailable index or model.
+
+Add `notes.notes` (outdated vectors) and `notes.waiting` (missing vectors) to
+get the total remaining notes. `notes.knowledge_bases` counts bases with
+outdated vectors. The `notes` object is `null` when the text model or index
+is unavailable. For note counts alone, use
+`GET /api/admin/providers/embedding/impact?model_id=notes-model`.
+
+The individual endpoints `PUT /api/admin/providers/defaults/embedding` and
+`PUT /api/admin/providers/defaults/media_embedding` still accept
+`{"model": "model-id"}` or an empty model string to clear the pin.
+The catalog row's `params_json.embedding.api` selects `content` (default)
+or `messages` for pictures, questions and text. See
+[Search in pictures](models.md#search-in-pictures) for the test and recipes.
+
 ## Knowledge bases
 
 A project keeps Markdown notes, pictures and other files in a Git repository.
@@ -1497,6 +1547,7 @@ curl "$SRW/api/knowledge/search" -H "Authorization: Bearer $TOKEN" \
 |---|---|
 | `query` | What to search for. |
 | `mode` | `hybrid` (the default) by meaning and words, as SRW's agents search; `words`; `exact` for a text and `regex` for a regular expression, both line by line and in any upper or lower case. |
+| `kind` | `"note"`, `"file"` or a list of these. Leave it out to search both. |
 | `bases` | IDs of the knowledge bases to search, at most 16. Leave it out for all of yours. |
 | `type`, `status`, `tag`, `tag_mode`, `path_prefix`, `modified_after`, `modified_before` | As for the list. Without `status` only active notes are searched. |
 | `properties` | Header fields: `{"course": "starter", "due": {"lte": "2027-01-31"}}`. |
@@ -1506,11 +1557,54 @@ curl "$SRW/api/knowledge/search" -H "Authorization: Bearer $TOKEN" \
 Each entry of `hits` has the `note` without its text. For `hybrid` and `words`
 it also has the `score`, the `section` and a `snippet`; for `exact` and `regex`
 the `line` in the file, its `text`, and the lines `before` and `after`. Those
-two also answer `total`, the number of matching lines.
+two also answer `total`, the number of matching lines, and `matching_notes`.
+Files do not contribute to either count.
 
-`mode` in the answer is the one that ran. When the search by meaning is not
-available it is `words`, and `notice` says why. `pending` counts the notes that
-cannot be found by meaning yet.
+The `files` list holds up to five results alongside the notes. With
+`"kind": "note"` it is empty. With `"kind": "file"`, `limit` applies to files,
+`hits` is empty and only the picture model can receive the question.
+
+* In `words` and `hybrid` modes, SRW looks for words in paths and link labels.
+  It recognises English and German word forms and ignores stop words in
+  either language. A name or label match needs at least half the remaining words.
+  In a files-only search, one word is enough, except for pictures when
+  the model compared what they show. More matching words rank
+  first, then rarer words, then newer files.
+* In `hybrid` mode, a configured picture model also finds JPEG, PNG, GIF
+  and WebP files by what they show. Only pictures indexed with the current
+  model and settings qualify. Combined searches apply the picture model's
+  **Lowest score** (`min_score`, a cosine similarity) to these matches.
+  A files-only search includes the nearest pictures even below that score.
+* SRW combines the two rankings by adding `1 / (60 + rank)` for each list
+  where a file appears. Ranks start at 1. Two paths to the same picture
+  count separately.
+* In `exact` and `regex` modes, SRW compares the text or pattern with each
+  label and the path below `knowledge/`, ignoring case.
+* Files count as active. A type, tag or header filter excludes them.
+  Folder and date filters apply. Connected bases have no file results.
+
+Each file gives `path`, `version`, `size` and `kind` as in the
+[file list](#list-and-read), plus `kb_id`, `media_type` from the extension,
+`modified_at` (or `null`), a `score` for ordering files and `links`.
+This score comes from the combined ranks and cannot be compared to `min_score`.
+`links.in` counts the notes that show it. `links.incoming` lists up to ten
+of them, active notes first, each with `id`, `title` and `label` (or `null`).
+Use `GET /api/knowledge/bases/{kb_id}/files/{path}` to read the current file.
+Search and links reflect the last index update.
+
+`mode`, `notice` and `pending` describe the note search. When meaning is
+unavailable, `mode` is `words` and `notice` says why. `pending` counts the
+notes that cannot be found by meaning yet.
+
+The answer always includes `files_notice` and `pending_files`.
+`files_notice` is normally `null`. It explains when the picture model
+did not answer and only names and labels were searched, or when the model
+has no lowest score. Both models have five seconds together to embed the
+question. When they are the same model, SRW asks once.
+`pending_files` counts picture paths within the selected bases and filters
+still waiting for a vector, regardless of the query words. It excludes
+permanent failures. Without a picture model the notice is `null` and the
+count is zero.
 
 ### Write notes
 
@@ -1922,12 +2016,26 @@ for example `red%20bowl.png` for `red bowl.png`.
 
 #### List and read
 
+`GET /api/knowledge/bases/{id}` reports picture indexing in `index.files`.
+For a project it gives file and picture counts (`total`, `pictures`), the
+numbers of pictures `ready`, `pending` and `failed`, and the picture model
+settings. `embedding` is `on` or `off`, `model` is the label or `null`, and
+`outside` is a boolean or `null` when the destination is unknown or unset.
+For a connected knowledge base `index.files` is `null`.
+
 `GET …/files` lists the contents of the knowledge folder in Git. Use
 `?path_prefix=knowledge/pics/` to narrow the list. The answer has `total` and
 `files`. Each entry gives `path`, `size` in bytes, `version` (the Git blob ID)
 and `kind` (`note` or `file`). For notes, `note_id` gives the last indexed ID
 or `null`. Check `pending` before using it. While `pending` is true the index
 has yet to see this version. If the index skipped it, `error` says why.
+Add `?include=links` to see which notes show each entry of kind `file`.
+Its `links` field has the same form as in [search](#search).
+
+Picture entries also have an `index` object. Its `embedding` is `ready`,
+`pending`, `failed` or `off`. Its `error` gives the reason for a failure
+or is `null`. A new picture in Git can be `pending` before the index has
+seen it. HEIC and SVG files report `failed` without a model request.
 
 `GET …/files/{path}` returns the exact bytes, even for a note with a broken
 header. SRW checks that the bytes match the version in Git. Add `?commit=<id>`

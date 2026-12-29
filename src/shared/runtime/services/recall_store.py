@@ -1224,7 +1224,7 @@ class RecallStore:
         """
         budget = budget_tokens or self.budget_tokens
 
-        context_embedding = await self.embedding_service.embed(context_text)
+        context_embedding = await self.embedding_service.embed_query(context_text)
         candidates = await self.hybrid_search(
             query_text=context_text,
             query_embedding=context_embedding,

@@ -9,6 +9,7 @@ from collections import defaultdict
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from functools import cache
+from itertools import groupby
 from urllib.parse import quote, unquote
 
 import yaml
@@ -26,6 +27,28 @@ class Named:
 
 def _fold(value: str) -> str:
     return unicodedata.normalize("NFC", value).casefold()
+
+
+def file_words(text: str) -> str:
+    """The words of a path or a label, and the parts of loginFlow2 beside it."""
+    words = []
+    for keep, chars in groupby(
+        unicodedata.normalize("NFC", text), lambda c: c.isalpha() or c.isdigit()
+    ):
+        if not keep:
+            continue
+        word = "".join(chars)
+        words.append(word)
+        start = 0
+        for i in range(1, len(word)):
+            left, right = word[i - 1], word[i]
+            capital = left.islower() and right.isupper()
+            if capital or left.isdigit() != right.isdigit():
+                words.append(word[start:i])
+                start = i
+        if start:
+            words.append(word[start:])
+    return unicodedata.normalize("NFC", " ".join(words).lower())
 
 
 def _stem(name: str) -> str:
@@ -195,6 +218,7 @@ class Link:
     code: bool = False
     related: bool = False
     embed: bool = False
+    label: str | None = None
 
     @property
     def slug(self) -> str:
@@ -310,16 +334,22 @@ def _code(body: str) -> bytearray:
     return mask
 
 
-def _target(raw: str, start: int, markdown: bool, **options: bool) -> Link | None:
+def _target(
+    raw: str, start: int, markdown: bool, label: str = "", **options: bool
+) -> Link | None:
     if not markdown:
-        raw = raw.partition("|")[0].rstrip("\\")
+        raw, _, label = raw.partition("|")
+        raw = raw.rstrip("\\")
     scan = _ESCAPE.sub("xx", raw) if markdown and "\\" in raw else raw
     raw = raw[: len(scan.partition("#")[0])]
     ref = raw.strip()
     if not ref or _external(ref):
         return None
     start += len(raw) - len(raw.lstrip())
-    return Link(ref, markdown, start, start + len(ref), **options)
+    label = storable_text(" ".join(label.split())[:500])
+    if not markdown and options.get("embed") and re.fullmatch(r"\d+(?:x\d+)?", label):
+        label = ""
+    return Link(ref, markdown, start, start + len(ref), label=label or None, **options)
 
 
 def _matches(body: str) -> Iterator[re.Match[str]]:
@@ -340,10 +370,19 @@ def body_links(body: str, *, related: bool = False) -> list[Link]:
     for match in _matches(body):
         matched = True
         kind = match.lastgroup
+        label = ""
+        if match["label"]:
+            start, end = match.span("label")
+            if match["label"].startswith("!["):
+                picture = _LINK.fullmatch(match.string, start + 1, end)
+                if picture and picture["label"] is not None:
+                    start, end = picture.span("label")
+            label = body[start:end]
         link = _target(
             body[slice(*match.span(kind))],
             match.start(kind),
             kind != "wiki",
+            label=label,
             angle=kind == "angle",
             embed=match.start() > 0 and body[match.start() - 1] == "!",
             code=bool(mask[match.start()]),
@@ -447,6 +486,28 @@ def _values(header: str, structure: list | None = None) -> Iterator[_Value]:
             ):
                 continue
         yield from visit(value, related)
+
+
+def property_links(properties: Mapping[str, object]) -> Iterator[Link]:
+    """Read the decoded header values retained in the note index."""
+
+    def visit(value: object, related: bool) -> Iterator[Link]:
+        if isinstance(value, str):
+            yield from body_links(value, related=related)
+        elif isinstance(value, list):
+            # Unquoted [[name]] reaches the JSON header as a nested list.
+            match value:
+                case [[str(name)]] if "[" not in name and "]" not in name:
+                    yield from body_links(f"[[{name}]]", related=related)
+                    return
+            for item in value:
+                yield from visit(item, related)
+        elif isinstance(value, dict):
+            for item in value.values():
+                yield from visit(item, False)
+
+    for name, value in properties.items():
+        yield from visit(value, name == "related")
 
 
 def link_targets(text: str) -> list[Link]:

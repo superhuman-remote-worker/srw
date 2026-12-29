@@ -147,6 +147,8 @@ def clear_env_route(env_keys: dict[str, Any], prefix: str) -> None:
     for suffix in (
         "MODEL",
         "SERVED_MODEL",
+        "RECIPE",
+        "DIMENSIONS",
         REQUEST_FIELDS_ENV_SUFFIX,
         "API_KEY",
         TLS_PINNED_CERT_SUFFIX,
@@ -626,6 +628,25 @@ async def inject_model_credentials(
     return None
 
 
+def _set_embedding_facts(
+    env_keys: dict[str, Any], prefix: str, meta: model_registry.ModelMeta | None
+) -> None:
+    if prefix in ("EMBEDDING", "KB_EMBEDDING"):
+        facts = (meta.embedding if meta else None) or {}
+        env_keys[f"{prefix}_DIMENSIONS"] = str(
+            facts.get("dimensions")
+            or os.getenv(f"{prefix}_DIMENSIONS")
+            or os.getenv("EMBEDDING_DIMENSIONS")
+            or 4096
+        )
+        # Carry the conversation wrapper with the recipe in the existing
+        # dispatch field. An empty recipe still means infer it by model name.
+        if facts.get("api") == "messages":
+            env_keys[f"{prefix}_RECIPE"] = "messages:" + facts.get("recipe", "")
+        elif facts.get("recipe"):
+            env_keys[f"{prefix}_RECIPE"] = facts["recipe"]
+
+
 async def inject_env_key_credentials(
     *,
     env_keys: dict,
@@ -670,6 +691,10 @@ async def inject_env_key_credentials(
     pin_name = f"{prefix}_{TLS_PINNED_CERT_SUFFIX}"
     env_keys.pop(pin_name, None)
     env_keys.setdefault(f"{prefix}_MODEL", model_id)
+
+    if prefix in ("EMBEDDING", "KB_EMBEDDING"):
+        env_keys.pop(f"{prefix}_DIMENSIONS", None)
+        env_keys.pop(f"{prefix}_RECIPE", None)
 
     # A complete caller-supplied pair (an endpoint name AND its key, e.g. a
     # project owner's BYO EMBEDDING_BASE_URL + EMBEDDING_API_KEY) involves no
@@ -792,8 +817,10 @@ async def inject_env_key_credentials(
                     env_keys[pin_name] = pin_wire
             if api_key:
                 env_keys[f"{prefix}_API_KEY"] = api_key
+            _set_embedding_facts(env_keys, prefix, meta)
         return
 
+    _set_embedding_facts(env_keys, prefix, meta)
     provider = meta.api_key_ref if meta is not None else provider_of_model(model_id)
     # Same contract as the model-section injector: a provider-key row has no
     # endpoint of its own, so the resolved key belongs to the provider's
@@ -1144,6 +1171,8 @@ async def inject_image_credentials(
 async def inject_system_kb_embedding_profile(
     env_keys: dict[str, Any],
     *,
+    model_id: str | None = None,
+    capability: str = "embedding",
     dependencies: DispatchCredentialDependencies,
 ) -> str | None:
     """Inject the stable, system-owned embedding profile for knowledge bases.
@@ -1162,7 +1191,10 @@ async def inject_system_kb_embedding_profile(
     for key in [key for key in env_keys if key.startswith(prefix)]:
         del env_keys[key]
 
-    model_id = await dependencies.store.resolve_default_for_capability("embedding")
+    if model_id is None:
+        model_id = await dependencies.store.resolve_default_for_capability(capability)
+    if not model_id and capability == "media_embedding":
+        return None
     if not model_id:
         # Dev/compose compatibility: the central indexer historically used the
         # orchestrator's EMBEDDING_* environment when no catalog pin existed.
@@ -1185,6 +1217,8 @@ async def inject_system_kb_embedding_profile(
         fallback = EmbeddingService()
         if not fallback.api_key:
             return None
+        if recipe := os.getenv("EMBEDDING_RECIPE"):
+            env_keys["KB_EMBEDDING_RECIPE"] = recipe
         # No KB_EMBEDDING_TLS_PINNED_CERT: this profile has no endpoint row,
         # so no pin (the wipe on entry removed any earlier one).
         env_keys.update(
@@ -1193,7 +1227,8 @@ async def inject_system_kb_embedding_profile(
                 "KB_EMBEDDING_MODEL": fallback.model,
                 "KB_EMBEDDING_BASE_URL": fallback.base_url,
                 "KB_EMBEDDING_API_KEY": fallback.api_key,
-                "KB_EMBEDDING_DIMENSIONS": str(fallback.expected_dimensions),
+                "KB_EMBEDDING_DIMENSIONS": os.getenv("KB_EMBEDDING_DIMENSIONS")
+                or str(fallback.expected_dimensions),
             }
         )
         return fallback.model
@@ -1208,14 +1243,17 @@ async def inject_system_kb_embedding_profile(
         model_id=model_id,
         user_id=None,
         resolved_keys=system_keys,
-        capability="embedding",
+        capability=capability,
         dependencies=dependencies,
     )
 
     try:
-        meta = await dependencies.resolve_model(model_id, capability="embedding")
+        meta = await dependencies.resolve_model(model_id, capability=capability)
     except UnknownModelError:
         meta = None
+    if capability == "media_embedding" and meta is None:
+        env_keys.pop("KB_EMBEDDING_API_KEY", None)
+        return None
     env_keys["KB_EMBEDDING_PROVIDER"] = (
         meta.provider if meta is not None and meta.provider else "local"
     )
@@ -1226,11 +1264,6 @@ async def inject_system_kb_embedding_profile(
         # back to their registry/key-reference identity (never the key value).
         profile_anchor = meta.endpoint_id or meta.api_key_ref or meta.model_id
         env_keys["KB_EMBEDDING_PROFILE_ID"] = f"{meta.origin}:{profile_anchor}"
-    env_keys["KB_EMBEDDING_DIMENSIONS"] = str(
-        os.environ.get("KB_EMBEDDING_DIMENSIONS")
-        or os.environ.get("EMBEDDING_DIMENSIONS")
-        or "4096"
-    )
     return model_id
 
 

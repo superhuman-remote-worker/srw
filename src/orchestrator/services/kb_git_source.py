@@ -44,7 +44,7 @@ class KnowledgeGitSnapshot(Protocol):
     """An immutable view of a knowledge repository at one git ref."""
 
     async def list_tree(self) -> list[dict[str, Any]]:
-        """Return safe Markdown blobs as ``{path, type, sha}`` entries."""
+        """Return tree entries including non-notes if the source lists files."""
 
     async def get_file(self, path: str) -> str | None:
         """Return a UTF-8 Markdown blob, or ``None`` when it is not in the tree."""
@@ -52,6 +52,8 @@ class KnowledgeGitSnapshot(Protocol):
 
 class KnowledgeGitSource(Protocol):
     """Provider-neutral source used by the KB reindexer."""
+
+    lists_files: bool
 
     async def get_head(self) -> str | None:
         """Resolve the configured branch (or remote default) to a commit SHA."""
@@ -994,28 +996,33 @@ class _GiteaSnapshot:
             )
             return None
 
-    async def last_changes(self, paths: set[str]) -> dict[str, datetime]:
+    async def last_changes(self, paths: set[str]) -> dict[str, datetime | None]:
         """When each of these files last changed, from the commits.
 
         Walks back from this snapshot until every file is accounted for, so a
         few changed files cost one request and a whole vault one per 50
-        commits. A file whose commit is not found is left out.
+        commits. None means the history ran out. A failed read leaves the
+        missing paths out so that we can try them again.
         """
         read = getattr(self._client, "get_commits", None)
-        missing, found = set(paths), {}
+        missing = set(paths)
+        found: dict[str, datetime | None] = {}
         if read is None:
             return found
         for page in range(1, _MAX_COMMIT_PAGES + 1):
             commits = await read(
                 self._repo_name, sha=self._ref, page=page, limit=50, files=True
             )
-            for commit in commits or []:
+            if commits is None:
+                return found
+            for commit in commits:
                 for path in missing.intersection(commit["files"]):
                     with contextlib.suppress(ValueError):
                         found[path] = datetime.fromisoformat(commit["committed_at"])
                     missing.discard(path)
             if not missing or not commits:
                 break
+        found.update(dict.fromkeys(missing))
         return found
 
     def close(self) -> None:
@@ -1036,6 +1043,8 @@ class _GiteaSnapshot:
 
 class GiteaKnowledgeGitSource:
     """Thin source adapter over the native-project ``GiteaClient``."""
+
+    lists_files = True
 
     def __init__(
         self,
@@ -1156,6 +1165,8 @@ class _RemoteSnapshot:
 
 class RemoteKnowledgeGitSource:
     """Read an external git repository through disposable bare snapshots."""
+
+    lists_files = False
 
     def __init__(
         self,

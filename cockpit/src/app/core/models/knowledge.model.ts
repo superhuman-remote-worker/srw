@@ -26,7 +26,20 @@ export interface Base {
   notes: number;
   types: Record<string, number>;
   tags: Record<string, number>;
-  index: {skipped: {path: string; reason: string}[]};
+  index: {
+    pending?: number;
+    skipped: {path: string; reason: string}[];
+    files?: {
+      total: number;
+      pictures: number;
+      ready: number;
+      pending: number;
+      failed: number;
+      embedding: 'on' | 'off';
+      model: string | null;
+      outside: boolean | null;
+    } | null;
+  };
   limits?: {note_bytes: number; file_bytes?: number};
 }
 
@@ -87,9 +100,23 @@ export interface Version {
 export type DeletedNote = Pick<Note, 'id' | 'path' | 'type' | 'title'> & {deleted_at: string};
 
 export interface FileEntry {
+  index?: {embedding: 'ready' | 'pending' | 'failed' | 'off'; error: string | null};
   path: string;
   version?: string;
   kind: 'note' | 'file';
+  size?: number | null;
+  media_type?: string;
+  modified_at?: string | null;
+  links?: {in: number; incoming: (Link & {label: string | null})[]};
   note_id?: string | null;
   error?: string | null;
+}
+
+export interface FileHit extends FileEntry {
+  kind: 'file';
+  kb_id: string;
+  score: number;
+  media_type: string;
+  modified_at: string | null;
+  size: number | null;
 }

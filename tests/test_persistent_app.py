@@ -8795,6 +8795,8 @@ class TestAttachSessionRebinds:
             "EMBEDDING_PROVIDER",
             "EMBEDDING_MODEL",
             "EMBEDDING_SERVED_MODEL",
+            "EMBEDDING_DIMENSIONS",
+            "EMBEDDING_RECIPE",
             "EMBEDDING_BASE_URL",
             "EMBEDDING_API_KEY",
             "EMBEDDING_TLS_PINNED_CERT",

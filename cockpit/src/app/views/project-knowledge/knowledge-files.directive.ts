@@ -3,13 +3,13 @@ import {
   ViewContainerRef, inject, signal,
 } from '@angular/core';
 import {MarkdownComponent, MarkdownService} from 'ngx-markdown';
-import {EMPTY, Subject, Subscription, catchError, map, mergeMap, of, tap} from 'rxjs';
+import {Subscription, map, of} from 'rxjs';
 import {KnowledgeMarkdownService, indexKnowledgeTargets} from './knowledge-markdown';
 import {Note} from '../../core/models/knowledge.model';
 import {newRequestId} from '../../core/util/request-id';
 import {KnowledgeService} from '../../core/services/knowledge.service';
 import {Preview, previewLookup} from './draft-files';
-import {KnowledgeFile} from './knowledge-file';
+import {KnowledgeFile, KnowledgeFileQueue} from './knowledge-file';
 import {KnowledgeFileComponent} from './knowledge-file.component';
 
 @Directive({
@@ -32,11 +32,8 @@ export class KnowledgeFilesDirective implements OnChanges, OnDestroy {
   private readonly host = inject<ElementRef<HTMLElement>>(ElementRef).nativeElement;
   private readonly views = inject(ViewContainerRef);
   private readonly ready = this.markdown.ready.subscribe(() => this.render());
-  private readonly files = new Map<string, KnowledgeFile>();
-  private readonly queue = new Subject<KnowledgeFile>();
-  private readonly pictures = new Map<Element, KnowledgeFile>();
+  private files!: KnowledgeFileQueue;
   private readonly headings = new Map<string, HTMLElement>();
-  private observer?: IntersectionObserver;
   private requests = new Subscription();
 
   ngOnChanges(changes: SimpleChanges): void {
@@ -56,27 +53,18 @@ export class KnowledgeFilesDirective implements OnChanges, OnDestroy {
 
   private clear(): void {
     this.requests.unsubscribe();
-    this.observer?.disconnect();
-    this.pictures.clear();
+    this.files?.dispose();
     this.headings.clear();
     this.views.clear();
-    for (const file of this.files.values()) file.dispose();
-    this.files.clear();
   }
 
   private render(): void {
     this.clear();
     this.unavailable.set(false);
     this.requests = new Subscription();
-    this.requests.add(this.queue.pipe(
-      mergeMap(file => this.api.file(this.projectId, file.path).pipe(
-        tap(blob => file.received(blob)),
-        catchError(error => {
-          file.failed(error.status === 404);
-          return EMPTY;
-        }),
-      ), 3),
-    ).subscribe());
+    this.files = new KnowledgeFileQueue(this.api, this.projectId, {
+      root: this.host.closest('app-project-detail-page'), rootMargin: '300px 0px',
+    });
 
     for (const heading of this.host.querySelectorAll<HTMLElement>('h1, h2, h3, h4, h5, h6')) {
       heading.id = 'kb-heading-' + newRequestId();
@@ -146,12 +134,11 @@ export class KnowledgeFilesDirective implements OnChanges, OnDestroy {
               continue;
             }
 
-            const file = this.files.get(target.path) ??
-              new KnowledgeFile(target.path, item => this.queue.next(item));
-            this.files.set(file.path, file);
+            const file = this.files.get(target.path);
+            if (ref.embed && !preview) card.setInput('project', this.projectId);
             card.setInput('file', file);
             if (local && file.state() === 'idle') file.received(local);
-            if (ref.embed && !local) this.observe(card.location.nativeElement, file);
+            if (ref.embed && !local) this.files.observe(card.location.nativeElement, file);
           }
         },
         error: () => {
@@ -160,24 +147,6 @@ export class KnowledgeFilesDirective implements OnChanges, OnDestroy {
           for (const card of cards) card.instance.file.state.set(retry ? 'failed' : 'unavailable');
         },
       }));
-  }
-
-  private observe(element: HTMLElement, file: KnowledgeFile): void {
-    if (typeof IntersectionObserver === 'undefined') {
-      if (file.state() === 'idle') file.load();
-      return;
-    }
-    this.observer ??= new IntersectionObserver(entries => {
-      for (const entry of entries) {
-        const picture = this.pictures.get(entry.target);
-        if (!entry.isIntersecting || !picture) continue;
-        this.observer?.unobserve(entry.target);
-        this.pictures.delete(entry.target);
-        if (picture.state() === 'idle') picture.load();
-      }
-    }, {root: this.host.closest('app-project-detail-page'), rootMargin: '300px 0px'});
-    this.pictures.set(element, file);
-    this.observer.observe(element);
   }
 }
 

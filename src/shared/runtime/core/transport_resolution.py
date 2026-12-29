@@ -359,7 +359,7 @@ _TUNING_ENV_KEY_NAMES = frozenset(
 DISPATCH_ENV_KEY_NAMES = frozenset(
     {f"{p}_{s}" for p in _DISPATCH_ENV_PREFIXES for s in _DISPATCH_ENV_SUFFIXES}
     | {name for names in ENV_ENDPOINT_ALIASES.values() for name in names}
-    | {"OPENROUTER_API_KEY"}
+    | {"OPENROUTER_API_KEY", "EMBEDDING_RECIPE", "KB_EMBEDDING_RECIPE"}
     | _TUNING_ENV_KEY_NAMES
 )
 
@@ -402,6 +402,9 @@ def clear_served_model_env(prefixes: Optional[Iterable[str]] = None) -> None:
     for prefix in _DISPATCH_ENV_PREFIXES if prefixes is None else prefixes:
         os.environ.pop(f"{prefix}_SERVED_MODEL", None)
         os.environ.pop(f"{prefix}_{REQUEST_FIELDS_ENV_SUFFIX}", None)
+        if prefix in ("EMBEDDING", "KB_EMBEDDING"):
+            os.environ.pop(f"{prefix}_DIMENSIONS", None)
+            os.environ.pop(f"{prefix}_RECIPE", None)
         if prefix == "CITATION_LLM":
             os.environ.pop(CITATION_PROVIDER_ENV_KEY, None)
 

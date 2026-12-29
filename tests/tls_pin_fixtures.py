@@ -85,6 +85,7 @@ def tls_certs(tmp_path_factory: pytest.TempPathFactory) -> CertSet:
     (d / "good.ext").write_text(_GOOD_EXT)
     _openssl(
         "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", "ca.key",
+        "-addext", "keyUsage=critical,keyCertSign,cRLSign",
         "-out", "ca.pem", "-days", "3650", "-subj", "/CN=pin test CA", cwd=d,
     )  # fmt: skip
     _openssl("genrsa", "-out", "leaf.key", "2048", cwd=d)

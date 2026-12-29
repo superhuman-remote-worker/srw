@@ -718,6 +718,13 @@ GRAPH_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
 
 
 # knowledge/knowledge_tools
+
+READ_FILE_SENTENCE = "Open a file or picture by its path, such as knowledge/pics/bowl.png or project:knowledge/pics/bowl.png."
+SEARCH_FILES_SENTENCE = (
+    "Matching files and pictures appear after the notes when file search is available."
+)
+
+
 KNOWLEDGE_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
     # Write tools. A session keeps its notes as it goes, like its tasks and its
     # notes about the user, so these run in every permission mode: the notes
@@ -759,7 +766,8 @@ KNOWLEDGE_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
     "kb_read": {
         "module": "knowledge.knowledge_tools",
         "function": "kb_read",
-        "description": "Read a full knowledge note with metadata and relationships",
+        "description": "Read a full knowledge note with metadata and relationships. "
+        + READ_FILE_SENTENCE,
         "category": "knowledge",
         "effect": "read",
         "public_internet": False,
@@ -779,7 +787,8 @@ KNOWLEDGE_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
     "kb_search": {
         "module": "knowledge.knowledge_tools",
         "function": "kb_search",
-        "description": "Hybrid search over knowledge base (semantic + keyword + recency)",
+        "description": "Hybrid search over knowledge base (semantic + keyword + recency). "
+        + SEARCH_FILES_SENTENCE,
         "category": "knowledge",
         "effect": "read",
         "public_internet": False,

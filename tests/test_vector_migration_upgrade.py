@@ -358,3 +358,73 @@ async def test_dirty_vector_variants_still_require_operator_recovery(
             with pytest.raises(RuntimeError, match="dirty migration.*0025_"):
                 await run_migrations(pool, VECTOR_MIGRATIONS, dry_run=dry_run)
             assert await pool.fetch(LEDGER_QUERY) == before
+
+
+@pytest.mark.asyncio
+async def test_file_upgrade_preserves_live_skips_until_old_delete(
+    upgrade_pg_dsn, tmp_path
+):
+    async with _vector_database(upgrade_pg_dsn) as (_, cold_pool):
+        pool = await cold_pool()
+        for path in VECTOR_MIGRATIONS.glob("*.sql"):
+            if path.name < "0038_":
+                shutil.copyfile(path, tmp_path / path.name)
+        await run_migrations(pool, tmp_path)
+        kb = uuid4()
+        await pool.execute(
+            "INSERT INTO kb_index_watermark (kb_id, repo_name) VALUES ($1, 'garden')",
+            kb,
+        )
+        await pool.executemany(
+            "INSERT INTO knowledge_skipped_files (kb_id, path, blob_sha, reason) "
+            "VALUES ($1, 'knowledge/a.md', 'a', 'broken header')",
+            [(kb,), (uuid4(),)],
+        )
+        await run_migrations(pool, VECTOR_MIGRATIONS)
+        assert await pool.fetchval(
+            "SELECT files_commit IS NULL FROM kb_index_watermark"
+        )
+        assert [
+            r["kb_id"]
+            for r in await pool.fetch("SELECT kb_id FROM knowledge_skipped_files")
+        ] == [kb]
+        await pool.execute("DELETE FROM kb_index_watermark WHERE kb_id = $1", kb)
+        assert not await pool.fetch("SELECT * FROM knowledge_skipped_files")
+
+
+@pytest.mark.asyncio
+async def test_file_search_finds_existing_paths_and_labels_without_a_sweep(
+    upgrade_pg_dsn, tmp_path
+):
+    from orchestrator.services.knowledge_bases import search_file_index
+
+    async with _vector_database(upgrade_pg_dsn) as (_, cold_pool):
+        pool = await cold_pool()
+        for path in VECTOR_MIGRATIONS.glob("*.sql"):
+            if path.name < "0040_":
+                shutil.copyfile(path, tmp_path / path.name)
+        await run_migrations(pool, tmp_path)
+        kb = uuid4()
+        await pool.execute("INSERT INTO kb_index_watermark(kb_id) VALUES ($1)", kb)
+        await pool.execute(
+            """INSERT INTO knowledge_files(kb_id, path, blob_sha, words, target_key)
+               VALUES ($1, 'knowledge/receipt.jpg', 'blob', 'receipt jpg', 'receipt.jpg')""",
+            kb,
+        )
+        await pool.execute(
+            """WITH note AS (
+                   INSERT INTO knowledge_index(kb_id, project_id, note_id, path, title, note_type, content)
+                   VALUES ($1, $1, 'shop', 'knowledge/shop.md', 'Shop', 'plan', '![Rechnung](receipt.jpg)')
+                   RETURNING id
+               )
+               INSERT INTO knowledge_file_links(kb_id, source_note_row, target_ref, target_key,
+                                                target_markdown, label, words, file_path)
+               SELECT $1, id, 'receipt.jpg', 'receipt.jpg', true, 'Rechnung', 'rechnung',
+                      'knowledge/receipt.jpg' FROM note""",
+            kb,
+        )
+        await run_migrations(pool, VECTOR_MIGRATIONS)
+        for query in ("receipts", "Rechnungen"):
+            (file,) = await search_file_index(pool, [kb], query)
+            assert file["path"] == "knowledge/receipt.jpg"
+            assert file["links"]["incoming"][0]["id"] == "shop"

@@ -652,6 +652,15 @@ class History(Git):
             raise kb_files.invalid_link(path)
         return ref, files
 
+    async def read_bytes(self, ref: str, files: Files, path: str, limit: int) -> bytes:
+        size = files.sizes.get(path, limit)
+        if size > limit:
+            raise kb_files.too_large(limit)
+        await self.dependencies.hold(size)
+        return await kb_files.read_bytes(
+            self.client, self.ref.repo, ref, path, files.versions[path], limit
+        )
+
 
 async def history(
     kb: KnowledgeBase, dependencies: reads.KnowledgeBaseDependencies, memory: FeedMemory

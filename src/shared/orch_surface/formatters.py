@@ -3270,9 +3270,10 @@ def format_knowledge_note_detail(
 
 def format_knowledge_search(data: dict[str, Any]) -> str:
     hits, query = data["hits"], data["query"]
+    files = data.get("files", [])
     lines = [
-        f"Knowledge search results for '{query}' ({len(hits)} matches):"
-        if hits
+        f"Knowledge search results for '{query}' ({len(hits) + len(files)} matches):"
+        if hits or files
         else f"No knowledge notes found matching '{query}'."
     ]
     if data.get("mode") == "words":
@@ -3281,6 +3282,14 @@ def format_knowledge_search(data: dict[str, Any]) -> str:
         lines.append(data["notice"])
     if data.get("pending"):
         lines.append(f"Notes pending embedding: {data['pending']}")
+    if data.get("files_notice"):
+        lines.append(data["files_notice"])
+    if count := data.get("pending_files"):
+        lines.append(
+            "1 picture is not ready yet."
+            if count == 1
+            else f"{count} pictures are not ready yet."
+        )
     for i, hit in enumerate(hits, 1):
         note = hit["note"]
         lines.append(
@@ -3292,6 +3301,19 @@ def format_knowledge_search(data: dict[str, Any]) -> str:
             lines.append(f"     Section: {section}")
         if hit.get("snippet"):
             lines.append(f"     {hit['snippet']}")
+    if files:
+        lines.append("\nFiles:")
+        for file in files:
+            incoming = file["links"]["incoming"]
+            label = next((n["label"] for n in incoming if n["label"]), None)
+            line = f"  {file['path']}"
+            if label:
+                line += f' — "{label}"'
+            if file["size"] is not None:
+                line += f" ({file['size']} bytes)"
+            if incoming:
+                line += ", shown in " + ", ".join(n["id"] for n in incoming)
+            lines.append(line)
     return "\n".join(lines)
 
 

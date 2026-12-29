@@ -693,7 +693,11 @@ def knowledge(installation, user):
     installation.forge.add_repo(vault)
     for path, text in (
         ("knowledge/shopping.md", SHOPPING),
-        ("knowledge/party.md", "---\ntype: plan\n---\n# Party\n\nMilk.\n"),
+        (
+            "knowledge/party.md",
+            "---\ntype: plan\n---\n# Party\n\nMilk.\n![Receipt](milk.png)\n",
+        ),
+        ("knowledge/milk.png", "photo"),
     ):
         installation.forge.write_outside(vault, path, text)
 
@@ -775,6 +779,25 @@ def test_knowledge_bases_are_listed_read_and_searched(
     }
     lines = srw(token, "kb", "search", "[ ] milk", "--mode", "exact", "--kb", "Home")
     assert lines.out == "shopping:8: - [ ] Milk\n"
+
+
+def test_knowledge_search_files(srw, installation, user, knowledge):
+    project, _ = knowledge
+    token = installation.token(user, f"knowledge:read:{project}")
+    found = srw(token, "kb", "search", "receipts", "--kind", "file")
+    assert found.code == 0 and not found.err
+    assert (
+        found.out
+        == 'Files:\n  knowledge/milk.png — "Receipt" (5 bytes), shown in party\n'
+    )
+    mixed = srw(token, "kb", "search", "milk", "--mode", "words")
+    assert mixed.code == 0 and mixed.out.endswith(found.out)
+    names = srw(token, "kb", "search", "milk", "--mode", "words", "-o", "name")
+    assert names.out.splitlines()[-1] == "file/knowledge/milk.png"
+    notes = srw(token, "kb", "search", "milk", "--kind", "note", "-o", "json")
+    answer = json.loads(notes.out)
+    assert answer["files"] == []
+    assert answer["files_notice"] is None and answer["pending_files"] == 0
 
 
 def test_a_token_for_one_knowledge_base_opens_no_other(

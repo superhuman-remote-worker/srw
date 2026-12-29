@@ -36,5 +36,6 @@ def server_version(environment: Mapping[str, str] | None = None) -> dict[str, An
             "move",
             "batch",
             "files",
+            "pictures",
         ],
     }

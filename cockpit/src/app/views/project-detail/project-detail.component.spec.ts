@@ -226,12 +226,16 @@ describe('Project tab navigation', () => {
     expect(component.openKnowledgeNote()).toBe('soup');
     query.next(convertToParamMap({tab: 'knowledge', note: 'peas'}));
     expect(component.openKnowledgeNote()).toBe('peas');
+    query.next(convertToParamMap({tab: 'knowledge', file: 'knowledge/Pot #1.png'}));
+    expect(component.openKnowledgeNote()).toBeNull();
+    expect(component.openKnowledgeFile()).toBe('knowledge/Pot #1.png');
     component.selectTab('jobs');
     expect(navigate).toHaveBeenCalledWith([], expect.objectContaining({queryParams: {tab: 'jobs'}}));
     expect(component.activeTab()).toBe('knowledge');
     query.next(convertToParamMap({}));
     expect(component.activeTab()).toBe('overview');
     expect(component.openKnowledgeNote()).toBeNull();
+    expect(component.openKnowledgeFile()).toBeNull();
     component.ngOnDestroy();
   });
 

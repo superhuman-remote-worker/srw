@@ -66,6 +66,8 @@ class _StubEmbedding:
     async def embed(self, text: str):
         return [1.0] + [0.0] * (DIMS - 1)
 
+    embed_query = embed
+
 
 @pytest.fixture(scope="module")
 def pg_dsn():

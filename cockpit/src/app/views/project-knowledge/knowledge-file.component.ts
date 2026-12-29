@@ -29,7 +29,8 @@ import {KnowledgeFile} from './knowledge-file';
     } @else if (reference.embed) {
       <span class="picture" [style.--picture-width]="reference.width ? reference.width + 'px' : null">
         @if (state === 'ready') {
-          <a [href]="file.url" target="_blank" rel="noopener noreferrer"
+          <a class="open" [href]="file.url" target="_blank" rel="noopener noreferrer"
+             [attr.aria-label]="('projectDetail.knowledge.openPicture' | transloco) + ' · ' + (reference.label || file.name)"
              [title]="'projectDetail.knowledge.openPicture' | transloco">
             <img [src]="file.url" [alt]="reference.label || file.name"
                  decoding="async" (error)="file.failed()" />
@@ -59,6 +60,12 @@ import {KnowledgeFile} from './knowledge-file';
               </app-button>
             }
           </span>
+        }
+        @if (project && (state === 'ready' || state === 'unsupported')) {
+          <a class="details" [routerLink]="['/projects', project]" [queryParams]="{tab:'knowledge', file:file.path}"
+             [attr.aria-label]="('knowledge.fileDetails' | transloco) + ' · ' + file.name">
+            {{ 'knowledge.fileDetails' | transloco }}
+          </a>
         }
       </span>
     } @else {
@@ -97,7 +104,8 @@ import {KnowledgeFile} from './knowledge-file';
       max-width: 100%;
     }
     .picture:has(.notice) { min-height: var(--preview-height); }
-    .picture a {
+    .details { justify-self: start; padding-block: .25rem; font-size: .8125rem; }
+    .open {
       display: block;
       width: fit-content;
       max-width: min(100%, var(--picture-width, 100%));
@@ -136,6 +144,7 @@ import {KnowledgeFile} from './knowledge-file';
 export class KnowledgeFileComponent {
   @Input() reference!: KnowledgeReference;
   @Input() file!: KnowledgeFile;
+  @Input() project?: string;
   @Input() link?: {project: string; id: string};
   @Input() heading?: {element: HTMLElement; href: string};
 

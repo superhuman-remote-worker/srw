@@ -47,8 +47,16 @@ from datetime import datetime, timedelta
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple, Union
 
 from shared.backlog_tags import strip_machine_tags
+from shared.runtime.knowledge.chunker import embedding_version_for_service
 from shared.runtime.knowledge.note_header import as_list
-from shared.runtime.knowledge.note_links import Link, Named, Names
+from shared.runtime.knowledge.note_links import (
+    Link,
+    Named,
+    Names,
+    body_links,
+    file_words,
+    property_links,
+)
 from shared.runtime.services.knowledge_queries import (
     LINK_TARGET_SQL,
     NOTE_COLUMNS,
@@ -57,6 +65,7 @@ from shared.runtime.services.knowledge_queries import (
     SearchHit,
     SearchWeights,
     escape_like,
+    fetch_vector_search,
     search_lines,
     search_notes,
 )
@@ -328,6 +337,7 @@ class KbWatermark:
     # When the rows indexed before `properties` existed got theirs; None until
     # then (migration 0032).
     headers_read_at: Optional[datetime] = None
+    files_commit: Optional[str] = None
 
     @classmethod
     def from_row(cls, row: Dict[str, Any]) -> "KbWatermark":
@@ -351,6 +361,7 @@ class KbWatermark:
             wedged_since=row.get("wedged_since"),
             advisory=row.get("advisory"),
             headers_read_at=row.get("headers_read_at"),
+            files_commit=row.get("files_commit"),
         )
 
 
@@ -443,6 +454,81 @@ def _link_rows(
     return rows
 
 
+def _file_key(link: Link) -> str:
+    # Even a dangling reference must fit the B-tree key. Names always
+    # compares the full spelling after this candidate lookup.
+    key = link.key
+    return (
+        key
+        if len(key.encode()) <= 2676
+        else "." + hashlib.sha256(key.encode()).hexdigest()
+    )
+
+
+class FileNames(Names):
+    """The same candidates as a move, but only indexed files can receive links."""
+
+    def __init__(self, files: Iterable[str], other: Iterable[str], *, root: str):
+        self.indexed = set(files)
+        super().__init__([*self.indexed, *other], (), root=root)
+
+    def path_of(self, ref: str, *, at: str, markdown: bool) -> str | None:
+        path = super().path_of(ref, at=at, markdown=markdown)
+        return path if path in self.indexed else None
+
+
+def _file_links(
+    path: str, targets: Iterable[Link | str], root_path: str, names: Names | None
+) -> list[tuple]:
+    rows = []
+    seen = set()
+    for link in targets:
+        if isinstance(link, str):
+            link = Link(link, False)
+        key = (link.ref, link.markdown, link.label)
+        if (
+            key in seen
+            or link.code
+            or link.looks_like_note
+            or not link.inside(path, root_path)
+        ):
+            continue
+        seen.add(key)
+        target = (
+            names.path_of(link.ref, at=path, markdown=link.markdown) if names else None
+        )
+        rows.append((*key, _file_key(link), target))
+    return rows
+
+
+async def _write_file_links(
+    conn: Any, kb_id: uuid.UUID, notes: dict[uuid.UUID, tuple[str, str, list[tuple]]]
+) -> None:
+    links = [(row, *link) for row, (_, _, targets) in notes.items() for link in targets]
+    await conn.execute(
+        """WITH removed AS (
+               DELETE FROM knowledge_file_links WHERE source_note_row = ANY($1::uuid[])
+           ), marked AS (
+               INSERT INTO knowledge_file_link_notes (kb_id, note_row, blob_sha, path, target_key)
+               SELECT $2, * FROM unnest($1::uuid[], $3::text[], $4::text[], $5::text[])
+               ON CONFLICT (note_row) DO UPDATE SET blob_sha = EXCLUDED.blob_sha,
+                   path = EXCLUDED.path, target_key = EXCLUDED.target_key
+           )
+           INSERT INTO knowledge_file_links
+               (kb_id, source_note_row, target_ref, target_markdown, label,
+                target_key, file_path, words)
+           SELECT $2, * FROM unnest($6::uuid[], $7::text[], $8::boolean[],
+                                    $9::text[], $10::text[], $11::text[], $12::text[])""",
+        list(notes),
+        kb_id,
+        [sha for sha, _, _ in notes.values()],
+        [path for _, path, _ in notes.values()],
+        [_file_key(Link(path, False)) for _, path, _ in notes.values()],
+        *(zip(*links) if links else ([], [], [], [], [], [])),
+        [file_words(label) if label else None for _, _, _, label, _, _ in links],
+    )
+
+
 def _link_names(
     rows: Sequence[Any], changed: Iterable[str] | None, root_path: str
 ) -> tuple[Callable, list[str], list[str]]:
@@ -456,10 +542,12 @@ def _link_names(
         if path in changed_names or note_id in changed_names:
             changed_names.add(note_id)
             keys.update(Link(name, False).key for name in (path, note_id, *aliases))
-    ids = {n.path: n.id for n in by_id.values()}
-    names = Names(ids, by_id.values(), root=root_path)
 
     def resolve(links: Sequence[Any]) -> list[tuple[uuid.UUID, str]]:
+        if not links:
+            return []
+        ids = {n.path: n.id for n in by_id.values()}
+        names = Names(ids, by_id.values(), root=root_path)
         result = []
         for row_id, source, target, ref, markdown in links:
             if source not in by_id:
@@ -543,7 +631,7 @@ class KnowledgeStore:
     ) -> uuid.UUID:
         """Upsert a note into the search index (write-through from Neo4j).
 
-        Generates embedding only if content has changed (checked via content_hash).
+        Reuse a legacy note's vector only for the same content and model.
 
         Args:
             note_id: Note slug from Neo4j
@@ -595,14 +683,17 @@ class KnowledgeStore:
         keywords_list = keywords or []
         retrieval_list = retrieval_messages or []
 
-        # Check if content changed (skip re-embedding for metadata-only updates)
+        # Only the chunk worker can finish a note backed by a file.
+        stamp = embedding_version_for_service(self.embedding_service)
         existing_hash = await self.db.fetchval(
             """
             SELECT content_hash FROM knowledge_index
             WHERE project_id = $1 AND note_id = $2
+              AND (path IS NOT NULL OR embedding_version = $3)
             """,
             project_id,
             note_id,
+            stamp,
         )
 
         if existing_hash == new_hash:
@@ -651,7 +742,6 @@ class KnowledgeStore:
             logger.debug(f"Updated knowledge index (metadata only): {note_id}")
             return row_id
 
-        # Content changed — generate new embedding
         # Embed content + retrieval messages together for better recall
         embed_text = content
         if retrieval_list:
@@ -703,13 +793,13 @@ class KnowledgeStore:
                 note_id, project_id, title, note_type, status, confidence,
                 tags, keywords, job_id, phase, content, retrieval_messages,
                 embedding, search_doc, created_at, modified_at, indexed_at,
-                content_hash, priority, ready_at
+                content_hash, priority, ready_at, embedding_version
             ) VALUES (
                 $1, $2, $3, $4, $5, $6,
                 $7, $8, $9, $10, $11, $12,
                 $13, to_tsvector('english', $14), $15, $16, NOW(),
                 $17, COALESCE($18, 1),
-                CASE WHEN $19::boolean THEN COALESCE($20, NOW()) ELSE NULL END
+                CASE WHEN $19::boolean THEN COALESCE($20, NOW()) ELSE NULL END, $21
             )
             ON CONFLICT (project_id, note_id) DO UPDATE SET
                 title = EXCLUDED.title,
@@ -727,6 +817,8 @@ class KnowledgeStore:
                 content = EXCLUDED.content,
                 retrieval_messages = EXCLUDED.retrieval_messages,
                 embedding = EXCLUDED.embedding,
+                embedding_version = CASE WHEN knowledge_index.path IS NULL
+                                         THEN EXCLUDED.embedding_version END,
                 search_doc = EXCLUDED.search_doc,
                 modified_at = EXCLUDED.modified_at,
                 indexed_at = NOW(),
@@ -759,9 +851,10 @@ class KnowledgeStore:
             priority,
             ready,
             ready_at,
+            stamp,
         )
 
-        logger.debug(f"Upserted knowledge index: {note_id} (content changed)")
+        logger.debug(f"Upserted knowledge index: {note_id} (new embedding)")
         return row_id
 
     async def delete_pathless_note(self, project_id: uuid.UUID, note_id: str) -> bool:
@@ -1669,6 +1762,276 @@ class KnowledgeStore:
                 [(kb_id, *entry) for entry in files],
             )
 
+    async def indexed_files(
+        self, kb_id: uuid.UUID
+    ) -> dict[str, tuple[str, datetime | None]]:
+        rows = await self.db.fetch(
+            "SELECT path, blob_sha, changed_at FROM knowledge_files WHERE kb_id = $1",
+            kb_id,
+        )
+        return {path: (sha, date) for path, sha, date in rows}
+
+    async def excluded_file_names(self, kb_id: uuid.UUID) -> set[str]:
+        rows = await self.db.fetch(
+            "SELECT path FROM knowledge_file_exclusions WHERE kb_id = $1", kb_id
+        )
+        return {r[0] for r in rows}
+
+    async def replace_files(
+        self,
+        kb_id: uuid.UUID,
+        commit: str,
+        files: dict[str, tuple[str, int | None, str]],
+        dates: dict[str, datetime | None],
+        *,
+        root_path: str = "knowledge",
+        other: Iterable[str] = (),
+    ) -> None:
+        """Publish the tree, resolved links and mark together under the sweep lock.
+
+        A missing date key means history could not be read. An explicit None
+        dates an older blob by the first time we saw it, even after a retry.
+        """
+        async with self.db.acquire() as conn, conn.transaction():
+            await conn.execute(
+                "DELETE FROM knowledge_files WHERE kb_id = $1 AND NOT (path = ANY($2::text[]))",
+                kb_id,
+                list(files),
+            )
+            if files:
+                await conn.execute(
+                    """INSERT INTO knowledge_files AS f
+                           (kb_id, path, blob_sha, size, words, target_key, first_seen_at, changed_at)
+                       SELECT $1, v.path, v.sha, COALESCE(v.size, old.size), v.words, v.key,
+                              COALESCE(old.first_seen_at, now()),
+                              CASE WHEN known THEN COALESCE(changed, old.first_seen_at, now())
+                                   ELSE old.changed_at END
+                       FROM unnest($2::text[], $3::text[], $4::bigint[], $5::text[],
+                                   $6::text[], $7::timestamptz[], $8::boolean[])
+                            AS v(path, sha, size, words, key, changed, known)
+                       LEFT JOIN knowledge_files old
+                         ON old.kb_id = $1 AND old.path = v.path AND old.blob_sha = v.sha
+                       ON CONFLICT (kb_id, path) DO UPDATE
+                       SET blob_sha = EXCLUDED.blob_sha, size = EXCLUDED.size,
+                           words = EXCLUDED.words,
+                           first_seen_at = EXCLUDED.first_seen_at, changed_at = EXCLUDED.changed_at
+                       WHERE f.blob_sha <> EXCLUDED.blob_sha
+                          OR (f.size IS NULL AND EXCLUDED.size IS NOT NULL)
+                          OR (f.changed_at IS NULL AND EXCLUDED.changed_at IS NOT NULL)""",
+                    kb_id,
+                    list(files),
+                    *zip(*files.values()),
+                    [_file_key(Link(p, False)) for p in files],
+                    [dates.get(p) for p in files],
+                    [p in dates for p in files],
+                )
+            notes = await conn.fetch(
+                "SELECT path FROM knowledge_file_link_notes WHERE kb_id = $1", kb_id
+            )
+            excluded = set(other).difference(r[0] for r in notes)
+            await conn.execute(
+                "DELETE FROM knowledge_file_exclusions WHERE kb_id = $1", kb_id
+            )
+            if excluded:
+                await conn.execute(
+                    """INSERT INTO knowledge_file_exclusions (kb_id, path, target_key)
+                       SELECT $1, * FROM unnest($2::text[], $3::text[])""",
+                    kb_id,
+                    list(excluded),
+                    [_file_key(Link(p, False)) for p in excluded],
+                )
+            await self.resolve_file_links(kb_id, root_path=root_path, conn=conn)
+            await conn.execute(
+                "UPDATE kb_index_watermark SET files_commit = $2 WHERE kb_id = $1",
+                kb_id,
+                commit,
+            )
+
+    async def resolve_file_links(
+        self,
+        kb_id: uuid.UUID,
+        *,
+        root_path: str = "knowledge",
+        conn: Any = None,
+        changed: Iterable[str] | None = None,
+        pending: tuple[uuid.UUID, str, list[tuple]] | None = None,
+    ) -> int:
+        """Update incoming links to changed names and the pending note's own links.
+
+        The sweep resolves the whole tree. A writer needs just the basenames
+        in its links and any dotted note names it added or removed.
+        """
+        if conn is None:
+            async with self.db.acquire() as own, own.transaction():
+                return await self.resolve_file_links(
+                    kb_id, root_path=root_path, conn=own, changed=changed
+                )
+        source, path, outgoing = pending or (None, None, [])
+        affected = (
+            None
+            if changed is None
+            else [key for p in changed if "." in (key := _file_key(Link(p, False)))]
+        )
+        if affected == [] and not outgoing:
+            return 0
+        while True:
+            revision = await conn.fetchval(
+                "SELECT file_link_revision FROM kb_index_watermark WHERE kb_id = $1",
+                kb_id,
+            )
+            incoming = []
+            if affected is None or affected:
+                incoming = await conn.fetch(
+                    """SELECT l.id, m.path, l.target_ref, l.target_markdown, l.file_path
+                       FROM knowledge_file_links l JOIN knowledge_file_link_notes m
+                         ON m.note_row = l.source_note_row
+                       WHERE l.kb_id = $1 AND l.source_note_row IS DISTINCT FROM $2
+                         AND ($3::text[] IS NULL OR l.target_key = ANY($3))""",
+                    kb_id,
+                    source,
+                    affected,
+                )
+            changes = []
+            if incoming or outgoing:
+                keys = (
+                    None
+                    if affected is None
+                    else [*affected, *(link[3] for link in outgoing)]
+                )
+                paths = await conn.fetch(
+                    """SELECT path, true FROM knowledge_files WHERE kb_id = $1
+                         AND ($2::text[] IS NULL OR target_key = ANY($2))
+                       UNION ALL
+                       SELECT path, false FROM knowledge_file_exclusions WHERE kb_id = $1
+                         AND ($2::text[] IS NULL OR target_key = ANY($2))
+                       UNION ALL
+                       SELECT path, false FROM knowledge_file_link_notes WHERE kb_id = $1
+                         AND ($2::text[] IS NULL OR target_key = ANY($2))
+                         AND note_row IS DISTINCT FROM $3""",
+                    kb_id,
+                    keys,
+                    source,
+                )
+
+                def resolve():
+                    other = [p for p, indexed in paths if not indexed]
+                    if path:
+                        other.append(path)
+                    names = FileNames(
+                        (p for p, indexed in paths if indexed), other, root=root_path
+                    )
+                    updates = []
+                    for row, at, ref, markdown, old in incoming:
+                        target = names.path_of(ref, at=at, markdown=markdown)
+                        if target != old:
+                            updates.append((row, target))
+                    new = [
+                        (ref, md, label, key, names.path_of(ref, at=path, markdown=md))
+                        for ref, md, label, key, _ in outgoing
+                    ]
+                    return updates, new
+
+                changes, new = await asyncio.to_thread(resolve)
+
+            # A writer can commit while the sweep is resolving thousands of
+            # links, or vice versa. Publish only if the lookup is still current.
+            if revision is not None and not await conn.fetchval(
+                """UPDATE kb_index_watermark SET file_link_revision = file_link_revision + 1
+                   WHERE kb_id = $1 AND file_link_revision = $2 RETURNING true""",
+                kb_id,
+                revision,
+            ):
+                continue
+            if changes or outgoing:
+                await self._lock_links(conn, kb_id)
+            if outgoing:
+                outgoing[:] = new
+            if changes:
+                await conn.execute(
+                    """UPDATE knowledge_file_links l SET file_path = v.path
+                       FROM unnest($1::uuid[], $2::text[]) AS v(id, path)
+                       WHERE l.id = v.id""",
+                    *zip(*changes),
+                )
+            return len(changes)
+
+    async def has_unread_file_links(self, kb_id: uuid.UUID) -> bool:
+        return await self.db.fetchval(
+            """SELECT EXISTS (
+                   SELECT 1 FROM knowledge_index n
+                   LEFT JOIN knowledge_file_link_notes m ON m.note_row = n.id
+                   WHERE n.kb_id = $1 AND n.path IS NOT NULL AND n.blob_sha IS NOT NULL
+                     AND (m.blob_sha IS DISTINCT FROM n.blob_sha OR m.path IS DISTINCT FROM n.path))""",
+            kb_id,
+        )
+
+    async def read_indexed_file_links(self, kb_id: uuid.UUID, names: Names) -> None:
+        """Catch up after an older writer, without reading Git or touching vectors."""
+        # On the first pass there is no need to look up marks we just wrote.
+        has_marks = bool(
+            await self.db.fetch(
+                "SELECT 1 FROM knowledge_file_link_notes WHERE kb_id = $1 LIMIT 1",
+                kb_id,
+            )
+        )
+        after = ""
+        while True:
+            rows = await self.db.fetch(
+                """WITH page AS MATERIALIZED (
+                       SELECT id, path, blob_sha, content, properties FROM knowledge_index
+                       WHERE kb_id = $1 AND path > $2 AND blob_sha IS NOT NULL
+                       ORDER BY path LIMIT 200
+                   ), marked AS MATERIALIZED (
+                       SELECT note_row, path, blob_sha FROM knowledge_file_link_notes
+                       WHERE $3 AND note_row = ANY(ARRAY(SELECT id FROM page))
+                   )
+                   SELECT p.id, p.path, p.blob_sha,
+                          CASE WHEN m.note_row IS NULL THEN p.content END AS content,
+                          CASE WHEN m.note_row IS NULL THEN p.properties::text END
+                   FROM page p LEFT JOIN marked m
+                     ON m.note_row = p.id AND m.path = p.path AND m.blob_sha = p.blob_sha
+                   ORDER BY p.path""",
+                kb_id,
+                after,
+                has_marks,
+            )
+            if not rows:
+                return
+            after = rows[-1]["path"]
+            unread = [row for row in rows if row["content"] is not None]
+            if not unread:
+                continue
+
+            def read():
+                notes = {}
+                for row, path, sha, body, properties in unread:
+                    targets = body_links(body)
+                    if properties:
+                        targets.extend(property_links(json.loads(properties)))
+                    notes[row] = (
+                        sha,
+                        path,
+                        _file_links(path, targets, names.root, names),
+                    )
+                return notes
+
+            notes = await asyncio.to_thread(read)
+            # An inline edit may have replaced the text while we parsed it.
+            async with self.db.acquire() as conn, conn.transaction():
+                held = await conn.fetch(
+                    """SELECT id, path, blob_sha FROM knowledge_index
+                       WHERE kb_id = $1 AND id = ANY($2::uuid[]) FOR UPDATE""",
+                    kb_id,
+                    list(notes),
+                )
+                current = {
+                    row: notes[row]
+                    for row, path, sha in held
+                    if notes[row][:2] == (sha, path)
+                }
+                if current:
+                    await _write_file_links(conn, kb_id, current)
+
     async def store_note_text(
         self,
         *,
@@ -1688,6 +2051,7 @@ class KnowledgeStore:
         changed_at: Optional[datetime] = None,
         keep_vectors: bool = True,
         root_path: str = "knowledge",
+        file_names: Names | None = None,
     ) -> StoredNote:
         """Store everything about one note that needs no embedding server.
 
@@ -1707,6 +2071,9 @@ class KnowledgeStore:
         functions filter by it, and it is what lets the words be found.
         ``keep_vectors=False`` drops all of them.
         """
+        file_links = await asyncio.to_thread(
+            _file_links, path, links, root_path, file_names
+        )
         async with self.db.acquire() as conn, conn.transaction():
             held = await conn.fetchrow(
                 "SELECT blob_sha FROM knowledge_index "
@@ -1861,6 +2228,20 @@ class KnowledgeStore:
                 ),
                 conn=conn,
             )
+            if file_names is None:
+                changed = list(movable_paths or ())
+                if held is None:
+                    changed.append(path)
+                await self.resolve_file_links(
+                    kb_id,
+                    root_path=root_path,
+                    conn=conn,
+                    changed=changed,
+                    pending=(note_row, path, file_links),
+                )
+            await _write_file_links(
+                conn, kb_id, {note_row: (blob_sha, path, file_links)}
+            )
         return StoredNote(stored=True, blob_sha=blob_sha, embedded=embedded)
 
     @staticmethod
@@ -1902,7 +2283,7 @@ class KnowledgeStore:
               FROM due
              WHERE ki.id = due.id
             RETURNING ki.id, ki.kb_id, ki.path, ki.blob_sha, ki.title,
-                      ki.note_type, ki.tags, ki.embed_attempts
+                      ki.note_type, ki.tags, ki.embed_attempts, ki.embed_after
             """,
             limit,
             float(claim_seconds),
@@ -1925,72 +2306,84 @@ class KnowledgeStore:
     async def store_chunk_vectors(
         self,
         note_row: uuid.UUID,
-        blob_sha: str,
+        claim_until: datetime,
         embedding_version: str,
         vectors: List[Tuple[uuid.UUID, List[float]]],
     ) -> bool:
-        """Store vectors made from the text of ``blob_sha``.
-
-        False, and nothing stored, when the note has another text by now.
-        """
+        """Lock the claim before writing. Even a same-text rebuild clears it."""
         async with self.db.acquire() as conn, conn.transaction():
-            if not await self._holds(conn, note_row, blob_sha):
+            if not await conn.fetchval(
+                "SELECT 1 FROM knowledge_index WHERE id = $1 AND embed_after = $2 "
+                "AND embed_after > clock_timestamp() FOR UPDATE",
+                note_row,
+                claim_until,
+            ):
                 return False
             await conn.executemany(
                 "UPDATE knowledge_chunks SET embedding = $2, embedding_version = $3 "
-                "WHERE id = $1",
+                "WHERE id = $1 AND note_row = $4",
                 [
-                    (chunk, self._prepare_embedding(vector), embedding_version)
+                    (
+                        chunk,
+                        self._prepare_embedding(vector),
+                        embedding_version,
+                        note_row,
+                    )
                     for chunk, vector in vectors
                 ],
             )
         return True
 
     async def finish_note_embedding(
-        self, note_row: uuid.UUID, blob_sha: str, embedding_version: str
+        self, note_row: uuid.UUID, claim_until: datetime, embedding_version: str
     ) -> bool:
-        """Say that every chunk of this text has its vector."""
+        """Publish the centroid only when all current sections are ready."""
         async with self.db.acquire() as conn, conn.transaction():
-            if not await self._holds(conn, note_row, blob_sha):
-                return False
-            await conn.execute(
-                "UPDATE knowledge_index SET embedding_version = $2, "
-                "embed_attempts = NULL, embed_after = NULL, embed_error = NULL "
-                "WHERE id = $1",
+            finished = await conn.fetchval(
+                """
+                UPDATE knowledge_index SET embedding_version = $3,
+                       embed_attempts = NULL, embed_after = NULL, embed_error = NULL
+                 WHERE id = $1 AND embed_after = $2 AND embed_after > clock_timestamp()
+                   AND NOT EXISTS (
+                       SELECT FROM knowledge_chunks WHERE note_row = $1
+                         AND (embedding IS NULL OR embedding_version IS DISTINCT FROM $3)
+                   )
+                RETURNING id
+                """,
                 note_row,
+                claim_until,
                 embedding_version,
             )
+            if not finished:
+                return False
             await self._store_centroid(conn, note_row)
         return True
 
-    @staticmethod
-    async def _holds(conn: Any, note_row: uuid.UUID, blob_sha: str) -> bool:
-        return blob_sha == await conn.fetchval(
-            "SELECT blob_sha FROM knowledge_index WHERE id = $1 FOR UPDATE", note_row
-        )
-
     async def defer_note_embedding(
-        self, note_row: uuid.UUID, blob_sha: str, seconds: float, reason: str
+        self, note_row: uuid.UUID, claim_until: datetime, seconds: float, reason: str
     ) -> None:
         """Try this text again later, and keep why it failed."""
         await self.db.execute(
             "UPDATE knowledge_index SET embed_error = $4, "
             "embed_after = NOW() + make_interval(secs => $3) "
-            "WHERE id = $1 AND blob_sha = $2",
+            "WHERE id = $1 AND embed_after = $2 AND embed_after > clock_timestamp()",
             note_row,
-            blob_sha,
+            claim_until,
             float(seconds),
             reason,
         )
 
-    async def release_notes_to_embed(self, note_rows: List[uuid.UUID]) -> None:
-        """Give claimed notes back untried."""
-        if note_rows:
+    async def release_notes_to_embed(self, notes: List[Dict[str, Any]]) -> None:
+        """Give back only claims still held by this worker."""
+        if notes:
             await self.db.execute(
                 "UPDATE knowledge_index SET embed_after = NULL, "
                 "embed_attempts = GREATEST(COALESCE(embed_attempts, 0) - 1, 0) "
-                "WHERE id = ANY($1::uuid[])",
-                note_rows,
+                "FROM unnest($1::uuid[], $2::timestamptz[]) AS claim(note_row, deadline) "
+                "WHERE id = claim.note_row AND embed_after = claim.deadline "
+                "AND embed_after > clock_timestamp()",
+                [n["id"] for n in notes],
+                [n["embed_after"] for n in notes],
             )
 
     async def mark_notes_for_embedding(
@@ -2056,6 +2449,7 @@ class KnowledgeStore:
         )
         if result is not None and not defer_links:
             await self.resolve_note_links(kb_id, {path})
+            await self.resolve_file_links(kb_id, changed=[path])
         return result is not None
 
     async def reconcile_orphans(
@@ -2148,6 +2542,15 @@ class KnowledgeStore:
                 await write(own)
         return len(rows)
 
+    @staticmethod
+    async def _lock_links(conn: Any, kb_id: uuid.UUID) -> None:
+        # A sweep and a writer can finish together. Serialize their reads
+        # and updates so an older name map cannot be applied last.
+        await conn.execute(
+            "SELECT pg_advisory_xact_lock(hashtextextended('links:' || $1, 0))",
+            str(kb_id),
+        )
+
     async def resolve_note_links(
         self,
         kb_id: uuid.UUID,
@@ -2157,17 +2560,15 @@ class KnowledgeStore:
     ) -> int:
         """Reconsider changed names and their sources, or the whole graph."""
         async with self.db.acquire() as conn, conn.transaction():
-            # A sweep and a writer can finish together. Serialize their reads
-            # and updates so an older name map cannot be applied last.
-            await conn.execute(
-                "SELECT pg_advisory_xact_lock(hashtextextended('links:' || $1, 0))",
-                str(kb_id),
-            )
+            await self._lock_links(conn, kb_id)
             notes = await conn.fetch(
                 """SELECT path, note_id, (properties -> 'aliases')::text AS aliases
-                   FROM knowledge_index WHERE kb_id = $1 AND path IS NOT NULL""",
+                   FROM knowledge_index WHERE kb_id = $1 AND path IS NOT NULL
+                   AND EXISTS (SELECT 1 FROM knowledge_links WHERE kb_id = $1)""",
                 kb_id,
             )
+            if not notes:
+                return 0
             resolve, ids, keys = await asyncio.to_thread(
                 _link_names, notes, changed, root_path
             )
@@ -3005,28 +3406,48 @@ class KnowledgeStore:
         if not effective_ids:
             return []
 
-        query_embedding = await self.embedding_service.embed(query)
+        query_embedding = await self.embedding_service.embed_query(query)
 
-        if len(effective_ids) > 1:
-            func_name = "knowledge_multi_project_hybrid_search"
-            scope_val = effective_ids
-        else:
-            func_name = "knowledge_hybrid_search"
-            scope_val = effective_ids[0]
-
-        rows = await self.db.fetch(
-            f"""
-            SELECT * FROM {func_name}(
-                $1, $2, $3, $4, $5, $6, $7
+        # The old single- and multi-project functions rank before a caller
+        # can filter by stamp. Only the dense vote depends on the model.
+        rows = await fetch_vector_search(
+            self.db,
+            """
+            WITH active AS NOT MATERIALIZED (
+                SELECT * FROM knowledge_index
+                 WHERE project_id = ANY($3::uuid[]) AND status = 'active'
+            ), votes AS (
+                (SELECT id, $5::float8 AS weight,
+                        row_number() OVER (ORDER BY
+                            subvector(embedding, 1, 4000)::halfvec(4000) <=>
+                            subvector($2::vector, 1, 4000)::halfvec(4000)) AS pos
+                   FROM active
+                  WHERE embedding IS NOT NULL AND embedding_version = $8 AND $5 > 0
+                  ORDER BY pos LIMIT $4::int * 2)
+                UNION ALL
+                (SELECT id, $6::float8,
+                        row_number() OVER (ORDER BY ts_rank_cd(search_doc, websearch_to_tsquery('english', $1)) DESC) AS pos
+                   FROM active
+                  WHERE search_doc @@ websearch_to_tsquery('english', $1) AND $6 > 0
+                  ORDER BY pos LIMIT $4 * 2)
+                UNION ALL
+                (SELECT id, $7::float8, row_number() OVER (ORDER BY modified_at DESC) AS pos
+                   FROM active WHERE $7 > 0
+                  ORDER BY pos LIMIT $4)
+            ), ranked AS (
+                SELECT id, sum(weight / (50 + pos)) AS score FROM votes GROUP BY id
             )
+            SELECT ki.* FROM ranked JOIN knowledge_index ki USING (id)
+             ORDER BY score DESC LIMIT $4
             """,
             query,
             query_embedding,
-            scope_val,
+            effective_ids,
             match_count,
             dense_weight,
             sparse_weight,
             recency_weight,
+            embedding_version_for_service(self.embedding_service),
         )
 
         return [KnowledgeRecord.from_row(dict(row)) for row in rows]
@@ -3056,6 +3477,7 @@ class KnowledgeStore:
             WHERE project_id = $2
               AND embedding IS NOT NULL
               AND status = 'active'
+              AND embedding_version = $5
               AND 1 - (embedding <=> $1) >= $3
             ORDER BY similarity DESC
             LIMIT $4
@@ -3064,6 +3486,7 @@ class KnowledgeStore:
             project_id,
             min_similarity,
             k,
+            embedding_version_for_service(self.embedding_service),
         )
         records: List[KnowledgeRecord] = []
         for row in rows:
@@ -3187,7 +3610,7 @@ class KnowledgeStore:
         One engine for the agents and the REST API; how it ranks stands in
         :func:`shared.runtime.services.knowledge_queries.search_notes`.
         ``embedding_version`` keeps vectors of another model out of the
-        comparison; None compares all of them.
+        comparison. By default it comes from the service that embeds the query.
 
         With ``words_only``, or without an embedding of the query (no service,
         or it failed: ``by_words``), the words decide alone. The query then also
@@ -3210,8 +3633,12 @@ class KnowledgeStore:
                 logger.warning("KB embeddings unavailable; using lexical fallback")
             else:
                 try:
+                    if embedding_version is None:
+                        embedding_version = embedding_version_for_service(
+                            self.embedding_service
+                        )
                     query_embedding = self._prepare_embedding(
-                        await self.embedding_service.embed(query)
+                        await self.embedding_service.embed_query(query)
                     )
                 except Exception as exc:
                     # Only embedding failures degrade. Database errors still

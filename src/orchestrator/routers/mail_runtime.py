@@ -14,7 +14,7 @@ router = APIRouter(prefix="/api/mail-runtime")
 
 
 def get_mail_dependencies(request: Request) -> MailDependencies:
-    return request.app.state.mail_dependencies_factory()
+    return request.app.state.runtime_connectors_factory()
 
 
 class AttachmentRecord(BaseModel):

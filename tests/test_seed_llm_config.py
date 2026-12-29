@@ -59,6 +59,7 @@ def _fake_db(
     db.list_system_api_keys = AsyncMock(
         return_value=[dict(k) for k in (existing_api_keys or [])]
     )
+    db.get_system_llm_endpoint = AsyncMock(return_value=None)
     db.list_system_llm_endpoints = AsyncMock(
         return_value=[dict(e) for e in (existing_endpoints or [])]
     )
@@ -1025,7 +1026,13 @@ class TestSeedAutoPin:
         return [
             _chat_row("b-chat"),
             _chat_row("a-chat"),
-            {"model_id": "emb", "capabilities": ["embedding"], "enabled": True},
+            {
+                "model_id": "emb",
+                "capabilities": ["embedding"],
+                "enabled": True,
+                "provider_kind": "endpoint",
+                "provider_ref": "server",
+            },
             {"model_id": "rr", "capabilities": ["rerank"], "enabled": True},
             {"model_id": "vis", "capabilities": ["vision"], "enabled": True},
         ]

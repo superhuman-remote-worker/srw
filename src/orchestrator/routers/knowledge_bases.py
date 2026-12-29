@@ -436,6 +436,7 @@ async def list_files(
     request: Request,
     kb_id: str,
     path_prefix: str | None = Query(None, max_length=1000),
+    include: str | None = Query(None, pattern="^links$"),
     dependencies: KnowledgeBasesDependencies = Depends(
         get_knowledge_bases_dependencies
     ),
@@ -443,11 +444,14 @@ async def list_files(
     """Every file in the repository, notes and others.
 
     A Markdown file that could not be read as a note has the reason in
-    ``error``.
+    ``error``. With ``include=links``, files list the notes that show them.
     """
     _user, kb = await require_knowledge_base(request, dependencies.store, kb_id)
     return await knowledge_bases.list_files(
-        kb, path_prefix=path_prefix, dependencies=dependencies.service
+        kb,
+        path_prefix=path_prefix,
+        links=include == "links",
+        dependencies=dependencies.service,
     )
 
 
@@ -472,13 +476,7 @@ async def get_file(
             for tag in header.split(",")
         ):
             return kb_files.response(path, version, None)
-    size = files.sizes.get(path, kb_files.READ_LIMIT)
-    if size > kb_files.READ_LIMIT:
-        raise kb_files.too_large(kb_files.READ_LIMIT)
-    await dependencies.service.hold(size)
-    data = await kb_files.read_bytes(
-        history.client, history.ref.repo, ref, path, version, kb_files.READ_LIMIT
-    )
+    data = await history.read_bytes(ref, files, path, kb_files.READ_LIMIT)
     media = await asyncio.to_thread(kb_files.media_type, path, data)
     return kb_files.response(path, version, data, media)
 
@@ -577,6 +575,7 @@ async def search_knowledge_bases(
 ) -> dict[str, Any]:
     """Search one, several or all of your knowledge bases.
 
+    ``kind`` selects notes, files or both. Files match paths and link labels.
     ``mode``: ``hybrid`` by meaning and words, ``words``, ``exact`` for a text
     and ``regex`` for a regular expression, both line by line. The answer's
     ``mode`` is the one that really ran, with a ``notice`` when it is another.

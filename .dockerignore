@@ -48,6 +48,7 @@ backups/
 output/
 
 # Test and coverage artifacts
+eval/kb_pictures/
 .pytest_cache/
 .coverage
 coverage.xml

@@ -4311,7 +4311,10 @@ class TestCleanup:
     async def test_quiesce_lets_source_embeddings_finish(self):
         from agent.core.source_embeddings import SourceEmbeddings
 
-        embedded = AsyncMock(side_effect=lambda: asyncio.sleep(0.02))
+        async def finish():
+            await asyncio.sleep(0.02)
+
+        embedded = AsyncMock(side_effect=finish)
         stopped = AsyncMock()
         embeddings = SourceEmbeddings()
         embeddings.start("source", embedded, stopped)

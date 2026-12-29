@@ -175,6 +175,7 @@ BACKGROUND_TASK_SHUTDOWN_ORDER: tuple[str, ...] = (
     "default_project_knowledge_backfill",
     "kb_reindex_sweeper",
     "kb_embedder",
+    "kb_picture_embedder",
     "knowledge_graph_orphan_sweep",
     "project_deletion_sweep",
     "account_retirement_sweep",
@@ -1022,6 +1023,10 @@ async def start_background_tasks(
             dependencies=projects_composition.knowledge_index_dependencies(resources)
         )
 
+    def _wake_embedders():
+        resources.kb_embedder.wake()
+        resources.kb_picture_embedder.wake()
+
     def _kb_sweeper_coro(ev: asyncio.Event):
         from orchestrator.services.kb_reindex import kb_reindex_sweeper_loop
 
@@ -1031,7 +1036,7 @@ async def start_background_tasks(
             resources.gitea_client,
             ev,
             embedding_service_factory=_kb_embedding_service,
-            on_stored=resources.kb_embedder.wake,
+            on_stored=_wake_embedders,
         )
 
     tasks.start_leader_gated(
@@ -1048,6 +1053,15 @@ async def start_background_tasks(
             KnowledgeStore(db=resources.vector_db, embedding_service=None),
             resources.shutdown_event,
             embedding_service_factory=_kb_embedding_service,
+        ),
+    )
+
+    tasks.start(
+        "kb_picture_embedder",
+        resources.kb_picture_embedder.run(
+            projects_composition.knowledge_index_dependencies(resources),
+            resources.kb_file_budget,
+            resources.shutdown_event,
         ),
     )
 

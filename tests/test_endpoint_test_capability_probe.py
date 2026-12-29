@@ -117,6 +117,7 @@ def store():
     store = MagicMock()
     store.get_system_llm_endpoint = AsyncMock(return_value=endpoint_row())
     store.list_models = AsyncMock(return_value=[model_row()])
+    store.set_embedding_dimensions = AsyncMock()
     return store
 
 
@@ -175,6 +176,31 @@ async def test_tei_embedding_endpoint_without_model_list_tests_ok(serve, store):
     store.list_models.assert_awaited_once_with(
         provider_kind="endpoint", provider_ref=ENDPOINT_ID
     )
+
+
+@pytest.mark.asyncio
+async def test_endpoint_without_model_list_uses_the_rows_messages_format(serve, store):
+    store.list_models.return_value = [
+        model_row(params_json={"embedding": {"api": "messages", "recipe": "qwen3-vl"}})
+    ]
+    server = serve({("POST", "/v1/embeddings"): EMBEDDINGS_OK})
+    assert (await post_test(store)).json()["ok"]
+    body = json.loads(server.requests[-1].content)
+    assert body["messages"] == [
+        {"role": "system", "content": "Represent the user's input."},
+        {"role": "user", "content": [{"type": "text", "text": "ping"}]},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_text_row_does_not_measure_a_merged_or_extra_reply(serve, store):
+    store.get_model = AsyncMock(
+        return_value=model_row(params_json={"embedding": {"api": "messages"}})
+    )
+    reply = httpx.Response(200, json={"data": EMBEDDINGS_OK.json()["data"] * 2})
+    serve({("POST", "/v1/embeddings"): reply})
+    assert not (await post_row_test(store)).json()["ok"]
+    store.set_embedding_dimensions.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -460,16 +486,20 @@ async def test_tei_embedding_row_without_model_list_tests_ok(serve, store):
         "tls": None,
     }
     assert server.calls() == [
-        ("GET", f"{BASE_URL}/models"),
         ("POST", f"{BASE_URL}/embeddings"),
     ]
-    embed = server.requests[1]
+    store.set_embedding_dimensions.assert_awaited_once_with(
+        store.get_model.return_value,
+        2,
+        endpoint=store.get_system_llm_endpoint.return_value,
+    )
+    embed = server.requests[0]
     assert json.loads(embed.content) == {
         "model": "Qwen/Qwen3-Embedding-8B",
         "input": "ping",
     }
     assert embed.headers["authorization"] == f"Bearer {API_KEY}"
-    assert [kwargs.get("timeout") for kwargs in server.client_kwargs] == [10.0, 10.0]
+    assert [kwargs.get("timeout") for kwargs in server.client_kwargs] == [10.0]
 
 
 @pytest.mark.asyncio
@@ -625,3 +655,47 @@ async def test_tei_fallback_goes_through_the_pin(tls_certs, store):
         ("GET", "/v1/models", f"Bearer {API_KEY}"),
         ("POST", "/v1/embeddings", f"Bearer {API_KEY}"),
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("value", [[0.5] * 4097, [], ["not a number"], None])
+async def test_only_a_measurable_length_updates_the_row(serve, store, value):
+    store.get_model = AsyncMock(return_value=model_row())
+    server = serve(
+        {
+            ("POST", "/v1/embeddings"): httpx.Response(
+                200, json={"data": [{"embedding": value}]}
+            )
+        }
+    )
+    body = (await post_row_test(store)).json()
+    assert not body["ok"]
+    if value and len(value) == 4097:
+        assert "4097" in body["error"] and "4096" in body["error"]
+        store.set_embedding_dimensions.assert_awaited_once_with(
+            store.get_model.return_value,
+            4097,
+            endpoint=store.get_system_llm_endpoint.return_value,
+        )
+    else:
+        store.set_embedding_dimensions.assert_not_awaited()
+    assert len(server.requests) == 1
+
+
+@pytest.mark.asyncio
+async def test_system_key_row_measures_its_wire_model(serve, store):
+    store.get_model = AsyncMock(
+        return_value=model_row(
+            provider_kind="system",
+            provider_ref="openai",
+            model_id="openai/tiny",
+        )
+    )
+    store.get_system_api_key = AsyncMock(return_value="test-key")
+    server = serve({("POST", "/v1/embeddings"): EMBEDDINGS_OK})
+    assert (await post_row_test(store)).json()["ok"]
+    assert server.calls() == [("POST", "https://api.openai.com/v1/embeddings")]
+    assert json.loads(server.requests[0].content)["model"] == "tiny"
+    store.set_embedding_dimensions.assert_awaited_once_with(
+        store.get_model.return_value, 2, endpoint=None
+    )

@@ -33,7 +33,7 @@ func (f *noteFilters) register(command *cobra.Command) {
 	flags.StringArrayVar(&f.statuses, "status", nil, "Only notes with this status: active, resolved, superseded or archived; can be repeated")
 	flags.StringArrayVar(&f.tags, "tag", nil, "Only notes with this tag; repeated, any of them")
 	flags.BoolVar(&f.allTags, "all-tags", false, "With several --tag: only notes that have all of them")
-	flags.StringVar(&f.folder, "folder", "", "Only notes whose path starts with this, e.g. knowledge/recipes/")
+	flags.StringVar(&f.folder, "folder", "", "Only paths that start with this, e.g. knowledge/recipes/")
 	flags.StringArrayVar(&f.properties, "property", nil, "Only notes with this header field: NAME=VALUE, NAME>=VALUE, NAME<=VALUE, or NAME; can be repeated")
 }
 
@@ -272,19 +272,23 @@ type knowledgeHit struct {
 
 func (a *App) knowledgeSearch() *cobra.Command {
 	var filters noteFilters
-	var bases []string
+	var bases, kinds []string
 	var mode string
 	var limit int
 	command := &cobra.Command{
 		Use:   "search TEXT",
-		Short: "Search notes by meaning, by words, or line by line",
+		Short: "Search notes and files",
 		Long: "Search by meaning and words, as the agents do. With --mode words only words\n" +
 			"count; --mode exact finds a text and --mode regex a regular expression, both line\n" +
 			"by line and in any upper or lower case. Without --status only active notes are\n" +
-			"searched, and without --kb every knowledge base you can reach.",
+			"searched, and without --kb every knowledge base you can reach.\n" +
+			"Files match paths and link labels. With a picture model, hybrid search also\n" +
+			"finds pictures by what they show. Up to five files appear beside the notes.\n" +
+			"Use --kind file to apply --limit to files and include weaker picture matches.",
 		Example: "  srw kb search 'how do we renew certificates'\n" +
 			"  srw kb search --kb Home --mode exact -- '- [ ]'\n" +
-			"  srw kb search --tag recipe --mode words soup",
+			"  srw kb search --tag recipe --mode words soup\n" +
+			"  srw kb search --kind file receipts",
 		Args: exactArgs(1, "the text to search for, in quotes when it has spaces"),
 		RunE: func(command *cobra.Command, args []string) error {
 			format, err := a.format()
@@ -305,6 +309,21 @@ func (a *App) knowledgeSearch() *cobra.Command {
 				return err
 			}
 			body["query"], body["mode"], body["limit"] = args[0], mode, limit
+			if len(kinds) > 0 {
+				for _, kind := range kinds {
+					if kind != "note" && kind != "file" {
+						return exit.Usagef("--kind is note or file, not %q", kind)
+					}
+				}
+				info, err := a.serverVersion(command.Context(), client)
+				if err != nil {
+					return err
+				}
+				if info == nil || !slices.Contains(info.KnowledgeAPI, "pictures") {
+					return exit.New(exit.Failed, "this server is too old for --kind")
+				}
+				body["kind"] = kinds
+			}
 			if len(bases) > 0 {
 				ids := make([]string, 0, len(bases))
 				for _, wanted := range bases {
@@ -316,17 +335,25 @@ func (a *App) knowledgeSearch() *cobra.Command {
 				}
 				body["bases"] = ids
 			}
-			response, err := client.Send(command.Context(), api.Request{
+			request := api.Request{
 				Method: routes.KnowledgeSearch.Method, Path: routes.KnowledgeSearch.Path,
 				Body: body, Known: true, Reads: routes.KnowledgeSearch.Reads(),
-			})
+			}
+			response, err := client.Do(command.Context(), request)
 			if err != nil {
+				return err
+			}
+			if len(kinds) > 0 && fieldRefused(response.Status, response.Body, "kind") {
+				return exit.New(exit.Failed, "this server is too old for --kind")
+			}
+			if err := client.StatusError(request, response); err != nil {
 				return err
 			}
 			return a.printHits(format, response.Body)
 		},
 	}
 	filters.register(command)
+	command.Flags().StringArrayVar(&kinds, "kind", nil, "Search note or file, or repeat for both (the default)")
 	command.Flags().StringArrayVar(&bases, "kb", nil, "Search this knowledge base, by name or id; can be repeated")
 	command.Flags().StringVar(&mode, "mode", "hybrid", "hybrid, words, exact or regex")
 	command.Flags().IntVar(&limit, "limit", 20, "At most this many hits, up to 50")
@@ -335,10 +362,22 @@ func (a *App) knowledgeSearch() *cobra.Command {
 
 func (a *App) printHits(format output.Format, raw []byte) error {
 	var answer struct {
-		Hits    []knowledgeHit `json:"hits"`
-		Notice  *string        `json:"notice"`
-		Unknown []string       `json:"unknown_properties"`
-		Total   int            `json:"total"`
+		Hits  []knowledgeHit `json:"hits"`
+		Files []struct {
+			Path  string `json:"path"`
+			Size  *int64 `json:"size"`
+			Links struct {
+				Incoming []struct {
+					ID    string `json:"id"`
+					Label string `json:"label"`
+				} `json:"incoming"`
+			} `json:"links"`
+		} `json:"files"`
+		Notice       *string  `json:"notice"`
+		FilesNotice  *string  `json:"files_notice"`
+		PendingFiles int      `json:"pending_files"`
+		Unknown      []string `json:"unknown_properties"`
+		Total        int      `json:"total"`
 	}
 	if err := json.Unmarshal(raw, &answer); err != nil {
 		return exit.New(exit.Failed, "%s did not answer search hits", routes.KnowledgeSearch.Path)
@@ -346,6 +385,14 @@ func (a *App) printHits(format output.Format, raw []byte) error {
 	// A person and a script both need to know when less was searched.
 	if answer.Notice != nil {
 		fmt.Fprintf(a.Err, "note: %s.\n", *answer.Notice)
+	}
+	if answer.FilesNotice != nil {
+		fmt.Fprintf(a.Err, "note: %s.\n", clean(*answer.FilesNotice))
+	}
+	if answer.PendingFiles == 1 {
+		fmt.Fprintln(a.Err, "1 picture is not ready yet.")
+	} else if answer.PendingFiles > 1 {
+		fmt.Fprintf(a.Err, "%d pictures are not ready yet.\n", answer.PendingFiles)
 	}
 	a.warnUnknownFields(answer.Unknown)
 	switch format {
@@ -355,10 +402,13 @@ func (a *App) printHits(format output.Format, raw []byte) error {
 		for _, hit := range answer.Hits {
 			fmt.Fprintln(a.Out, "note/"+hit.Note.ID)
 		}
+		for _, file := range answer.Files {
+			fmt.Fprintln(a.Out, "file/"+file.Path)
+		}
 		return nil
 	}
-	if len(answer.Hits) == 0 {
-		fmt.Fprintln(a.Err, "No note matches.")
+	if len(answer.Hits) == 0 && len(answer.Files) == 0 {
+		fmt.Fprintln(a.Err, "No matches.")
 		return nil
 	}
 	for _, hit := range answer.Hits {
@@ -372,6 +422,30 @@ func (a *App) printHits(format output.Format, raw []byte) error {
 		}
 		fmt.Fprintf(a.Out, "%s  %s (%s)\n", hit.Note.ID, hit.Note.Title, hit.Note.Type)
 		fmt.Fprintf(a.Out, "    %s\n", strings.Join(strings.Fields(hit.Snippet), " "))
+	}
+	if len(answer.Files) > 0 {
+		fmt.Fprintln(a.Out, "Files:")
+		for _, file := range answer.Files {
+			var notes []string
+			var label string
+			for _, note := range file.Links.Incoming {
+				if label == "" {
+					label = note.Label
+				}
+				notes = append(notes, clean(note.ID))
+			}
+			line := "  " + clean(file.Path)
+			if label != "" {
+				line += " — \"" + clean(label) + "\""
+			}
+			if file.Size != nil {
+				line += fmt.Sprintf(" (%d bytes)", *file.Size)
+			}
+			if len(notes) > 0 {
+				line += ", shown in " + strings.Join(notes, ", ")
+			}
+			fmt.Fprintln(a.Out, line)
+		}
 	}
 	if rest := answer.Total - len(answer.Hits); rest > 0 {
 		fmt.Fprintf(a.Err, "%d more matching lines; raise --limit or narrow the search.\n", rest)

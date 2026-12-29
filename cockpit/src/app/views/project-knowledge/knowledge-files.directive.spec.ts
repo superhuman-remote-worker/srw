@@ -112,10 +112,19 @@ describe('KnowledgeFilesDirective', () => {
     expect(create).toHaveBeenCalledOnce();
     expect(create.mock.calls[0][0].type).toBe('image/png');
     expect(Array.from(root.querySelectorAll('img'), img => img.alt)).toEqual(['Bowl', 'Bö wl & 10% #1.png']);
-    for (const link of root.querySelectorAll('a')) {
+    const pictures = root.querySelectorAll<HTMLAnchorElement>('a:has(img)');
+    expect(pictures).toHaveLength(2);
+    for (const link of pictures) {
       expect(link.href).toBe('blob:picture');
       expect(link.target).toBe('_blank');
       expect(link.rel).toContain('noopener');
+    }
+    const details = root.querySelectorAll<HTMLAnchorElement>('a.details');
+    expect(details).toHaveLength(2);
+    for (const link of details) {
+      expect(link.textContent).toContain('File details');
+      expect(link.pathname).toBe('/projects/garden');
+      expect(Object.fromEntries(new URL(link.href).searchParams)).toEqual({tab: 'knowledge', file: path});
     }
     expect(Array.from(root.querySelectorAll<HTMLElement>('.picture'),
       el => el.style.getPropertyValue('--picture-width'))).toEqual(['300px', '160px']);
@@ -240,7 +249,7 @@ describe('KnowledgeFilesDirective', () => {
     req.flush({targets: [file('bowl.png', {path: 'knowledge/pics/bowl.svg'})]});
     http.expectOne(files + 'pics/bowl.svg').flush(new Blob(['<svg/>'], {type: 'image/svg+xml'}));
     fixture.detectChanges();
-    expect(root.querySelector('img, svg, a')).toBeNull();
+    expect(root.querySelector('img, svg, a[href^="blob:"]')).toBeNull();
     expect(root.textContent).toContain('bowl.svg');
     expect(root.textContent).toContain('cannot be shown here');
     expect(create).not.toHaveBeenCalled();

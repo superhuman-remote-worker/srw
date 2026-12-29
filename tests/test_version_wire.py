@@ -55,6 +55,7 @@ def test_server_version_reads_what_the_image_was_built_with():
             "move",
             "batch",
             "files",
+            "pictures",
         ],
     }
 
@@ -76,6 +77,7 @@ def test_a_process_from_a_checkout_says_so():
             "move",
             "batch",
             "files",
+            "pictures",
         ],
     }
 

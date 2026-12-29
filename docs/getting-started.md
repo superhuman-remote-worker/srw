@@ -120,7 +120,7 @@ every value it sets, upgrades and VM workspaces.
 ### Models
 
 SRW needs models for four capabilities before it accepts jobs and sessions:
-**chat**, **embedding** (4096-dimensional vectors), **auxiliary** (memory
+**chat**, **embedding** (vectors with up to 4,096 numbers), **auxiliary** (memory
 extraction, curation and titles) and **rerank** (memory recall ordering). They
 can come from your own OpenAI-compatible server or from a provider of your
 choice; no particular provider is required. The quickest start is one

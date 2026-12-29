@@ -22,6 +22,7 @@ from orchestrator.services.kb_reindex import (
     SWEEP_TICK_SECONDS,
     KbRepoRef,
     _combined_advisory,
+    _knowledge_files,
     _malformed_advisory,
     kb_reindex_sweeper_loop,
     kb_sweep_tick,
@@ -80,6 +81,9 @@ def _make_deps(
     store.store_note_text.return_value = StoredNote(True, "sha", embedded=False)
     store.mark_notes_for_embedding.return_value = 0
     store.has_notes_without_change_date.return_value = False
+    store.has_unread_file_links.return_value = False
+    store.indexed_files.return_value = {}
+    store.excluded_file_names.return_value = set()
     store.has_notes_without_body_line.return_value = False
     store.list_notes_without_change_date.return_value = {}
     store.delete_kb_note.return_value = True
@@ -168,6 +172,48 @@ class TestKnowledgeBlobMap:
         assert reindex_pipeline_version(EMBEDDING_VERSION, "vault") != (
             reindex_pipeline_version(EMBEDDING_VERSION, "docs")
         )
+
+
+def test_file_tree_keeps_only_regular_visible_non_markdown_blobs():
+    tree = [
+        {"type": "blob", "path": path, "sha": "abc", "mode": mode}
+        for path, mode in [
+            ("other/a", "100644"),
+            ("knowledge/.hidden/a", "100644"),
+            ("knowledge/sub/.a", "100644"),
+            ("knowledge/sub/s.md", "100644"),
+            ("knowledge/sub/s.MD", "100644"),
+            ("knowledge/log.md", "100644"),
+            ("knowledge/bad\ud800", "100644"),
+            ("knowledge/bad\0", "100644"),
+            ("knowledge/link", "120000"),
+            ("knowledge/submodule", "160000"),
+            ("knowledge/IMG_2041.jpg", "100644"),
+            ("knowledge/Gru\u0308ße.pdf", "100755"),
+            ("knowledge/überBlick3D⅓.jpg", "100644"),
+        ]
+    ]
+    tree.extend(
+        [
+            {"type": "tree", "path": "knowledge/sub"},
+            {
+                "type": "blob",
+                "path": "knowledge/pics/loginFlow-v2.png",
+                "size": 0,
+                "sha": "def",
+            },
+        ]
+    )
+    assert _knowledge_files(tree, "knowledge") == {
+        "knowledge/IMG_2041.jpg": ("abc", None, "img 2041 jpg"),
+        "knowledge/Gru\u0308ße.pdf": ("abc", None, "grüße pdf"),
+        "knowledge/überBlick3D⅓.jpg": ("abc", None, "überblick3d über blick 3 d jpg"),
+        "knowledge/pics/loginFlow-v2.png": (
+            "def",
+            0,
+            "pics loginflow login flow v2 v 2 png",
+        ),
+    }
 
 
 # =============================================================================
@@ -824,6 +870,7 @@ class TestReindexKbShortCircuits:
         wm = KbWatermark(
             kb_id=kb,
             indexed_commit="headsha",
+            files_commit="headsha",
             pipeline_version=CURRENT_VERSION,
             headers_read_at=datetime.now(timezone.utc),
         )

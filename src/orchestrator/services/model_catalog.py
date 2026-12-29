@@ -21,6 +21,7 @@ from orchestrator.schemas.model_catalog import (
     VALID_CATALOG_CAPABILITIES,
     VALID_CATALOG_PROVIDER_KINDS,
 )
+from shared.embedding_recipes import embedding_row_problem
 from shared.helm_provenance import (
     RECONCILE_MANIFEST_KEY,
     SOURCE_UI,
@@ -66,6 +67,9 @@ if TYPE_CHECKING:
 
 
 class ModelCatalogStore(Protocol):
+    async def set_embedding_dimensions(
+        self, row: dict[str, Any], dimensions: int, *, endpoint: dict[str, Any] | None
+    ) -> None: ...
     async def get_system_setting(self, key: str) -> dict[str, Any] | None: ...
     async def get_system_api_key(self, provider: str) -> str | None: ...
     async def get_system_llm_endpoint(
@@ -231,6 +235,7 @@ class ModelCatalogService:
     settings_for_family: Callable[[str, str], Any]
     family_detector: Callable[[str], FamilyDetection]
     reasoning_capability: Callable[[str], dict[str, Any]]
+    usage_ledger: Any = None
 
     async def _provenance_context(
         self,
@@ -484,6 +489,10 @@ class ModelCatalogService:
             problem = request_fields_row_problem(row, endpoint)
         if problem is None and params.get(ROW_KEY) is not None:
             problem = row_problem(params[ROW_KEY], row["capabilities"])
+        if problem is None and "embedding" in params:
+            problem = embedding_row_problem(
+                params["embedding"], row.get("capabilities")
+            )
         if problem:
             raise HTTPException(status_code=422, detail=problem)
 
@@ -528,6 +537,15 @@ class ModelCatalogService:
             shaped["access_count"] = access_counts.get(str(r["id"]), 0)
             out.append(shaped)
         return out
+
+    async def _auto_pin_after_save(self, row: dict[str, Any]) -> dict[str, Any]:
+        pinned = await try_auto_pin_required_defaults(
+            self.store, usage_ledger=self.usage_ledger
+        )
+        if ("embedding", row["model_id"]) in pinned:
+            # The pin may have saved a measured length after the write.
+            return await self.store.get_model(str(row["id"])) or row
+        return row
 
     async def create_catalog_model(self, body: CatalogModelCreate) -> dict[str, Any]:
         """Insert a new catalog row.
@@ -590,7 +608,7 @@ class ModelCatalogService:
             )
         # The first model for a required capability becomes its default, so
         # a fresh install is ready without a separate Defaults step.
-        await try_auto_pin_required_defaults(self.store)
+        row = await self._auto_pin_after_save(row)
         manifest, endpoints = await self._provenance_context()
         return self._serialize_catalog_model(
             row, manifest=manifest, endpoints=endpoints
@@ -711,7 +729,7 @@ class ModelCatalogService:
             raise HTTPException(status_code=404, detail="Catalog row not found")
         # Enabling a row or adding a capability can give a required
         # capability its first model.
-        await try_auto_pin_required_defaults(self.store)
+        row = await self._auto_pin_after_save(row)
         manifest, endpoints = await self._provenance_context()
         updated = self._serialize_catalog_model(
             row, manifest=manifest, endpoints=endpoints
@@ -804,15 +822,13 @@ class ModelCatalogService:
             raise HTTPException(status_code=404, detail="Catalog row not found")
         if body.access == "everyone" and existing.get("access") == "restricted":
             # An opened row may give a required capability its first default.
-            await try_auto_pin_required_defaults(self.store)
+            await try_auto_pin_required_defaults(
+                self.store, usage_ledger=self.usage_ledger
+            )
         return _jsonable_access(access)
 
     async def delete_catalog_model(self, catalog_id: str) -> dict[str, Any]:
-        """Hard-delete a catalog row. Returns a warning when the row's model_id
-        is currently referenced by a ``default_llm_models`` pointer (the pin
-        becomes a dangling reference; the resolver's first-enabled-alphabetical
-        fallback handles it gracefully).
-        """
+        """Delete a row and warn about defaults that still name it."""
         existing = await self.store.get_model(catalog_id)
         if existing is None:
             raise HTTPException(status_code=404, detail="Catalog row not found")
@@ -828,8 +844,8 @@ class ModelCatalogService:
         if not deleted:
             raise HTTPException(status_code=404, detail="Catalog row not found")
         pins = (
-            f"Default-model pin(s) referenced this row: {referencing_kinds}. "
-            "Resolver falls back to first-enabled-alphabetical until repinned."
+            f"Choose a new default for {', '.join(referencing_kinds)}. "
+            "These defaults still point to the deleted model."
             if referencing_kinds
             else None
         )
@@ -840,23 +856,20 @@ class ModelCatalogService:
         }
 
     async def test_catalog_model(self, catalog_id: str) -> dict[str, Any]:
-        """Probe a catalog row's transport.
+        """Check the transport, measuring the vector length for embedding rows."""
+        from orchestrator.services.llm_endpoint_probe import (
+            capability_to_probe,
+            measure_embedding_row,
+            probe_endpoint_capability,
+        )
 
-        For ``provider_kind='endpoint'``, reads an ``https://`` endpoint's
-        certificate first and answers with the endpoint Test's ``tls`` block
-        (nothing is sent when it fails normal verification without a pin, or
-        fails the pin), then calls ``GET {endpoint.base_url}/models`` via the
-        existing endpoint-probe helper, through the pin when there is one; on
-        a 404 there (TEI has no model list) an embedding or rerank row is
-        judged by one minimal call of its own capability instead. For
-        ``provider_kind='system'``, confirms the ``system_api_keys`` row
-        exists and returns ``ok=True`` without round-tripping the provider —
-        vendor-specific health probes are out of scope for v1.
-        """
         row = await self.store.get_model(catalog_id)
         if row is None:
             raise HTTPException(status_code=404, detail="Catalog row not found")
 
+        capability = capability_to_probe(row.get("capabilities"))
+        tls = None
+        endpoint = None
         if row["provider_kind"] == "endpoint":
             endpoint = await self.store.get_system_llm_endpoint(row["provider_ref"])
             if endpoint is None:
@@ -884,52 +897,45 @@ class ModelCatalogService:
             )
             if not may_probe:
                 return endpoint_tls.blocked_test_response(endpoint, tls or {})
+
+        if capability == "embedding" or "media_embedding" in (
+            row.get("capabilities") or ()
+        ):
+            result = await measure_embedding_row(
+                self.store, row, endpoint=endpoint, usage_ledger=self.usage_ledger
+            )
+        elif endpoint is not None:
             pin = endpoint_tls.probe_pin(endpoint)
             result = await self.probe(
                 base_url=endpoint["base_url"],
                 api_key=endpoint.get("api_key"),
                 tls_pin=pin,
             )
-            if result.status == 404:
-                from orchestrator.services.llm_endpoint_probe import (
-                    capability_to_probe,
-                    probe_endpoint_capability,
+            if result.status == 404 and capability is not None:
+                result = await probe_endpoint_capability(
+                    base_url=endpoint["base_url"],
+                    api_key=endpoint.get("api_key"),
+                    capability=capability,
+                    model=row.get("served_model_id") or row["model_id"],
+                    tls_pin=pin,
                 )
-
-                capability = capability_to_probe(row.get("capabilities"))
-                if capability is not None:
-                    result = await probe_endpoint_capability(
-                        base_url=endpoint["base_url"],
-                        api_key=endpoint.get("api_key"),
-                        capability=capability,
-                        model=row.get("served_model_id") or row["model_id"],
-                        tls_pin=pin,
-                    )
+        else:
+            key = await self.store.get_system_api_key(row["provider_ref"])
             return {
-                "ok": result.ok,
-                "status": result.status,
-                "error": result.error,
-                "probe_url": result.probe_url,
-                "tls": tls,
-            }
-
-        key = await self.store.get_system_api_key(row["provider_ref"])
-        if not key:
-            return {
-                "ok": False,
-                "status": None,
-                "error": (
-                    f"No system_api_keys row for provider '{row['provider_ref']}'."
-                ),
+                "ok": bool(key),
+                "status": 200 if key else None,
+                "error": None
+                if key
+                else f"No system_api_keys row for provider '{row['provider_ref']}'.",
                 "probe_url": None,
                 "tls": None,
             }
         return {
-            "ok": True,
-            "status": 200,
-            "error": None,
-            "probe_url": None,
-            "tls": None,
+            "ok": result.ok,
+            "status": result.status,
+            "error": result.error,
+            "probe_url": result.probe_url,
+            "tls": tls,
         }
 
     async def list_families(self) -> dict[str, Any]:

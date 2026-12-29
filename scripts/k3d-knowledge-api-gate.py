@@ -24,6 +24,7 @@ Phases:
   read      lists by a header field, search by words and line by line, files
   changes   the feed while two applications write and somebody pushes with git;
             a copy kept from it ends as the list of files
+  file_index check file rows, labels and search after a batch, push and delete
   history   move, delete and restore a note, read old texts, follow 130 commits
             and keep private files out of history
   structure rename a recipe with 20 links, move a folder of 30 notes, refuse,
@@ -32,6 +33,7 @@ Phases:
             headers and versions, move a picture with five links, batch a move
             with its note, check pushes, a symlink and recovery after deletion,
             then run 12 transfers at once and check for orchestrator restarts
+  pictures  index 40 pictures, switch the model off and on, check two failures
   cleanup   delete the project; revoke the tokens
 
   .venv/bin/python scripts/k3d-knowledge-api-gate.py             # the plan
@@ -158,12 +160,13 @@ def push(repo: str, work: str, message: str = "A push") -> list[str]:
     return done.stdout.splitlines()
 
 
-def psql(sql: str) -> str:
-    command = f"kubectl --context={CONTEXT} -n {NAMESPACE} exec -i srw-postgres-0"
+def psql(sql: str, *, vector: bool = False) -> str:
+    component, database = ("pgvector", "srw_vector") if vector else ("postgres", "srw")
+    command = f"kubectl --context={CONTEXT} -n {NAMESPACE} exec -i srw-{component}-0"
     done = subprocess.run(
         [
             *command.split(),
-            *"-c postgres -- psql -U postgres -d srw -At -v ON_ERROR_STOP=1".split(),
+            *f"-c {component} -- psql -U postgres -d {database} -At -v ON_ERROR_STOP=1".split(),
         ],
         input=sql,
         capture_output=True,
@@ -645,6 +648,155 @@ class Gate:
             f"({len(there)} files)",
             copy == there,
             {p: (copy.get(p), there.get(p)) for p in copy.keys() ^ there.keys()},
+        )
+
+    async def file_index(self) -> None:
+        folder = "knowledge/maps"
+        plan, key, photo = (
+            f"{folder}/{name}" for name in ("plan.svg", "key.txt", "gate.png")
+        )
+        svg = '<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"/>'
+        batch = await self.ask(
+            "POST",
+            f"{self.base}/changes",
+            200,
+            "write files and their notes together",
+            json={
+                "operations": [
+                    {"op": "put_file", "path": plan, "text": svg},
+                    {"op": "put_file", "path": key, "text": "North"},
+                    {
+                        "op": "create",
+                        "id": "park",
+                        "title": "Park",
+                        "folder": folder,
+                        "body": "![Park map](plan.svg) [Symbols](key.txt)",
+                    },
+                    {
+                        "op": "create",
+                        "id": "entry",
+                        "title": "Entry",
+                        "folder": folder,
+                        "body": "![[plan.svg|Route]] ![[gate.png|Entrance]]",
+                    },
+                ]
+            },
+        )
+
+        async def indexed(
+            commit: str, expected: dict[str, bytes], labels: list[str]
+        ) -> None:
+            deadline = time.monotonic() + 60
+            while True:
+                mark = await asyncio.to_thread(
+                    psql,
+                    f"SELECT files_commit FROM kb_index_watermark WHERE kb_id='{self.project}'",
+                    vector=True,
+                )
+                if mark == commit or time.monotonic() >= deadline:
+                    break
+                await asyncio.sleep(0.5)
+            self.check("the file index reached the commit", mark == commit, mark)
+            rows = psql(
+                f"""SELECT path, blob_sha, size FROM knowledge_files
+                    WHERE kb_id='{self.project}' AND path LIKE '{folder}/%' ORDER BY path""",
+                vector=True,
+            ).splitlines()
+            self.check(
+                "the index has exactly the expected files and versions",
+                rows
+                == [
+                    f"{path}|{blob_id(data)}|{len(data)}"
+                    for path, data in sorted(expected.items())
+                ],
+                rows,
+            )
+            links = psql(
+                f"""SELECT n.note_id, l.label, l.file_path FROM knowledge_file_links l
+                    JOIN knowledge_index n ON l.source_note_row=n.id
+                    WHERE l.kb_id='{self.project}' AND n.note_id IN ('park','entry')
+                    ORDER BY n.note_id, l.label""",
+                vector=True,
+            ).splitlines()
+            self.check(
+                "the notes keep their labels even when a file is absent",
+                links == labels,
+                links,
+            )
+
+        def sections() -> str:
+            return psql(
+                "SELECT count(*), count(embedding), count(*) FILTER "
+                "(WHERE embedding IS NULL AND embedding_version IS NOT NULL) "
+                f"FROM knowledge_chunks WHERE kb_id='{self.project}'",
+                vector=True,
+            )
+
+        files = {plan: svg.encode(), key: b"North"}
+        labels = [
+            "entry|Entrance|",
+            f"entry|Route|{plan}",
+            f"park|Park map|{plan}",
+            f"park|Symbols|{key}",
+        ]
+        await indexed(batch["commit"], files, labels)
+        found = await self.ask(
+            "POST",
+            "/api/knowledge/search",
+            200,
+            "find the map by its label",
+            headers=self.reader,
+            json={"query": "routes", "kind": "file", "path_prefix": folder + "/"},
+        )
+        listed = await self.ask(
+            "GET",
+            f"{self.base}/files",
+            200,
+            "list the notes that show the map",
+            headers=self.reader,
+            params={"include": "links", "path_prefix": plan},
+        )
+        self.check(
+            "the reading token finds the map and both notes that show it",
+            found["hits"] == []
+            and found["pending_files"] == 0
+            and "files_notice" in found
+            and [f["path"] for f in found["files"]] == [plan]
+            and found["files"][0]["version"] == blob_id(svg.encode())
+            and found["files"][0]["links"] == listed["files"][0]["links"]
+            and {n["id"]: n["label"] for n in found["files"][0]["links"]["incoming"]}
+            == {"park": "Park map", "entry": "Route"},
+            (found, listed),
+        )
+        # Give the embedder time to finish the notes before measuring a file-only change.
+        deadline = time.monotonic() + 60
+        before = sections()
+        while not before.endswith("|0") and time.monotonic() < deadline:
+            await asyncio.sleep(1)
+            before = sections()
+        [commit] = await asyncio.to_thread(
+            push,
+            self.repo,
+            f"echo {base64.b64encode(PNG).decode()} | base64 -d > {photo}",
+        )
+        await self.ask(
+            "POST", f"{self.base}/reindex", 202, "look at the pushed picture"
+        )
+        await indexed(commit, {**files, photo: PNG}, [labels[0] + photo, *labels[1:]])
+        after_push = sections()
+        gone = await self.ask(
+            "DELETE",
+            f"{self.base}/files/{photo}",
+            200,
+            "delete the pushed picture",
+            headers={**self.app, "If-Match": f'"{blob_id(PNG)}"'},
+        )
+        await indexed(gone["commit"], files, labels)
+        after_delete = sections()
+        self.check(
+            "the counts of sections and embedded sections stayed the same",
+            before == after_push == after_delete,
+            (before, after_push, after_delete),
         )
 
     async def history(self) -> None:
@@ -1196,7 +1348,8 @@ class Gate:
     async def files(self) -> None:
         version = await self.ask("GET", "/api/version", 200, "server capabilities")
         self.check(
-            "the server offers files", "files" in version.get("knowledge_api", [])
+            "the server offers files and file search",
+            {"files", "pictures"}.issubset(version.get("knowledge_api", [])),
         )
         base = await self.ask("GET", self.base, 200, "the installation's limits")
         self.check(
@@ -1596,6 +1749,212 @@ class Gate:
         )
         self.check("no orchestrator restart", before == after, (before, after))
 
+    async def pictures(self) -> None:
+        """Exercise the system role only in a disposable cluster with no existing pin."""
+        from io import BytesIO
+        from pathlib import Path
+
+        from PIL import Image
+
+        providers = "/api/admin/providers"
+        role = f"{providers}/defaults/media_embedding"
+        name = f"{self.gate_id}-pictures"
+        prefix = "knowledge/picture-gate/"
+        before = orchestrator_restarts()
+        defaults = await self.ask(
+            "GET",
+            f"{providers}/defaults",
+            200,
+            "read model choices",
+            headers=self.admin,
+        )
+        if defaults.get("media_embedding"):
+            raise RuntimeError("The pictures gate needs an empty picture role")
+
+        def kube(*args, body=None):
+            return subprocess.run(
+                ["kubectl", f"--context={CONTEXT}", "-n", NAMESPACE, *args],
+                input=body,
+                capture_output=True,
+                text=True,
+                timeout=100,
+                check=True,
+            ).stdout.strip()
+
+        async def choose(model):
+            await self.ask(
+                "PUT",
+                role,
+                200,
+                f"choose {model or 'no picture model'}",
+                headers=self.admin,
+                json={"model": model},
+            )
+
+        async def progress():
+            response = await self.http.get(
+                f"{self.base}/files", headers=self.app, params={"path_prefix": prefix}
+            )
+            response.raise_for_status()
+            states = {
+                f["path"].removeprefix(prefix): f["index"]
+                for f in response.json()["files"]
+            }
+            count = sum(s["embedding"] == "ready" for s in states.values())
+            return count, states
+
+        image = kube(
+            "get",
+            "deploy/srw-orchestrator",
+            "-o",
+            "jsonpath={.spec.template.spec.containers[0].image}",
+        )
+        source = (
+            Path(__file__).resolve().parents[1] / "tests/_picture_model.py"
+        ).read_text()
+        # One simulated outage during indexing. Leave the admin probes alone.
+        source += """
+import signal
+class GateModel(PictureModel):
+    failed = False
+    def _embed(self, body, auth):
+        status, result = super()._embed(body, auth)
+        if self.calls[-1].get("size") == (80, 60):
+            time.sleep(.25)
+            if not self.failed:
+                self.failed = True
+                return 500, {"error":"Try again later"}
+        return status, result
+with GateModel(bind=("0.0.0.0", 8080)):
+    signal.pause()
+"""
+        pod = {
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": {"name": name},
+            "spec": {
+                "restartPolicy": "Never",
+                "automountServiceAccountToken": False,
+                "containers": [
+                    {
+                        "name": "model",
+                        "image": image,
+                        "imagePullPolicy": "IfNotPresent",
+                        "command": ["python3", "-c", source],
+                        "readinessProbe": {
+                            "tcpSocket": {"port": 8080},
+                            "periodSeconds": 1,
+                        },
+                    }
+                ],
+            },
+        }
+        endpoint = model = None
+        kube("create", "-f", "-", body=json.dumps(pod))
+        try:
+            kube("wait", "--for=condition=Ready", f"pod/{name}", "--timeout=90s")
+            ip = kube("get", f"pod/{name}", "-o", "jsonpath={.status.podIP}")
+            endpoint = await self.ask(
+                "POST",
+                f"{providers}/endpoints",
+                200,
+                "add the stand-in",
+                headers=self.admin,
+                json={
+                    "label": name,
+                    "base_url": f"http://{ip}:8080/v1",
+                    "allow_insecure": True,
+                },
+            )
+            model = await self.ask(
+                "POST",
+                f"{providers}/models",
+                200,
+                "add its model",
+                headers=self.admin,
+                json={
+                    "provider_kind": "endpoint",
+                    "provider_ref": endpoint["id"],
+                    "model_id": name,
+                    "display_label": name,
+                    "family": "e2e",
+                    "capabilities": ["media_embedding"],
+                    "params_json": {"embedding": {"dimensions": 48}},
+                },
+            )
+
+            commands = [f"mkdir -p {prefix}", f"echo damaged > {prefix}damaged.jpg"]
+            for i in range(41):
+                buf = BytesIO()
+                size = (80, 60) if i < 40 else (10000, 6000)
+                with Image.new("RGB", size, (i * 6, 10, 20)) as picture:
+                    picture.save(buf, "PNG")
+                commands.append(
+                    f"echo {base64.b64encode(buf.getvalue()).decode()} | base64 -d > {prefix}{i}.png"
+                )
+            await asyncio.to_thread(push, self.repo, "\n".join(commands))
+            await self.ask("POST", f"{self.base}/reindex", 202, "index the pictures")
+            await choose(name)
+            async with asyncio.timeout(180):
+                while True:
+                    count, states = await progress()
+                    if 0 < count < 40:
+                        break
+                    await asyncio.sleep(0.5)
+            await choose("")
+            _, states = await progress()
+            self.check(
+                "picture search is off",
+                all(s["embedding"] == "off" for s in states.values()),
+                states,
+            )
+            await choose(name)
+            async with asyncio.timeout(240):
+                while True:
+                    count, states = await progress()
+                    if (
+                        count == 40
+                        and sum(s["embedding"] == "failed" for s in states.values())
+                        == 2
+                    ):
+                        break
+                    await asyncio.sleep(1)
+            self.check(
+                "40 searchable pictures",
+                all(states[f"{i}.png"]["embedding"] == "ready" for i in range(40)),
+            )
+            self.check(
+                "damage and size explained",
+                states["damaged.jpg"]["error"] == "The file is damaged"
+                and states["40.png"]["error"] == "Too many pixels (60 million)",
+                states,
+            )
+            self.check(
+                "no orchestrator restart during picture indexing",
+                orchestrator_restarts() == before,
+            )
+        finally:
+            try:
+                if model and model.get("id"):
+                    await choose("")
+                    await self.ask(
+                        "DELETE",
+                        f"{providers}/models/{model['id']}",
+                        200,
+                        "remove picture model",
+                        headers=self.admin,
+                    )
+                if endpoint and endpoint.get("id"):
+                    await self.ask(
+                        "DELETE",
+                        f"{providers}/endpoints/{endpoint['id']}",
+                        200,
+                        "remove stand-in endpoint",
+                        headers=self.admin,
+                    )
+            finally:
+                kube("delete", f"pod/{name}", "--ignore-not-found", "--wait=false")
+
     async def cleanup(self) -> None:
         if self.project:
             response = await self.http.delete(
@@ -1616,9 +1975,11 @@ async def run(args: argparse.Namespace) -> int:
             gate.crowd,
             gate.read,
             gate.changes,
+            gate.file_index,
             gate.history,
             gate.structure,
             gate.files,
+            gate.pictures,
         ):
             print(f"-- {phase.__name__}")
             await phase()

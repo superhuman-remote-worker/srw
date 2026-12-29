@@ -24,6 +24,7 @@ from shared.runtime.services.forge import git_blob_sha
 MB = 1024 * 1024
 MAX_NOTE_BYTES = 1_000_000
 READ_LIMIT = 100 * MB
+AGENT_READ_LIMIT = 25 * MB
 WAIT_SECONDS = 15.0
 BUDGET = 256 * MB
 
@@ -350,7 +351,9 @@ class FileTransfers:
         self.app = app
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if scope["type"] != "http" or not scope["path"].startswith("/api/knowledge/"):
+        if scope["type"] != "http" or not scope["path"].startswith(
+            ("/api/knowledge/", "/api/session-runtime/knowledge/")
+        ):
             return await self.app(scope, receive, send)
         with transfer(scope, receive) as active:
 

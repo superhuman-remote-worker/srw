@@ -50,6 +50,9 @@ GET    /api/admin/providers/codex/availability                                  
 GET    /api/admin/providers/defaults                                                    pat=admin           admin:_require_admin
 GET    /api/admin/providers/defaults/live-voices                                        pat=admin           admin:_require_admin
 PUT    /api/admin/providers/defaults/{kind}                                             pat=admin           admin:_require_admin
+GET    /api/admin/providers/embedding                                                   pat=admin           admin:_require_admin
+PUT    /api/admin/providers/embedding                                                   pat=admin           admin:_require_admin
+GET    /api/admin/providers/embedding/impact                                            pat=admin           admin:_require_admin
 GET    /api/admin/providers/endpoints                                                   pat=admin           admin:_require_admin
 POST   /api/admin/providers/endpoints                                                   pat=admin           admin:_require_admin
 DELETE /api/admin/providers/endpoints/{endpoint_id}                                     pat=admin           admin:_require_admin
@@ -602,6 +605,8 @@ POST   /api/scheduled-jobs                                                      
 DELETE /api/scheduled-jobs/{scheduled_id}                                               pat=jobs:write      gated:require_scheduled_job_control
 GET    /api/scheduled-jobs/{scheduled_id}                                               pat=jobs:read       gated:require_scheduled_job_access
 PATCH  /api/scheduled-jobs/{scheduled_id}                                               pat=jobs:write      gated:require_scheduled_job_control
+GET    /api/session-runtime/knowledge/file                                              pat=refused         internal:require_internal_service
+POST   /api/session-runtime/knowledge/search-files                                      pat=refused         internal:require_internal_service
 GET    /api/session-runtime/memories                                                    pat=refused         internal:require_internal_service
 POST   /api/session-runtime/memories/edits                                              pat=refused         internal:require_internal_service
 GET    /api/session-runtime/officer-memory                                              pat=refused         internal:require_internal_service

@@ -52,6 +52,7 @@ if TYPE_CHECKING:
     from orchestrator.services.kb_changes import FeedMemory
     from orchestrator.services.kb_files import FileBudget
     from orchestrator.services.kb_embedder import KbEmbedder
+    from orchestrator.services.kb_picture_embedder import KbPictureEmbedder
     from shared.commit_turns import CommitTurns
     from orchestrator.services.kb_task_registry import KbDatasourceTaskRegistry
     from orchestrator.services.keycloak_admin import KeycloakGroupSync
@@ -120,6 +121,7 @@ class ApplicationResources:
     kb_datasource_tasks: KbDatasourceTaskRegistry
     #: Embeds the notes that writes and sweeps store.
     kb_embedder: KbEmbedder
+    kb_picture_embedder: KbPictureEmbedder
     #: Who writes to a knowledge base over the API waits here, per branch.
     kb_write_turns: CommitTurns
     #: What the change feeds of the knowledge bases keep between requests.

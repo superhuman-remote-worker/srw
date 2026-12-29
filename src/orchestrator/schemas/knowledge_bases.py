@@ -33,7 +33,7 @@ class NoteFilters(BaseModel):
         ),
     )
 
-    @field_validator("type", "status", "tag", mode="before")
+    @field_validator("type", "status", "tag", "kind", mode="before", check_fields=False)
     @classmethod
     def _one_or_more(cls, value: Any) -> Any:
         return [value] if isinstance(value, str) else value
@@ -44,6 +44,7 @@ class KnowledgeSearch(NoteFilters):
 
     query: str = Field(..., min_length=1, max_length=2000)
     mode: SearchMode = "hybrid"
+    kind: list[Literal["note", "file"]] = Field(default=["note", "file"], min_length=1)
     bases: list[UUID] = Field(
         default_factory=list,
         max_length=16,

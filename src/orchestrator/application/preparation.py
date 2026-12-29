@@ -716,10 +716,10 @@ def thread_workspace_delivery_dependencies(
     )
 
 
-def mail_dependencies(resources: ApplicationResources):
-    from orchestrator.services.mail_runtime import MailDependencies
-
-    return MailDependencies(
+def runtime_connectors(
+    resources: ApplicationResources,
+) -> runtime_actor.RuntimeConnectors:
+    return runtime_actor.RuntimeConnectors(
         store=resources.postgres_db,
         job_connectors=bound(
             job_datasource_selection.resolve_authorized_job_datasources,

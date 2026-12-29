@@ -103,7 +103,7 @@ class Embeddings:
         self.texts.extend(texts)
         return [self.vector(t) for t in texts]
 
-    async def embed(self, text):
+    async def embed_query(self, text):
         return (await self.embed_batch([text]))[0]
 
 
@@ -371,6 +371,22 @@ class TestVectorsAreKept:
         assert (await desk.sweep(embeddings=other))["status"] == "up-to-date"
 
     @pytest.mark.asyncio
+    async def test_a_late_worker_cannot_leave_a_note_on_the_old_model(self, desk):
+        desk.forge.write_outside(REPO, PATH, note("Water the ferns"))
+        await desk.sweep()
+        other = Embeddings("model-b")
+
+        async def change_model():
+            assert (await desk.sweep(embeddings=other))["status"] == "completed"
+
+        desk.embeddings.during = change_model
+        await desk.embed()
+        assert (await desk.row())["embedding_version"].startswith("model-a:")
+        assert (await desk.sweep(embeddings=other))["status"] == "up-to-date"
+        assert await desk.embed(other) == (1, False)
+        assert (await desk.row())["embedding_version"].startswith("model-b:")
+
+    @pytest.mark.asyncio
     async def test_a_full_rebuild_makes_new_ones(self, desk):
         desk.forge.write_outside(REPO, PATH, note("Water the ferns"))
         await desk.sweep()
@@ -544,6 +560,60 @@ class TestTheWorker:
         assert await desk.store.claim_notes_to_embed(limit=5, claim_seconds=60) == []
 
     @pytest.mark.asyncio
+    async def test_model_changes_both_ways_while_the_queue_is_busy(self, desk):
+        from types import SimpleNamespace
+        from shared.runtime.services.embedding_service import EmbeddingService
+
+        await self._notes(desk, 17)
+        other = EmbeddingService(
+            model="tiny", api_key="fixture", expected_dimensions=768
+        )
+        stop = asyncio.Event()
+        current = desk.embeddings
+
+        async def change():
+            nonlocal current
+            current = other if current is desk.embeddings else desk.embeddings
+            await desk.sweep(embeddings=current)
+
+        async def resolve():
+            return current
+
+        async def idle(*args, **kwargs):
+            stop.set()
+
+        async def shorter(*, input, model):
+            if current is other:
+                await change()
+            return SimpleNamespace(
+                data=[
+                    SimpleNamespace(index=i, embedding=[0.1] * 768)
+                    for i in range(len(input))
+                ]
+            )
+
+        desk.embeddings.during = change
+        other._client.embeddings.create = shorter
+        worker = KbEmbedder()
+        with patch.object(worker, "_rest", idle):
+            await asyncio.wait_for(
+                worker.run(desk.store, stop, embedding_service_factory=resolve), 10
+            )
+        assert (
+            await desk.pool.fetchval(
+                "SELECT count(*) FROM knowledge_index WHERE embedding_version LIKE 'tiny:768:%'"
+            )
+            == 8
+        )
+        assert current is desk.embeddings
+        assert (await desk.sweep())["status"] == "up-to-date"
+        while (await desk.embed())[0]:
+            pass
+        rows = await desk.pool.fetch("SELECT embedding_version FROM knowledge_index")
+        assert len(rows) == 17
+        assert all(r["embedding_version"].startswith("model-a:") for r in rows)
+
+    @pytest.mark.asyncio
     async def test_the_loop_embeds_what_is_stored_when_it_is_woken(self, desk):
         embedder, stop = KbEmbedder(), asyncio.Event()
         embedder.wake()  # nobody listens yet; harmless
@@ -574,3 +644,414 @@ def test_the_worker_belongs_to_the_application():
     )
 
     assert "kb_embedder" in BACKGROUND_TASK_SHUTDOWN_ORDER
+
+
+@pytest.mark.asyncio
+async def test_admin_impact_uses_the_proposed_profiles_stamp_without_pinning(desk):
+    from functools import partial
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    import httpx
+    from fastapi import HTTPException
+    from orchestrator.routers import provider_catalog
+    from orchestrator.services import dispatch_credentials as dc
+    from orchestrator.services.knowledge_index import (
+        build_kb_embedding_service,
+        picture_stamp,
+    )
+    from orchestrator.services.provider_catalog import ProviderCatalogService
+    from shared.runtime.core.model_registry import _catalog_row_to_meta
+    from tests._mounted_router import mount_router
+
+    store = MagicMock()
+    row = {
+        "provider_kind": "system",
+        "provider_ref": "openai",
+        "model_id": "candidate",
+        "params_json": {"embedding": {"dimensions": 768, "recipe": "gemma"}},
+        "enabled": True,
+        "capabilities": ["embedding"],
+    }
+    store.find_model_by_model_id = AsyncMock(return_value=row)
+    store.resolve_system_api_keys = AsyncMock(return_value={"openai": "example-key"})
+    store.resolve_default_for_capability = AsyncMock(return_value="old")
+    dispatch = dc.DispatchCredentialDependencies(
+        store, MagicMock(), AsyncMock(return_value=_catalog_row_to_meta(row))
+    )
+    index = SimpleNamespace(
+        vector_db=desk.pool,
+        inject_system_kb_embedding_profile=partial(
+            dc.inject_system_kb_embedding_profile, dependencies=dispatch
+        ),
+    )
+    service = ProviderCatalogService(store, None, None, None, knowledge_index=index)
+    admin = AsyncMock(side_effect=HTTPException(status_code=403))
+    deps = provider_catalog.ProviderCatalogDependencies(service, admin)
+    app = mount_router(
+        provider_catalog.router,
+        factories={"provider_catalog_dependencies_factory": lambda: deps},
+    )
+    candidate = await build_kb_embedding_service(
+        dependencies=index, model_id="candidate"
+    )
+    assert candidate.recipe == "gemma" and candidate.expected_dimensions == 768
+    candidate.embed_batch = AsyncMock(return_value=[[0.2] * 4096])
+    desk.forge.write_outside(REPO, PATH, note("Water the ferns"))
+    await desk.sweep(embeddings=candidate)
+    await desk.embed(candidate)
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        url = "/api/admin/providers/embedding/impact?model_id=candidate"
+        assert (await client.get(url)).status_code == 403
+        admin.side_effect = None
+        assert (await client.get(url)).json() == {
+            "notes": 0,
+            "knowledge_bases": 0,
+            "waiting": 0,
+        }
+        for path in ("a", "b"):
+            desk.forge.write_outside(REPO, f"knowledge/{path}.md", note(path))
+        await desk.sweep(embeddings=candidate)
+        await desk.embed()
+        second = Desk(desk.pool)
+        second.forge.write_outside(REPO, PATH, note("New house"))
+        await second.sweep()
+        await second.embed()
+        second.forge.write_outside(REPO, "knowledge/c.md", note("Waiting"))
+        await second.sweep()
+        counts = {"notes": 3, "knowledge_bases": 2, "waiting": 1}
+        assert (await client.get(url)).json() == counts
+        store.embedding_defaults = AsyncMock(return_value=("candidate", None))
+        choice = "/api/admin/providers/embedding"
+        assert (await client.get(choice)).json()["notes"] == counts
+        assert (await client.get(choice, params={"text": "candidate"})).json()[
+            "notes"
+        ] == counts
+        store.embedding_defaults.assert_awaited_once()
+        store.set_default_llm_model.assert_not_called()
+        store.resolve_default_for_capability.assert_not_awaited()
+
+        # The same bytes at two paths are two pictures to the administrator.
+        desk.forge.push(
+            REPO,
+            {
+                "knowledge/a.png": b"same",
+                "knowledge/b.JPG": b"same",
+                "knowledge/final.gif": b"bad",
+                "knowledge/logo.svg": b"unsupported",
+            },
+        )
+        await desk.sweep()
+        second.forge.write_outside(REPO, "knowledge/other.webp", "new")
+        await second.sweep()
+        index.store = store
+        row["capabilities"].append("media_embedding")
+        store.embedding_defaults.return_value = ("candidate", "candidate")
+        store.resolve_default_for_capability.return_value = "candidate"
+        stamp = picture_stamp(candidate)
+        await desk.pool.execute(
+            """INSERT INTO knowledge_file_vectors(kb_id, blob_sha, stamp, final)
+               VALUES ($1, $2, $3, true), ($1, $4, 'old', true)""",
+            desk.kb,
+            blob_id(b"bad"),
+            stamp,
+            blob_id(b"same"),
+        )
+        with patch("shared.url_safety.is_outside", return_value=True):
+            assert (await client.get(choice)).json()["pictures_waiting"] == 3
+            await desk.pool.execute(
+                """INSERT INTO knowledge_file_vectors(kb_id, blob_sha, stamp, dimensions, embedding)
+                   VALUES ($1, $2, $3, 768, $4)""",
+                desk.kb,
+                blob_id(b"same"),
+                stamp,
+                [0.2] * 768,
+            )
+            assert (await client.get(choice)).json()["pictures_waiting"] == 1
+        store.embedding_defaults.return_value = ("candidate", None)
+        assert (await client.get(choice)).json()["pictures_waiting"] == 0
+
+
+@pytest.mark.asyncio
+async def test_expired_worker_cannot_replace_the_new_workers_vectors(desk, monkeypatch):
+    from shared.runtime.knowledge.chunker import embedding_version_for_service
+
+    desk.forge.write_outside(REPO, PATH, note("The garden"))
+    await desk.sweep()
+    new = Embeddings("short")
+    new.expected_dimensions = 768
+    new.vector = lambda _: [0.0, 1.0] + [0.0] * 4094
+    started, resume = asyncio.Event(), asyncio.Event()
+
+    async def pause():
+        started.set()
+        await resume.wait()
+
+    desk.embeddings.during = pause
+    old = asyncio.create_task(desk.embed())
+    await asyncio.wait_for(started.wait(), 5)
+    await desk.sweep(embeddings=new)
+    await desk.pool.execute("UPDATE knowledge_index SET embed_after = NOW()")
+    finish = desk.store.finish_note_embedding
+
+    async def finish_new(*args, **kwargs):
+        # The old request returns after the new worker has written the chunks.
+        if not resume.is_set():
+            resume.set()
+            await asyncio.wait_for(old, 5)
+        return await finish(*args, **kwargs)
+
+    monkeypatch.setattr(desk.store, "finish_note_embedding", finish_new)
+    assert await desk.embed(new) == (1, False)
+    stamp = embedding_version_for_service(new)
+    row = await desk.pool.fetchrow(
+        "SELECT n.embedding_version, c.embedding_version, subvector(n.embedding,1,2)::text "
+        "FROM knowledge_index n JOIN knowledge_chunks c ON c.note_row=n.id"
+    )
+    assert tuple(row) == (stamp, stamp, "[0,1]")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("full", [True, False])
+async def test_same_text_rebuilt_while_embedding_is_still_due(desk, full):
+    text = note("Water the ferns")
+    desk.forge.write_outside(REPO, PATH, text)
+    await desk.sweep()
+
+    async def rebuild():
+        if full:
+            await desk.sweep(force_full=True)
+        else:
+            await index_single_note(
+                store=desk.store,
+                kb_id=desk.kb,
+                path=PATH,
+                text=text,
+                blob_sha=blob_id(text),
+                embedding_stamp="model-a:4096:c1",
+            )
+
+    desk.embeddings.during = rebuild
+    await desk.embed()
+    assert (await desk.row())["embedding_version"] is None
+    assert await desk.embed() == (1, False)
+    assert all(chunk["has"] for chunk in await desk.chunks())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("damage", ["embedding = NULL", "embedding_version = 'old'"])
+async def test_unfinished_section_prevents_completion(desk, monkeypatch, damage):
+    desk.forge.write_outside(
+        REPO, PATH, note("Water the ferns. " * 120, "Repot the basil. " * 120)
+    )
+    await desk.sweep()
+    finish = desk.store.finish_note_embedding
+
+    async def lose_section(*args, **kwargs):
+        await desk.pool.execute(
+            f"UPDATE knowledge_chunks SET {damage} WHERE chunk_ix = 0"
+        )
+        return await finish(*args, **kwargs)
+
+    monkeypatch.setattr(desk.store, "finish_note_embedding", lose_section)
+    await desk.embed()
+    assert (await desk.row())["embedding_version"] is None
+    assert await desk.store.has_notes_to_embed()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("multi", [False, True])
+async def test_note_hybrid_search_filters_before_ranking(desk, multi):
+    for i, vector in enumerate(([1.0, 0.0], [0.0, 1.0])):
+        model = Embeddings(f"model-{i}")
+        model.vector = lambda _, v=vector: v + [0.0] * 4094
+        text = f"fruit {i}"
+        await index_single_note(
+            store=desk.store,
+            kb_id=desk.kb,
+            path=f"knowledge/n{i}.md",
+            text=text,
+            blob_sha=blob_id(text),
+            embedding_stamp=None,
+        )
+        await desk.embed(model)
+    model.embed_query = AsyncMock(return_value=[1.0] + [0.0] * 4095)
+    store = KnowledgeStore(db=desk.pool, embedding_service=model)
+    scope = [desk.kb, uuid.uuid4()] if multi else [desk.kb]
+    hits = await store.hybrid_search(
+        project_ids=scope,
+        query="garden",
+        match_count=1,
+        dense_weight=1,
+        sparse_weight=0,
+        recency_weight=0,
+    )
+    assert [r.note_id for r in hits] == ["n1"]
+    chunks = await store.search_chunks(scope, "garden", tags=["absent"])
+    assert [r.note_id for r in chunks if "dense" in r.matched_arms] == ["n1"]
+
+
+@pytest.mark.asyncio
+async def test_curator_does_not_send_neighbours_from_another_model(desk):
+    from types import SimpleNamespace
+    from agent.services.knowledge.ingestion import (
+        KnowledgeVerdictService,
+        gate_candidate,
+    )
+    from shared.runtime.services.auxiliary import KnowledgeVerdict
+
+    desk.forge.write_outside(REPO, PATH, note("The bridge budget"))
+    await desk.sweep()
+    await desk.embed()
+    service = Embeddings("new")
+    service.embed = AsyncMock(return_value=service.vector(desk.embeddings.texts[0]))
+    store = KnowledgeStore(db=desk.pool, embedding_service=service)
+    aux = SimpleNamespace(
+        chain=AsyncMock(return_value=KnowledgeVerdict(action="ADD", reason="unrelated"))
+    )
+    await gate_candidate(
+        KnowledgeVerdictService(aux, None),
+        store,
+        desk.kb,
+        content="Picking apples",
+        prompt="Judge",
+    )
+    aux.chain.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_slow_server_gets_smaller_requests_and_keeps_finished_sections(
+    desk, monkeypatch
+):
+    import time
+    from shared.runtime.services.embedding_service import EmbeddingService
+    from tests._picture_model import PictureModel
+
+    desk.forge.write_outside(
+        REPO,
+        PATH,
+        note(*(f"Plant {i}. " + "Water the ferns. " * 80 for i in range(70))),
+    )
+    await desk.sweep()
+    chunks = await desk.chunks()
+    assert len(chunks) >= 64
+    monkeypatch.setattr(kb_embedder, "REQUEST_TIMEOUT_SECONDS", 0.3)
+    with PictureModel() as server:
+        service = EmbeddingService(
+            model="slow",
+            base_url=server.base_url,
+            api_key="fixture",
+            expected_dimensions=48,
+        )
+        embed = server._embed
+        sizes, completed = [], []
+
+        def slow(body, auth):
+            texts = body["input"]
+            sizes.append(len(texts))
+            if len(texts) > (8 if completed else 16):
+                time.sleep(1)
+            else:
+                completed.extend(texts)
+            return embed(body, auth)
+
+        monkeypatch.setattr(server, "_embed", slow)
+        for expected in ([64], [64, 32], [64, 32, 16, 16]):
+            await desk.embed(service)
+            assert sizes == expected
+            assert (await desk.row())["embed_error"] == "TimeoutError"
+            await desk.pool.execute("UPDATE knowledge_index SET embed_after = NULL")
+        assert sum(c["has"] for c in await desk.chunks()) == 16
+        await desk.embed(service)
+        assert sizes[4] == 8
+        assert len(completed) == len(set(completed)) == len(chunks)
+        assert (await desk.row())["embedding_version"]
+
+
+@pytest.mark.asyncio
+async def test_late_retries_never_shrink_below_one_section(desk):
+    desk.forge.write_outside(REPO, PATH, note("water " * 400, "repot " * 200))
+    await desk.sweep()
+    await desk.pool.execute("UPDATE knowledge_index SET embed_attempts = 12")
+    desk.embeddings.embed_batch = AsyncMock(wraps=desk.embeddings.embed_batch)
+    await desk.embed()
+    batches = desk.embeddings.embed_batch.await_args_list
+    assert len(batches) == len(await desk.chunks()) > 1
+    assert all(len(call.args[0]) == 1 for call in batches)
+    assert (await desk.row())["embedding_version"]
+
+
+@pytest.mark.asyncio
+async def test_incomplete_batch_stores_no_sections(desk):
+    from types import SimpleNamespace
+    from shared.runtime.services.embedding_service import EmbeddingService
+
+    desk.forge.write_outside(
+        REPO, PATH, note("Water the ferns. " * 120, "Repot the basil. " * 120)
+    )
+    await desk.sweep()
+    assert len(await desk.chunks()) > 1
+    service = EmbeddingService(
+        model="short", api_key="fixture", expected_dimensions=768
+    )
+    service._client.embeddings.create = AsyncMock(
+        return_value=SimpleNamespace(
+            data=[SimpleNamespace(index=0, embedding=[0.1] * 768)]
+        )
+    )
+    await desk.embed(service)
+    assert not any(c["has"] for c in await desk.chunks())
+    assert (await desk.row())["embed_error"]
+
+
+@pytest.mark.asyncio
+async def test_old_workers_failure_cannot_defer_or_release_another_claim(desk):
+    for i in range(3):
+        desk.forge.write_outside(REPO, f"knowledge/n{i}.md", note(f"text {i}"))
+    await desk.sweep()
+    newer = []
+
+    async def fail(texts):
+        if not newer:
+            await desk.pool.execute("UPDATE knowledge_index SET embed_after=NOW()")
+            newer.extend(
+                await desk.store.claim_notes_to_embed(limit=3, claim_seconds=60)
+            )
+        raise RuntimeError("offline")
+
+    desk.embeddings.embed_batch = fail
+    assert await desk.embed() == (3, True)
+    assert len(newer) == 3
+    for claim in newer:
+        row = await desk.row(claim["path"])
+        assert (row["waits"], row["embed_attempts"], row["embed_error"]) == (
+            True,
+            2,
+            None,
+        )
+
+
+@pytest.mark.asyncio
+async def test_legacy_note_can_only_be_found_with_its_own_model(desk):
+    model = desk.embeddings
+    model.embed = model.embed_query
+    store = KnowledgeStore(db=desk.pool, embedding_service=model)
+
+    async def dense():
+        return [
+            r.note_id
+            for r in await store.hybrid_search(
+                project_id=desk.kb, query="garden", sparse_weight=0, recency_weight=0
+            )
+        ]
+
+    for name in ("first", "replacement"):
+        model.model = name
+        assert await dense() == []
+        await store.upsert_note(
+            "fern", desk.kb, "The garden", "plan", "Water the ferns"
+        )
+        assert await dense() == ["fern"]
