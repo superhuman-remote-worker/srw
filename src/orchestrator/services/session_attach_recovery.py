@@ -247,7 +247,15 @@ async def prepare_attach_abort_successor_workspace(
         return None
 
     current_runtime = str(workspace.get(WORKSPACE_RUNTIME_INCARNATION_KEY) or "")
-    if current_runtime == retired_workspace_runtime:
+    # A row that an older version cleared still has the old Pod's name, and no
+    # new Pod is admitted beside it. The same steps clear it: the cluster has
+    # to say again that the old Pod is gone.
+    name_was_left = (
+        not current_runtime
+        and str(workspace.get("status") or "") == "deleted"
+        and bool(workspace.get("pod_name"))
+    )
+    if current_runtime == retired_workspace_runtime or name_was_left:
         owner = WorkspaceOwner.session(thread_id)
         pod_authority = await container_provisioner.workspace_pod_authority(
             owner,

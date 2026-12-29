@@ -18799,6 +18799,10 @@ class PostgresDB:
         A delayed G1 outcome can never clear a G3 endpoint because the exact G2
         generation, unbound/open shape, backing generation, old Pod UID, and
         outcome tuple are joined in one UPDATE.
+
+        No new Pod is admitted while the old one's name is in the row. Older
+        versions left it there: such a row, with nothing else of the Pod in
+        it, is cleared once more.
         """
 
         try:
@@ -18816,6 +18820,7 @@ class PostgresDB:
             {
                 "status": "deleted",
                 "pod_ip": None,
+                "pod_name": None,
                 "host": None,
                 "port": None,
                 "_canvas_workspace_generation": None,
@@ -18843,8 +18848,24 @@ class PostgresDB:
                    AND t.agent_id IS NULL
                    AND t.runtime_attach_token IS NULL
                    AND t.metadata->'workspace_container'->>'provisioner' = 'k8s'
-                   AND t.metadata->'workspace_container'->>'_runtime_incarnation'
-                       = $7::text
+                   AND (
+                       t.metadata->'workspace_container'->>'_runtime_incarnation'
+                           = $7::text
+                       OR (
+                           t.metadata->'workspace_container'->>'status' = 'deleted'
+                           AND t.metadata->'workspace_container'->>'pod_name'
+                               IS NOT NULL
+                           AND COALESCE(
+                               t.metadata->'workspace_container'
+                                   ->>'_runtime_incarnation',
+                               t.metadata->'workspace_container'
+                                   ->>'_canvas_workspace_generation',
+                               t.metadata->'workspace_container'->>'pod_ip',
+                               t.metadata->'workspace_container'->>'host',
+                               t.metadata->'workspace_container'->>'port'
+                           ) IS NULL
+                       )
+                   )
                    AND t.metadata->'_workspace_binding'->>'generation' = $6::text
                    AND EXISTS (
                        SELECT 1
