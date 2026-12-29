@@ -159,9 +159,8 @@ func manifestBody(files []manifestFile) map[string]any {
 	return map[string]any{"sources": files}
 }
 
-// severalFilesRefused recognises the answer of a server that does not take
-// sources yet: its request model forbids the unknown field.
-func severalFilesRefused(status int, body []byte) bool {
+// fieldRefused recognises an older server whose request model forbids a new field.
+func fieldRefused(status int, body []byte, field string) bool {
 	if status != 422 {
 		return false
 	}
@@ -175,7 +174,7 @@ func severalFilesRefused(status int, body []byte) bool {
 		return false
 	}
 	for _, issue := range envelope.Detail {
-		if issue.Type == "extra_forbidden" && len(issue.Location) > 0 && fmt.Sprint(issue.Location[len(issue.Location)-1]) == "sources" {
+		if issue.Type == "extra_forbidden" && len(issue.Location) > 0 && fmt.Sprint(issue.Location[len(issue.Location)-1]) == field {
 			return true
 		}
 	}

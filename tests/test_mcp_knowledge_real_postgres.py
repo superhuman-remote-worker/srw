@@ -202,3 +202,27 @@ async def test_knowledge_refusals(tools, api, monkeypatch):
         await api.sweep()
         version = (await api.get(f"/bases/{HOME}/notes/soup"))["version"]
         assert version in conflict
+
+
+@pytest.mark.asyncio
+async def test_file_paths_follow_notes(api, tools):
+    server, _ = tools
+    api.forge.push(
+        REPO,
+        {
+            "knowledge/menu.md": "# Menu\n![Receipt](voucher.jpg)\n",
+            "knowledge/voucher.jpg": b"scan",
+            "knowledge/walk.pdf": b"map",
+        },
+    )
+    await api.sweep()
+    api.model = False
+    mixed = await server.search_knowledge(str(HOME), "receipt")
+    assert mixed.index("Menu") < mixed.index("Files:")
+    assert mixed.endswith(
+        '  knowledge/voucher.jpg — "Receipt" (4 bytes), shown in menu'
+    )
+    alone = await server.search_knowledge(str(HOME), "walk")
+    assert "No knowledge" not in alone
+    assert alone.endswith("Files:\n  knowledge/walk.pdf (3 bytes)")
+    assert "Files:" not in await server.search_knowledge(str(HOME), "milk")

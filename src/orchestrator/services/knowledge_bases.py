@@ -13,9 +13,12 @@ import asyncio
 import base64
 import binascii
 import json
+import mimetypes
 import re
 import uuid
-from collections.abc import Mapping, Sequence
+from collections import defaultdict
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
@@ -33,7 +36,11 @@ from orchestrator.services.kb_files import (
 )
 from orchestrator.services import knowledge_index as kb_index
 from orchestrator.services.kb_forge import KbForgeConfigurationError, kb_client_for_repo
-from orchestrator.services.kb_reindex import knowledge_blob_map, resolve_kb_repo
+from orchestrator.services.kb_reindex import (
+    file_words,
+    knowledge_blob_map,
+    resolve_kb_repo,
+)
 from shared.commit_turns import CommitTurns
 from shared.runtime.knowledge.chunker import embedding_version_for_service
 from shared.runtime.knowledge.note_header import as_list
@@ -42,7 +49,10 @@ from shared.runtime.services.knowledge_queries import (
     NoteFilter,
     NoteLinks,
     PropertyFilter,
+    SearchWeights,
+    find_files,
     list_notes_page,
+    read_file_links,
     read_links,
     read_note,
     read_sections,
@@ -447,6 +457,17 @@ async def search(
     same notes in the same order. Without ``status`` only active notes count,
     as for the agents.
     """
+    answer = await _search_notes(bases, body, dependencies=dependencies)
+    answer["files"] = await search_files(bases, body, dependencies=dependencies)
+    return answer
+
+
+async def _search_notes(
+    bases: Sequence[KnowledgeBase],
+    body: KnowledgeSearch,
+    *,
+    dependencies: KnowledgeBaseDependencies,
+) -> dict[str, Any]:
     query = body.query.strip()
     if not query:
         raise _invalid("query must not be empty")
@@ -459,6 +480,10 @@ async def search(
     kb_ids = list(by_id)
     db = dependencies.vector_db
     answer["unknown_properties"] = await unknown_properties(db, kb_ids, body.properties)
+    if "note" not in body.kind:
+        if body.mode in _LINE_MODES:
+            return {**answer, "total": 0, "matching_notes": 0}
+        return {**answer, "pending": 0}
     if body.mode in _LINE_MODES:
         return {**answer, **await _search_lines(by_id, body, wanted, dependencies)}
 
@@ -503,23 +528,10 @@ async def search(
     return answer
 
 
-async def _search_lines(
-    by_id: dict[uuid.UUID, KnowledgeBase],
-    body: KnowledgeSearch,
-    wanted: NoteFilter,
-    dependencies: KnowledgeBaseDependencies,
-) -> dict[str, Any]:
-    db = dependencies.vector_db
+@contextmanager
+def _pattern_errors() -> Iterator[None]:
     try:
-        lines, total, notes = await search_lines(
-            db,
-            list(by_id),
-            body.query,
-            wanted,
-            regex=body.mode == "regex",
-            limit=body.limit,
-            context=body.context,
-        )
+        yield
     except ValueError as exc:
         raise _invalid(str(exc)) from exc
     except asyncpg.InvalidRegularExpressionError as exc:
@@ -532,6 +544,117 @@ async def _search_lines(
             "with a filter",
             "search_too_slow",
         ) from exc
+
+
+def _file_media_type(path: str) -> str:
+    # Search has only the name. Downloads still check the bytes themselves.
+    suffix = path.rsplit(".", 1)[-1].lower()
+    if suffix in ("heic", "webp"):
+        return "image/" + suffix
+    return mimetypes.guess_type(path)[0] or "application/octet-stream"
+
+
+async def search_files(
+    bases: Sequence[KnowledgeBase],
+    body: KnowledgeSearch,
+    *,
+    dependencies: KnowledgeBaseDependencies,
+) -> list[dict]:
+    """Search the files of the bases the caller has already been allowed to read."""
+    ids = [kb.id for kb in bases if kb.connector is None]
+    if (
+        not ids
+        or "file" not in body.kind
+        or body.type
+        or body.tag
+        or body.properties
+        or (body.status and "active" not in body.status)
+    ):
+        return []
+    only = "note" not in body.kind
+    return await search_file_index(
+        dependencies.vector_db,
+        ids,
+        body.query,
+        mode=body.mode,
+        wanted=note_filter(body),
+        files_only=only,
+        limit=body.limit if only else 5,
+    )
+
+
+async def search_file_index(
+    db: Any,
+    ids: Sequence[uuid.UUID],
+    query: str,
+    *,
+    mode: str = "words",
+    wanted: NoteFilter = NoteFilter(),
+    files_only: bool = False,
+    limit: int = 5,
+) -> list[dict]:
+    """The project route and the knowledge base API read the same index."""
+    pattern = mode in _LINE_MODES
+    with _pattern_errors():
+        matches = await find_files(
+            db,
+            ids,
+            query if pattern else sorted(set(file_words(query).split())),
+            wanted,
+            regex=mode == "regex",
+            files_only=files_only,
+            limit=limit,
+        )
+    return await _merge_files(db, [matches], limit)
+
+
+async def _merge_files(db: Any, parts: Sequence[list], limit: int) -> list[dict]:
+    """Fuse the ranked lists by place, keeping paths in different bases apart."""
+    results = {}
+    scores = defaultdict(float)
+    for part in parts:
+        for rank, row in enumerate(part, 1):
+            key = row["kb_id"], row["path"]
+            results[key] = row
+            scores[key] += 1 / (SearchWeights.rrf_k + rank)
+    keys = sorted(scores, key=scores.__getitem__, reverse=True)[:limit]
+    links = await read_file_links(db, keys)
+    files = []
+    for key in keys:
+        row = results[key]
+        files.append(
+            {
+                "path": row["path"],
+                "version": row["blob_sha"],
+                "size": row["size"],
+                "kind": "file",
+                "kb_id": str(row["kb_id"]),
+                "media_type": _file_media_type(row["path"]),
+                "modified_at": _iso(row["changed_at"]),
+                "score": round(scores[key], 6),
+                "links": links[key],
+            }
+        )
+    return files
+
+
+async def _search_lines(
+    by_id: dict[uuid.UUID, KnowledgeBase],
+    body: KnowledgeSearch,
+    wanted: NoteFilter,
+    dependencies: KnowledgeBaseDependencies,
+) -> dict[str, Any]:
+    db = dependencies.vector_db
+    with _pattern_errors():
+        lines, total, notes = await search_lines(
+            db,
+            list(by_id),
+            body.query,
+            wanted,
+            regex=body.mode == "regex",
+            limit=body.limit,
+            context=body.context,
+        )
     rows = {
         row["id"]: dict(row)
         for row in await db.fetch(
@@ -741,6 +864,7 @@ async def list_files(
     kb: KnowledgeBase,
     *,
     path_prefix: str | None = None,
+    links: bool = False,
     dependencies: KnowledgeBaseDependencies,
 ) -> dict[str, Any]:
     """Every file of the knowledge folder as Git has it now.
@@ -793,6 +917,11 @@ async def list_files(
                 row is None or row["blob_sha"] != version
             )
         files.append(file)
+    if links:
+        other = [file for file in files if file["kind"] == "file"]
+        incoming = await read_file_links(db, [(kb.id, f["path"]) for f in other])
+        for file in other:
+            file["links"] = incoming[kb.id, file["path"]]
     files.sort(key=lambda file: file["path"])
     return {"files": files, "total": len(files)}
 
@@ -814,5 +943,7 @@ __all__ = [
     "refresh",
     "repository",
     "search",
+    "search_file_index",
+    "search_files",
     "storage_unavailable",
 ]

@@ -522,6 +522,15 @@ def line_search_sql(
     """
 
 
+def search_pattern(pattern: str, regex: bool) -> str:
+    pattern = (pattern or "").strip()
+    if not pattern:
+        raise ValueError("pattern must not be empty")
+    if len(pattern) > PATTERN_MAX:
+        raise ValueError(f"pattern longer than {PATTERN_MAX} characters")
+    return pattern if regex else f"%{escape_like(pattern)}%"
+
+
 async def search_lines(
     db: Any,
     kb_ids: Sequence[uuid.UUID],
@@ -541,14 +550,9 @@ async def search_lines(
     whatever process runs it. Its error for a bad or a slow pattern is the
     caller's to explain.
     """
-    pattern = (pattern or "").strip()
-    if not pattern:
-        raise ValueError("pattern must not be empty")
-    if len(pattern) > PATTERN_MAX:
-        raise ValueError(f"pattern longer than {PATTERN_MAX} characters")
     params: list[Any] = [
         list(kb_ids),
-        pattern if regex else f"%{escape_like(pattern)}%",
+        search_pattern(pattern, regex),
         limit,
         context,
     ]
@@ -574,6 +578,129 @@ async def search_lines(
     return hits, int(rows[0]["all_lines"]), int(rows[0]["all_notes"])
 
 
+# =============================================================================
+# Files
+# =============================================================================
+
+# UNION counts a word only once per file, however many labels repeat it.
+# Count frequencies only in the bases the caller can read. Here array_position
+# lets PostgreSQL use the word indexes even just after a large import, when an
+# index scan by kb_id alone would stem every name and label again.
+_FILE_WORDS = """
+    WITH question AS MATERIALIZED (
+        SELECT ix, knowledge_file_terms(word) AS terms
+        FROM unnest($2::text[]) WITH ORDINALITY AS q(word, ix)
+        WHERE cardinality(knowledge_file_terms(word)) > 0
+    ), matches AS (
+        SELECT f.kb_id, f.path COLLATE "C", q.ix
+        FROM question q JOIN knowledge_files f ON knowledge_file_terms(f.words) && q.terms
+        WHERE array_position($1::uuid[], f.kb_id) IS NOT NULL
+        UNION
+        SELECT l.kb_id, l.file_path COLLATE "C", q.ix
+        FROM question q JOIN knowledge_file_links l
+          ON knowledge_label_terms(l.label) && q.terms
+        WHERE l.file_path IS NOT NULL AND array_position($1::uuid[], l.kb_id) IS NOT NULL
+    ), frequencies AS (
+        SELECT kb_id, path, count(*) OVER (PARTITION BY ix) AS frequency
+        FROM matches
+    ), ranked AS (
+        SELECT kb_id, path COLLATE "default", count(*) AS matched,
+               sum(1::float8 / frequency) AS rarity
+        FROM frequencies GROUP BY kb_id, path
+        HAVING $7::boolean OR count(*) * 2 >= (SELECT count(*) FROM question)
+    )
+"""
+
+
+async def find_files(
+    db: Any,
+    kb_ids: Sequence[uuid.UUID],
+    query: str | list[str],
+    wanted: NoteFilter,
+    *,
+    regex: bool = False,
+    files_only: bool = False,
+    limit: int = 5,
+) -> list:
+    """Rank by question words or match one literal or pattern below the root."""
+    words = isinstance(query, list)
+    params = [
+        list(kb_ids),
+        query if words else search_pattern(query, regex),
+        limit,
+        wanted.path_prefix,
+        wanted.modified_after,
+        wanted.modified_before,
+    ]
+    if words:
+        params.append(files_only)
+        source = "JOIN ranked USING (kb_id, path)"
+        order = "matched DESC, rarity DESC,"
+        condition = ""
+    else:
+        source = order = ""
+        match = "~* ('(?n)' || $2::text)" if regex else "ILIKE $2::text"
+        condition = f"""
+            AND (substr(f.path, strpos(f.path, '/') + 1) {match}
+                OR (f.kb_id, f.path) IN (
+                    SELECT kb_id, file_path FROM knowledge_file_links
+                    WHERE kb_id = ANY($1::uuid[]) AND file_path IS NOT NULL
+                      AND label {match}
+                ))
+        """
+    statement = f"""
+        {_FILE_WORDS if words else ""}
+        SELECT f.kb_id, f.path, f.blob_sha, f.size, f.changed_at
+        FROM knowledge_files f {source}
+        WHERE f.kb_id = ANY($1::uuid[])
+          AND ($4::text IS NULL OR starts_with(f.path, $4))
+          AND ($5::timestamptz IS NULL OR f.changed_at >= $5)
+          AND ($6::timestamptz IS NULL OR f.changed_at < $6)
+          {condition}
+        ORDER BY {order} f.changed_at DESC NULLS LAST, f.kb_id, f.path COLLATE "C"
+        LIMIT $3::int
+    """
+    async with db.acquire() as conn, conn.transaction(readonly=True):
+        await conn.execute(f"SET LOCAL statement_timeout = {LINE_SEARCH_TIMEOUT_MS}")
+        if regex:
+            # Even an empty index must reject a bad expression.
+            await conn.fetchval("SELECT '' ~* ('(?n)' || $1::text)", params[1])
+        return await conn.fetch(statement, *params)
+
+
+async def read_file_links(db: Any, files: Sequence[tuple[uuid.UUID, str]]) -> dict:
+    """Count distinct notes per file and show up to ten, active notes first."""
+    if not files:
+        return {}
+    rows = await db.fetch(
+        """
+        WITH notes AS (
+            SELECT l.kb_id, l.file_path, n.note_id, n.title, n.status, min(l.label) AS label
+            FROM unnest($1::uuid[], $2::text[]) AS f(kb_id, path)
+            JOIN knowledge_file_links l ON l.kb_id = f.kb_id AND l.file_path = f.path
+            JOIN knowledge_index n ON n.id = l.source_note_row AND n.kb_id = l.kb_id
+            WHERE n.path IS NOT NULL
+            GROUP BY l.kb_id, l.file_path, n.id
+        ), numbered AS (
+            SELECT *, count(*) OVER (PARTITION BY kb_id, file_path) AS total,
+                   row_number() OVER (PARTITION BY kb_id, file_path
+                                      ORDER BY (status = 'active') DESC NULLS LAST, note_id) AS place
+            FROM notes
+        )
+        SELECT * FROM numbered WHERE place <= 10 ORDER BY place
+        """,
+        *zip(*files),
+    )
+    links = {key: {"in": 0, "incoming": []} for key in files}
+    for row in rows:
+        entry = links[row["kb_id"], row["file_path"]]
+        entry["in"] = row["total"]
+        entry["incoming"].append(
+            {"id": row["note_id"], "title": row["title"], "label": row["label"]}
+        )
+    return links
+
+
 __all__ = [
     "CHANGED_SQL",
     "LineHit",
@@ -586,8 +713,10 @@ __all__ = [
     "SearchHit",
     "SearchWeights",
     "escape_like",
+    "find_files",
     "line_search_sql",
     "list_notes_page",
+    "read_file_links",
     "read_links",
     "read_note",
     "read_sections",
