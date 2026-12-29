@@ -1406,10 +1406,9 @@ release on or off. The Job's IDE opens from that snapshot later, until the
 period for ended Jobs is over: `s3.snapshotRetentionDays` (90 by default) after
 the Job's end, or the number of days that an admin saved in the Cockpit. The
 Job's panel shows the date. The snapshot of a Job that is not finished is kept
-whatever its age. Approve of a Job on the default lane that has no volume and
-whose workspace still runs does not take one yet: its Pod is removed a few
-minutes later without a final snapshot. A Job without a volume that was asleep
-when it was approved keeps the snapshot of its release.
+whatever its age. A Job without a volume that was asleep when it was approved
+keeps the snapshot of its release. A restart of the orchestrator can cut off the
+snapshot of an Approve; a Job without a volume then has none.
 
 **The volume at the end of a Job.** The volume of a Job is deleted only after
 its files are in the snapshot store, however the Job ends and whether it was
