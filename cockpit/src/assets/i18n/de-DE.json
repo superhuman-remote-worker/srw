@@ -2683,7 +2683,7 @@
     "allTags": "Alle Tags",
     "bestMatch": "Bester Treffer",
     "connectedPictures": "Bilder in dieser Wissensbasis werden nicht durchsucht.",
-    "outsidePictures": "Bilder dieser Wissensbasis werden an {{model}} außerhalb deines Netzwerks gesendet.",
+    "outsidePictures": "Bilder dieser Wissensbasis werden an {{model}} außerhalb Ihres Netzwerks gesendet.",
     "waitingOne": "Ein Bild wartet auf die Aufnahme in die Suche",
     "waitingPictures": "{{count}} Bilder warten auf die Aufnahme in die Suche",
     "alsoFailed": "{{count}} können nicht durchsucht werden",
