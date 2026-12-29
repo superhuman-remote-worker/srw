@@ -103,8 +103,8 @@ class VerificationEffectPorts:
     # Legacy completion callbacks retained until the command-only path is the
     # sole completion implementation. Their owners are injected; this module
     # does not create a second lifecycle authority.
-    set_target_to_autonomy_status: Callable[[str], Awaitable[str]]
-    escalate_target: Callable[[str, dict[str, Any], str], Awaitable[str]]
+    set_target_to_autonomy_status: Callable[[str], Awaitable[str | None]]
+    escalate_target: Callable[..., Awaitable[str | None]]
     internal_resume_job: Callable[..., Awaitable[Any]]
 
 
@@ -521,7 +521,12 @@ async def handle_critic_verdict_on_complete(
     *,
     dependencies: VerificationDependencies,
 ) -> None:
-    """Apply the legacy completion path's ledger-driven critic outcome."""
+    """Apply the legacy completion path's ledger-driven critic outcome.
+
+    It counts only while the target is in review, as in
+    :func:`materialize_critic_verdict_transactional`: a person may have approved
+    the target or got it back in the meantime.
+    """
 
     if not is_verification_critic(job):
         return
@@ -550,9 +555,16 @@ async def handle_critic_verdict_on_complete(
     rounds = verification_rounds(target_job)
     outcome, reason = resolve_critic_outcome(job_id, critic_status, rounds)
     effects = dependencies.effects
+    too_late = (
+        f"target {target_job_id} is not in review any more; the report of critic "
+        f"{job_id} changed nothing"
+    )
     if outcome == "approved":
         logger.info("Critic %s approved target %s", job_id, target_job_id)
         new_status = await effects.set_target_to_autonomy_status(target_job_id)
+        if new_status is None:
+            actions.append(too_late)
+            return
         actions.append(f"target {target_job_id} set to '{new_status}' (approved)")
         if is_curation_enabled(target_job):
             await effects.trigger_curation_final_pass(target_job_id, target_job)
@@ -572,19 +584,28 @@ async def handle_critic_verdict_on_complete(
             target_job_id,
             len(open_findings),
         )
-        await effects.internal_resume_job(
+        resumed = await effects.internal_resume_job(
             target_job_id,
             feedback="\n".join(feedback_lines),
             reason=(
                 "The critic reviewed the completed work and returned it with "
                 "open findings; address them."
             ),
+            expected_status="reviewing",
         )
         actions.append(
             f"target {target_job_id} resumed with feedback from critic {job_id}"
+            if resumed
+            else f"target {target_job_id} not resumed with feedback from critic "
+            f"{job_id}"
         )
     else:
-        status = await effects.escalate_target(target_job_id, target_job, reason)
+        status = await effects.escalate_target(
+            target_job_id, target_job, reason, expected_status="reviewing"
+        )
+        if status is None:
+            actions.append(too_late)
+            return
         actions.append(f"target {target_job_id} escalated to '{status}': {reason}")
 
 
@@ -1453,7 +1474,9 @@ async def record_verification_round(
                 f"after {rejections} rejected submissions; sent to manual "
                 "review. Last rejection: " + "; ".join(errors)
             )
-            await dependencies.effects.escalate_target(target_job_id, target, reason)
+            await dependencies.effects.escalate_target(
+                target_job_id, target, reason, expected_status="reviewing"
+            )
             raise HTTPException(
                 status_code=409, detail={"errors": errors, "escalated": True}
             )

@@ -197,12 +197,9 @@ def verification_dependencies(
                 )
             ),
             escalate_target=(
-                lambda job_id,
-                job,
-                reason: subjob_completion_operations.escalate_target(
-                    job_id,
-                    job,
-                    reason,
+                lambda *args, **kwargs: subjob_completion_operations.escalate_target(
+                    *args,
+                    **kwargs,
                     dependencies=scholar_completion_dependencies(resources),
                 )
             ),

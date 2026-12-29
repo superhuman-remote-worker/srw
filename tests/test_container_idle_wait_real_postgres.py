@@ -417,9 +417,21 @@ async def test_a_refused_transition_is_logged(db, caplog):
     assert str(job_id) in refused[0] and "invalid_idle_state" in refused[0]
 
 
-async def approve(db, monkeypatch, tmp_path, job_id, *, commands, teardown=None):
+async def approve(
+    db,
+    monkeypatch,
+    tmp_path,
+    job_id,
+    *,
+    commands,
+    teardown=None,
+    seen=None,
+    meanwhile=None,
+):
     """Approve through the real job controls and completion control. Without
-    ``teardown`` the approval starts no teardown."""
+    ``teardown`` the approval starts no teardown. ``seen`` is the job as the
+    person saw it, if that is not the row as it is now. ``meanwhile`` runs
+    between the write of the approval and the start of the teardown."""
     controls = await controls_for(db, monkeypatch, tmp_path)
     if teardown is not None:
         controls = type(controls)(
@@ -429,15 +441,18 @@ async def approve(db, monkeypatch, tmp_path, job_id, *, commands, teardown=None)
         )
     runtime = controls.dependencies.completion_control.runtime
     runtime.dependencies.commands_enabled = lambda: commands
-    controls.dependencies.forge.is_initialized = False
+    forge = controls.dependencies.forge
+    forge.is_initialized = meanwhile is not None
+    if meanwhile is not None:
+        forge.create_or_update_file = AsyncMock(side_effect=meanwhile)
     monkeypatch.setattr(
         "orchestrator.services.completion.apply_terminal_job_side_effects",
-        AsyncMock(return_value={}),
+        AsyncMock(return_value={"actions": []}),
     )
     return await controls.approve_job(
         str(job_id),
         user={"id": "reviewer"},
-        job=await db.get_job(str(job_id)),
+        job=seen or await db.get_job(str(job_id)),
         request=None,
     )
 

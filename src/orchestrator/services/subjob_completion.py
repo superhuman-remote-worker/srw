@@ -93,8 +93,11 @@ class DelegationCompletionDependencies:
 
 async def set_target_to_autonomy_status(
     target_job_id: str, *, dependencies: ScholarCompletionDependencies
-) -> str:
-    """Set a target job's status from its configured autonomy level."""
+) -> str | None:
+    """Set a target job's status from its configured autonomy level.
+
+    Only while it is in review. None when somebody else ended that before.
+    """
     from orchestrator.services.completion import get_autonomy_level
 
     store = dependencies.store
@@ -106,20 +109,26 @@ async def set_target_to_autonomy_status(
     autonomy = get_autonomy_level(job)
     if autonomy == "full":
         async with store.acquire() as conn:
-            await conn.execute(
-                "UPDATE jobs SET status = 'completed', completed_at = NOW() WHERE id = $1::uuid",
-                target_job_id,
+            updated = (
+                await conn.execute(
+                    "UPDATE jobs SET status = 'completed', completed_at = NOW() "
+                    "WHERE id = $1::uuid AND status = 'reviewing'",
+                    target_job_id,
+                )
+                == "UPDATE 1"
             )
-        logger.info("Set target job %s to 'completed' (autonomy=full)", target_job_id)
         new_status = "completed"
     else:
-        await store.update_job_status(target_job_id, status="pending_review")
-        logger.info(
-            "Set target job %s to 'pending_review' (autonomy=%s)",
-            target_job_id,
-            autonomy,
+        updated = await store.update_job_status(
+            target_job_id, status="pending_review", expected_status="reviewing"
         )
         new_status = "pending_review"
+    if not updated:
+        logger.info("Target job %s is not in review any more", target_job_id)
+        return None
+    logger.info(
+        "Set target job %s to '%s' (autonomy=%s)", target_job_id, new_status, autonomy
+    )
 
     await dependencies.maybe_wake_session(target_job_id, new_status)
     dependencies.kick_session_wake_drain()
@@ -131,17 +140,28 @@ async def escalate_target(
     job: dict[str, Any],
     reason: str,
     *,
+    expected_status: str | None = None,
     dependencies: ScholarCompletionDependencies,
-) -> str:
-    """Hand a verification target to a human without approving it."""
+) -> str | None:
+    """Hand a verification target to a human without approving it.
+
+    With ``expected_status``, only a target in that status: None when it has
+    another one by now.
+    """
     from orchestrator.services.project_loops import job_loop_id
     from orchestrator.services.verification_ledger import escalation_status
 
     is_loop_job = bool(job_loop_id(job))
     status = escalation_status(is_loop_job=is_loop_job)
-    await dependencies.store.update_job_status(
-        job_id, status=status, error_message=reason
+    updated = await dependencies.store.update_job_status(
+        job_id,
+        status=status,
+        error_message=reason,
+        **({} if expected_status is None else {"expected_status": expected_status}),
     )
+    if expected_status is not None and not updated:
+        logger.info("Target job %s is not %s any more", job_id, expected_status)
+        return None
     logger.warning("Verification escalated target %s to %s: %s", job_id, status, reason)
 
     try:
