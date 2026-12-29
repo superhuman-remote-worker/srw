@@ -309,11 +309,8 @@ class Plan:
                 for r in self.results
                 if r["version"] and is_note_path(r["path"])
             }
-        # A skipped note has no row in the note index to wake the feed.
-        refresh = any(
-            is_note_path(c.path) and not c.note_id and not c.old_id
-            for c in self.changes
-        )
+        # Only the sweep indexes files and records skipped notes.
+        refresh = any(not c.note_id and not c.old_id for c in self.changes)
         common = {
             "commit": None,
             "links_updated": self.links,

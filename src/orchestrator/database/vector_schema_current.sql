@@ -975,6 +975,7 @@ CREATE TABLE public.kb_index_watermark (
     advisory text,
     types_derived_at timestamp with time zone,
     headers_read_at timestamp with time zone,
+    files_commit character varying(64),
     CONSTRAINT kb_index_watermark_status_valid CHECK ((status = ANY (ARRAY['pending'::text, 'indexing'::text, 'ready'::text, 'partial'::text, 'failed'::text])))
 );
 
@@ -994,6 +995,45 @@ CREATE TABLE public.knowledge_chunks (
     search_doc tsvector,
     embedding_version text,
     created_at timestamp with time zone DEFAULT now()
+);
+
+
+--
+-- Name: knowledge_file_link_notes; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.knowledge_file_link_notes (
+    note_row uuid NOT NULL,
+    blob_sha text NOT NULL
+);
+
+
+--
+-- Name: knowledge_file_links; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.knowledge_file_links (
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
+    source_note_row uuid NOT NULL,
+    kb_id uuid NOT NULL,
+    target_ref text NOT NULL,
+    target_markdown boolean NOT NULL,
+    label text,
+    file_path text
+);
+
+
+--
+-- Name: knowledge_files; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.knowledge_files (
+    kb_id uuid NOT NULL,
+    path text NOT NULL,
+    blob_sha text NOT NULL,
+    size bigint,
+    words text NOT NULL,
+    changed_at timestamp with time zone
 );
 
 
@@ -1372,6 +1412,30 @@ ALTER TABLE ONLY public.knowledge_chunks
 
 
 --
+-- Name: knowledge_file_link_notes knowledge_file_link_notes_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.knowledge_file_link_notes
+    ADD CONSTRAINT knowledge_file_link_notes_pkey PRIMARY KEY (note_row);
+
+
+--
+-- Name: knowledge_file_links knowledge_file_links_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.knowledge_file_links
+    ADD CONSTRAINT knowledge_file_links_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: knowledge_files knowledge_files_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.knowledge_files
+    ADD CONSTRAINT knowledge_files_pkey PRIMARY KEY (kb_id, path);
+
+
+--
 -- Name: knowledge_index knowledge_index_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -1653,6 +1717,20 @@ CREATE INDEX idx_knowledge_deleted_notes ON public.knowledge_note_revisions USIN
 --
 
 CREATE INDEX idx_knowledge_embedding_halfvec ON public.knowledge_index USING hnsw (((public.subvector(embedding, 1, 4000))::public.halfvec(4000)) public.halfvec_cosine_ops) WITH (m='16', ef_construction='256');
+
+
+--
+-- Name: idx_knowledge_file_links_file; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_knowledge_file_links_file ON public.knowledge_file_links USING btree (kb_id, file_path);
+
+
+--
+-- Name: idx_knowledge_file_links_source; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_knowledge_file_links_source ON public.knowledge_file_links USING btree (source_note_row);
 
 
 --
@@ -2017,11 +2095,43 @@ ALTER TABLE ONLY public.knowledge_chunks
 
 
 --
+-- Name: knowledge_file_link_notes knowledge_file_link_notes_note_row_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.knowledge_file_link_notes
+    ADD CONSTRAINT knowledge_file_link_notes_note_row_fkey FOREIGN KEY (note_row) REFERENCES public.knowledge_index(id) ON DELETE CASCADE;
+
+
+--
+-- Name: knowledge_file_links knowledge_file_links_source_note_row_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.knowledge_file_links
+    ADD CONSTRAINT knowledge_file_links_source_note_row_fkey FOREIGN KEY (source_note_row) REFERENCES public.knowledge_index(id) ON DELETE CASCADE;
+
+
+--
+-- Name: knowledge_files knowledge_files_kb_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.knowledge_files
+    ADD CONSTRAINT knowledge_files_kb_id_fkey FOREIGN KEY (kb_id) REFERENCES public.kb_index_watermark(kb_id) ON DELETE CASCADE;
+
+
+--
 -- Name: knowledge_links knowledge_links_source_note_row_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
 ALTER TABLE ONLY public.knowledge_links
     ADD CONSTRAINT knowledge_links_source_note_row_fkey FOREIGN KEY (source_note_row) REFERENCES public.knowledge_index(id) ON DELETE CASCADE;
+
+
+--
+-- Name: knowledge_skipped_files knowledge_skipped_files_kb_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.knowledge_skipped_files
+    ADD CONSTRAINT knowledge_skipped_files_kb_id_fkey FOREIGN KEY (kb_id) REFERENCES public.kb_index_watermark(kb_id) ON DELETE CASCADE NOT VALID;
 
 
 --

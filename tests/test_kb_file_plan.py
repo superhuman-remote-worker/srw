@@ -241,3 +241,16 @@ async def test_move_cannot_add_a_note_id_to_an_image():
     with pytest.raises(KnowledgeApiError) as caught:
         await make_plan(Batch([MoveFile(path, "knowledge/food.md")], True), desk, tree)
     assert caught.value.detail["errors"][0]["code"] == "invalid_text"
+
+
+async def test_mixed_write_wakes_the_sweep_even_with_a_note_version():
+    note = PutFile("knowledge/menu.md", "# Menu\n![Soup](a.png)")
+    assert not (await plan(note)).outcome(True)["refresh"]
+    assert not (await plan(note, PutFile(A, "a"))).outcome(True)["refresh"]
+    for change in (
+        PutFile(A, "new", Guard(VA)),
+        DeleteFile(B, Guard(VB)),
+        MoveFile(A, C),
+    ):
+        outcome = (await plan(note, change)).outcome(True)
+        assert outcome["versions"] and outcome["refresh"]
