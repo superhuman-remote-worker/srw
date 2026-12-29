@@ -220,7 +220,9 @@ the matching K3s air-gap bundle, chart workloads and default on-demand
 images before starting pods. The runtime image list is available via
 `docker exec srw cat /opt/srw/images.txt`.
 For the K3s base, air-gap checksum and bundled manifest digests, run
-`docker exec srw cat /opt/srw/distribution/inventory.txt`.
+`docker exec srw cat /opt/srw/distribution/inventory.txt`. The licence
+notices and the source archives of the K3s base are in
+`/opt/srw/distribution/k3s/`.
 The bundled registry configuration disables external fallback. Custom
 images and other workspace templates require separate preparation.
 

@@ -18,6 +18,7 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 K3S = "v1.36.7-k3s1"
+NOTICES = ROOT / "docker/trial-notices"
 AIRGAP = "k3s-airgap-images-amd64.tar.zst"
 AIRGAP_SHA256 = "c7b8304be598b57acfe2a992b84e0e51c683ce17f0a609d694405d202689d4a0"
 
@@ -122,17 +123,44 @@ def preload(images, directory):
         return [task.result() for task in tasks]
 
 
-def distribution(context, images, digests):
+def base_image():
+    return next(
+        line.split()[1]
+        for line in (ROOT / "docker/Dockerfile.trial").read_text().splitlines()
+        if line.startswith("FROM ")
+    )
+
+
+def k3s_sources():
+    """The source archives of the K3s base: (sha256, file, url)."""
+    lines = (NOTICES / "sources.txt").read_text().splitlines()
+    # Notices written for another base would describe software we do not ship.
+    if lines[0] != f"# {base_image()}":
+        raise ValueError("Run scripts/trial-notices.py: the K3s base has changed")
+    return [tuple(line.split()) for line in lines if not line.startswith("#")]
+
+
+def fetch_source(entry, directory):
+    checksum, name, url = entry
+    target = directory / name
+    command = ["curl", "-fsSL", "--retry", "5", "--retry-all-errors"]
+    subprocess.run([*command, "--max-time", "300", "-o", target, url], check=True)
+    if hashlib.sha256(target.read_bytes()).hexdigest() != checksum:
+        raise ValueError(f"Source archive checksum mismatch: {name}")
+
+
+def distribution(context, images, digests, sources):
     """Keep actual archive digests distinct from the runtime pull list."""
     directory = context / "distribution"
     directory.mkdir()
     for name in ("LICENSE", "NOTICE", "THIRD_PARTY_LICENSES.md"):
         shutil.copyfile(ROOT / name, directory / name)
-    base = next(
-        line.split()[1]
-        for line in (ROOT / "docker/Dockerfile.trial").read_text().splitlines()
-        if line.startswith("FROM ")
-    )
+    base = base_image()
+    shutil.copytree(NOTICES, directory / "k3s")
+    archives = directory / "k3s/sources"
+    archives.mkdir()
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        list(pool.map(lambda entry: fetch_source(entry, archives), sources))
     lines = [f"base {base}"]
     if digests is not None:
         lines.append(f"k3s {K3S} {AIRGAP} sha256:{AIRGAP_SHA256}")
@@ -207,7 +235,7 @@ def main():
         context = Path(tmp)
         images = prepare(args.chart, context)
         digests = preload(images, context / "images") if args.preloaded else None
-        distribution(context, images, digests)
+        distribution(context, images, digests, k3s_sources())
         subprocess.run(
             [
                 args.engine,

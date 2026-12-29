@@ -210,7 +210,10 @@ It checks the login, chat, files, secrets and persistent volumes again after
 a restart and container replacement. The offline test uses an internal
 Docker network with no external route and checks every preloaded workload.
 
-Publication is independent for each variant. Review the
+Publication is independent for each variant. The connected image carries the
+notices and the source archives of its K3s base. The offline image also
+redistributes complete workload images, whose notices and sources need their
+own review before it is published. Review the
 [bundled software](../THIRD_PARTY_LICENSES.md#trial-image) and the corresponding
 `trial-inventory-connected` or `trial-inventory-offline` Actions artifact.
 Set the appropriate [repository Actions variable](https://docs.github.com/en/actions/how-tos/write-workflows/choose-what-workflows-do/use-variables#creating-configuration-variables-for-a-repository)

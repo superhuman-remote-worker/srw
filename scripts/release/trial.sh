@@ -38,6 +38,12 @@ case "$command" in
         docker run --pull=never --rm --entrypoint /bin/sh "$image" -ec '
             test -x /bin/srw-password
             test -s /opt/srw/distribution/NOTICE
+            test -s /opt/srw/distribution/k3s/NOTICES.txt
+            # The GPL and LGPL ask for the source next to the binaries.
+            cd /opt/srw/distribution/k3s/sources
+            while read -r sum name _; do
+                case "$sum" in "#"*) ;; *) echo "$sum  $name" ;; esac
+            done < ../sources.txt | sha256sum -c - >&2
             if test "$1" = offline; then
                 test -s /opt/srw/images/k3s-airgap-images-amd64.tar.zst
             else

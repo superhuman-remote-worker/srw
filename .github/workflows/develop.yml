@@ -929,7 +929,7 @@ jobs:
             'cli/' \
             '.github/actions/' \
             'docker/prepare-tokenizer-cache.py' \
-            'docker/Dockerfile.trial' 'docker/trial/' 'helm/profiles/small.yaml' \
+            'docker/Dockerfile.trial' 'docker/trial/' 'docker/trial-notices/' 'helm/profiles/small.yaml' \
             'docker/workspace-entrypoint.sh' 'docker/assert-workspace-contract.sh' \
             'cockpit/angular.json' 'docker/cockpit-nginx.conf' \
             'docker/Dockerfile.cockpit' \
@@ -942,7 +942,7 @@ jobs:
           fi
 
           # Exercise the privileged Docker trial on trusted pushes only.
-          if git diff --quiet "$BASE" HEAD -- 'docker/Dockerfile.trial' 'docker/trial/' \
+          if git diff --quiet "$BASE" HEAD -- 'docker/Dockerfile.trial' 'docker/trial/' 'docker/trial-notices/' \
             'helm/profiles/small.yaml' 'scripts/build-trial.py' 'scripts/release/trial.sh' \
             'tests/e2e/trial/' 'tests/e2e/app/deterministic_provider/' '.github/actions/trial/' \
             '.github/workflows/develop.yml' '.github/workflows/main.yml'; then

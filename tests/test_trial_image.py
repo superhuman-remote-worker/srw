@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
+import re
 import subprocess
 from pathlib import Path
 
@@ -231,6 +233,7 @@ def test_build_keeps_docker_healthcheck_on_both_engines(monkeypatch, engine):
         ["build-trial.py", "chart.tgz", "--tag", "trial", "--engine", engine],
     )
     monkeypatch.setattr(build, "prepare", lambda chart, context: [])
+    monkeypatch.setattr(build, "k3s_sources", list)
     commands = []
     monkeypatch.setattr(
         build.subprocess, "run", lambda command, check: commands.append(command)
@@ -275,8 +278,9 @@ def test_distribution_inventory_tracks_actual_bundles_and_notices(tmp_path, prel
     build = builder()
     image = "docker.io/test/app:v1"
     digest = "sha256:" + "a" * 64
-    build.distribution(tmp_path, [image], [digest] if preloaded else None)
+    build.distribution(tmp_path, [image], [digest] if preloaded else None, [])
     directory = tmp_path / "distribution"
+    assert (directory / "k3s/NOTICES.txt").stat().st_size > 100_000
     for name in ("NOTICE", "LICENSE", "THIRD_PARTY_LICENSES.md"):
         assert (directory / name).read_bytes() == (ROOT / name).read_bytes()
     lines = (directory / "inventory.txt").read_text().splitlines()
@@ -288,3 +292,45 @@ def test_distribution_inventory_tracks_actual_bundles_and_notices(tmp_path, prel
         ]
     else:
         assert len(lines) == 1
+
+
+def test_the_k3s_notices_and_sources_belong_to_the_base_and_cover_the_copyleft():
+    build = builder()
+    sources = build.k3s_sources()
+    base = build.base_image()
+    notices = (build.NOTICES / "NOTICES.txt").read_text()
+    assert f"\nBase: {base}\n" in notices
+    listed = notices.split("Licence texts and notices")[0].splitlines()
+    components = [line.split(" | ") for line in listed if line.count(" | ") == 3]
+    assert {"k3s", "busybox", "coreutils", "runc"} <= {name for name, *_ in components}
+    files = " ".join(name.replace("_", "/") for _, name, _ in sources)
+    for name, version, licence, _ in components:
+        # Alpine's certificate bundle is itself in source form.
+        if not re.search("GPL|MPL", licence) or name == "Mozilla CA certificates":
+            continue
+        assert re.search(rf"[-@]v?{re.escape(version)}(\.|\s)", files), name
+        stem = name.replace("_", "/").removeprefix("lib")
+        assert stem.rstrip("0123456789") in files, name
+    for checksum, name, url in sources:
+        assert re.fullmatch("[0-9a-f]{64}", checksum)
+        assert "/" not in name and url.startswith("https://")
+
+
+def test_a_new_k3s_base_needs_new_notices(monkeypatch):
+    build = builder()
+    monkeypatch.setattr(
+        build, "base_image", lambda: "docker.io/rancher/k3s:v9@sha256:0"
+    )
+    with pytest.raises(ValueError, match="trial-notices.py"):
+        build.k3s_sources()
+
+
+def test_a_changed_source_archive_is_refused(tmp_path):
+    build = builder()
+    archive = tmp_path / "upstream.tar"
+    archive.write_bytes(b"source")
+    good = hashlib.sha256(b"source").hexdigest()
+    build.fetch_source((good, "a.tar", archive.as_uri()), tmp_path)
+    assert (tmp_path / "a.tar").read_bytes() == b"source"
+    with pytest.raises(ValueError, match="checksum"):
+        build.fetch_source(("0" * 64, "b.tar", archive.as_uri()), tmp_path)

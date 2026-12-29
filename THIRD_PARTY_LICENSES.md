@@ -48,20 +48,27 @@ Software. This file discharges that obligation for every bundled dependency.
 The [trial Dockerfile](docker/Dockerfile.trial) uses the upstream
 `rancher/k3s` Linux amd64 image pinned by digest. The connected image
 includes the K3s binary and its filesystem utilities, including BusyBox
-and coreutils. The inventories below do not describe that base. The
+and coreutils. The inventories below do not describe that base; its own
+[notices](docker/trial-notices/NOTICES.txt) do. The
 [K3s source revision](https://github.com/k3s-io/k3s/tree/d20a2d79cff642dac3cf3639c768944f95f4d106)
 of the [pinned release](https://github.com/k3s-io/k3s/releases/tag/v1.36.7%2Bk3s1)
 [selects](https://github.com/k3s-io/k3s/blob/d20a2d79cff642dac3cf3639c768944f95f4d106/scripts/version.sh)
 [k3s-root v0.15.4](https://github.com/k3s-io/k3s-root/tree/v0.15.4).
-Record notices and corresponding source for the pinned build before
-enabling trial image publication.
+
+Both images carry these notices, and the source of the components under
+the GPL, LGPL and MPL, under `/opt/srw/distribution/k3s/`: the
+[listed archives](docker/trial-notices/sources.txt), which include
+Buildroot, K3s's build configuration and all patches. The build checks
+every archive against its recorded checksum. After changing the K3s
+version, run `scripts/trial-notices.py`; until then the build refuses.
 
 The [preloaded build](docs/trial.md#preload-images-for-offline-use)
 also includes the matching K3s air-gap archive and workload images.
 Review the [K3s image list](https://github.com/k3s-io/k3s/releases/download/v1.36.7%2Bk3s1/k3s-images.txt)
 and each bundled workload separately.
 Include the applicable notices and corresponding source or source offers
-for those components before enabling offline distribution.
+for those components before enabling offline distribution. The archives
+above do not cover them.
 
 Both images carry SRW's `LICENSE`, `NOTICE`, this file and `inventory.txt`
 under `/opt/srw/distribution/`. The inventory identifies the K3s base by
