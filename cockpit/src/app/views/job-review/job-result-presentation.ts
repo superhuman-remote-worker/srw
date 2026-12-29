@@ -8,6 +8,7 @@ import type {
   JobResultReasonCode,
   JobResultState,
 } from '../../core/models/job-result.model';
+import {formatBytes} from '../../core/util/format-bytes';
 import {jobRunsInVm} from '../../core/util/vm-lifecycle';
 
 /** One sentence under the verdict: an i18n key below `jobResult`, with its values. */
@@ -558,19 +559,6 @@ export function cssWidth(width: number | null): number | null {
  */
 export function isLongCapture(width: number | null, height: number | null): boolean {
   return !!width && !!height && height / width > (cssWidth(width)! >= 600 ? 1.4 : 2.6);
-}
-
-export function formatBytes(bytes: number | null | undefined, lang: string): string | null {
-  if (bytes == null || !Number.isFinite(bytes) || bytes < 0) return null;
-  const units = ['B', 'KB', 'MB', 'GB'];
-  let value = bytes;
-  let unit = 0;
-  while (value >= 1000 && unit < units.length - 1) {
-    value /= 1000;
-    unit += 1;
-  }
-  const digits = unit > 0 && value < 10 ? 1 : 0;
-  return `${new Intl.NumberFormat(lang, {maximumFractionDigits: digits}).format(value)} ${units[unit]}`;
 }
 
 /** "1440 × 900, 212 KB": the facts a person uses to judge a file. */

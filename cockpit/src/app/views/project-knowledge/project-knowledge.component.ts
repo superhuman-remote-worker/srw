@@ -5,13 +5,14 @@ import {
 import {Router, RouterLink} from '@angular/router';
 import {TranslocoPipe, TranslocoService} from '@jsverse/transloco';
 import {Subscription} from 'rxjs';
-import {Base, Note} from '../../core/models/knowledge.model';
+import {Base, FileHit, Note} from '../../core/models/knowledge.model';
 import {KnowledgeService} from '../../core/services/knowledge.service';
 import {AppButtonComponent} from '../../ui/button';
 import {AppToastService} from '../../ui/toast';
 import {KnowledgeDeletedComponent} from './knowledge-deleted.component';
 import {KnowledgeEditorComponent} from './knowledge-editor.component';
 import {detail, message} from './knowledge-error';
+import {KnowledgeFilePageComponent} from './knowledge-file-page.component';
 import {KnowledgeListComponent} from './knowledge-list.component';
 import {KnowledgeNoteComponent} from './knowledge-note.component';
 
@@ -19,12 +20,12 @@ import {KnowledgeNoteComponent} from './knowledge-note.component';
   selector: 'app-project-knowledge',
   changeDetection: ChangeDetectionStrategy.OnPush,
   imports: [AppButtonComponent, RouterLink, TranslocoPipe, KnowledgeListComponent,
-    KnowledgeNoteComponent, KnowledgeEditorComponent, KnowledgeDeletedComponent],
+    KnowledgeNoteComponent, KnowledgeEditorComponent, KnowledgeDeletedComponent, KnowledgeFilePageComponent],
   styleUrl: './knowledge.scss',
   template: `
     @if (error() && !editing()) {
       <div class="row" role="alert">
-        @if (noteId()) {
+        @if (noteId() || filePath()) {
           <a [routerLink]="['/projects', project()]" [queryParams]="{tab:'knowledge'}">{{ 'knowledge.back' | transloco }}</a>
         }
         <span class="error">{{ error() }}</span>
@@ -33,6 +34,8 @@ import {KnowledgeNoteComponent} from './knowledge-note.component';
     } @else if (base(); as b) {
       @if (editing()) {
         <app-knowledge-editor [base]="b" [note]="note()" (cancelled)="cancel()" (current)="note.set($event)" (saved)="saved($event)" />
+      } @else if (filePath(); as path) {
+        <app-knowledge-file-page [project]="b.id" [path]="path" [hit]="fileHit" [backNote]="backNote" />
       } @else if (noteId()) {
         @if (note(); as n) {
           <app-knowledge-note [note]="n" [filesSupported]="!!b.limits?.file_bytes" (edit)="editing.set(true)"
@@ -42,7 +45,7 @@ import {KnowledgeNoteComponent} from './knowledge-note.component';
         <app-knowledge-deleted [base]="b" (back)="back()" (restored)="saved($event)" />
       }
       @if (visitedList) {
-        <div [hidden]="!!noteId() || editing() || deleted()">
+        <div [hidden]="!!noteId() || !!filePath() || editing() || deleted()">
           <app-knowledge-list [base]="b" (create)="editing.set(true)" (deleted)="deleted.set(true)" />
         </div>
       }
@@ -57,12 +60,16 @@ export class ProjectKnowledgeComponent implements OnChanges {
   private readonly injector = inject(Injector);
   private readonly host = inject<ElementRef<HTMLElement>>(ElementRef);
   private readonly editor = viewChild(KnowledgeEditorComponent);
+  private readonly list = viewChild(KnowledgeListComponent);
   private readonly destroyRef = inject(DestroyRef);
   private request = new Subscription();
   private opening?: Note;
   private undo?: {id: string; toast: number};
   readonly project = input.required<string>();
   readonly noteId = input<string | null>(null);
+  readonly filePath = input<string | null>(null);
+  fileHit?: FileHit;
+  backNote?: string;
   readonly base = signal<Base | null>(null);
   readonly note = signal<Note | null>(null);
   readonly deleted = signal(false);
@@ -91,7 +98,16 @@ export class ProjectKnowledgeComponent implements OnChanges {
       this.base.set(null);
       this.visitedList = false;
     }
-    if (!this.noteId()) this.visitedList = true;
+    if (!this.noteId() && !this.filePath()) this.visitedList = true;
+    this.backNote = !changes['project'] && this.filePath() ? changes['noteId']?.previousValue : undefined;
+    this.fileHit = !changes['project'] && this.filePath()
+      ? this.list()?.files().find(hit => hit.path === this.filePath()) : undefined;
+    // The file view is read-only. Keep the search, including expanded results, on return.
+    if (changes['filePath']?.previousValue && !this.filePath() && !this.noteId() && this.base()) {
+      this.resetRequests();
+      this.focus('app-knowledge-list input');
+      return;
+    }
     const saved = this.opening;
     this.opening = undefined;
     if (saved && saved.kb_id === this.project() && saved.id === this.noteId()) {
@@ -111,7 +127,7 @@ export class ProjectKnowledgeComponent implements OnChanges {
     if (!inPlace) this.note.set(null);
     const error = (err: unknown) => this.failure.set(err);
     const id = this.noteId();
-    if (!this.base() || !id) {
+    if (!this.base() || (!id && !this.filePath())) {
       this.request.add(this.api.base(this.project()).subscribe({next: b => this.base.set(b), error}));
     }
     if (id) {
@@ -189,7 +205,7 @@ export class ProjectKnowledgeComponent implements OnChanges {
         label: this.i18n.translate('knowledge.undo'),
         run: () => this.api.restore(n.kb_id, n.id).subscribe({
           next: note => {
-            if (!this.destroyRef.destroyed && this.project() === n.kb_id && !this.noteId() && !this.editing()) {
+            if (!this.destroyRef.destroyed && this.project() === n.kb_id && !this.noteId() && !this.filePath() && !this.editing()) {
               this.saved(note);
             } else this.toast.success(this.i18n.translate('knowledge.restored'));
           },

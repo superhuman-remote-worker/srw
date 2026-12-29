@@ -2,8 +2,8 @@ import {KeyValuePipe} from '@angular/common';
 import {ChangeDetectionStrategy, Component, computed, DestroyRef, inject, input, OnChanges, output, signal} from '@angular/core';
 import {RouterLink} from '@angular/router';
 import {TranslocoPipe} from '@jsverse/transloco';
-import {Subscription, map} from 'rxjs';
-import {Base, NOTE_TYPES, NoteCard, STATUSES} from '../../core/models/knowledge.model';
+import {Subscription, catchError, map, of, throwError} from 'rxjs';
+import {Base, FileHit, NOTE_TYPES, NoteCard, STATUSES} from '../../core/models/knowledge.model';
 import {Filters, KnowledgeService} from '../../core/services/knowledge.service';
 import {stripMarkdown} from '../../core/util/strip-markdown';
 import {AppButtonComponent} from '../../ui/button';
@@ -11,19 +11,20 @@ import {AppIconComponent} from '../../ui/icon';
 import {AppInputComponent} from '../../ui/input';
 import {AppSelectComponent} from '../../ui/select';
 import {KnowledgeDatePipe} from './knowledge-date.pipe';
+import {KnowledgeFileResultsComponent} from './knowledge-file-results.component';
 
 @Component({
   selector: 'app-knowledge-list',
   changeDetection: ChangeDetectionStrategy.OnPush,
   imports: [KnowledgeDatePipe, KeyValuePipe, RouterLink, TranslocoPipe, AppButtonComponent,
-    AppIconComponent, AppInputComponent, AppSelectComponent],
+    AppIconComponent, AppInputComponent, AppSelectComponent, KnowledgeFileResultsComponent],
   styleUrl: './knowledge.scss',
   styles: `
     .counts { column-gap: 1rem; }
     .filters { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: .5rem; }
     .search { flex: 1 1 10rem; }
-    [aria-live]:empty { display: none; }
-    .cards { gap: .5rem; }
+    [aria-live]:empty, .cards:empty { display: none; }
+    .cards, .files { gap: .5rem; }
     .card { display: grid; gap: .5rem; grid-template-columns: minmax(0, 1fr); text-decoration: none; color: inherit; }
     .card:hover { border-color: var(--accent-color); }
     .card:hover strong { text-decoration: underline; }
@@ -35,15 +36,20 @@ import {KnowledgeDatePipe} from './knowledge-date.pipe';
   template: `
     <div class="stack">
       <div class="row">
-        <h2>{{ 'knowledge.notes' | transloco }} ({{ base().notes }})</h2>
-        <app-button class="end" variant="ghost" (clicked)="deleted.emit()">
-          {{ 'knowledge.deleted' | transloco }}
-        </app-button>
-        @if (base().access.can_edit && base().notes) {
-          <app-button class="new" (clicked)="create.emit()">
-            <app-icon size="sm">add</app-icon>{{ 'knowledge.new' | transloco }}
+        <h2>
+          @if (filesOnly()) { {{ 'knowledge.files' | transloco }} }
+          @else { {{ 'knowledge.notes' | transloco }} ({{ base().notes }}) }
+        </h2>
+        <div class="row end">
+          <app-button variant="ghost" (clicked)="deleted.emit()">
+            {{ 'knowledge.deleted' | transloco }}
           </app-button>
-        }
+          @if (base().access.can_edit && (base().notes || filesOnly())) {
+            <app-button class="new" (clicked)="create.emit()">
+              <app-icon size="sm">add</app-icon>{{ 'knowledge.new' | transloco }}
+            </app-button>
+          }
+        </div>
       </div>
       @if (base().notes) {
         <div class="row counts quiet">
@@ -51,13 +57,18 @@ import {KnowledgeDatePipe} from './knowledge-date.pipe';
             <span>{{ 'knowledge.types.' + entry.key | transloco }} ({{ entry.value }})</span>
           }
         </div>
+      }
+      @if (base().notes || filesOnly()) {
+        @let hint = (filesOnly() ? 'knowledge.searchFiles' : 'knowledge.searchHint') | transloco;
         <div class="row">
-          <app-input class="search" [placeholder]="'knowledge.searchHint' | transloco"
-            [ariaLabel]="'knowledge.search' | transloco" [maxLength]="2000"
+          <app-input class="search" [placeholder]="hint"
+            [ariaLabel]="hint" [maxLength]="2000"
             [(value)]="query" (keydown.enter)="load()" />
           <app-button variant="secondary" (clicked)="load()">{{ 'knowledge.search' | transloco }}</app-button>
           <app-button variant="ghost" (clicked)="clear()">{{ 'knowledge.clear' | transloco }}</app-button>
         </div>
+      }
+      @if (base().notes) {
         <div class="filters">
           <app-select [ariaLabel]="'knowledge.type' | transloco" [value]="filters.type || ''" (changed)="filter('type', $event)">
             <option value="">{{ 'knowledge.allTypes' | transloco }}</option>
@@ -104,17 +115,35 @@ import {KnowledgeDatePipe} from './knowledge-date.pipe';
             <app-button variant="secondary" (clicked)="load(!!cursor())">{{ 'knowledge.retry' | transloco }}</app-button>
           </div>
         } @else if (busy()) {
-          <span class="quiet">{{ 'knowledge.loading' | transloco }}</span>
-        } @else if (!notes().length) {
+          <span class="quiet">{{ (searching ? 'knowledge.searching' : 'knowledge.loading') | transloco }}</span>
+        } @else if (!files().length && !notes().length && (searching || !filesOnly())) {
           <div class="empty stack panel">
-            <p>{{ (base().notes ? 'knowledge.noMatch' : 'knowledge.empty') | transloco }}</p>
-            @if (base().access.can_edit && !base().notes) {
+            <p>{{ (searching ? 'knowledge.noResults' : base().notes ? 'knowledge.noMatch' : 'knowledge.empty') | transloco }}</p>
+            @if (base().access.can_edit && !base().notes && !filesOnly()) {
               <app-button class="new" (clicked)="create.emit()">{{ 'knowledge.new' | transloco }}</app-button>
             }
           </div>
         }
       </div>
+      @if (files().length) {
+        <section class="files stack">
+          <div class="row">
+            <h3 aria-live="polite">{{ (filesOnly() ? 'knowledge.results' : 'knowledge.files') | transloco }} ({{ files().length }})</h3>
+            @if (files().length >= 5 && expansion() !== 'done') {
+              <app-button class="end" size="sm" variant="secondary" [disabled]="expansion() === 'busy'"
+                (clicked)="showAll()">
+                {{ (expansion() === 'busy' ? 'knowledge.searching' : 'knowledge.showAll') | transloco }}
+              </app-button>
+            }
+          </div>
+          @if (expansion() === 'error') {
+            <p class="error" role="alert">{{ 'knowledge.failed' | transloco }}</p>
+          }
+          <app-knowledge-file-results [project]="base().id" [hits]="files()" [expanded]="expansion() === 'done'" />
+        </section>
+      }
       <div class="stack cards">
+        @if (files().length && notes().length) { <h3>{{ 'knowledge.notes' | transloco }} ({{ notes().length }})</h3> }
         @for (note of notes(); track note.id) {
           <a class="panel card" [routerLink]="['/projects', base().id]" [queryParams]="{tab:'knowledge', note:note.id}">
             <div class="row">
@@ -144,12 +173,16 @@ import {KnowledgeDatePipe} from './knowledge-date.pipe';
 export class KnowledgeListComponent implements OnChanges {
   private readonly api = inject(KnowledgeService);
   private request?: Subscription;
+  private moreFiles?: Subscription;
   readonly base = input.required<Base>();
   readonly create = output<void>();
   readonly deleted = output<void>();
   readonly types = NOTE_TYPES;
   readonly statuses = STATUSES;
   private readonly results = signal<NoteCard[]>([]);
+  readonly files = signal<FileHit[]>([]);
+  readonly filesOnly = signal(false);
+  readonly expansion = signal<'idle' | 'busy' | 'error' | 'done'>('idle');
   readonly hitSort = signal('relevance');
   readonly notes = computed(() => {
     const notes = this.results();
@@ -181,10 +214,15 @@ export class KnowledgeListComponent implements OnChanges {
   }
 
   constructor() {
-    inject(DestroyRef).onDestroy(() => this.request?.unsubscribe());
+    inject(DestroyRef).onDestroy(() => {
+      this.request?.unsubscribe();
+      this.moreFiles?.unsubscribe();
+    });
   }
 
   ngOnChanges() {
+    this.filesOnly.set(!this.base().notes && !!this.query.trim());
+    if (!this.base().notes) this.filters = {};
     this.load();
   }
 
@@ -200,8 +238,22 @@ export class KnowledgeListComponent implements OnChanges {
     this.load();
   }
 
+  showAll() {
+    this.expansion.set('busy');
+    this.moreFiles = this.api.search(this.base().id, this.searchTerm, this.filters, {kind: ['file']}).subscribe({
+      next: result => {
+        this.files.set(result.files ?? []);
+        this.expansion.set('done');
+      },
+      error: () => this.expansion.set('error'),
+    });
+  }
+
   load(more = false) {
     this.request?.unsubscribe();
+    this.moreFiles?.unsubscribe();
+    this.files.set([]);
+    this.expansion.set('idle');
     this.error.set(false);
     this.busy.set(true);
     this.notice.set(false);
@@ -215,7 +267,20 @@ export class KnowledgeListComponent implements OnChanges {
     const query = more ? '' : this.query.trim();
     if (query !== this.searchTerm) this.hitSort.set('relevance');
     this.searchTerm = query;
+    if (!query && this.base().notes === 0) {
+      this.request = this.api.files(base, 'links').pipe(
+        catchError(err => [404, 422].includes(err.status) ? of([]) : throwError(() => err)),
+      ).subscribe({
+        next: entries => {
+          this.filesOnly.set(entries.some(file => file.kind === 'file'));
+          this.busy.set(false);
+        },
+        error: () => { this.busy.set(false); this.error.set(true); },
+      });
+      return;
+    }
     const request = query ? this.api.search(base, query, this.filters).pipe(map(result => {
+      this.files.set(result.files ?? []);
       this.notice.set(!!result.notice);
       this.pending.set(result.pending);
       const notes = result.hits.map(({note, section, snippet}) => ({...note, section, preview: snippet}));

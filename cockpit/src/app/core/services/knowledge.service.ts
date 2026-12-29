@@ -1,9 +1,9 @@
 import {HttpClient} from '@angular/common/http';
 import {Injectable, inject} from '@angular/core';
-import {map, throwError} from 'rxjs';
+import {catchError, map, of, switchMap, throwError} from 'rxjs';
 import {environment} from '../environment';
 import {
-  Base, DeletedNote, DeletedWrite, FileEntry, KnowledgeTarget, Note, NoteCard, NoteWrite, STATUSES, Version, WrittenNote,
+  Base, DeletedNote, DeletedWrite, FileEntry, FileHit, KnowledgeTarget, Note, NoteCard, NoteWrite, STATUSES, Version, WrittenNote,
 } from '../models/knowledge.model';
 
 export interface Filters {
@@ -13,6 +13,7 @@ export interface Filters {
 }
 
 interface SearchResult {
+  files?: FileHit[];
   hits: {note: NoteCard; snippet: string; section: string | null}[];
   notice: string | null;
   pending: number;
@@ -44,9 +45,9 @@ export class KnowledgeService {
       baseUrl(base) + '/notes', {params});
   }
 
-  search(base: string, query: string, filters: Filters) {
+  search(base: string, query: string, filters: Filters, options: {kind?: ('file' | 'note')[]; mode?: 'exact'} = {}) {
     return this.http.post<SearchResult>(root + '/search', {
-      bases: [base], query, limit: 50, status: STATUSES, ...filters,
+      bases: [base], query, limit: 50, status: STATUSES, ...filters, ...options,
     });
   }
 
@@ -86,8 +87,22 @@ export class KnowledgeService {
     return this.http.post<WrittenNote>(noteUrl(base, id) + '/restore', fields);
   }
 
-  files(base: string) {
-    return this.http.get<{files: FileEntry[]}>(baseUrl(base) + '/files').pipe(map(r => r.files));
+  files(base: string, include?: 'links') {
+    return this.http.get<{files: FileEntry[]}>(baseUrl(base) + '/files', include ? {params: {include}} : {})
+      .pipe(map(r => r.files));
+  }
+
+  fileEntry(base: string, path: string, hit?: FileHit) {
+    return this.files(base, 'links').pipe(switchMap(files => {
+      const row = files.find(item => item.kind === 'file' && item.path === path);
+      if (!row || !row.links || (row.media_type && row.modified_at !== undefined)) return of(row);
+      // The tree can list a newer version than search. Only borrow metadata for the same blob.
+      if (hit && hit.version === row.version) return of({...hit, ...row});
+      return this.search(base, path.slice('knowledge/'.length), {}, {kind: ['file'], mode: 'exact'}).pipe(
+        map(result => ({...result.files?.find(f => f.path === path && f.version === row.version), ...row})),
+        catchError(() => of(row)),
+      );
+    }));
   }
 
   file(base: string, path: string) {

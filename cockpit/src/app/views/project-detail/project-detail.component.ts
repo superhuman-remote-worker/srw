@@ -438,7 +438,7 @@ type Tab = 'overview' | 'jobs' | 'knowledge' | 'memories' | 'datasources' | 'rep
                   }
                 </div>
               } @else {
-                <app-project-knowledge [project]="proj.id" [noteId]="openKnowledgeNote()" />
+                <app-project-knowledge [project]="proj.id" [noteId]="openKnowledgeNote()" [filePath]="openKnowledgeFile()" />
               }
             </div>
           }
@@ -2473,6 +2473,7 @@ export class ProjectDetailPageComponent implements OnInit, OnDestroy {
       : ['none', 'virtual', 'container', 'vm'],
   );
 
+  readonly openKnowledgeFile = signal<string | null>(null);
   readonly openKnowledgeNote = signal<string | null>(null);
   @ViewChild(ProjectKnowledgeComponent) private knowledge?: ProjectKnowledgeComponent;
 
@@ -2531,7 +2532,8 @@ export class ProjectDetailPageComponent implements OnInit, OnDestroy {
       const tab = query.get('tab');
       if (tab && this.baseTabs.some(t => t.id === tab)) this.activeTab.set(tab as Tab);
       else if (this.activeTab() === 'knowledge') this.activeTab.set('overview');
-      this.openKnowledgeNote.set(tab === 'knowledge' ? query.get('note') : null);
+      this.openKnowledgeFile.set(tab === 'knowledge' ? query.get('file') : null);
+      this.openKnowledgeNote.set(tab === 'knowledge' && !this.openKnowledgeFile() ? query.get('note') : null);
       this.openMemory.set(tab === 'memories' ? uuidParam(query.get('memory')) : null);
     });
     this.api.getUsers().subscribe((users) => this.allUsers.set(users));
