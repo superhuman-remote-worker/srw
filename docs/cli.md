@@ -345,6 +345,8 @@ srw kb list Home --tag family --sort title              # the notes of one
 srw kb list Home --property 'due<=2027-01-31' --sort property.due
 srw kb get Home shopping                                # a note's text
 srw kb search 'how do we renew certificates'            # by meaning and words
+srw kb search --kind file receipts --kb Home --limit 10 # file names and link labels
+srw kb search --kind note receipts -o name              # note IDs only
 srw kb search --mode exact --kb Home -- '- [ ]'         # every open item, with its line
 
 srw kb create Home 'Summer party' --type plan --set due=2027-06-12 -f party.md
@@ -364,6 +366,13 @@ srw kb rm Home shopping
 srw kb deleted Home                                     # notes you can bring back
 srw kb restore Home shopping                            # undo the deletion
 ```
+
+`srw kb search` shows up to five matching files after the notes. Each path
+comes with its size and, when available, a label and the IDs of notes that
+show it. Use `--kind file` to search files alone and apply `--limit` to them.
+Use `--kind note` for notes alone. Giving both flags searches both.
+With `-o name`, `file/knowledge/…` lines follow the `note/ID` lines.
+Older servers can still search notes if you leave out `--kind`.
 
 An edit changes only what it names, in the newest text. `-f` replaces the whole
 text and needs `--version` or `--overwrite`. The same goes for restoring a note

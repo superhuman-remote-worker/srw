@@ -24,7 +24,7 @@ Phases:
   read      lists by a header field, search by words and line by line, files
   changes   the feed while two applications write and somebody pushes with git;
             a copy kept from it ends as the list of files
-  file_index check the file rows and labels after a batch, push and delete
+  file_index check file rows, labels and search after a batch, push and delete
   history   move, delete and restore a note, read old texts, follow 130 commits
             and keep private files out of history
   structure rename a recipe with 20 links, move a folder of 30 notes, refuse,
@@ -739,6 +739,32 @@ class Gate:
             f"park|Symbols|{key}",
         ]
         await indexed(batch["commit"], files, labels)
+        found = await self.ask(
+            "POST",
+            "/api/knowledge/search",
+            200,
+            "find the map by its label",
+            headers=self.reader,
+            json={"query": "routes", "kind": "file", "path_prefix": folder + "/"},
+        )
+        listed = await self.ask(
+            "GET",
+            f"{self.base}/files",
+            200,
+            "list the notes that show the map",
+            headers=self.reader,
+            params={"include": "links", "path_prefix": plan},
+        )
+        self.check(
+            "the reading token finds the map and both notes that show it",
+            found["hits"] == []
+            and [f["path"] for f in found["files"]] == [plan]
+            and found["files"][0]["version"] == blob_id(svg.encode())
+            and found["files"][0]["links"] == listed["files"][0]["links"]
+            and {n["id"]: n["label"] for n in found["files"][0]["links"]["incoming"]}
+            == {"park": "Park map", "entry": "Route"},
+            (found, listed),
+        )
         # Give the embedder time to finish the notes before measuring a file-only change.
         deadline = time.monotonic() + 60
         before = sections()
@@ -1319,7 +1345,8 @@ class Gate:
     async def files(self) -> None:
         version = await self.ask("GET", "/api/version", 200, "server capabilities")
         self.check(
-            "the server offers files", "files" in version.get("knowledge_api", [])
+            "the server offers files and file search",
+            {"files", "pictures"}.issubset(version.get("knowledge_api", [])),
         )
         base = await self.ask("GET", self.base, 200, "the installation's limits")
         self.check(

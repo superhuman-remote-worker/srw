@@ -16,6 +16,14 @@ narrow the list by type, status or tag. If search by meaning is unavailable,
 try a word from the note. Open a result to see its text and links. Copy the
 page address to share the note with another project member.
 
+## Find a picture or a file
+
+Search for a word in the file name, folder or link label. For example,
+`![Garden plan](IMG_2041.jpg)` lets you find the picture by searching for
+`garden` or `2041`. The words in the picture itself are not searched.
+Clear any type or tag filters to include files. From the command line,
+use [`srw kb search --kind file garden`](cli.md#knowledge-bases).
+
 ## Write and link notes
 
 Choose **New note**. Give it a title such as **Soup**, choose a type and

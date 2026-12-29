@@ -103,7 +103,7 @@ func (a *App) manifestCall(ctx context.Context, client *api.Client, route routes
 	if err != nil {
 		return nil, err
 	}
-	if len(files) > 1 && severalFilesRefused(response.Status, response.Body) {
+	if len(files) > 1 && fieldRefused(response.Status, response.Body, "sources") {
 		return nil, exit.New(exit.Failed, "this server takes one manifest file per call").
 			WithHint("it is older than this srw; run the command once per file")
 	}

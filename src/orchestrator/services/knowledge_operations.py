@@ -16,7 +16,10 @@ from orchestrator.schemas.knowledge import (
     KnowledgeProjectionRequest,
     KnowledgeSearchRequest,
 )
-from orchestrator.services.knowledge_bases import KnowledgeBaseDependencies
+from orchestrator.services.knowledge_bases import (
+    KnowledgeBaseDependencies,
+    search_file_index,
+)
 from orchestrator.services.knowledge_projection import KnowledgeGraphHandle
 from shared.commit_turns import CommitTurns
 from shared.runtime.knowledge.note_changes import NoteChange
@@ -430,7 +433,13 @@ async def search_knowledge(
 
     query = body.query.strip()
     if not query:
-        return {"notes": [], "query": body.query, "total": 0, "mode": "words"}
+        return {
+            "notes": [],
+            "files": [],
+            "query": body.query,
+            "total": 0,
+            "mode": "words",
+        }
     try:
         service = await build_kb_embedding_service(
             dependencies=dependencies.knowledge_index
@@ -441,11 +450,12 @@ async def search_knowledge(
         )
         service = None
     try:
+        kb_ids = [uuid.UUID(str(project_id))]
         found = await KnowledgeStore(
             db=dependencies.vector_db,
             embedding_service=_TimedEmbeddings(service) if service else None,
         ).search_chunks(
-            [uuid.UUID(str(project_id))],
+            kb_ids,
             query,
             embedding_version=(
                 embedding_version_for_service(service) if service else None
@@ -480,6 +490,7 @@ async def search_knowledge(
             notes.append(d)
         return {
             "notes": notes,
+            "files": await search_file_index(dependencies.vector_db, kb_ids, query),
             "query": body.query,
             "total": len(notes),
             "mode": "words" if getattr(found, "lexical_fallback", False) else "hybrid",

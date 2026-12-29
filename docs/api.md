@@ -68,8 +68,9 @@ installation's `release_version`, `source_revision`, the
 `cockpit_url`. `job_idempotency_key: true` there says that creating a job
 takes an [`idempotency_key`](#repeat-a-creation-safely), and `knowledge_api`
 lists what the [knowledge base routes](#knowledge-bases) can do (`read`,
-`write`, `changes`, `history`, `move`, `batch`, `files`). Check for `files` before
-using [files and pictures](#files-and-pictures). Older servers may omit
+`write`, `changes`, `history`, `move`, `batch`, `files`, `pictures`). Check for
+`files` before using [files and pictures](#files-and-pictures) and for
+`pictures` before sending `kind` in a [search](#search). Older servers may omit
 `knowledge_api` entirely.
 `GET /api/users/me/capabilities` returns what its owner may use (the resolved
 grants). These routes work with any token.
@@ -1497,6 +1498,7 @@ curl "$SRW/api/knowledge/search" -H "Authorization: Bearer $TOKEN" \
 |---|---|
 | `query` | What to search for. |
 | `mode` | `hybrid` (the default) by meaning and words, as SRW's agents search; `words`; `exact` for a text and `regex` for a regular expression, both line by line and in any upper or lower case. |
+| `kind` | `"note"`, `"file"` or a list of these. Leave it out to search both. |
 | `bases` | IDs of the knowledge bases to search, at most 16. Leave it out for all of yours. |
 | `type`, `status`, `tag`, `tag_mode`, `path_prefix`, `modified_after`, `modified_before` | As for the list. Without `status` only active notes are searched. |
 | `properties` | Header fields: `{"course": "starter", "due": {"lte": "2027-01-31"}}`. |
@@ -1506,7 +1508,30 @@ curl "$SRW/api/knowledge/search" -H "Authorization: Bearer $TOKEN" \
 Each entry of `hits` has the `note` without its text. For `hybrid` and `words`
 it also has the `score`, the `section` and a `snippet`; for `exact` and `regex`
 the `line` in the file, its `text`, and the lines `before` and `after`. Those
-two also answer `total`, the number of matching lines.
+two also answer `total`, the number of matching lines, and `matching_notes`.
+Files do not contribute to either count.
+
+The `files` list holds up to five results alongside the notes. With
+`"kind": "note"` it is empty. With `"kind": "file"`, `limit` applies to files,
+`hits` is empty and SRW skips embedding the question.
+
+* In `words` and `hybrid` modes, SRW looks for words in paths and link labels.
+  It recognises English and German word forms and ignores stop words in
+  either language. A file must match at least half the remaining words.
+  In a files-only search, one word is enough. More matching words rank
+  first, then rarer words, then newer files.
+* In `exact` and `regex` modes, SRW compares the text or pattern with each
+  label and the path below `knowledge/`, ignoring case.
+* Files count as active. A type, tag or header filter excludes them.
+  Folder and date filters apply. Connected bases have no file results.
+
+Each file gives `path`, `version`, `size` and `kind` as in the
+[file list](#list-and-read), plus `kb_id`, `media_type` from the extension,
+`modified_at` (or `null`), a `score` for ordering files and `links`.
+`links.in` counts the notes that show it. `links.incoming` lists up to ten
+of them, active notes first, each with `id`, `title` and `label` (or `null`).
+Use `GET /api/knowledge/bases/{kb_id}/files/{path}` to read the current file.
+Search and links reflect the last index update.
 
 `mode` in the answer is the one that ran. When the search by meaning is not
 available it is `words`, and `notice` says why. `pending` counts the notes that
@@ -1928,6 +1953,8 @@ for example `red%20bowl.png` for `red bowl.png`.
 and `kind` (`note` or `file`). For notes, `note_id` gives the last indexed ID
 or `null`. Check `pending` before using it. While `pending` is true the index
 has yet to see this version. If the index skipped it, `error` says why.
+Add `?include=links` to see which notes show each entry of kind `file`.
+Its `links` field has the same form as in [search](#search).
 
 `GET …/files/{path}` returns the exact bytes, even for a note with a broken
 header. SRW checks that the bytes match the version in Git. Add `?commit=<id>`

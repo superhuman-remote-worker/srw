@@ -282,7 +282,7 @@ def knowledge_blob_map(
     return result
 
 
-def _file_words(path: str) -> str:
+def file_words(path: str) -> str:
     words = []
     for keep, chars in groupby(
         unicodedata.normalize("NFC", path), lambda c: c.isalpha() or c.isdigit()
@@ -322,7 +322,7 @@ def _knowledge_files(
         files[path] = (
             entry["sha"],
             entry.get("size"),
-            _file_words(path.removeprefix(prefix)),
+            file_words(path.removeprefix(prefix)),
         )
     return files
 

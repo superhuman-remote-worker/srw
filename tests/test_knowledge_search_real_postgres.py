@@ -247,3 +247,14 @@ async def test_short_model_orders_notes_like_native_cosine_and_ignores_other_sta
         tags=["absent"],
     )
     assert [r.note_id for r in hits if "dense" in r.matched_arms] == expected[1:]
+
+
+@pytest.mark.asyncio
+async def test_project_search_includes_its_own_files(make_vault):
+    vault = make_vault({"knowledge/receipt.jpg": "picture"})
+    await vault.reindex()
+    found = await search(vault, "receipts")
+    assert found["notes"] == [] and found["total"] == 0
+    assert [f["path"] for f in found["files"]] == ["knowledge/receipt.jpg"]
+    vault.kb = uuid.uuid4()
+    assert (await search(vault, "receipts"))["files"] == []
