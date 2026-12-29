@@ -236,6 +236,9 @@ VECTOR_MIGRATIONS = (
 class _FixedEmbedding:
     """Embedding stub matching knowledge_index's vector(4096) column."""
 
+    model = "fixed"
+    expected_dimensions = 4096
+
     async def embed(self, text: str) -> List[float]:
         return [0.0] * 4096
 

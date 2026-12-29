@@ -464,7 +464,9 @@ async def test_tei_embedding_row_without_model_list_tests_ok(serve, store):
         ("POST", f"{BASE_URL}/embeddings"),
     ]
     store.set_embedding_dimensions.assert_awaited_once_with(
-        store.get_model.return_value, 2
+        store.get_model.return_value,
+        2,
+        endpoint=store.get_system_llm_endpoint.return_value,
     )
     embed = server.requests[0]
     assert json.loads(embed.content) == {
@@ -632,7 +634,7 @@ async def test_tei_fallback_goes_through_the_pin(tls_certs, store):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("value", [[0.5] * 4097, [], ["not a number"], None])
-async def test_invalid_length_or_payload_does_not_change_the_row(serve, store, value):
+async def test_only_a_measurable_length_updates_the_row(serve, store, value):
     store.get_model = AsyncMock(return_value=model_row())
     server = serve(
         {
@@ -645,7 +647,13 @@ async def test_invalid_length_or_payload_does_not_change_the_row(serve, store, v
     assert not body["ok"]
     if value and len(value) == 4097:
         assert "4097" in body["error"] and "4096" in body["error"]
-    store.set_embedding_dimensions.assert_not_awaited()
+        store.set_embedding_dimensions.assert_awaited_once_with(
+            store.get_model.return_value,
+            4097,
+            endpoint=store.get_system_llm_endpoint.return_value,
+        )
+    else:
+        store.set_embedding_dimensions.assert_not_awaited()
     assert len(server.requests) == 1
 
 
@@ -664,5 +672,5 @@ async def test_system_key_row_measures_its_wire_model(serve, store):
     assert server.calls() == [("POST", "https://api.openai.com/v1/embeddings")]
     assert json.loads(server.requests[0].content)["model"] == "tiny"
     store.set_embedding_dimensions.assert_awaited_once_with(
-        store.get_model.return_value, 2
+        store.get_model.return_value, 2, endpoint=None
     )

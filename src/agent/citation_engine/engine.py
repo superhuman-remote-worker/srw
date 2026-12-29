@@ -545,12 +545,18 @@ class CitationEngine:
             created_at=datetime.now(timezone.utc),
         )
 
-        # Auto-embed if an embedding service is available (best-effort), behind
-        # the caller: the source has its number and can be cited without it.
-        if job_uuid and self._get_embedding_service():
+        self.ensure_source_embedding(source_id, content)
+        return source
+
+    def ensure_source_embedding(
+        self, source_id: int, content: str | None = None
+    ) -> None:
+        """Check the current stamp behind registration, including cache hits."""
+        job_uuid = self._job_uuid()
+        if job_uuid and (service := self._get_embedding_service()):
             self._embeddings.start(
                 (source_id, job_uuid),
-                partial(self._auto_embed_source, source_id, content, job_uuid),
+                partial(self._auto_embed_source, source_id, content, job_uuid, service),
                 partial(
                     self._set_embedding_state,
                     source_id,
@@ -559,8 +565,6 @@ class CitationEngine:
                     reason="the job or session ended before the embedding",
                 ),
             )
-
-        return source
 
     async def _find_source_by_hash(self, content_hash: str) -> Source | None:
         """Find an existing source by content_hash."""
@@ -1778,7 +1782,7 @@ class CitationEngine:
             log.warning(f"Could not persist embedding state for [{source_id}]: {e}")
 
     async def _auto_embed_source(
-        self, source_id: int, content: str, job_uuid: uuid.UUID
+        self, source_id: int, content: str | None, job_uuid: uuid.UUID, service=None
     ) -> None:
         """Auto-embed source content, in the background after registration.
 
@@ -1788,9 +1792,10 @@ class CitationEngine:
         semantic-search coverage is observable and backfillable
         (scripts/backfill_source_embeddings.py).
         """
-        service = self._get_embedding_service()
-        if not service:
-            return
+        if service is None:
+            service = self._get_embedding_service()
+            if not service:
+                return
 
         started = time.monotonic()
         try:
@@ -1804,6 +1809,11 @@ class CitationEngine:
             if cnt and cnt > 0:
                 log.debug(f"Source [{source_id}] already embedded for job {job_uuid}")
                 return
+            if content is None:
+                source = await self.get_source(source_id, job_id=str(job_uuid))
+                if source is None:
+                    return
+                content = source.content
             await self._embed_source_content(source_id, content, job_uuid, service)
         except Exception as e:
             reason_type = self._classify_embed_failure(e)
@@ -1845,7 +1855,7 @@ class CitationEngine:
         # everywhere, so one stopped half way would never be completed.
         async with self.db.acquire() as conn, conn.transaction():
             for idx, (chunk_text, embedding) in enumerate(
-                zip(chunks, embeddings, strict=False)
+                zip(chunks, embeddings, strict=True)
             ):
                 await conn.execute(
                     """

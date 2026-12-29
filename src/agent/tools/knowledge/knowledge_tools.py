@@ -3179,8 +3179,8 @@ def create_kb_tools(
 
         # Filter to the live pipeline stamp so mixed-model/chunker vectors can't
         # drift into the result set. Resolved from the same EmbeddingService that
-        # embeds the query, so it matches what the reindexer stamped; fall back to
-        # no filter if the service can't report a model (never over-filter blind).
+        # embeds the query. If the store cannot resolve the stamp either, it
+        # falls back to matching words.
         try:
             current_version = embedding_version_for_service(ks.embedding_service)
         except Exception:

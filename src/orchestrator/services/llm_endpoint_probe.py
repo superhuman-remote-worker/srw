@@ -574,8 +574,9 @@ async def measure_embedding_row(
             capability="embedding",
             model=model,
         )
-    if result.ok and result.dimensions is not None:
-        await store.set_embedding_dimensions(row, result.dimensions)
+    # A length that is too long is kept as a refusal of the model.
+    if result.dimensions is not None and (result.ok or result.dimensions > VECTOR_SIZE):
+        await store.set_embedding_dimensions(row, result.dimensions, endpoint=endpoint)
     return result
 
 

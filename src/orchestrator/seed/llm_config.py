@@ -377,6 +377,9 @@ class SeedReport:
     defaults_refused: list[tuple[str, str, str]] = field(default_factory=list)
     manifest: dict[str, list[str]] = field(default_factory=empty_manifest)
     manifest_written: bool = False
+    # Address and model changes can coincide in one upgrade. Probe the
+    # final route once, including rows whose default pin did not change.
+    _embedding_rechecks: set[str] = field(default_factory=set)
 
     def log(self) -> None:
         logger.info(
@@ -601,6 +604,15 @@ async def _seed_endpoints(
                 source=SOURCE_HELM,
                 helm_value_hash=declared_hash,
             )
+            if existing.get("base_url") != base_url or (
+                transport_kind and existing.get("transport_kind") != transport_kind
+            ):
+                attached = await db.list_models(
+                    provider_kind="endpoint",
+                    provider_ref=endpoint_id,
+                    capabilities=["embedding", "media_embedding"],
+                )
+                report._embedding_rechecks.update(r["model_id"] for r in attached)
             _record_reconcile(report, "systemEndpoints", label, existing.get("source"))
             logger.info("reconciled system endpoint %s (%s)", label, base_url)
         else:
@@ -976,6 +988,22 @@ async def _apply_model_row(
         report.models_skipped.append((report_key, model_id))
         logger.info("catalog row %s matches the declared value — skipped", model_id)
         return
+    if {"embedding", "media_embedding"} & set(fields["capabilities"]):
+        if current.get("served_model_id") != fields.get("served_model_id"):
+            report._embedding_rechecks.add(model_id)
+        elif model_id not in report._embedding_rechecks:
+            # Merge only after hashing the declaration. A length learned
+            # from the provider is not a change to the Helm values.
+            previous = (current.get("params_json") or {}).get("embedding") or {}
+            if "dimensions" in previous:
+                params = fields["params_json"] or {}
+                fields["params_json"] = {
+                    **params,
+                    "embedding": {
+                        **params.get("embedding", {}),
+                        "dimensions": previous["dimensions"],
+                    },
+                }
     await db.update_model(
         str(current["id"]),
         source=SOURCE_HELM,
@@ -1145,6 +1173,7 @@ async def _seed_defaults(
             )
             continue
         if kind in ("embedding", "media_embedding") and holder is not None:
+            report._embedding_rechecks.discard(model)
             problem = await embedding_pin_problem(db, holder)
             if problem:
                 logger.error("Skipping default %s model %s. %s", kind, model, problem)
@@ -1254,18 +1283,21 @@ async def seed(
     # Last on purpose: catalog rows seeded above are visible to the pin check.
     if defaults:
         await _seed_defaults(db, defaults, report)
-    # After the declared defaults, so a declared pin always wins.
+    # Revalidate changed routes before automatic selection: an oversized
+    # model may have been replaced by one we can use (or vice versa).
+    for model in sorted(report._embedding_rechecks):
+        row = await db.find_model_by_model_id(model)
+        if (
+            row
+            and row["enabled"]
+            and {"embedding", "media_embedding"} & set(row["capabilities"])
+        ):
+            problem = await embedding_pin_problem(db, row)
+            if problem:
+                logger.error("Cannot use embedding model %s. %s", model, problem)
     if auto_pin:
-        refused = next(
-            (
-                model
-                for kind, model, _ in report.defaults_refused
-                if kind == "embedding"
-            ),
-            None,
-        )
         report.defaults_auto_pinned = await try_auto_pin_required_defaults(
-            db, refused_embedding=refused
+            db, checked_embeddings=report._embedding_rechecks
         )
     if record_manifest:
         await _write_manifest(db, report)

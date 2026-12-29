@@ -128,12 +128,12 @@ async def test_a_measurement_keeps_edits_and_cannot_follow_a_replaced_model(db):
     row = await db.find_model_by_model_id("tiny")
     catalog_id = str(row["id"])
     await db.update_model(catalog_id, params_json={"embedding": {"recipe": "none"}})
-    await db.set_embedding_dimensions(row, 768)
-    assert (await db.get_model(catalog_id))["params_json"] == {
-        "embedding": {"recipe": "none", "dimensions": 768}
-    }
+    endpoint = await db.get_system_llm_endpoint(row["provider_ref"])
+    await db.set_embedding_dimensions(row, 768, endpoint=endpoint)
+    current = await db.get_model(catalog_id)
+    assert current["params_json"] == {"embedding": {"recipe": "none"}}
     await db.update_model(catalog_id, served_model_id="replacement", params_json=None)
-    await db.set_embedding_dimensions(row, 768)
+    await db.set_embedding_dimensions(current, 768, endpoint=endpoint)
     assert (await db.get_model(catalog_id))["params_json"] is None
 
 
@@ -199,3 +199,126 @@ async def test_admin_save_returns_the_length_measured_by_auto_pin(
     )
     assert measure.await_count == 1
     assert result["params_json"]["embedding"]["dimensions"] == 768
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["display", "declared", "served", "address"])
+async def test_reconcile_measured_embedding(db, measure, change):
+    config = payload(default=True, dimensions=512 if change == "declared" else None)
+    endpoint = config["systemEndpoints"][0]
+    model = endpoint["models"][0]
+    endpoint["reconcile"] = model["reconcile"] = True
+    model["id"] = config["defaults"]["embedding"] = "tiny-local"
+    await seed(db, config, auto_pin=True)
+    measure.return_value = llm_endpoint_probe.ProbeResult(
+        True, 200, None, "", dimensions=1024
+    )
+    if change in ("display", "declared"):
+        model["displayName"] = "Local model"
+    elif change == "served":
+        model["servedModelId"] = "tiny"
+    else:
+        endpoint["baseUrl"] = "http://new.invalid/v1"
+    await seed(db, config, auto_pin=True)
+    await seed(db, config, auto_pin=True)
+    row = await db.find_model_by_model_id("tiny-local")
+    expected = 768 if change in ("display", "declared") else 1024
+    assert row["params_json"]["embedding"] == {
+        "recipe": "gemma",
+        "dimensions": expected,
+    }
+    assert measure.await_count == (1 if expected == 768 else 2)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["address", "address_without_retest", "row"])
+async def test_delayed_probe_cannot_replace_a_new_measurement(db, measure, change):
+    import asyncio
+
+    await seed(db, payload())
+    old = await db.find_model_by_model_id("tiny")
+    started, resume = asyncio.Event(), asyncio.Event()
+
+    async def delayed(**kwargs):
+        if not started.is_set():
+            started.set()
+            await resume.wait()
+            return llm_endpoint_probe.ProbeResult(True, 200, None, "", dimensions=768)
+        return llm_endpoint_probe.ProbeResult(True, 200, None, "", dimensions=1024)
+
+    measure.side_effect = delayed
+    slow = asyncio.create_task(llm_endpoint_probe.measure_embedding_row(db, old))
+    await asyncio.wait_for(started.wait(), 5)
+    try:
+        if change.startswith("address"):
+            await db.update_system_llm_endpoint(
+                old["provider_ref"], base_url="http://new.invalid/v1"
+            )
+        else:
+            await db.update_model(
+                str(old["id"]), params_json={"embedding": {"recipe": "none"}}
+            )
+        if change != "address_without_retest":
+            current = await db.find_model_by_model_id("tiny")
+            await llm_endpoint_probe.measure_embedding_row(db, current)
+    finally:
+        resume.set()
+        await slow
+    row = await db.find_model_by_model_id("tiny")
+    expected = None if change == "address_without_retest" else 1024
+    assert row["params_json"]["embedding"].get("dimensions") == expected
+
+
+@pytest.mark.asyncio
+async def test_oversize_model_stays_out_of_fallback_until_retested(db, measure):
+    measure.return_value = llm_endpoint_probe.ProbeResult(
+        False, 200, "Too many numbers", "", dimensions=4097
+    )
+    config = payload()
+    config["systemEndpoints"][0]["models"][0]["capabilities"] = ["chat", "embedding"]
+    await seed(db, config, auto_pin=True)
+    assert await db.get_default_llm_model("embedding") is None
+    assert await db.resolve_default_for_capability("embedding") is None
+    assert await db.resolve_default_for_capability("chat") == "tiny"
+    measure.return_value = llm_endpoint_probe.ProbeResult(
+        True, 200, None, "", dimensions=768
+    )
+    await llm_endpoint_probe.measure_embedding_row(
+        db, await db.find_model_by_model_id("tiny")
+    )
+    assert await db.resolve_default_for_capability("embedding") == "tiny"
+
+
+@pytest.mark.asyncio
+async def test_auto_pin_tries_the_next_model_after_a_refusal(db, measure):
+    config = payload()
+    models = config["systemEndpoints"][0]["models"]
+    models.append({**models[0], "id": "zebra"})
+    measure.side_effect = [
+        llm_endpoint_probe.ProbeResult(
+            False, 200, "Too many numbers", "", dimensions=4097
+        ),
+        llm_endpoint_probe.ProbeResult(True, 200, None, "", dimensions=768),
+    ]
+    await seed(db, config, auto_pin=True)
+    assert await db.get_default_llm_model("embedding") == "zebra"
+    await db.set_default_llm_model("embedding", "tiny")
+    assert await db.resolve_default_for_capability("embedding") == "zebra"
+
+
+@pytest.mark.asyncio
+async def test_reconciled_route_revalidates_a_refused_candidate_once(db, measure):
+    config = payload()
+    endpoint = config["systemEndpoints"][0]
+    endpoint["reconcile"] = True
+    measure.side_effect = [
+        llm_endpoint_probe.ProbeResult(
+            False, 200, "Too many numbers", "", dimensions=4097
+        ),
+        llm_endpoint_probe.ProbeResult(True, 200, None, "", dimensions=768),
+    ]
+    await seed(db, config, auto_pin=True)
+    endpoint["baseUrl"] = "http://replacement.invalid/v1"
+    await seed(db, config, auto_pin=True)
+    assert await db.get_default_llm_model("embedding") == "tiny"
+    assert measure.await_count == 2

@@ -168,7 +168,9 @@ async def main() -> int:
                     continue
                 vectors = await service.embed_batch(chunks)
                 async with conn.transaction():
-                    for idx, (chunk_text, vector) in enumerate(zip(chunks, vectors)):
+                    for idx, (chunk_text, vector) in enumerate(
+                        zip(chunks, vectors, strict=True)
+                    ):
                         await conn.execute(
                             UPSERT_SQL,
                             source_id,

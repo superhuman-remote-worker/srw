@@ -25,6 +25,7 @@ class SourceEmbeddings:
 
     def __init__(self) -> None:
         self._running: Dict[Hashable, asyncio.Task] = {}
+        self._pending: Dict[Hashable, Callable[[], Awaitable[None]]] = {}
         self._slots = asyncio.Semaphore(MAX_PARALLEL)
 
     def start(
@@ -33,17 +34,21 @@ class SourceEmbeddings:
         embed: Callable[[], Awaitable[None]],
         on_cancelled: Callable[[], Awaitable[None]],
     ) -> None:
-        """Run ``embed`` in the background, unless ``key`` is running already.
+        """Serialize writes per source and keep the latest registration.
 
-        ``on_cancelled`` runs when the work ends before the embedding does.
+        A model can change while a request runs. The next check sees the
+        committed stamp, so repeating the same model costs no provider call.
         """
-        if key in self._running:
+        self._pending[key] = embed
+        current = self._running.get(key)
+        if current is not None and not current.done():
             return
 
         async def run() -> None:
             try:
-                async with self._slots:
-                    await embed()
+                while key in self._pending:
+                    async with self._slots:
+                        await self._pending.pop(key)()
             except asyncio.CancelledError:
                 await on_cancelled()
                 raise
@@ -51,7 +56,13 @@ class SourceEmbeddings:
         # Held here, so the event loop cannot collect it half way.
         task = asyncio.create_task(run())
         self._running[key] = task
-        task.add_done_callback(lambda _task: self._running.pop(key, None))
+
+        def finished(done: asyncio.Task) -> None:
+            if self._running.get(key) is done:
+                del self._running[key]
+                self._pending.pop(key, None)
+
+        task.add_done_callback(finished)
 
     async def wait(self, timeout: float) -> int:
         """Give the running embeddings ``timeout`` seconds; how many are left."""
