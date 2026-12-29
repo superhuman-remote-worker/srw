@@ -621,7 +621,13 @@ def test_a_reused_agent_loses_the_previous_embedding_facts(attach):
             )
             for service in (get_embedding_service(), get_kb_embedding_service()):
                 assert (service.expected_dimensions, service.recipe) == (768, "gemma")
-            apply({"EMBEDDING_MODEL": "large", "KB_EMBEDDING_MODEL": "large"})
+            apply(
+                {
+                    f"{prefix}_{name}": value
+                    for prefix in ("EMBEDDING", "KB_EMBEDDING")
+                    for name, value in (("MODEL", "large"), ("API_KEY", "example"))
+                }
+            )
             for service in (get_embedding_service(), get_kb_embedding_service()):
                 assert (service.expected_dimensions, service.recipe) == (4096, "none")
         finally:
