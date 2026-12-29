@@ -744,11 +744,11 @@ async def test_continuation_runner_carries_the_upgrade_of_a_session_that_chatted
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("change", ["no_seed_marker", "suspended"])
-async def test_a_waiting_session_is_observed_only_for_an_upgrade_owed_its_copy(
+async def test_a_waiting_session_is_observed_with_and_without_an_upgrade(
     database, actor, monkeypatch, change
 ):
-    """The observer's widening is C1's alone: a waiting Session without the
-    seed marker, and a suspended one, stay outside it."""
+    """No executor may be there to look at its Pod. A suspended Session has
+    none."""
     from orchestrator.database.session_creation_candidates import (
         SESSION_CREATION_SCAN_SQL,
         candidate_from_record,
@@ -774,7 +774,8 @@ async def test_a_waiting_session_is_observed_only_for_an_upgrade_owed_its_copy(
     else:
         owner = {**owner, "status": "suspended"}
 
-    assert candidate_from_record({**dict(row), "owner": owner}) is None
+    observed = candidate_from_record({**dict(row), "owner": owner})
+    assert (observed is not None) is (change == "no_seed_marker")
 
 
 @pytest.mark.asyncio

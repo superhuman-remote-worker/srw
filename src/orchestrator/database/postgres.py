@@ -129,6 +129,7 @@ from orchestrator.database.session_end_snapshot_hold import (
 )
 from orchestrator.database.unsaved_workspace import UNSAVED_WORKSPACE_KEY
 from orchestrator.database.workspace_start_retry import (
+    RETIRABLE_STARTUP_ATTENTION_REASONS,
     WORKSPACE_START_RETRY_KEY,
     retry_names_start,
     start_retries_used,
@@ -1558,6 +1559,21 @@ def _stateless_runtime_creation_marker(
         "attempted": attempted,
         "replaces_uid": replaces_uid,
         "legacy": legacy,
+    }
+
+
+def _retained_creation_marker(retained: dict[str, Any]) -> dict[str, Any]:
+    """The creation marker of a start on the volume of the start before it. It
+    names that one's Pod when both are of one life of the Session."""
+
+    same_life = retained["predecessor_generation"] == retained["generation"]
+    return {
+        "generation": retained["generation"],
+        "mode": "create",
+        "attempted": True,
+        "replaces_uid": (
+            retained["predecessor_runtime_incarnation"] if same_life else None
+        ),
     }
 
 
@@ -28306,6 +28322,85 @@ class PostgresDB:
                 )
                 return result == "UPDATE 1"
 
+    async def missed_stateless_start_is_due(
+        self, thread_id: str, *, runtime_incarnation: str
+    ) -> bool:
+        """Whether the Pod of a Session's start may be given back for a new one.
+
+        The start missed one of its deadlines. That is final for its creation,
+        however healthy the Pod is, so only another Pod can become the
+        Session's workspace. Also true when a give-back was cut off after it
+        armed the next creation. Starts that missed their time one after the
+        other wait longer each time, as refused restores do; a Ready one ends
+        the row. Writes nothing.
+        """
+
+        try:
+            thread_uuid = UUID(str(thread_id))
+            runtime_uuid = UUID(str(runtime_incarnation))
+        except (TypeError, ValueError):
+            return False
+        async with self.acquire() as conn:
+            async with conn.transaction():
+                row = await conn.fetchrow(
+                    "SELECT status::text AS status, execution_lane, "
+                    "runtime_generation, metadata "
+                    "FROM threads WHERE id = $1 FOR UPDATE",
+                    thread_uuid,
+                )
+                if row is None:
+                    return False
+                try:
+                    _, workspace, runtime, marker = _stateless_runtime_creation_context(
+                        row
+                    )
+                except RuntimeError:
+                    return False
+                if (
+                    marker is None
+                    or marker["mode"] != "create"
+                    or runtime != str(runtime_uuid)
+                    or workspace.get("status") == "ready"
+                ):
+                    return False
+                if marker["attempted"] is False:
+                    return marker["replaces_uid"] == runtime
+                missed = await conn.fetchrow(
+                    "SELECT r.startup_attention_at, now() AS database_now, "
+                    "(SELECT count(*) FROM "
+                    "managed_repository_workspace_creation_reservations e "
+                    "WHERE e.owner_kind='thread' AND e.owner_id=r.owner_id "
+                    "AND e.scope=r.scope AND e.startup_state='attention' "
+                    "AND e.reservation_generation<r.reservation_generation "
+                    "AND e.reservation_generation>COALESCE((SELECT "
+                    "max(s.reservation_generation) FROM "
+                    "managed_repository_workspace_creation_reservations s "
+                    "WHERE s.owner_kind='thread' AND s.owner_id=r.owner_id "
+                    "AND s.scope=r.scope AND s.result_kind='settled'),0)) AS before "
+                    "FROM managed_repository_workspace_creation_reservations r "
+                    "WHERE r.owner_kind='thread' AND r.owner_id=$1 "
+                    "AND r.scope='workspace_container' AND r.operation_kind='create' "
+                    "AND r.runtime_incarnation=$2 "
+                    "AND r.thread_runtime_generation=$3::uuid "
+                    "AND r.phase='runtime_bound' AND r.settled_at IS NULL "
+                    "AND r.startup_state='attention' "
+                    "AND r.startup_reason_code=ANY($4::text[])",
+                    thread_uuid,
+                    runtime_uuid,
+                    UUID(marker["generation"]),
+                    sorted(RETIRABLE_STARTUP_ATTENTION_REASONS),
+                )
+        if missed is None:
+            return False
+        pause = (
+            restore_refusal_pause_seconds(missed["before"] - 1)
+            if missed["before"]
+            else 0
+        )
+        return missed["database_now"] >= missed["startup_attention_at"] + timedelta(
+            seconds=pause
+        )
+
     async def clear_stateless_thread_workspace_runtime_for_recreation(
         self,
         thread_id: str,
@@ -51804,7 +51899,7 @@ class PostgresDB:
             return False
         if admission:
             if (
-                thread["status"] != "created"
+                thread["status"] not in {"created", "active", "awaiting_user"}
                 or queue["state"] not in {"queued", "parked", "done"}
                 or queue["leased_by"] is not None
                 or metadata.get("_stateless_claim_retirement") is not None
@@ -51952,10 +52047,12 @@ class PostgresDB:
                 "SELECT EXISTS(SELECT 1 FROM managed_repository_workspace_cleanup_intents "
                 "WHERE owner_kind='thread' AND owner_id=$1::uuid "
                 "AND scope='workspace_container' AND thread_runtime_generation=$2::uuid "
-                "AND runtime_incarnation<>$3::uuid)",
+                "AND runtime_incarnation<>$3::uuid AND intent_generation>$4)",
                 thread["id"],
                 retained["generation"],
                 retained["runtime_incarnation"],
+                # One life of a Session may have replaced several Pods.
+                cleanup["intent_generation"],
             )
             or not await conn.fetchval(
                 "SELECT EXISTS(SELECT 1 FROM managed_repository_process_zero_receipts "
@@ -51970,12 +52067,7 @@ class PostgresDB:
         if admission:
             return bool(
                 workspace.get("_runtime_creation")
-                == {
-                    "generation": retained["generation"],
-                    "mode": "create",
-                    "attempted": True,
-                    "replaces_uid": None,
-                }
+                == _retained_creation_marker(retained)
                 and workspace.get("_runtime_incarnation")
                 == retained["runtime_incarnation"]
                 and workspace.get("_creation_claim_token")
@@ -51987,9 +52079,11 @@ class PostgresDB:
                 and not await conn.fetchval(
                     "SELECT EXISTS(SELECT 1 FROM managed_repository_workspace_cleanup_intents "
                     "WHERE owner_kind='thread' AND owner_id=$1::uuid "
-                    "AND thread_runtime_generation=$2::uuid)",
+                    "AND thread_runtime_generation=$2::uuid "
+                    "AND intent_generation>$3)",
                     thread["id"],
                     retained["generation"],
+                    cleanup["intent_generation"],
                 )
             )
         if (
@@ -52115,6 +52209,30 @@ class PostgresDB:
             thread_id,
             reservation_id,
         )
+
+    async def _initial_creation_marker_on_conn(
+        self, conn: Any, thread_id: Any, initial: dict[str, Any]
+    ) -> dict[str, Any]:
+        """The creation marker of a Session's first start. It names the Pod of
+        the start before it when that one was given back in the same life."""
+        return {
+            "generation": initial["generation"],
+            "mode": "create",
+            "attempted": True,
+            "replaces_uid": await conn.fetchval(
+                "SELECT runtime_incarnation::text "
+                "FROM managed_repository_workspace_creation_reservations "
+                "WHERE owner_kind='thread' AND owner_id=$1::uuid "
+                "AND scope='workspace_container' "
+                "AND thread_runtime_generation=$2::uuid "
+                "AND runtime_incarnation IS NOT NULL "
+                "AND reservation_generation<$3 "
+                "ORDER BY reservation_generation DESC LIMIT 1",
+                thread_id,
+                initial["generation"],
+                initial["reservation_generation"],
+            ),
+        }
 
     async def _initial_creation_retirement_is_current_on_conn(
         self,
@@ -52265,10 +52383,9 @@ class PostgresDB:
             return bool(
                 creation_marker
                 == {
-                    "generation": initial["generation"],
-                    "mode": "create",
-                    "attempted": True,
-                    "replaces_uid": None,
+                    **await self._initial_creation_marker_on_conn(
+                        conn, thread["id"], initial
+                    ),
                     "legacy": False,
                 }
                 and workspace.get("_runtime_incarnation")
@@ -55538,12 +55655,9 @@ class PostgresDB:
                     ):
                         return False
                     creation = workspace.get(_STATELESS_RUNTIME_CREATION_KEY)
-                    if creation != {
-                        "generation": initial["generation"],
-                        "mode": "create",
-                        "attempted": True,
-                        "replaces_uid": None,
-                    }:
+                    if creation != await self._initial_creation_marker_on_conn(
+                        conn, thread["id"], initial
+                    ):
                         return False
                     workspace = dict(workspace)
                     workspace.pop(_STATELESS_RUNTIME_CREATION_KEY)
@@ -55554,12 +55668,7 @@ class PostgresDB:
                     ):
                         return False
                     creation = workspace.get(_STATELESS_RUNTIME_CREATION_KEY)
-                    if creation != {
-                        "generation": retained["generation"],
-                        "mode": "create",
-                        "attempted": True,
-                        "replaces_uid": None,
-                    }:
+                    if creation != _retained_creation_marker(retained):
                         return False
                     workspace = dict(workspace)
                     workspace.pop(_STATELESS_RUNTIME_CREATION_KEY)

@@ -1052,6 +1052,38 @@ def _restore_not_ready_for_retirement() -> HTTPException:
     )
 
 
+async def _settle_retained_startup(
+    thread_id: str,
+    result: Mapping[str, Any],
+    *,
+    dependencies: ThreadRetirementDependencies,
+) -> None:
+    """The last step of an End that :func:`reconcile_stateless_thread_retirement`
+    left at ``retained_business_pending``."""
+
+    container_provisioner = dependencies.container_provisioner
+    owner = WorkspaceOwner.session(thread_id)
+    retained = result["retained_startup_attention"]
+    async with container_provisioner._workspace_mutation_guard(
+        owner, scope="workspace_container"
+    ) as owned:
+        if (
+            not owned
+            or not await container_provisioner.retained_startup_attention_stop_is_exact(
+                owner, retained, _mutation_guard_held=True
+            )
+            or not await dependencies.store.finish_stateless_thread_workspace_retirement(
+                thread_id,
+                expected_retained_startup_attention=retained,
+                expected_terminal_token=int(result["closure"]["terminal_token"]),
+            )
+        ):
+            raise HTTPException(
+                status_code=503,
+                detail="Retained startup settlement remains incomplete",
+            )
+
+
 async def reconcile_stateless_thread_retirement(
     thread_id: str,
     *,
@@ -1360,8 +1392,13 @@ async def reconcile_stateless_thread_retirement(
                 unpublished_creation = await capture_unpublished(
                     container_provisioner, WorkspaceOwner.session(thread_id)
                 )
+        if permanent and retained_startup_attention is not None:
+            # Only an End retires such a start. The Delete goes on from it.
+            retained_startup_attention = None
+            soft_end_first = True
         if (creation_pending or restore_pending) and (
-            initial_creation is None
+            not soft_end_first
+            and initial_creation is None
             and retained_startup_attention is None
             and unpublished_creation is None
         ):
@@ -1447,22 +1484,20 @@ async def reconcile_stateless_thread_retirement(
         # The released Pod was retired once, keeping its volume. A soft End
         # names it again, and the Delete goes on from that End as from any
         # other.
-        await reconcile_stateless_thread_retirement(
+        ended_first = await reconcile_stateless_thread_retirement(
             thread_id,
             force=force,
             permanent=False,
             dependencies=dependencies,
             ahead_of_permanent_delete=True,
         )
+        if ended_first.get("retained_startup_attention") is not None:
+            await _settle_retained_startup(
+                thread_id, ended_first, dependencies=dependencies
+            )
         volume_missing_for = None
         preflight_metadata = thread_metadata_object(
             await postgres_db.get_thread(thread_id) or {}
-        )
-
-    if retained_startup_attention is not None and permanent:
-        raise HTTPException(
-            status_code=409,
-            detail="Retained startup attention supports normal soft End only",
         )
 
     refused_on_volume = refused_on_its_volume(preflight_metadata) or (
@@ -1544,7 +1579,9 @@ async def reconcile_stateless_thread_retirement(
             ) from exc
 
     # A Session that runs is ended to learn what is not uploaded.
-    stopped_for_the_question = False
+    stopped_for_the_question = (
+        soft_end_first and preflight_thread.get("status") != "ended"
+    )
     closure = await _begin_retirement(requested_force=force)
     stopped_for_the_question = permanent and preflight_thread.get("status") != "ended"
     state = str(closure.get("state") or "")
@@ -4288,27 +4325,9 @@ async def _end_thread_flow_owned(
                         status_code=503,
                         detail="Retained startup business stand-down remains incomplete",
                     )
-                owner = WorkspaceOwner.session(thread_id)
-                async with container_provisioner._workspace_mutation_guard(
-                    owner, scope="workspace_container"
-                ) as owned:
-                    if (
-                        not owned
-                        or not await container_provisioner.retained_startup_attention_stop_is_exact(
-                            owner, retained, _mutation_guard_held=True
-                        )
-                        or not await postgres_db.finish_stateless_thread_workspace_retirement(
-                            thread_id,
-                            expected_retained_startup_attention=retained,
-                            expected_terminal_token=int(
-                                result["closure"]["terminal_token"]
-                            ),
-                        )
-                    ):
-                        raise HTTPException(
-                            status_code=503,
-                            detail="Retained startup settlement remains incomplete",
-                        )
+                await _settle_retained_startup(
+                    thread_id, result, dependencies=dependencies
+                )
             if permanent:
                 closure = result.get("closure") or {}
                 terminal_thread = result.get("thread") or fresh_thread

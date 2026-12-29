@@ -901,6 +901,23 @@ def _is_given_back_restore_creation(reservation: Mapping[str, Any]) -> bool:
     )
 
 
+def _is_given_back_missed_start(reservation: Mapping[str, Any]) -> bool:
+    """A Session's first or later start that missed its time, cancelled as a
+    deletion that keeps the storage: by ``give_back_missed_stateless_start`` or
+    by an End. Its cleanup record needs the Pod's location as well: the next
+    start finds the kept volume by it, and a Delete the end of this Pod."""
+
+    return (
+        reservation.get("owner_kind") == "thread"
+        and reservation.get("operation_kind") == "create"
+        and reservation.get("scope") == "workspace_container"
+        and reservation.get("startup_state") == "attention"
+        and reservation.get("cancel_target_disposition") == "deleted"
+        and reservation.get("cancel_resource_policy") == "preserve"
+        and reservation.get("runtime_incarnation") is not None
+    )
+
+
 def _pod_has_exact_process_zero(pod: Any) -> bool:
     return (
         _all_pod_container_statuses_terminated(pod)
@@ -6578,6 +6595,58 @@ class ContainerProvisioner:
         )
         return generation if deleted is True else None
 
+    async def missed_stateless_start_is_due(
+        self, owner: WorkspaceOwner, *, expected_runtime_incarnation: str
+    ) -> bool:
+        """See :meth:`PostgresDB.missed_stateless_start_is_due`."""
+
+        read = getattr(type(self._db), "missed_stateless_start_is_due", None)
+        return (
+            owner.kind == "session"
+            and callable(read)
+            and await read(
+                self._db, owner.id, runtime_incarnation=expected_runtime_incarnation
+            )
+        )
+
+    async def give_back_missed_stateless_start(
+        self,
+        owner: WorkspaceOwner,
+        *,
+        expected_runtime_incarnation: str,
+    ) -> str | None:
+        """Take back the live Pod of a Session's start that missed its time.
+
+        The database keeps a missed deadline for good, so this Pod can never
+        become the Session's workspace, also when it is healthy by now. Nobody
+        has worked in it. It is retired as an ended Pod is before its
+        replacement: the next creation is armed first, then the clean-up
+        deletes exactly this Pod and keeps the volume. Returns the generation
+        for the new Pod, or None while the Pod still stops: a later pass goes
+        on.
+
+        The caller holds the Session's ensure lock, has seen the Pod live and
+        :meth:`missed_stateless_start_is_due`.
+        """
+
+        generation = await self._arm_stateless_creation(
+            owner, expected_runtime_incarnation, "create"
+        )
+        if generation is None:
+            return None
+        logger.warning(
+            "The start of Session %s missed its time; its Pod %s is deleted, "
+            "its volume is kept, and a new Pod is asked for.",
+            owner.id,
+            expected_runtime_incarnation,
+        )
+        deleted = await self._delete_prepared_terminal_workspace_runtime(
+            owner,
+            generation=generation,
+            expected_runtime_incarnation=expected_runtime_incarnation,
+        )
+        return generation if deleted is True else None
+
     async def prepare_stateless_workspace_restore_after_release(
         self,
         owner: WorkspaceOwner,
@@ -9361,6 +9430,12 @@ class ContainerProvisioner:
         acquires that same domain on its own transaction connection.
         """
         if owner.kind != "session" or self._db is None or not self._k8s_available:
+            return None
+        if thread_metadata_object(await self._db.get_thread(owner.id)).get(
+            "_workspace_binding"
+        ):
+            # It had a Ready workspace before: Begin takes no such start as the
+            # Session's first one, and without a volume the storage is new too.
             return None
         async with self._workspace_mutation_guard(
             owner, scope="workspace_container"
@@ -12189,6 +12264,7 @@ class ContainerProvisioner:
         resource_location = (
             self.workspace_cleanup_location(owner)
             if _is_given_back_restore_creation(reservation)
+            or _is_given_back_missed_start(reservation)
             or (
                 owner.kind == "job"
                 and reservation.get("scope") == "workspace_container"

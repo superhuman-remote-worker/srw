@@ -13,8 +13,6 @@ from datetime import datetime
 from typing import Any
 from uuid import UUID
 
-from shared.workspace_upgrade import SEED_FROM_KEY
-
 
 @dataclass(frozen=True)
 class SessionCreationCursor:
@@ -63,6 +61,9 @@ class SessionCreationPage:
 # hiding later work. The retained branch checks the immediately preceding
 # creation plus the cleanup/process-zero of its Pod; whatever the Session went
 # through before that Pod does not matter. Any pinned history remains held.
+# A shared-pool Session is followed also while it waits for its user: its queue
+# may be parked, or no executor free, and then nobody else looks at the Pod.
+# An End, a Delete, the sleep and the deadlines of the start end the following.
 # Existing partial open-source indexes bound the scan, and the concurrent 0294
 # owner-history index bounds the per-owner lineage lookups.
 SESSION_CREATION_SCAN_SQL = """
@@ -146,8 +147,7 @@ SELECT s.*, to_jsonb(t) AS owner,
        ) AS conflicting_authority
 FROM sources s JOIN threads t ON t.id=s.thread_id
 WHERE (t.status IN ('created','active')
-       OR (t.status='awaiting_user' AND s.lane='stateless'
-           AND t.metadata->'workspace_container' ? 'seed_from'))
+       OR (t.status='awaiting_user' AND s.lane='stateless'))
   AND t.execution_lane=s.lane
   AND ($2::timestamptz IS NULL OR
        (s.created_at,s.thread_id,s.source_id)>($2,$3::uuid,$4::uuid))
@@ -197,7 +197,12 @@ def _timestamp(value: Any) -> datetime:
 def _retained_create_lineage(
     row: Any, metadata: dict, source: dict, generation: str
 ) -> dict:
-    """Admit only the completed End whose exact PVC this v1 create retained."""
+    """Admit only the start whose exact PVC this v1 create retained.
+
+    That start belongs to the life before an End and a Resume, or to this one:
+    then its Pod was replaced (it ended by itself, or missed its deadline), and
+    the creation marker names it.
+    """
     if row["initial_source"] is not False or row["conflicting_authority"] is not False:
         raise ValueError("retained authority is not exclusive")
     binding = _object(metadata.get("_workspace_binding") or {})
@@ -211,14 +216,17 @@ def _retained_create_lineage(
     )
     # Only a Ready start leaves a binding.
     never_ready = given_up and not binding
+    same_life = predecessor.get("thread_runtime_generation") == generation
     cleanup = _one_object(row["retained_cleanups"])
     process_zero = _one_object(row["retained_process_zeroes"])
     thread_id = _uuid(str(row["thread_id"]))
     binding_generation = _uuid(binding.get("generation"), optional=never_ready)
     predecessor_generation = _uuid(predecessor.get("thread_runtime_generation"))
     predecessor_pod = _uuid(predecessor.get("pod_uid"))
-    pvc_uid = _uuid(source.get("pvc_uid"), optional=never_ready)
+    # Without a volume there is a snapshot to restore after an End, no create.
+    pvc_uid = _uuid(source.get("pvc_uid"), optional=never_ready or same_life)
     namespace = workspace.get("namespace")
+    backing_id = str(binding.get("backing_id") or "")
     if (
         source.get("startup_protocol_version") != 1
         or source.get("owner_kind") != "thread"
@@ -229,7 +237,12 @@ def _retained_create_lineage(
         or not never_ready
         and (
             binding.get("kind") != "remote"
-            or binding.get("backing_id") != f"k8s-pvc:{namespace}:{pvc_uid}"
+            or not (
+                backing_id == f"k8s-pvc:{namespace}:{pvc_uid}"
+                if pvc_uid is not None
+                # Of the last Pod that was ready.
+                else backing_id.startswith(f"k8s-pod:{namespace}:")
+            )
             or binding_generation == generation
             or binding.get("runtime_incarnation") is not None
             or not isinstance(binding.get("ssh_host_key_fingerprint"), str)
@@ -247,7 +260,8 @@ def _retained_create_lineage(
                 }
             )
         )
-        or predecessor_generation == generation
+        or _object(workspace.get("_runtime_creation")).get("replaces_uid")
+        != (predecessor_pod if same_life else None)
         or predecessor.get("operation_kind") not in {"create", "restore"}
         or predecessor.get("owner_kind") != "thread"
         or predecessor.get("owner_id") != thread_id
@@ -323,15 +337,13 @@ def _retained_create_lineage(
     }
 
 
-def _owner_status_observable(owner: dict, lane: str, workspace: dict) -> bool:
-    """A creation is observed while its owner runs or is new. A C1 upgrade owed
-    its copy is also observed while the Session waits for its user: it has
-    chatted, and nothing else carries its Pod to Ready."""
+def _owner_status_observable(owner: dict, lane: str) -> bool:
+    """A creation is observed while its owner runs or is new. In the shared pool
+    also while the Session waits for its user: nothing else carries its Pod to
+    Ready when no executor takes its queue."""
     status = owner.get("status")
-    if status in {"created", "active"}:
-        return True
-    return (
-        status == "awaiting_user" and lane == "stateless" and SEED_FROM_KEY in workspace
+    return status in {"created", "active"} or (
+        status == "awaiting_user" and lane == "stateless"
     )
 
 
@@ -356,7 +368,7 @@ def candidate_from_record(row: Any) -> SessionCreationCandidate | None:
         )
         if (
             (not retained and row["initial_source"] is not True)
-            or not _owner_status_observable(owner, lane, workspace)
+            or not _owner_status_observable(owner, lane)
             or owner.get("execution_lane") != lane
             or owner.get("runtime_retirement_token") is not None
             or (agent is None) != (attach is None)
@@ -455,7 +467,8 @@ def candidate_from_record(row: Any) -> SessionCreationCandidate | None:
                     "generation": generation,
                     "mode": "create",
                     "attempted": True,
-                    "replaces_uid": None,
+                    # The lineage has compared it.
+                    "replaces_uid": marker.get("replaces_uid") if retained else None,
                 }
                 or workspace.get("_runtime_incarnation") != uids[0]
                 or source.get("runtime_incarnation") != uids[0]

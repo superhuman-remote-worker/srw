@@ -809,14 +809,36 @@ async def test_retained_attention_end_replays_business_effects_before_finish(
 
 
 @pytest.mark.asyncio
-async def test_retained_attention_initial_permanent_end_refuses_before_effects(
+async def test_retained_attention_can_be_deleted_without_an_end_before(
     database, actor, monkeypatch
 ):
+    case, _, _, dependencies = await retained_attention_case(
+        database, actor, monkeypatch
+    )
+    assert await end_thread_flow(
+        case.thread_id,
+        await database.get_thread(case.thread_id),
+        permanent=True,
+        force=False,
+        dependencies=dependencies,
+    ) == {"status": "deleted"}
+    assert await database.get_thread(case.thread_id) is None
+    assert case.cluster.objects == {}
+    assert case.cluster.pod_create_calls == 2
+
+
+@pytest.mark.asyncio
+async def test_retained_attention_delete_stops_at_an_end_that_cannot_begin(
+    database, actor, monkeypatch
+):
+    from uuid import uuid4
+
     from fastapi import HTTPException
 
     case, predecessor, attention, dependencies = await retained_attention_case(
         database, actor, monkeypatch
     )
+    case.cluster.objects["pvc"].metadata.uid = str(uuid4())
     before_thread = await database.get_thread(case.thread_id)
     before_queue = await database.fetchrow(
         "SELECT * FROM run_queue WHERE unit_id=$1::uuid", case.thread_id

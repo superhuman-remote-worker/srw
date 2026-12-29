@@ -245,7 +245,8 @@ async def _ensure_existing_runtime(
     gone: an unreachable/partitioned kubelet may still be running them.  A
     same-name replacement is likewise not authority over the cached UID.  Only
     observing that exact UID with every container terminated permits deletion
-    and recreation here.
+    and recreation here, or its start having missed its time for good: nobody
+    ever worked in that Pod.
     """
 
     authority_probe = getattr(provisioner, "workspace_pod_authority", None)
@@ -269,6 +270,29 @@ async def _ensure_existing_runtime(
         )
         if not callable(continuation) or stateless_creation_generation is None:
             return EnsureResult(EnsureOutcome.PENDING, status=current_status)
+        missed = getattr(provisioner, "missed_stateless_start_is_due", None)
+        try:
+            due = callable(missed) and await missed(
+                owner, expected_runtime_incarnation=expected_runtime_incarnation
+            )
+            if due is True:
+                generation = await provisioner.give_back_missed_stateless_start(
+                    owner, expected_runtime_incarnation=expected_runtime_incarnation
+                )
+        except Exception:
+            logger.exception(
+                "The missed start of session %s was not given back", owner.id
+            )
+            return EnsureResult(EnsureOutcome.PENDING, status=current_status)
+        if due is True:
+            if generation is None:
+                return EnsureResult(EnsureOutcome.PENDING, status=current_status)
+            return await _create(
+                owner,
+                provisioner,
+                stateless_creation_generation=generation,
+                allow_stateless_create=True,
+            )
         try:
             continued = await continuation(
                 owner,
