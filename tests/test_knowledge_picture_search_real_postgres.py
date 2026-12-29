@@ -370,8 +370,8 @@ async def test_mixed_lengths_and_plans(api, model):
     async with api.pool.acquire() as db, db.transaction():
         await db.execute(
             """
-            INSERT INTO knowledge_files(kb_id, path, words, blob_sha)
-            SELECT $1, 'knowledge/' || i || '.jpg', 'jpg', i::text FROM generate_series(1, 1500) i
+            INSERT INTO knowledge_files(kb_id, path, words, target_key, blob_sha)
+            SELECT $1, 'knowledge/' || i || '.jpg', 'jpg', i || '.jpg', i::text FROM generate_series(1, 1500) i
         """,
             HOME,
         )
@@ -457,8 +457,8 @@ async def test_large_picture_base(api, model, caplog):
     await api.pool.execute("DELETE FROM knowledge_files")
     await api.pool.execute(
         """
-        INSERT INTO knowledge_files(kb_id, path, words, blob_sha)
-        SELECT $1, 'knowledge/' || i || '.jpg', 'jpg', md5(i::text) FROM generate_series(1, 20000) i
+        INSERT INTO knowledge_files(kb_id, path, words, target_key, blob_sha)
+        SELECT $1, 'knowledge/' || i || '.jpg', 'jpg', i || '.jpg', md5(i::text) FROM generate_series(1, 20000) i
     """,
         HOME,
     )
