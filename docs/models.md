@@ -91,17 +91,22 @@ still set the default. SRW keeps the saved length or assumes 4,096 if the row
 has none. Test again when the server is ready. A Helm seed can give the length
 in advance with `params: {embedding: {dimensions: 768}}` on the model row.
 
-SRW recognizes Qwen3 Embedding, EmbeddingGemma and Gemini Embedding 2 by
-name. It adds their instructions to questions and, for the Gemma recipe, to
-stored text. For an alias, set `params_json.embedding.recipe` to `qwen3`,
-`gemma` or `none`. Omit it for automatic selection.
+Under **Text instructions**, **Model default** picks a recipe by the name
+sent to the server.
+Qwen3 Embedding adds instructions to questions. EmbeddingGemma and Gemini
+Embedding 2 use different instructions for questions and stored text.
+Qwen3-VL-Embedding uses a system message with the `messages` request format.
+If the server uses an alias, select the instructions yourself. The catalog
+field `params_json.embedding.recipe` takes `qwen3`, `gemma`, `qwen3-vl` or
+`none`. Omit it for **Model default**.
 
 **Update SRW first. Change the model only after all agents run the new
-version.** Only knowledge-base notes and citation sources carry an embedding
-stamp. A change of model, endpoint, length or stored-text recipe makes the
-knowledge worker build new vectors in the background. Until then, notes can
-still be found by their words. A change to the question alone costs no new
-vectors, so existing Qwen3 installations keep their index.
+version.** SRW records which model and settings produced the vectors for
+notes, pictures and citation sources. A change of text model, endpoint,
+length, request format or stored-text recipe makes SRW build new note
+vectors in the background. Until then, notes can still be found by their
+words. A change to the question alone costs no new vectors, so existing
+Qwen3 Embedding installations keep their index.
 
 To estimate the work before switching, admins can call
 `GET /api/admin/providers/embedding/impact?model_id=…`. The response counts
@@ -114,54 +119,153 @@ citation vectors without a stamp are searchable only with models that return
 
 ## Search in pictures
 
-In **Admin → Models → Catalog**, add **Picture search** to a model that
-can compare text with pictures. Choose how to use it under **Defaults →
-Search in notes and pictures**. The choice applies to every knowledge base.
+Search for **a bike with a yellow basket** and you can find `IMG_2041.jpg`
+even if no note describes it. A picture model turns both the picture and
+the question into lists of numbers called vectors. SRW compares them and
+shows the closest matches alongside files found by name or link label.
 
-- **Text only** keeps pictures off. This is the starting setting, even with
-  a picture model in the catalog.
-- **One model for text, one for pictures** lets you keep the existing note
-  vectors. Pick a different model for pictures.
-- **One model for everything** uses a single row with both `embedding` and
-  `media_embedding`. Each question needs one embedding. A small shared model
-  can find notes less well than a large text model.
+The choice in **Admin → Models → Defaults → Search in notes and pictures**
+applies to the whole installation.
 
-Check the destination before saving. Picture indexing sends every picture
-to that server, including when it is outside your network. A text model
-change can require new vectors for notes. The form estimates how many.
+- **Text only** is the starting setting. Files are still searchable by name,
+  folder and link label. Adding a picture model to the catalog leaves this
+  setting alone.
+- **One model for text, one for pictures** is a good starting point if you
+  already search notes. Keep the text model and its vectors. Choose a second
+  model for pictures.
+- **One model for everything** runs both searches on one server with one
+  catalog row. A combined search needs only one question vector. A small
+  shared model can miss notes a larger text model would find.
 
-**Test** sends a red and a blue square, then asks about each colour. The
-model must return four vectors of the same length, distinguish the pictures
-and match both questions to the right picture. Saving the choice runs the
-same check. SRW refuses a model that fails the comparison or rejects pictures.
-An offline server can be chosen. Test it when it comes online.
+**Check where the data goes before saving.** SRW sends the picture model
+a copy of each eligible picture in every project's knowledge base, even
+pictures no note links to. It sends one JPEG at a time, at most 1,024 pixels
+on the long side, without metadata or a link label. The text model receives
+sections of notes. A search by meaning sends the question to the model for
+each part searched. With a hosted model, that data leaves your network.
 
-For Helm, set `capability: media_embedding` or
-`capabilities: [embedding, media_embedding]`, then name the model in
-`llm.seed.defaults.media_embedding`. Only an explicit choice enables the role.
-The optional `params.embedding` settings correspond to `params_json.embedding`
-in the catalog. Alongside `dimensions` and `recipe`, they accept two fields.
+SRW searches **JPEG, PNG, GIF and WebP** by content, using the first frame
+of an animation. You can find other files, including HEIC, SVG and PDF, by
+name, folder or link label. Connected knowledge bases have note search only.
 
-- `api` defaults to `content`, the only supported picture format. SRW sends one
-  picture per `POST <base_url>/embeddings` request, without a text prefix.
-  vLLM's own `messages` format is not supported yet.
-- `min_score` sets the lowest score to keep, from 0 to 1. Set it to `null`
-  to keep every score. Omitting it uses 0.66 for EmbeddingGemma-2, 0.36 for
-  Qwen3-VL-Embedding-2B and no cutoff for other models.
+### Without a graphics card
 
-A picture request looks like this, with the base64 data shortened.
+Run [EmbeddingGemma 2](https://huggingface.co/ggml-org/embeddinggemma-2-GGUF)
+with llama.cpp. On eight processor threads we measured about **2 seconds
+per picture**, **1.6 GB** peak memory and **half a second per section** of
+a note. At that rate, allow about half an hour for 1,000 pictures. We tested
+llama.cpp build `b13741` in a container with Q8 files supplied by path.
+These commands use the same settings and fetch the files with `-hf`.
 
-```json
-{
-  "model": "library-search",
-  "input": [{"content": [
-    {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,…"}}
-  ]}]
-}
+```bash
+llama-server -hf ggml-org/embeddinggemma-2-GGUF --embeddings --image-min-tokens 280 --image-max-tokens 280 -c 8192 -b 2048 -ub 2048
 ```
 
-This release provides the choice and model test. The worker that indexes
-knowledge-base pictures and the search that uses those vectors come later.
+With the [llama.cpp server image](https://github.com/ggml-org/llama.cpp/blob/master/docs/docker.md)
+you can run it on the local machine with Docker.
+
+```bash
+docker run --rm -p 127.0.0.1:8080:8080 ghcr.io/ggml-org/llama.cpp:server -hf ggml-org/embeddinggemma-2-GGUF --embeddings --image-min-tokens 280 --image-max-tokens 280 -c 8192 -b 2048 -ub 2048 --host 0.0.0.0
+```
+
+**Never run EmbeddingGemma 2 in float16.** [Google's model card](https://huggingface.co/google/embeddinggemma-2)
+warns that the server can return unusable or inaccurate vectors without an error.
+
+### With a graphics card or a provider key
+
+The vLLM and OpenRouter instructions come from the makers' documentation.
+We have not tested these two server setups with SRW.
+
+- **Graphics card.** You can also run EmbeddingGemma 2 on the card. For
+  screenshots or scanned pages, try `Qwen/Qwen3-VL-Embedding-2B` or the 8B
+  model on [vLLM 0.32 or later](https://docs.vllm.ai/en/v0.32.0/models/pooling_models/embed/).
+  Start the model in [pooling mode](https://docs.vllm.ai/en/v0.32.0/models/pooling_models/)
+  with `--runner pooling`. Choose **messages** in SRW for vLLM.
+  SRW sends one conversation per picture,
+  question or section, including when this is the text model.
+  The [Qwen3-VL recipe](https://huggingface.co/Qwen/Qwen3-VL-Embedding-8B)
+  starts each with “Represent the user's input.”
+- **Provider key.** In **Admin → Models → Providers → Provider API Keys**,
+  choose **OpenRouter**, paste the key and select **Save Key**. Choose an
+  embedding model that accepts pictures, for example
+  [Gemini Embedding 2](https://openrouter.ai/google/gemini-embedding-2)
+  (`google/gemini-embedding-2`). Keep **content**. Check the provider's
+  charges and data policy before enabling it. [OpenRouter's examples](https://openrouter.ai/docs/api_reference/embeddings)
+  use picture URLs. SRW sends the picture itself as a data URL, so use
+  **Test** to check that the provider accepts it.
+
+### Add the model and switch on picture search
+
+1. In **Settings**, open **Models** under **Administration**. For your own
+   server, choose **Providers → System Endpoints → Add Endpoint**. Enter a
+   label and a base URL ending in `/v1`, for example
+   `http://pictures.example.org:8080/v1`. Leave the key blank for a server
+   without authentication. For local HTTP, tick **Allow http://**. Select
+   **Create Endpoint**.
+   The examples above listen on the local machine. For a separate host,
+   bind llama-server with `--host` or replace Docker's `127.0.0.1` with
+   the host's private address. Allow access from the orchestrator and
+   agents. Inside a pod, `127.0.0.1` points back to the pod.
+2. In **Catalog → Add model**, select the endpoint or provider. For llama.cpp,
+   choose **Discover available models** or copy the `id` from
+   `GET /v1/models` into **Model ID**. You can give it a
+   short ID by starting the server with `--alias embeddinggemma-2`.
+   Select **Picture search** and **embedding** to make the row available for
+   both roles. For a dedicated picture server, select only **Picture search**.
+3. Set **Request format** to **content** for llama.cpp or OpenRouter and
+   **messages** for vLLM. The default is **content**, even for a Qwen3-VL
+   model. Leave **Text instructions** on **Model default** if the ID identifies
+   the model. Otherwise choose **Gemma / Gemini** or **Qwen3-VL**. Leave
+   **Vector length** empty and select **Add model**.
+4. Choose **Test** on the catalog row. SRW sends a red and a blue square
+   and two short descriptions. It saves the vector length if all four
+   lengths agree, the pictures differ and each description matches its own
+   colour more closely.
+5. On **Defaults**, choose one of the three options above and select the
+   model or models. Review the destination and the estimate of how many
+   notes need new vectors. Select **Save search settings**. This repeats
+   the test. SRW refuses a picture model that rejects the examples or
+   fails the comparison. If the server is offline, you can still save the
+   choice and test it again when it comes online.
+
+In the project's **Knowledge** tab, check how many pictures are waiting
+and open the reasons for any failures. If the count stops falling,
+[test the model and check the connection](troubleshooting.md#pictures-are-not-found).
+To stop sending pictures for indexing, choose **Text only** and save.
+Selecting the same model again can reuse its stored picture vectors.
+
+### Adjust the lowest score
+
+Scores depend on the picture model. In **Catalog → Edit**, leave **Lowest
+score** blank for the model default. SRW uses 0.65 for names containing
+`embeddinggemma-2`, 0.36 for `qwen3-vl-embedding-2b` and no cutoff for
+other names. Capitalization makes no difference. Try a few
+descriptions of known pictures. Raise the value to hide weak matches or
+lower it if good ones disappear. Enter a number from 0 to 1, or tick
+**Show all scores** to remove the cutoff. Save and repeat the searches.
+Changing only the score needs no new vectors.
+
+This setting affects picture matches in a combined search. Name and label
+matches still count. A files-only search such as
+`srw kb search --kind file 'yellow basket'` includes the closest pictures
+even below the cutoff.
+
+### Helm and API settings
+
+Use `capability: media_embedding` for pictures alone or
+`capabilities: [embedding, media_embedding]` for both. Set
+`llm.seed.defaults.media_embedding` to the model ID to enable picture search.
+For one model, use that ID for `llm.seed.defaults.embedding` too.
+
+The row's `params.embedding` in Helm is `params_json.embedding` in the
+catalog API. For example, a vLLM row can use
+`params: {embedding: {api: messages, recipe: qwen3-vl, min_score: 0.36}}`.
+Omit `min_score` for the model default or set it to `null` for all scores.
+Both request formats use `POST <base_url>/embeddings`. With `content`, a
+picture goes in `input[0].content` as an `image_url` part and text goes in
+`input` as a string or list of strings. With `messages`, the user message
+contains one `image_url` or `text` part. SRW requests `encoding_format: float`
+and sets both `add_generation_prompt` and `add_special_tokens` to `true`.
 
 ## One OpenRouter key
 
@@ -256,8 +360,8 @@ An administrator can do the same after login. The model pages are under
 
    The Cockpit adds the `openrouter/` prefix to the ID. The family setting
    matters only for chat models; `default` is fine for the other two.
-3. On the **Defaults** tab, check **Chat**, **Auxiliary**, **Embedding** and
-   **Rerank**. SRW pins a role automatically when its first model is added, and
+3. On the **Defaults** tab, check **Chat**, **Auxiliary**, **Text model** and
+   **Rerank**. SRW pins each required role when its first model is added, and
    the tab marks such pins as picked automatically. Choose another model where
    you want one.
 
@@ -267,8 +371,9 @@ jobs start.
 ### Editing a model
 
 **Edit** on a row of the **Catalog** tab changes the model's display label,
-served model id, capabilities, family, context window, request fields, and the
-voice of a text-to-speech or live-voice model. It offers only the fields that
+served model id, capabilities, family, context window, embedding settings,
+request fields and the voice of a text-to-speech or live-voice model.
+It offers only the fields that
 apply: a search, fetch or live-voice model has no served model id, only a chat,
 auxiliary or vision model has request fields, and a search, fetch,
 live-voice or image-generation model has no family or context window. Save
@@ -607,7 +712,10 @@ In the Cockpit, add the server under **Providers → System Endpoints → Add
 Endpoint**. Then add its models on the Catalog tab with that endpoint as the
 provider. Endpoint model IDs are sent unchanged.
 
-- SRW sends at most 64 texts per embedding request. Larger batches are split.
+- By default SRW sends up to 64 texts per `content` request. When a note
+  needs another try, the worker halves its batch size down to one section
+  and skips sections it has already stored. With `messages` each section
+  gets its own request.
 - The orchestrator and the agent pods both call the server. If you enable
   `agent.networkPolicy`, add an `agent.networkPolicy.extraEgress` rule for a
   server on a cluster or private address.

@@ -32,7 +32,13 @@ import math
 import re
 import httpx
 
-from shared.embedding_recipes import PREFIXES, VECTOR_SIZE, recipe_for_model
+from shared.embedding_recipes import (
+    PREFIXES,
+    VECTOR_SIZE,
+    embedding_request,
+    picture_content,
+    recipe_for_model,
+)
 from shared.hidden_credentials import hide_transport_credentials
 from shared.runtime.core.model_registry import family_of
 from shared.runtime.core.transport_resolution import provider_base_url, wire_model_id
@@ -309,16 +315,13 @@ def capability_to_probe(capabilities: Any) -> str | None:
 
 
 def _capability_probe_request(
-    capability: str, model: str
+    capability: str, model: str, embedding: dict
 ) -> tuple[str, dict[str, Any], str]:
-    """Path, body and required list field of a one-item capability call.
-
-    Bodies match SRW's own clients: the embedding service's
-    ``embeddings.create(input=, model=)`` and the memory reranker's
-    Cohere-shaped ``{model, query, documents}`` read back from ``results``.
-    """
+    """Path, body and required list field of a one-item capability call."""
     if capability == "embedding":
-        return "/embeddings", {"model": model, "input": "ping"}, "data"
+        recipe = embedding.get("recipe") or recipe_for_model(model)
+        body = embedding_request(model, "ping", embedding.get("api", "content"), recipe)
+        return "/embeddings", body, "data"
     return (
         "/rerank",
         {"model": model, "query": "ping", "documents": ["pong"]},
@@ -332,6 +335,7 @@ async def probe_endpoint_capability(
     api_key: str | None,
     capability: str,
     model: str,
+    embedding: dict | None = None,
     timeout: float = 10.0,
     tls_pin: TlsPin | None = None,
 ) -> ProbeResult:
@@ -344,7 +348,7 @@ async def probe_endpoint_capability(
     when set) and the same host. Does not raise.
     """
     path, body, result_field = _capability_probe_request(
-        capability, wire_model_id(model, base_url)
+        capability, wire_model_id(model, base_url), embedding or {}
     )
     probe_url = base_url.rstrip("/") + path
     shown_url = hide_transport_credentials(probe_url)
@@ -384,7 +388,7 @@ async def probe_endpoint_capability(
         )
     if capability == "embedding":
         data = payload["data"]
-        first = data[0] if isinstance(data, list) else None
+        first = data[0] if isinstance(data, list) and len(data) == 1 else None
         vector = first.get("embedding") if isinstance(first, dict) else None
         if (
             not isinstance(vector, list)
@@ -411,7 +415,6 @@ def _picture_test_inputs(prefix: str):
     from io import BytesIO
 
     from PIL import Image
-    from shared.runtime.services.embedding_service import picture_content
 
     for colour in ("red", "blue"):
         buf = BytesIO()
@@ -429,6 +432,7 @@ async def probe_picture_model(
     model: str,
     recipe: str | None,
     record_usage=None,
+    api: str = "content",
     timeout: float = 10.0,
 ) -> ProbeResult:
     """Check that the server reads pictures and embeds questions in the same space."""
@@ -440,7 +444,8 @@ async def probe_picture_model(
     url = base_url.rstrip("/") + "/embeddings"
     shown = hide_transport_credentials(url)
     model = wire_model_id(model, base_url)
-    prefix = PREFIXES[recipe or recipe_for_model(model)][0]
+    recipe = recipe or recipe_for_model(model)
+    prefix = PREFIXES[recipe][0]
     vectors = []
     headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
     async with httpx.AsyncClient(
@@ -451,7 +456,9 @@ async def probe_picture_model(
         for what, item in _picture_test_inputs(prefix):
             result = None
             try:
-                response = await client.post(url, json={"model": model, "input": item})
+                response = await client.post(
+                    url, json=embedding_request(model, item, api, recipe)
+                )
                 try:
                     result = response.json()
                 except ValueError:
@@ -573,10 +580,10 @@ async def measure_embedding_row(
             )
 
     model = row.get("served_model_id") or row["model_id"]
+    facts = (row.get("params_json") or {}).get("embedding", {})
     if "media_embedding" in row.get("capabilities", []):
         from orchestrator.services.usage_ledger import record_picture_usage
 
-        facts = (row.get("params_json") or {}).get("embedding", {})
         result = await probe_picture_model(
             record_usage=partial(record_picture_usage, usage_ledger, row["model_id"])
             if usage_ledger
@@ -586,6 +593,7 @@ async def measure_embedding_row(
             tls_pin=pin,
             model=model,
             recipe=facts.get("recipe"),
+            api=facts.get("api", "content"),
         )
     else:
         result = await probe_endpoint_capability(
@@ -594,6 +602,7 @@ async def measure_embedding_row(
             tls_pin=pin,
             capability="embedding",
             model=model,
+            embedding=facts,
         )
     # A length that is too long is kept as a refusal of the model.
     if result.dimensions is not None and (result.ok or result.dimensions > VECTOR_SIZE):

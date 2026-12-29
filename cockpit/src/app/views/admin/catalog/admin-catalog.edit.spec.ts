@@ -1,6 +1,7 @@
 import {CUSTOM_ELEMENTS_SCHEMA, Pipe, signal, ɵresolveComponentResources} from '@angular/core';
 import {TestBed} from '@angular/core/testing';
 import {TranslocoService} from '@jsverse/transloco';
+import {By} from '@angular/platform-browser';
 import {afterEach, beforeAll, beforeEach, describe, expect, it, vi} from 'vitest';
 import {of, Subject, throwError} from 'rxjs';
 import {AdminModelsService} from '../../../core/services/admin-models.service';
@@ -13,6 +14,7 @@ import {
   toggledCapabilities,
 } from './admin-catalog.component';
 import {CatalogModel} from '../../../core/models/api.model';
+import {EmbeddingFieldsComponent} from './embedding-fields.component';
 
 /**
  * Admin → Models: the Edit dialog. A row's label, served model id,
@@ -102,7 +104,7 @@ function translate(key: string, params?: Record<string, unknown>): string {
 function setup() {
   TestBed.resetTestingModule();
   TestBed.configureTestingModule({
-    imports: [AdminCatalogComponent],
+    imports: [AdminCatalogComponent, EmbeddingFieldsComponent],
     providers: [
       {provide: TranslocoService, useValue: {translate: vi.fn(translate)}},
       {provide: AdminModelsService, useValue: models},
@@ -111,6 +113,9 @@ function setup() {
     ],
   });
   TestBed.overrideComponent(AdminCatalogComponent, {
+    set: {imports: [TestTranslocoPipe], schemas: [CUSTOM_ELEMENTS_SCHEMA]},
+  });
+  TestBed.overrideComponent(EmbeddingFieldsComponent, {
     set: {imports: [TestTranslocoPipe], schemas: [CUSTOM_ELEMENTS_SCHEMA]},
   });
   const fixture = TestBed.createComponent(AdminCatalogComponent);
@@ -175,6 +180,28 @@ describe('AdminCatalogComponent — edit a row', () => {
     component.saveEdit();
     expect(models.updateModel).toHaveBeenCalledWith('row-1', {params_json: {
       pricing_id: 'p', embedding: {api: 'content', dimensions: 48, min_score: null},
+    }});
+  });
+
+  it.each(['embedding', 'media_embedding'] as const)('edits the request format and instructions for %s', capability => {
+    const component = setup().componentInstance;
+    component.openEdit(row({capabilities: [capability], params_json: {embedding: {dimensions: 48}}}));
+    const fixture = TestBed.createComponent(EmbeddingFieldsComponent);
+    Object.assign(fixture.componentInstance, {
+      prefix: signal('edit'), settings: component.editEmbedding, pictures: signal(capability === 'media_embedding'),
+    });
+    fixture.detectChanges();
+    for (const [field, value] of [['api', 'messages'], ['recipe', 'qwen3-vl']]) {
+      const select = fixture.debugElement.queryAll(By.css('app-select')).find(s => s.nativeElement.inputId === 'edit-' + field)!;
+      expect(select.nativeElement.disabled).toBe(false);
+      expect(select.nativeElement.querySelector('option[value="' + value + '"]')).toBeTruthy();
+      select.triggerEventHandler('changed', value);
+      fixture.detectChanges();
+      expect(select.nativeElement.value).toBe(value);
+    }
+    component.saveEdit();
+    expect(models.updateModel).toHaveBeenCalledWith('row-1', {params_json: {
+      embedding: {api: 'messages', recipe: 'qwen3-vl', dimensions: 48},
     }});
   });
 

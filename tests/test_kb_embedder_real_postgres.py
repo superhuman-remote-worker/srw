@@ -880,6 +880,68 @@ async def test_curator_does_not_send_neighbours_from_another_model(desk):
 
 
 @pytest.mark.asyncio
+async def test_slow_server_gets_smaller_requests_and_keeps_finished_sections(
+    desk, monkeypatch
+):
+    import time
+    from shared.runtime.services.embedding_service import EmbeddingService
+    from tests._picture_model import PictureModel
+
+    desk.forge.write_outside(
+        REPO,
+        PATH,
+        note(*(f"Plant {i}. " + "Water the ferns. " * 80 for i in range(70))),
+    )
+    await desk.sweep()
+    chunks = await desk.chunks()
+    assert len(chunks) >= 64
+    monkeypatch.setattr(kb_embedder, "REQUEST_TIMEOUT_SECONDS", 0.3)
+    with PictureModel() as server:
+        service = EmbeddingService(
+            model="slow",
+            base_url=server.base_url,
+            api_key="fixture",
+            expected_dimensions=48,
+        )
+        embed = server._embed
+        sizes, completed = [], []
+
+        def slow(body, auth):
+            texts = body["input"]
+            sizes.append(len(texts))
+            if len(texts) > (8 if completed else 16):
+                time.sleep(1)
+            else:
+                completed.extend(texts)
+            return embed(body, auth)
+
+        monkeypatch.setattr(server, "_embed", slow)
+        for expected in ([64], [64, 32], [64, 32, 16, 16]):
+            await desk.embed(service)
+            assert sizes == expected
+            assert (await desk.row())["embed_error"] == "TimeoutError"
+            await desk.pool.execute("UPDATE knowledge_index SET embed_after = NULL")
+        assert sum(c["has"] for c in await desk.chunks()) == 16
+        await desk.embed(service)
+        assert sizes[4] == 8
+        assert len(completed) == len(set(completed)) == len(chunks)
+        assert (await desk.row())["embedding_version"]
+
+
+@pytest.mark.asyncio
+async def test_late_retries_never_shrink_below_one_section(desk):
+    desk.forge.write_outside(REPO, PATH, note("water " * 400, "repot " * 200))
+    await desk.sweep()
+    await desk.pool.execute("UPDATE knowledge_index SET embed_attempts = 12")
+    desk.embeddings.embed_batch = AsyncMock(wraps=desk.embeddings.embed_batch)
+    await desk.embed()
+    batches = desk.embeddings.embed_batch.await_args_list
+    assert len(batches) == len(await desk.chunks()) > 1
+    assert all(len(call.args[0]) == 1 for call in batches)
+    assert (await desk.row())["embedding_version"]
+
+
+@pytest.mark.asyncio
 async def test_incomplete_batch_stores_no_sections(desk):
     from types import SimpleNamespace
     from shared.runtime.services.embedding_service import EmbeddingService

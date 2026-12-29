@@ -411,6 +411,19 @@ async def test_embedding_facts_travel_and_are_replaced_on_resume(
     assert env[f"{prefix}_DIMENSIONS"] == "768"
     assert env[f"{prefix}_RECIPE"] == "gemma"
     env.pop(f"{prefix}_API_KEY")
+    await inject({"api": "messages", "recipe": "qwen3-vl"})
+    from shared.runtime.services import embedding_service
+
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    if prefix == "KB_EMBEDDING":
+        monkeypatch.setattr(embedding_service, "_kb_embedding_service", None)
+        monkeypatch.setattr(embedding_service, "_kb_embedding_profile", None)
+        service = embedding_service.get_kb_embedding_service()
+    else:
+        service = embedding_service.EmbeddingService()
+    assert (service.api, service.recipe) == ("messages", "qwen3-vl")
+    env.pop(f"{prefix}_API_KEY")
     await inject({})
     assert env[f"{prefix}_DIMENSIONS"] == ("512" if prefix == "KB_EMBEDDING" else "256")
     assert f"{prefix}_RECIPE" not in env

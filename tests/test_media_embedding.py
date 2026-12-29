@@ -1,6 +1,8 @@
 """Picture search through the real catalog, admin routes and HTTP transport."""
 
 # ruff: noqa: F811
+import threading
+import time
 from dataclasses import replace
 from functools import partial
 from io import BytesIO
@@ -34,6 +36,7 @@ from orchestrator.services.model_grants import PIN_ONLY_KINDS
 from orchestrator.services.provider_catalog import ProviderCatalogService
 from shared.embedding_recipes import embedding_row_problem, min_score_for_model
 from shared.runtime.core import model_registry
+from shared.runtime.knowledge.chunker import embedding_version_for_service
 from shared.runtime.services.embedding_service import (
     EmbeddingService,
     EmbeddingDimensionError,
@@ -108,13 +111,137 @@ def test_role_and_score_defaults():
     assert min_score_for_model("org/EmbeddingGemma-2") == 0.65
     assert min_score_for_model("Qwen/Qwen3-VL-Embedding-2B") == 0.36
     assert min_score_for_model("qwen3-embedding-8b") is None
-    assert embedding_row_problem({"api": "messages"}, [MEDIA])
+    assert embedding_row_problem({"api": "chat"}, [MEDIA])
+    assert not embedding_row_problem({"api": "messages", "recipe": "qwen3-vl"}, [MEDIA])
     for value in (0, 0.4, 1, None):
         assert not embedding_row_problem(
             {"min_score": value, "api": "content"}, [MEDIA]
         )
     for value in (-0.1, 1.1, True, "1", float("nan")):
         assert embedding_row_problem({"min_score": value}, [MEDIA])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("flag", ["add_generation_prompt", "add_special_tokens"])
+async def test_stand_in_requires_both_flags_for_messages(model, flag):
+    body = {
+        "model": "squares",
+        "messages": [{"role": "user", "content": [{"type": "text", "text": "red"}]}],
+        "add_generation_prompt": True,
+        "add_special_tokens": True,
+        "encoding_format": "float",
+    }
+    async with httpx.AsyncClient(base_url=model.base_url) as client:
+        assert (await client.post("/embeddings", json=body)).status_code == 200
+        del body[flag]
+        assert (await client.post("/embeddings", json=body)).status_code == 400
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pictures", [False, True])
+async def test_messages_from_catalog_to_measurement_and_search(
+    db, model, model_catalog_service, monkeypatch, pictures
+):
+    config = settings(model, ["embedding", MEDIA] if pictures else ["embedding"])
+    row = config["systemEndpoints"][0]["models"][0]
+    name = "Qwen/Qwen3-VL-Embedding-2B-local"
+    row.update(id=name, servedModelId="Qwen/Qwen3-VL-Embedding-2B")
+    row["params"]["embedding"] = {"api": "messages"}
+    config["defaults"] = {"embedding": name}
+    if pictures:
+        config["defaults"][MEDIA] = name
+    await seed(db, config)
+    saved = await db.find_model_by_model_id(name)
+    assert saved["params_json"]["embedding"] == {"api": "messages", "dimensions": 48}
+    admin = replace(model_catalog_service, store=db)
+    count = len(model.calls)
+    assert count > 0
+    assert (await admin.test_catalog_model(str(saved["id"])))["ok"]
+    assert len(model.calls) - count == (4 if pictures else 1)
+
+    deps = index(db, monkeypatch)
+    text = await kb.build_kb_embedding_service(dependencies=deps)
+    red = await text.embed_query("red")
+    blue = await text.embed("blue")
+    assert red != blue
+    assert await text.embed_batch(["blue", "red"]) == [blue, red]
+    if pictures:
+        picture = await kb.build_kb_picture_service(deps)
+        assert picture.same_model(text)
+        assert await picture.embed_query("red") == red
+        assert await picture.embed_picture(square(), "image/png") == red[:48]
+        assert model.calls[-1]["size"] == (32, 64)
+    for call in model.calls:
+        assert call["model"] == "Qwen/Qwen3-VL-Embedding-2B"
+        assert call["form"] == "messages"
+        assert call["system"] == "Represent the user's input."
+
+
+@pytest.mark.asyncio
+async def test_qwen_vl_defaults_to_content_and_both_settings_change_stamps(model):
+    def service(**kwargs):
+        return EmbeddingService(
+            model="Qwen/Qwen3-VL-Embedding-8B",
+            base_url=model.base_url,
+            api_key="fixture",
+            expected_dimensions=48,
+            **kwargs,
+        )
+
+    default = service()
+    assert default.recipe == "qwen3-vl"
+    await default.embed_picture(square(), "image/png")
+    await default.embed_query("red")
+    assert [c["form"] for c in model.calls] == ["content", "text"]
+    messages = service(api="messages")
+    plain = service(api="messages", recipe="none")
+    await plain.embed("blue")
+    assert model.calls[-1]["system"] is None
+    for other in (default, plain):
+        assert not messages.same_model(other)
+        assert kb.picture_stamp(messages) != kb.picture_stamp(other)
+        assert embedding_version_for_service(messages) != embedding_version_for_service(
+            other
+        )
+
+
+@pytest.mark.asyncio
+async def test_messages_keep_order_with_a_few_requests_at_a_time(model, monkeypatch):
+    service = EmbeddingService(
+        model="alias",
+        base_url=model.base_url,
+        api_key="fixture",
+        expected_dimensions=48,
+        api="messages",
+        recipe="qwen3-vl",
+    )
+    texts = [f"section {i}" for i in range(13)]
+    expected = [await service.embed(t) for t in texts]
+    model.calls.clear()
+    active = peak = 0
+    lock = threading.Lock()
+    embed = model._embed
+
+    def delayed(body, auth):
+        nonlocal active, peak
+        with lock:
+            active += 1
+            peak = max(active, peak)
+        response = embed(body, auth)
+        if body["messages"][-1]["content"][0]["text"] == "extra":
+            response[1]["data"] *= 2
+        time.sleep(0.08 if "section 0" in str(body) else 0.01)
+        with lock:
+            active -= 1
+        return response
+
+    monkeypatch.setattr(model, "_embed", delayed)
+    assert await service.embed_batch(texts) == expected
+    assert 1 < peak <= 4
+    assert sorted(c["text"] for c in model.calls) == sorted(texts)
+    assert all(c["system"] == "Represent the user's input." for c in model.calls)
+    with pytest.raises(EmbeddingInvalidVectorError, match="exactly one"):
+        await service.embed_batch(["red", "extra"])
 
 
 @pytest.mark.asyncio

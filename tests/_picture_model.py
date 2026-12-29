@@ -111,18 +111,42 @@ class PictureModel:
         self.server.server_close()
 
     def _embed(self, body, auth):
-        item = body["input"]
-        picture = isinstance(item, list) and isinstance(item[0], dict)
         call = {
-            "form": "content" if picture else "text",
             "model": body["model"],
             "authorization": auth,
         }
+        if "messages" in body:
+            if (
+                body.get("add_generation_prompt") is not True
+                or body.get("add_special_tokens") is not True
+                or body.get("encoding_format") != "float"
+                or "input" in body
+            ):
+                return 400, {"error": "Expected both prompt flags and float output"}
+            *system, user = body["messages"]
+            if user["role"] != "user" or [m["role"] for m in system] not in (
+                [],
+                ["system"],
+            ):
+                return 400, {"error": "Expected one conversation"}
+            call.update(
+                form="messages", system=system[0]["content"] if system else None
+            )
+            (content,) = user["content"]
+            picture = content["type"] == "image_url"
+            if not picture:
+                assert content["type"] == "text"
+                item = content["text"]
+        else:
+            item = body["input"]
+            picture = isinstance(item, list) and isinstance(item[0], dict)
+            call["form"] = "content" if picture else "text"
+            if picture:
+                (part,) = item
+                (content,) = part["content"]
         self.calls.append(call)
         failure = self.failure
         if picture:
-            (part,) = item
-            (content,) = part["content"]
             assert content["type"] == "image_url"
             header, data = content["image_url"]["url"].split(";base64,")
             raw = base64.b64decode(data, validate=True)

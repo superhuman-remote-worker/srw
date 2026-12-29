@@ -17,7 +17,6 @@ a model served by OpenRouter; "openrouter" is for an environment without one.
 """
 
 import asyncio
-import base64
 import hashlib
 import json
 import logging
@@ -32,7 +31,9 @@ from openai import AsyncOpenAI
 from shared.embedding_recipes import (
     PREFIXES,
     VECTOR_SIZE,
+    embedding_request,
     min_score_for_model,
+    picture_content,
     recipe_for_model,
 )
 from shared.tls_pinning import TlsPin, pinned_sdk_http_client
@@ -101,6 +102,7 @@ def embedding_profile_fingerprint(
     provider: Optional[str],
     base_url: Optional[str],
     catalog_identity: Optional[str] = None,
+    api: str = "content",
 ) -> str:
     """Return a stable, non-secret identity for an embedding transport.
 
@@ -115,6 +117,8 @@ def embedding_profile_fingerprint(
             "catalog": str(catalog_identity or "").strip(),
             "endpoint": _normalize_embedding_base_url(base_url),
             "provider": str(provider or "local").strip().lower(),
+            # Keep existing content profiles byte-for-byte unchanged.
+            **({"api": api} if api != "content" else {}),
         },
         sort_keys=True,
         separators=(",", ":"),
@@ -141,13 +145,8 @@ class EmbeddingInvalidVectorError(RuntimeError):
     """
 
 
-def picture_content(data: bytes, media_type: str) -> list[dict]:
-    url = f"data:{media_type};base64,{base64.b64encode(data).decode('ascii')}"
-    return [{"content": [{"type": "image_url", "image_url": {"url": url}}]}]
-
-
 def single_vector(response: object) -> list[float]:
-    """The picture request and the four test requests each expect one vector."""
+    """Each picture or conversation must return exactly one vector."""
     import math
 
     data = response.get("data") if isinstance(response, dict) else None
@@ -195,6 +194,7 @@ class EmbeddingService:
         tls_pin: Optional[TlsPin] = None,
         recipe: Optional[str] = None,
         picture_settings: Mapping | None = None,
+        api: str = "content",
     ):
         """Initialize the Embedding Service.
 
@@ -284,11 +284,13 @@ class EmbeddingService:
 
         self.record_usage = None
         self.display_label = self.catalog_model
-        self.recipe = recipe or recipe_for_model(self.model)
+        if recipe and recipe.startswith("messages:"):
+            api, recipe = recipe.split(":", 1)
+        settings = picture_settings or {}
+        self.api = settings.get("api", api)
+        self.recipe = recipe or settings.get("recipe") or recipe_for_model(self.model)
         self._picture_model = picture_settings is not None
-        self.min_score = (picture_settings or {}).get(
-            "min_score", min_score_for_model(self.model)
-        )
+        self.min_score = settings.get("min_score", min_score_for_model(self.model))
         self._query_prefix, self._text_prefix = PREFIXES[self.recipe]
         self.expected_dimensions = (
             expected_dimensions
@@ -300,6 +302,7 @@ class EmbeddingService:
             self.provider,
             self.base_url,
             self.profile_identity,
+            self.api,
         )
         #: Set once a dimension mismatch is detected; latches for the
         #: process lifetime (a mismatch is config, not transient).
@@ -385,7 +388,7 @@ class EmbeddingService:
         try:
             result = await self._client.with_options(max_retries=0).post(
                 "/embeddings",
-                body={"model": self.model, "input": item},
+                body=embedding_request(self.model, item, self.api, self.recipe),
                 cast_to=object,
             )
         except openai.APIStatusError as exc:
@@ -425,6 +428,8 @@ class EmbeddingService:
         return query[: self.expected_dimensions]
 
     async def _embed_one(self, text: str) -> List[float]:
+        if self.api == "messages":
+            return self._padded(await self._picture_request(text, None))
         self._fail_fast_if_degraded()
         response = await self._client.embeddings.create(
             input=text,
@@ -517,6 +522,19 @@ class EmbeddingService:
 
         cap = self.max_batch_size if self.max_batch_size > 0 else len(texts)
         vectors: List[List[float]] = []
+        if self.api == "messages":
+            # Several user turns in one conversation still give only one vector.
+            cap = min(cap, 4)
+            for start in range(0, len(texts), cap):
+                batch = await asyncio.gather(
+                    *(self.embed(t) for t in texts[start : start + cap]),
+                    return_exceptions=True,
+                )
+                for result in batch:
+                    if isinstance(result, BaseException):
+                        raise result
+                    vectors.append(result)
+            return vectors
         for start in range(0, len(texts), cap):
             vectors.extend(await self._embed_slice(texts[start : start + cap]))
 
