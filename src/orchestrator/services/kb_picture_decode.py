@@ -1,16 +1,31 @@
 """One disposable decoder. Report the cost and wait for permission to load pixels."""
 
+import errno
 import io
+import os
 import resource
 import sys
 
 MB = 1024 * 1024
 
 
+def limit_memory(grant: int, *, final: bool = False) -> None:
+    # RLIMIT_AS includes the interpreter and shared libraries, even pages
+    # that have never been resident. Leave room for allocator overhead.
+    with open("/proc/self/statm") as statm:
+        mapped = int(statm.read().split()[0]) * os.sysconf("SC_PAGE_SIZE")
+    limit = mapped + grant + 64 * MB
+    _, hard = resource.getrlimit(resource.RLIMIT_AS)
+    if hard != resource.RLIM_INFINITY:
+        limit = min(limit, hard)
+    resource.setrlimit(resource.RLIMIT_AS, (limit, limit if final else hard))
+
+
 def reserve(pixels: int, cost: int) -> None:
     print(pixels, cost, flush=True)
     if sys.stdin.buffer.read(1) != b"+":
         raise SystemExit(1)
+    limit_memory(cost, final=True)
 
 
 def decode(length: int, edge: int, quality: int) -> None:
@@ -64,8 +79,15 @@ def decode(length: int, edge: int, quality: int) -> None:
 
 if __name__ == "__main__":
     length, edge, quality, capacity = map(int, sys.argv[1:])
-    limit = capacity + 64 * MB
-    resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
     resource.setrlimit(resource.RLIMIT_CPU, (10, 10))
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
-    decode(length, edge, quality)
+    try:
+        limit_memory(min(capacity, length + 32 * MB))
+        decode(length, edge, quality)
+    except MemoryError:
+        os._exit(os.EX_TEMPFAIL)
+    except OSError as exc:
+        # Pillow reports codec status -9 as an OSError with no errno.
+        if exc.errno == errno.ENOMEM or str(exc).startswith("out of memory"):
+            os._exit(os.EX_TEMPFAIL)
+        raise

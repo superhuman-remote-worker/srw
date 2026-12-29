@@ -28,6 +28,7 @@ Non-load-bearing, like the rest of the audit tier: when the audit pool is absent
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import re
@@ -176,10 +177,7 @@ async def record_picture_usage(
         project_id=project_id,
         details={"via": "kb_picture" if picture else "kb_picture_query"},
     )
-    try:
-        await ledger.record_events([event])
-    except Exception:
-        logger.exception("Could not record picture model usage")
+    ledger.record_in_background(event)
 
 
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -809,6 +807,7 @@ class UsageLedger:
     def __init__(self, audit_pool: Optional[asyncpg.Pool], rates: UsageRates):
         self._pool = audit_pool
         self._rates = rates
+        self._writes: set[asyncio.Task] = set()
         # source -> first ts ever recorded; see earliest_event_ts. Only non-NULL
         # results land here, so an empty ledger keeps re-asking.
         self._earliest_ts_cache: Dict[str, datetime] = {}
@@ -1071,6 +1070,23 @@ class UsageLedger:
     ) -> Optional[Decimal]:
         """The configured rate an event at ``ts`` would be snapshotted with."""
         return await self._rates.resolve(category, resource, unit, ts)
+
+    def record_in_background(self, event: UsageEvent) -> None:
+        """A blocked audit database must not extend a request's deadline."""
+
+        async def write():
+            try:
+                await self.record_events([event])
+            except Exception:
+                logger.exception("Could not record usage for %s", event.resource)
+
+        task = asyncio.create_task(write(), name="record-usage")
+        self._writes.add(task)
+        task.add_done_callback(self._writes.discard)
+
+    async def drain(self) -> None:
+        if self._writes:
+            await asyncio.gather(*self._writes)
 
     async def record_events(self, events: Sequence[UsageEvent]) -> int:
         """Idempotently insert a batch; returns the count *actually* inserted.

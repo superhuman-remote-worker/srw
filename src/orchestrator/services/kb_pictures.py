@@ -142,7 +142,7 @@ async def claim(db, stamp: str):
                   SET embed_after=clock_timestamp()+make_interval(secs => $3)
                  FROM due d
                 WHERE v.kb_id=d.kb_id AND v.blob_sha=d.blob_sha AND v.stamp=$1 AND v.part=0
-               RETURNING d.*, v.stamp, v.embed_after, v.embed_attempts, v.embed_error
+               RETURNING d.*, v.stamp, v.embed_after, v.embed_attempts, v.embed_error, v.embed_result_at
            ) SELECT claimed.*, w.files_commit
                FROM claimed JOIN kb_index_watermark w USING (kb_id)
               ORDER BY changed_at DESC NULLS LAST, kb_id, path""",
@@ -161,12 +161,14 @@ def key(row):
     return row["kb_id"], row["blob_sha"], row["stamp"], row["embed_after"]
 
 
-async def release(db, rows) -> None:
+async def release(db, rows, *, delay=None) -> None:
     if rows:
         async with db.acquire() as conn:
             await conn.executemany(
-                f"UPDATE knowledge_file_vectors SET embed_after=NULL WHERE {_CLAIM}",
-                [key(row) for row in rows],
+                f"""UPDATE knowledge_file_vectors
+                        SET embed_after=clock_timestamp()+$5::float8 * interval '1 second'
+                      WHERE {_CLAIM}""",
+                [(*key(row), delay) for row in rows],
             )
 
 
@@ -174,7 +176,7 @@ async def finish(db, row, *, vector=None, error=None, attempts=0, delay=None):
     await db.execute(
         f"""UPDATE knowledge_file_vectors v
                SET embedding=$5::halfvec, dimensions=$6, embed_error=$7,
-                   embed_attempts=$8, final=$9,
+                   embed_attempts=$8, final=$9, embed_result_at=clock_timestamp(),
                    embed_after=clock_timestamp()+$10::float8 * interval '1 second'
              WHERE {_CLAIM}
                AND EXISTS (SELECT FROM knowledge_files f
@@ -201,21 +203,11 @@ async def current(db, row):
     )
 
 
-async def worked(db, stamp: str) -> bool:
+async def worked(db, stamp: str, *, since=None) -> bool:
     return await db.fetchval(
         """SELECT EXISTS (SELECT FROM knowledge_file_vectors
-             WHERE stamp=$1 AND part=0 AND embedding IS NOT NULL)""",
+             WHERE stamp=$1 AND part=0 AND embedding IS NOT NULL
+               AND ($2::timestamptz IS NULL OR embed_result_at > $2))""",
         stamp,
-    )
-
-
-async def other_failures(db, row, error):
-    return await db.fetchval(
-        """SELECT EXISTS (SELECT FROM knowledge_file_vectors
-             WHERE stamp=$1 AND part=0 AND NOT final AND embed_error=$2
-               AND (kb_id, blob_sha) <> ($3::uuid, $4::text))""",
-        row["stamp"],
-        error,
-        row["kb_id"],
-        row["blob_sha"],
+        since,
     )

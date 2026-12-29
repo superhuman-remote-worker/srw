@@ -1071,6 +1071,7 @@ CREATE TABLE public.knowledge_file_vectors (
     embedding public.halfvec,
     embed_attempts integer DEFAULT 0 NOT NULL,
     embed_after timestamp with time zone,
+    embed_result_at timestamp with time zone,
     embed_error text,
     final boolean DEFAULT false NOT NULL,
     CONSTRAINT knowledge_file_vectors_check CHECK (((embedding IS NULL) OR (public.vector_dims(embedding) = dimensions)))

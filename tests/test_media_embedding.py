@@ -34,6 +34,7 @@ from orchestrator.services import (
 )
 from orchestrator.services.model_grants import PIN_ONLY_KINDS
 from orchestrator.services.provider_catalog import ProviderCatalogService
+from orchestrator.services.usage_ledger import UsageLedger, UsageRates
 from shared.embedding_recipes import embedding_row_problem, min_score_for_model
 from shared.runtime.core import model_registry
 from shared.runtime.knowledge.chunker import embedding_version_for_service
@@ -100,6 +101,12 @@ def square():
     buf = BytesIO()
     Image.new("RGB", (32, 64), "red").save(buf, "PNG")
     return buf.getvalue()
+
+
+def metered_ledger():
+    ledger = UsageLedger(None, UsageRates(None))
+    ledger.record_events = AsyncMock()
+    return ledger
 
 
 def test_role_and_score_defaults():
@@ -276,7 +283,7 @@ async def test_picture_only_never_chosen_or_counted(
 async def test_auto_pin_on_a_dual_model_enables_only_text(
     db, model, model_catalog_service, monkeypatch
 ):
-    ledger = AsyncMock()
+    ledger = metered_ledger()
     admin = replace(model_catalog_service, store=db, usage_ledger=ledger)
     endpoint = await db.create_system_llm_endpoint(
         label="Squares", base_url=model.base_url, api_key=None, key_prefix=None
@@ -302,6 +309,7 @@ async def test_auto_pin_on_a_dual_model_enables_only_text(
         row["id"], CatalogModelUpdate(capabilities=["embedding", MEDIA])
     )
     assert [call["form"] for call in model.calls] == ["text"]
+    await ledger.drain()
     ledger.record_events.assert_not_awaited()
     assert edited["params_json"]["embedding"] == {
         "api": "content",
@@ -366,9 +374,10 @@ async def test_picture_pin_and_row_test_measure_a_shared_space(
         model.calls[-1]["size"] == (32, 64)
         and model.calls[-1]["media_type"] == "image/png"
     )
-    ledger = AsyncMock()
+    ledger = metered_ledger()
     admin = replace(model_catalog_service, store=db, usage_ledger=ledger)
     assert (await admin.test_catalog_model(str(row["id"])))["ok"]
+    await ledger.drain()
     assert [
         call.args[0][0].details["via"] for call in ledger.record_events.await_args_list
     ] == ["kb_picture", "kb_picture", "kb_picture_query", "kb_picture_query"]
@@ -529,7 +538,7 @@ async def test_one_request_for_both_pins_and_one_query(db, model, monkeypatch):
         }
         assert (await client.get(url)).json() == result
         deps_index = index(db, monkeypatch)
-        deps_index.usage_ledger = AsyncMock()
+        deps_index.usage_ledger = metered_ledger()
         text = await kb.build_kb_embedding_service(dependencies=deps_index)
         pictures = await kb.build_kb_picture_service(deps_index)
         assert pictures.same_model(text)
@@ -542,6 +551,7 @@ async def test_one_request_for_both_pins_and_one_query(db, model, monkeypatch):
             query
         ) == await pictures.embed_picture(square(), "image/png")
         assert len(model.calls) == 6
+        await deps_index.usage_ledger.drain()
         assert deps_index.usage_ledger.record_events.await_count == 2
         model.failure = "ignores"
         model.calls.clear()
@@ -637,13 +647,14 @@ async def test_picture_choice_rings_the_worker_after_commit(db, model, monkeypat
     await seed(db, settings(model, ["embedding", MEDIA]))
     deps = index(db, monkeypatch)
     deps.wake_picture_embedder = Mock()
-    deps.usage_ledger = AsyncMock()
+    deps.usage_ledger = metered_ledger()
     admin = ProviderCatalogService(db, None, None, None, knowledge_index=deps)
     model_id = "embeddinggemma-2-colours"
     await admin.set_provider_default(
         MEDIA, AdminDefaultModelSet(model=model_id), admin=ADMIN
     )
     deps.wake_picture_embedder.assert_called_once()
+    await deps.usage_ledger.drain()
     assert deps.usage_ledger.record_events.await_count == 4
     with patch.object(ProviderCatalogService, "embedding_impact", return_value={}):
         await admin.set_embedding_choice(
