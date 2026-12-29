@@ -671,6 +671,47 @@ class TestPrepareWorkspaceKubernetes:
         container.wait_for_workspace_code_server.assert_awaited_once()
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("started_for_it", [True, False])
+    async def test_another_workspace_counts_only_when_started_for_the_successor(
+        self, started_for_it
+    ):
+        """Without a volume a new Pod is a new workspace generation."""
+        its_generation = "99999999-9999-4999-8999-999999999999"
+        current = _successor_thread(
+            workspace={
+                "status": "ready",
+                "provisioner": "k8s",
+                CANVAS_WORKSPACE_GENERATION_KEY: its_generation,
+                WORKSPACE_RUNTIME_INCARNATION_KEY: FRESH_WORKSPACE_RUNTIME,
+            },
+            binding={
+                "generation": its_generation,
+                "kind": "remote",
+                "backing_id": f"k8s-pod:workspaces:{FRESH_WORKSPACE_RUNTIME}",
+                "ssh_host_key_fingerprint": FINGERPRINT,
+            },
+        )
+        container = MagicMock()
+        container.wait_for_workspace_code_server = AsyncMock(return_value=True)
+        started = AsyncMock(return_value=started_for_it)
+        store = SimpleNamespace(
+            get_thread=AsyncMock(return_value=current),
+            pinned_workspace_was_started_for=started,
+        )
+
+        result = await prepare_attach_abort_successor_workspace(
+            _candidate(), current, dependencies=_deps(store=store, container=container)
+        )
+
+        assert result is (current if started_for_it else None)
+        started.assert_awaited_once_with(
+            THREAD_ID,
+            runtime_generation=SUCCESSOR_GENERATION,
+            pod_uid=FRESH_WORKSPACE_RUNTIME,
+        )
+        assert container.wait_for_workspace_code_server.await_count == started_for_it
+
+    @pytest.mark.asyncio
     async def test_a_dead_ide_refuses_the_successor(self):
         fresh = _successor_thread(
             workspace={

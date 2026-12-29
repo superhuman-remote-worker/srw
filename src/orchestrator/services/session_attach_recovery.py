@@ -237,13 +237,32 @@ async def prepare_attach_abort_successor_workspace(
         if not current_lease and str(workspace.get("status") or "") == "deleted":
             return current
         return None
-    if (
-        str(workspace.get("provisioner") or "") != "k8s"
-        or str(binding.get("generation") or "") != workspace_generation
-    ):
+    if str(workspace.get("provisioner") or "") != "k8s":
         # Static Docker workspaces have no exact restart actuator.  Their
         # all-UID-zero receipt remains durable, but the successor fails closed
         # instead of advertising a dead code-server lease as Ready.
+        return None
+
+    async def generation_it_may_run_on(
+        workspace: Mapping[str, Any], binding: Mapping[str, Any]
+    ) -> str | None:
+        """A volume keeps the generation of the failed start. Without one every
+        Pod is a workspace of its own, with a generation of its own: it counts
+        when it was started for G2, by this recovery or by the person who
+        opened the session."""
+        generation = str(binding.get("generation") or "")
+        pod_uid = str(workspace.get(WORKSPACE_RUNTIME_INCARNATION_KEY) or "")
+        if generation == workspace_generation or (
+            pod_uid
+            and await store.pinned_workspace_was_started_for(
+                thread_id, runtime_generation=successor_generation, pod_uid=pod_uid
+            )
+        ):
+            return generation
+        return None
+
+    current_generation = await generation_it_may_run_on(workspace, binding)
+    if current_generation is None:
         return None
 
     current_runtime = str(workspace.get(WORKSPACE_RUNTIME_INCARNATION_KEY) or "")
@@ -329,10 +348,12 @@ async def prepare_attach_abort_successor_workspace(
         if not isinstance(workspace, Mapping) or not isinstance(binding, Mapping):
             return None
         current_runtime = str(workspace.get(WORKSPACE_RUNTIME_INCARNATION_KEY) or "")
+        current_generation = await generation_it_may_run_on(workspace, binding)
 
     # A crash after creation but before provisioning re-enters here with U2
     # already Ready.  Accept only a different, fully attested K8s incarnation
-    # on the same durable backing; U1 can never be re-advertised.
+    # on the same durable backing or, without a volume, one started for G2; U1
+    # can never be re-advertised.
     try:
         current_runtime = str(UUID(current_runtime))
     except (TypeError, ValueError):
@@ -341,9 +362,9 @@ async def prepare_attach_abort_successor_workspace(
         current_runtime == retired_workspace_runtime
         or str(workspace.get("status") or "") != "ready"
         or str(workspace.get("provisioner") or "") != "k8s"
-        or str(binding.get("generation") or "") != workspace_generation
+        or not current_generation
         or str(workspace.get(CANVAS_WORKSPACE_GENERATION_KEY) or "")
-        != workspace_generation
+        != current_generation
         or not remote_canvas_presentation_available(metadata, dict(workspace))
     ):
         return None
@@ -371,8 +392,8 @@ async def prepare_attach_abort_successor_workspace(
         or str(final_workspace.get(WORKSPACE_RUNTIME_INCARNATION_KEY) or "")
         != current_runtime
         or str(final_workspace.get(CANVAS_WORKSPACE_GENERATION_KEY) or "")
-        != workspace_generation
-        or str(final_binding.get("generation") or "") != workspace_generation
+        != current_generation
+        or str(final_binding.get("generation") or "") != current_generation
         or not remote_canvas_presentation_available(
             final_metadata, dict(final_workspace)
         )

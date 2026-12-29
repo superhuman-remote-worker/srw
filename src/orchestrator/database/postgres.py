@@ -18892,6 +18892,21 @@ class PostgresDB:
             )
         return result == "UPDATE 1"
 
+    async def pinned_workspace_was_started_for(
+        self, thread_id: str, *, runtime_generation: str, pod_uid: str
+    ) -> bool:
+        """Whether this Pod was made for this runtime generation, and got ready."""
+
+        async with self.acquire() as conn:
+            return await conn.fetchval(
+                "SELECT EXISTS (SELECT 1 FROM thread_workspace_provision_intents "
+                "WHERE thread_id=$1::uuid AND runtime_generation=$2::uuid "
+                "AND pod_uid=$3 AND status='published')",
+                thread_id,
+                runtime_generation,
+                pod_uid,
+            )
+
     async def clear_pinned_attach_abort_docker_workspace_endpoint(
         self,
         thread_id: str,
