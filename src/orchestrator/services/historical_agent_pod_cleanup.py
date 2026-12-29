@@ -116,20 +116,43 @@ async def _retire_exact_candidates(
         raise RuntimeError(refusal)
 
 
-def _exact_pre_setup_abort(
+def _left_no_remote_writer(outcome: Mapping[str, Any]) -> bool:
+    """Whether the released life reported that no process of it runs elsewhere.
+
+    ``agent_attach_not_started_v1``: its set-up never began, so it started
+    nothing outside its own Pod; a workspace it names is only the Session's.
+    ``workspace_process_zero_v1``: it stopped every process of the workspace
+    user in the one workspace it worked in, and the release compared that
+    workspace with the Session's, so the outcome must name it. The cloud
+    folder sidecars there run as another user and go on until the recovery or
+    End deletes that Pod by its exact UID and waits until it is gone.
+    ``agent_runtime_zero_v1``: it had no workspace Pod, so the outcome must
+    name none.
+    """
+
+    report = outcome["quiescence_protocol"]
+    generation = outcome["workspace_generation"]
+    runtime = outcome["workspace_runtime_incarnation"]
+    if report == "workspace_process_zero_v1":
+        return generation is not None and runtime is not None
+    if report == "agent_runtime_zero_v1":
+        return generation is None and runtime is None
+    return report == "agent_attach_not_started_v1"
+
+
+def _exact_aborted_life(
     intent: Mapping[str, Any],
     outcomes: Sequence[Mapping[str, Any]],
     claim: Mapping[str, Any] | None = None,
 ) -> str | None:
-    """An immutable abort releases only its captured life, never remote writers.
+    """The agent of the one released life that ran in this intent's Pod.
 
-    The agent sends ``agent_attach_not_started_v1`` only before its one-way
-    ``setup_started`` latch, when no session, backend, workspace request or
-    writer exists, so the life started nothing outside its own Pod. Without
-    ``claim`` the intent must be claim-less. With ``claim`` it must carry
-    exactly that agent workspace claim; the shared PVC stays with the claim,
-    and the caller retires the Pod only once it is terminal and cannot
-    restart, so the exited life can never write it again.
+    An immutable abort releases only its captured life. Its outcome must rule
+    out a writer outside the Pod (``_left_no_remote_writer``), and the caller
+    retires the Pod only once it is terminal and cannot restart, which rules
+    out one inside. Without ``claim`` the intent must be claim-less. With
+    ``claim`` it must carry exactly that agent workspace claim; the shared PVC
+    stays with the claim, and the exited life can never write it again.
     """
 
     related = [
@@ -150,7 +173,7 @@ def _exact_pre_setup_abort(
         and outcome["agent_id"] is not None
         and outcome["successor_generation"] != outcome["runtime_generation"]
         and outcome["release_kind"] == "process_zero"
-        and outcome["quiescence_protocol"] == "agent_attach_not_started_v1"
+        and _left_no_remote_writer(outcome)
         and intent["status"] == "published"
         and (
             intent["workspace_claim_id"] is None
@@ -169,7 +192,7 @@ def _exact_pre_setup_abort(
         and intent["pod_uid"]
     ]
     if len(related) != 1 or len(exact) != 1:
-        raise RuntimeError("aborted claimant lacks one exact pre-setup settlement")
+        raise RuntimeError("aborted claimant lacks one exact settlement")
     return str(exact[0]["agent_id"])
 
 
@@ -469,7 +492,13 @@ async def _aborted_life_claim(
 
 
 async def retire_aborted_agent_pod(
-    db: Any, *, pod_name: str, pod_uid: str, namespace: str, agent_provisioner: Any
+    db: Any,
+    *,
+    pod_name: str,
+    pod_uid: str,
+    namespace: str,
+    agent_provisioner: Any,
+    before_removal: Callable[[], Awaitable[None]] | None = None,
 ) -> bool:
     """Retry exact terminal abort cleanup in the existing Pod reaper.
 
@@ -506,7 +535,7 @@ async def retire_aborted_agent_pod(
         )
         try:
             claim = await _aborted_life_claim(db, hint)
-            old_agent_id = _exact_pre_setup_abort(hint, outcomes, claim)
+            old_agent_id = _exact_aborted_life(hint, outcomes, claim)
             if old_agent_id is None:
                 return False
 
@@ -535,11 +564,13 @@ async def retire_aborted_agent_pod(
                 fresh_claim = await _aborted_life_claim(db, fresh)
                 if (
                     fresh_claim != claim
-                    or _exact_pre_setup_abort(fresh, fresh_outcomes, fresh_claim)
+                    or _exact_aborted_life(fresh, fresh_outcomes, fresh_claim)
                     != old_agent_id
                 ):
                     raise RuntimeError("aborted claimant authority changed")
 
+            if before_removal is not None:
+                await before_removal()
             await _retire_exact_candidates(
                 db,
                 thread_id=thread_id,
@@ -567,8 +598,8 @@ async def retire_historical_claimant_pods(
 
     A published intent identifies a Pod, but does not prove its actor settled.
     Join it to the server-captured soft outcome, an exact recycle handoff, or
-    the exact pre-setup abort of a life that mounted this claim (that Pod must
-    also be nonrestartable). Neither a missing actor row nor a matching
+    the exact abort of a life that mounted this claim (that Pod must also be
+    nonrestartable). Neither a missing actor row nor a matching
     generation alone is authority.
     """
 
@@ -626,7 +657,7 @@ async def retire_historical_claimant_pods(
             for handoff in handoffs
         )
         if not (old_agent_id or recycle_proof or agentless_proof):
-            old_agent_id = _exact_pre_setup_abort(intent, aborts, claim)
+            old_agent_id = _exact_aborted_life(intent, aborts, claim)
             if old_agent_id is None:
                 raise RuntimeError(
                     "historical claimant lacks immutable actor settlement"
@@ -656,7 +687,7 @@ async def retire_historical_unclaimed_agent_pods(
 ) -> None:
     """Retire old dedicated Pods that mounted no agent workspace claim.
 
-    Soft settlement or exact pre-setup abort records the released Pod's life
+    Soft settlement or an exact abort records the released Pod's life
     on append-only outcomes. An intent with no recorded relation is left untouched —
     nothing is inferred from its generation, name or an absent actor. A
     recorded relation must match the published intent exactly; a relation
@@ -697,7 +728,7 @@ async def retire_historical_unclaimed_agent_pods(
             ):
                 related.append((outcome, proof))
         if not related:
-            aborted_agent_id = _exact_pre_setup_abort(intent, aborts)
+            aborted_agent_id = _exact_aborted_life(intent, aborts)
             if aborted_agent_id is not None:
                 candidates.append((intent, aborted_agent_id))
                 aborted_attempts.add(attempt)

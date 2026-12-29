@@ -248,8 +248,9 @@ async def test_aborted_claimant_cleanup_refuses_unproven_or_changed_life(
                     str(uuid4()),
                 )
             elif fault == "setup-exposed":
+                # It worked in a workspace, and nothing says in which one.
                 await conn.execute(
-                    "UPDATE thread_runtime_attach_abort_outcomes SET quiescence_protocol='agent_runtime_zero_v1' WHERE thread_id=$1::uuid",
+                    "UPDATE thread_runtime_attach_abort_outcomes SET quiescence_protocol='workspace_process_zero_v1' WHERE thread_id=$1::uuid",
                     old["thread"],
                 )
             elif fault == "pre-delivery":
@@ -413,7 +414,7 @@ async def test_aborted_cleanup_refuses_nonzero_release_projection(
 
     monkeypatch.setattr(db, "fetch", observed)
     if path == "permanent":
-        with pytest.raises(RuntimeError, match="exact pre-setup settlement"):
+        with pytest.raises(RuntimeError, match="lacks one exact settlement"):
             await ops.cleanup_pinned_thread_retirement(
                 permanent, cleanup_agent_pod=False
             )

@@ -1,4 +1,4 @@
-"""Exact pre-setup abort lineage retains cleanup of its same published workspace."""
+"""Exact abort lineage retains cleanup of its same published workspace."""
 
 from datetime import timedelta
 from types import SimpleNamespace
@@ -19,9 +19,18 @@ db = workspace.db
 pg_dsn = workspace.pg_dsn
 _schema_applied = workspace._schema_applied
 
+NEVER_BEGUN = "agent_attach_not_started_v1"
+WORKSPACE_STOPPED = "workspace_process_zero_v1"
+
 
 async def _rotated_soft_end(
-    db, monkeypatch, *, ephemeral, aborts=1, delivered_without_workspace=False
+    db,
+    monkeypatch,
+    *,
+    ephemeral,
+    aborts=1,
+    delivered_without_workspace=False,
+    report=NEVER_BEGUN,
 ):
     ids, owner, provisioner, resources, effects = await workspace._scenario(
         db, monkeypatch, ephemeral=ephemeral
@@ -47,7 +56,7 @@ async def _rotated_soft_end(
             expected_attach_token=ids["attach_token"],
             expected_agent_pod_uid=metadata["agent_pod"]["pod_uid"],
             local_runtime_quiesced=True,
-            local_quiescence_protocol="agent_attach_not_started_v1",
+            local_quiescence_protocol=report,
             workspace_generation=(
                 None
                 if delivered_without_workspace
@@ -113,9 +122,12 @@ async def _rotated_soft_end(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("ephemeral", [True, False])
-@pytest.mark.parametrize("delivered_without_workspace", [False, True])
+@pytest.mark.parametrize(
+    "report,delivered_without_workspace",
+    [(NEVER_BEGUN, False), (NEVER_BEGUN, True), (WORKSPACE_STOPPED, False)],
+)
 async def test_abort_rotation_soft_end_keeps_exact_workspace_permanent_delete(
-    db, monkeypatch, ephemeral, delivered_without_workspace
+    db, monkeypatch, ephemeral, report, delivered_without_workspace
 ):
     (
         ids,
@@ -131,6 +143,7 @@ async def test_abort_rotation_soft_end_keeps_exact_workspace_permanent_delete(
         monkeypatch,
         ephemeral=ephemeral,
         delivered_without_workspace=delivered_without_workspace,
+        report=report,
     )
     permanent = await db.begin_pinned_thread_retirement(owner.id, permanent=True)
     assert permanent["state"] == "pending", permanent

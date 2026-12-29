@@ -21,6 +21,7 @@ import os
 import re
 import shlex
 from datetime import datetime, timezone
+from functools import partial
 from typing import Any, Optional
 from uuid import UUID, uuid4
 
@@ -445,6 +446,8 @@ class AgentProvisioner:
         self._core_api: Optional[Any] = None
         self._k8s_available: bool = False
         self._in_cluster: bool = False
+        # Pod name, UID, container and phase of the logs captured before a reap.
+        self._reap_logs_captured: set[tuple[str, str, str, str]] = set()
         self._namespace: str = os.environ.get(
             "AGENT_NAMESPACE",
             os.environ.get("WORKSPACE_NAMESPACE", "superhuman-remote-worker"),
@@ -2607,6 +2610,10 @@ class AgentProvisioner:
             offline_threshold_minutes
         )
         draining_hostnames = await self._fetch_draining_hostnames()
+        listed = {pod.metadata.name for pod in pods.items}
+        self._reap_logs_captured = {
+            captured for captured in self._reap_logs_captured if captured[0] in listed
+        }
 
         for pod in pods.items:
             if self._is_completed(pod):
@@ -2626,8 +2633,14 @@ class AgentProvisioner:
                             namespace=self._namespace,
                             agent_provisioner=self,
                         )
+                        # The log says why a start failed, and it goes with the
+                        # Pod. The log of a Session that ended is not kept.
                         if await retire_aborted_agent_pod(
-                            self._db, **identity
+                            self._db,
+                            **identity,
+                            before_removal=partial(
+                                self._capture_agent_logs_before_reap, pod, category
+                            ),
                         ) or await retire_soft_ended_agent_pod(self._db, **identity):
                             stats[category] += 1
                             continue
@@ -2672,11 +2685,21 @@ class AgentProvisioner:
         survive in the cluster's log aggregation.
 
         Always exception-safe: a capture failure must never block the reap.
+        Once per container and phase: a pod whose removal is refused comes back
+        in every pass.
         """
         pod_name = pod.metadata.name
         # tunnel_dark reaps the pod for a dead *sidecar*; capture that
         # container's logs, else the agent's.
         target = "tailscale" if category == "tunnel_dark" else "agent"
+        captured = (
+            pod_name,
+            str(getattr(pod.metadata, "uid", "") or ""),
+            target,
+            str(pod.status.phase),
+        )
+        if captured in self._reap_logs_captured:
+            return
         exit_code: Any = None
         reason: Any = None
         signal: Any = None
@@ -2701,7 +2724,7 @@ class AgentProvisioner:
             break
 
         try:
-            log_tail = await asyncio.to_thread(
+            log_tail = await run_bounded_k8s_call(
                 self._core_api.read_namespaced_pod_log,
                 name=pod_name,
                 namespace=self._namespace,
@@ -2722,6 +2745,7 @@ class AgentProvisioner:
             )
             return
 
+        self._reap_logs_captured.add(captured)
         logger.warning(
             "Reap log capture: pod=%s category=%s phase=%s exit_code=%s "
             "reason=%s signal=%s "

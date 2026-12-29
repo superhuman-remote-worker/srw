@@ -2935,7 +2935,7 @@ async def _settled_pinned_workspace_current_generation(
     workspace: Mapping[str, Any],
     binding: Mapping[str, Any],
 ) -> dict[str, Any] | None:
-    """Capture a settled workspace, including proved pre-setup abort lineage."""
+    """Capture a settled workspace, including the lineage of failed starts."""
 
     namespace = str(workspace.get("namespace") or "")
     pod_name = str(workspace.get("pod_name") or "")
@@ -3000,7 +3000,9 @@ async def _settled_pinned_workspace_current_generation(
     )
     lineage_authority: dict[str, Any] = {}
     if row is None:
-        # A published workspace survives a confirmed pre-setup actor abort.
+        # A published workspace survives the confirmed abort of its actor: one
+        # that never began its set-up, or one that stopped every process of the
+        # workspace user in it (End can come before the recovery replaces it).
         # Capture its immutable creation life separately from the successor's
         # settled End. Every link must retain this exact workspace, and a zero
         # observation after the final abort must precede the successor's End.
@@ -3031,7 +3033,8 @@ async def _settled_pinned_workspace_current_generation(
                     ON abort.thread_id=$1::uuid AND abort.successor_generation=path.generation
                  WHERE path.depth<16 AND abort.runtime_generation<>ALL(path.generations)
                    AND abort.release_kind='process_zero'
-                   AND abort.quiescence_protocol='agent_attach_not_started_v1'
+                   AND abort.quiescence_protocol IN (
+                       'agent_attach_not_started_v1','workspace_process_zero_v1')
                    AND abort.workspace_generation=$8::uuid
                    AND abort.workspace_runtime_incarnation::text=path.pod_uid
             )

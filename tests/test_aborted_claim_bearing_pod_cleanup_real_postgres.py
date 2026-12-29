@@ -330,11 +330,13 @@ async def test_aborted_claimant_cleanup_refuses_unproven_or_changed_life(
             "DELETE FROM thread_runtime_attach_abort_outcomes WHERE thread_id=$1::uuid",
         )
     elif fault == "setup-exposed":
+        # It worked in a workspace, and nothing says in which one.
         await _corrupt_history(
             db,
             old,
             "UPDATE thread_runtime_attach_abort_outcomes "
-            "SET quiescence_protocol='agent_runtime_zero_v1' WHERE thread_id=$1::uuid",
+            "SET quiescence_protocol='workspace_process_zero_v1' "
+            "WHERE thread_id=$1::uuid",
         )
     elif fault == "wrong-pod-proof":
         await _corrupt_history(

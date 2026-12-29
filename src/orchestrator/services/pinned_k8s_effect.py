@@ -224,7 +224,7 @@ async def retire_terminal_claimant_pod(
 
     This is not process-zero recovery for an active actor. The caller must
     possess immutable settlement/handoff proof and current retirement authority,
-    or the exact pre-setup abort of a released, nonrestartable life.
+    or the exact abort of a released, nonrestartable life.
     A UID/RV patch binds all finalizer preconditions to the same fresh Pod read.
     ``pvc_name`` is the claim a claimant must still mount; ``None`` is a
     claim-less dedicated Pod, identified by its UID and labels alone.
