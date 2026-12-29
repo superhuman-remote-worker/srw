@@ -593,3 +593,36 @@ class TestJobExportSeam:
             "apply_kb_embedding_env(env_keys)"
         )
         assert src.index("clear_served_model_env()") < src.index("os.environ[k] = v")
+
+
+@pytest.mark.parametrize("attach", ["session", "job"])
+def test_a_reused_agent_loses_the_previous_embedding_facts(attach):
+    from agent.agent import export_job_env_keys
+    from agent.api.session_attach import apply_session_embedding_env
+    from shared.runtime.services.embedding_service import (
+        get_embedding_service,
+        get_kb_embedding_service,
+    )
+
+    apply = apply_session_embedding_env if attach == "session" else export_job_env_keys
+    with patch.dict(os.environ):
+        try:
+            apply(
+                {
+                    f"{prefix}_{name}": value
+                    for prefix in ("EMBEDDING", "KB_EMBEDDING")
+                    for name, value in (
+                        ("MODEL", "tiny"),
+                        ("DIMENSIONS", "768"),
+                        ("RECIPE", "gemma"),
+                        ("API_KEY", "example"),
+                    )
+                }
+            )
+            for service in (get_embedding_service(), get_kb_embedding_service()):
+                assert (service.expected_dimensions, service.recipe) == (768, "gemma")
+            apply({"EMBEDDING_MODEL": "large", "KB_EMBEDDING_MODEL": "large"})
+            for service in (get_embedding_service(), get_kb_embedding_service()):
+                assert (service.expected_dimensions, service.recipe) == (4096, "none")
+        finally:
+            apply(None)

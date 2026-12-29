@@ -7,9 +7,9 @@ The test handler cares only about success/status; the discover handler
 additionally parses the ``data`` array and attaches a capability hint
 per model so the UI can prefill the per-row capability <select>.
 
-A server with no model list (TEI) answers that probe 404; both Tests then
-judge an embedding or rerank row by :func:`probe_endpoint_capability`, one
-minimal call of that capability.
+A server with no model list (TEI) answers that probe 404. Endpoint Test
+then tries the declared capability. Testing an embedding row always makes
+one embedding request to measure its vector length.
 
 Both probes take the endpoint's pinned certificate (``tls_pin``): the client
 then trusts exactly that certificate, checked in the handshake before any
@@ -27,18 +27,20 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
+import math
 import re
 import httpx
 
+from shared.embedding_recipes import VECTOR_SIZE
 from shared.hidden_credentials import hide_transport_credentials
 from shared.runtime.core.model_registry import family_of
-from shared.runtime.core.transport_resolution import wire_model_id
+from shared.runtime.core.transport_resolution import provider_base_url, wire_model_id
 from shared.tls_pinning import TlsPin, httpx_client_kwargs
 
 
 @dataclass
 class ProbeResult:
-    """Outcome of probing ``GET {base_url}/models`` on an LLM endpoint.
+    """Outcome of a model-list or capability request to an LLM endpoint.
 
     ``models`` is empty on any non-2xx response or on parse failure; callers
     that only care about connectivity (the ``/test`` endpoint) should
@@ -50,6 +52,7 @@ class ProbeResult:
     error: str | None
     probe_url: str
     models: list[dict[str, Any]] = field(default_factory=list)
+    dimensions: int | None = None
 
 
 def _is_live_voice_id(name: str) -> bool:
@@ -378,7 +381,77 @@ async def probe_endpoint_capability(
             f"HTTP {status}: {shown_url} answered without a {capability} result.",
             shown_url,
         )
+    if capability == "embedding":
+        data = payload["data"]
+        first = data[0] if isinstance(data, list) else None
+        vector = first.get("embedding") if isinstance(first, dict) else None
+        if (
+            not isinstance(vector, list)
+            or not vector
+            or not all(type(n) in (float, int) and math.isfinite(n) for n in vector)
+        ):
+            return ProbeResult(
+                False, status, "The model returned no usable embedding.", shown_url
+            )
+        size = len(vector)
+        if size > VECTOR_SIZE:
+            return ProbeResult(
+                False,
+                status,
+                f"The model returned {size} numbers. SRW supports at most {VECTOR_SIZE}.",
+                shown_url,
+                dimensions=size,
+            )
+        return ProbeResult(True, status, None, shown_url, dimensions=size)
     return ProbeResult(True, status, None, shown_url)
+
+
+async def measure_embedding_row(
+    store: Any, row: dict[str, Any], *, endpoint: dict[str, Any] | None = None
+) -> ProbeResult:
+    """One real request. Only a measured length can replace the stored one."""
+    from orchestrator.services import endpoint_tls
+
+    pin = None
+    if row["provider_kind"] == "endpoint":
+        if endpoint is None:
+            endpoint = await store.get_system_llm_endpoint(row["provider_ref"])
+        if not endpoint:
+            return ProbeResult(False, None, "The embedding endpoint is missing.", "")
+        base_url = endpoint["base_url"]
+        key = endpoint.get("api_key")
+        pin = endpoint_tls.probe_pin(endpoint)
+        if pin == endpoint_tls.UNUSABLE_PIN:
+            return ProbeResult(
+                False, None, "The endpoint's pinned certificate is unreadable.", ""
+            )
+    else:
+        provider = row["provider_ref"]
+        base_url = provider_base_url(provider)
+        key = await store.get_system_api_key(provider)
+        if not base_url or not key:
+            return ProbeResult(
+                False, None, f"No embedding URL or key for '{provider}'.", ""
+            )
+
+    result = await probe_endpoint_capability(
+        base_url=base_url,
+        api_key=key,
+        tls_pin=pin,
+        capability="embedding",
+        model=row.get("served_model_id") or row["model_id"],
+    )
+    if result.ok and result.dimensions is not None:
+        await store.set_embedding_dimensions(row, result.dimensions)
+    return result
+
+
+async def embedding_pin_problem(store: Any, row: dict[str, Any]) -> str | None:
+    """An unavailable server may come up later. A known oversize model cannot work."""
+    result = await measure_embedding_row(store, row)
+    if result.dimensions is not None and result.dimensions > VECTOR_SIZE:
+        return result.error
+    return None
 
 
 # Health routes of the services the chart can deploy (the chart's own probes

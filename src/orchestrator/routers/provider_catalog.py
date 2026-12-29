@@ -285,6 +285,20 @@ async def admin_import_provider_endpoint_models(
     )
 
 
+@router.get("/api/admin/providers/embedding/impact")
+async def admin_embedding_impact(
+    request: Request,
+    model_id: str,
+    *,
+    dependencies: ProviderCatalogDependencies = Depends(
+        get_provider_catalog_dependencies
+    ),
+) -> dict[str, int]:
+    """How many notes would need new vectors with this model?"""
+    await dependencies.require_admin(request)
+    return await dependencies.service.embedding_impact(model_id)
+
+
 @router.get("/api/admin/providers/defaults")
 async def admin_list_provider_defaults(
     request: Request,

@@ -101,6 +101,7 @@ class ModelMeta:
     # is what dispatch writes next to the model. Not part of the hash: it is
     # an object.
     request_fields: Optional[Any] = field(default=None, hash=False)
+    embedding: Optional[dict[str, Any]] = field(default=None, hash=False)
 
     @property
     def request_fields_wire(self) -> Optional[str]:
@@ -642,6 +643,8 @@ def _catalog_row_to_meta(row: dict[str, Any]) -> ModelMeta:
     provider_kind = row["provider_kind"]
     provider_ref = row["provider_ref"]
     capability = row.get("capability") or "chat"
+    params = row.get("params_json")
+    embedding = params.get("embedding") if isinstance(params, dict) else None
     if provider_kind == "endpoint":
         routing = routing_from_params(row.get("params_json"))
         transport_kind = row.get("endpoint_transport_kind")
@@ -677,6 +680,7 @@ def _catalog_row_to_meta(row: dict[str, Any]) -> ModelMeta:
             subscription_sources=routing.subscription_sources,
             served_model_id=row.get("served_model_id") or None,
             request_fields=_params_request_fields(row),
+            embedding=embedding,
         )
     provider = _factory_provider(provider_ref)
     return ModelMeta(
@@ -697,6 +701,7 @@ def _catalog_row_to_meta(row: dict[str, Any]) -> ModelMeta:
         capability=capability,
         served_model_id=row.get("served_model_id") or None,
         request_fields=_params_request_fields(row),
+        embedding=embedding,
     )
 
 

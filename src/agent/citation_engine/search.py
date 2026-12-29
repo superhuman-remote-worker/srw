@@ -177,6 +177,8 @@ async def _pg_fts_annotations(
 async def semantic_search(
     conn,
     query_embedding: list[float],
+    embedding_version: str,
+    include_unstamped: bool,
     job_id: uuid.UUID | None,
     top_k: int = 20,
     source_type: str | None = None,
@@ -195,9 +197,10 @@ async def semantic_search(
         JOIN sources s ON s.id = se.source_id
         JOIN job_sources js ON s.id = js.source_id AND js.job_id = $2
         WHERE se.job_id = $2 AND se.embedding IS NOT NULL
+          AND (se.embedding_version = $3 OR ($4 AND se.embedding_version IS NULL))
     """
-    params: list = [query_embedding, job_id]
-    nxt = 3
+    params: list = [query_embedding, job_id, embedding_version, include_unstamped]
+    nxt = 5
 
     if source_type:
         sql += f" AND s.type = ${nxt}::source_type"

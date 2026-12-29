@@ -45,6 +45,7 @@ def job_id():
 def mock_embedding_service():
     service = MagicMock()
     service.embed = AsyncMock(return_value=[0.1] * 1536)
+    service.embed_query = AsyncMock(return_value=[0.1] * 1536)
     service.embed_batch = AsyncMock(return_value=[[0.1] * 1536])
     return service
 

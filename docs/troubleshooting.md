@@ -40,12 +40,15 @@ what is missing under **Settings → Administration → Models**, as described i
 all four capabilities, and so can your own model server; see
 [Models](models.md).
 
-**Also check the embedding size.** SRW stores embeddings as 4096-dimensional
-vectors, and the readiness check does not test the size. An embedding model
-that returns any other size passes the check, but the first embedding call
-then logs `EMBEDDING DIMENSION MISMATCH`, and that process switches off memory
-and knowledge-base vector search until it restarts. Choose an embedding model
-that returns 4096 dimensions.
+**Also check the embedding size.** If the log says
+`EMBEDDING DIMENSION MISMATCH`, the provider returned a different length
+from the one SRW expects. Check that the endpoint serves the intended model,
+then run **Test** on its row in **Admin → Models**. It must return 1 to 4,096
+numbers. A server that was offline when you set the default may still need
+this test to record its length. Restart affected agents so they pick up the
+corrected setting. During an upgrade, wait for all agents to run the new
+version before changing the embedding model. Notes remain searchable by
+their words while SRW builds the new vectors.
 
 ## A workspace claim stays Pending
 

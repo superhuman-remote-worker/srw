@@ -375,3 +375,90 @@ class TestJobTopLevelModel:
             dependencies=self._deps(_meta("muse-spark-1.3-contributor")),
         )
         assert out["llm"]["served_model"] is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("prefix", ["EMBEDDING", "KB_EMBEDDING"])
+@pytest.mark.parametrize("provider_kind", ["system", "endpoint"])
+async def test_embedding_facts_travel_and_are_replaced_on_resume(
+    monkeypatch, prefix, provider_kind
+):
+    monkeypatch.setenv("KB_EMBEDDING_DIMENSIONS", "512")
+    monkeypatch.setenv("EMBEDDING_DIMENSIONS", "256")
+    env = {}
+
+    async def inject(facts):
+        meta = _catalog_row_to_meta(
+            {
+                "model_id": "tiny",
+                "provider_kind": provider_kind,
+                "provider_ref": "openai" if provider_kind == "system" else ENDPOINT_ID,
+                "endpoint_id": ENDPOINT_ID,
+                "params_json": {"embedding": facts},
+            }
+        )
+        await dc.inject_env_key_credentials(
+            env_keys=env,
+            prefix=prefix,
+            model_id="tiny",
+            user_id=None,
+            resolved_keys={"openai": "example"},
+            capability="embedding",
+            dependencies=_deps(meta),
+        )
+
+    await inject({"dimensions": 768, "recipe": "gemma"})
+    assert env[f"{prefix}_DIMENSIONS"] == "768"
+    assert env[f"{prefix}_RECIPE"] == "gemma"
+    env.pop(f"{prefix}_API_KEY")
+    await inject({})
+    assert env[f"{prefix}_DIMENSIONS"] == ("512" if prefix == "KB_EMBEDDING" else "256")
+    assert f"{prefix}_RECIPE" not in env
+
+
+@pytest.mark.asyncio
+async def test_delivery_cannot_merge_an_old_recipe_back_into_the_job():
+    from orchestrator.services.config_resolver import inject_blob_credentials
+
+    blob = {
+        "agent": {
+            "env_keys": {
+                "EMBEDDING_BASE_URL": "https://byo.example/v1",
+                "EMBEDDING_API_KEY": "owner",
+                "EMBEDDING_DIMENSIONS": "123",
+                "EMBEDDING_RECIPE": "gemma",
+                "KB_EMBEDDING_DIMENSIONS": "768",
+                "KB_EMBEDDING_RECIPE": "gemma",
+            }
+        }
+    }
+
+    async def inject(config):
+        env = config["env_keys"]
+        await dc.inject_env_key_credentials(
+            env_keys=env,
+            prefix="EMBEDDING",
+            model_id="own",
+            user_id=None,
+            resolved_keys={},
+            capability="embedding",
+            dependencies=_deps(_meta("own")),
+        )
+        await dc.inject_env_key_credentials(
+            env_keys=env,
+            prefix="KB_EMBEDDING",
+            model_id="current",
+            user_id=None,
+            resolved_keys={},
+            capability="embedding",
+            dependencies=_deps(_meta("current")),
+        )
+
+    delivered = await inject_blob_credentials(blob, inject)
+    env = delivered["agent"]["env_keys"]
+    assert env["EMBEDDING_BASE_URL"] == "https://byo.example/v1"
+    assert env["EMBEDDING_API_KEY"] == "owner"
+    assert "EMBEDDING_DIMENSIONS" not in env
+    assert "EMBEDDING_RECIPE" not in env
+    assert "KB_EMBEDDING_RECIPE" not in env
+    assert env["KB_EMBEDDING_DIMENSIONS"] == "4096"

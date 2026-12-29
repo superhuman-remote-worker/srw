@@ -431,6 +431,7 @@ def export_job_env_keys(env_keys: Optional[Dict[str, Any]]) -> None:
         clear_served_model_env,
         exportable_env_keys,
     )
+    from shared.runtime.services import embedding_service
     from shared.runtime.services.embedding_service import (
         KB_EMBEDDING_ENV_KEYS,
         apply_kb_embedding_env,
@@ -448,6 +449,7 @@ def export_job_env_keys(env_keys: Optional[Dict[str, Any]]) -> None:
     # Clear every old KB field before applying the new in-flight block: an
     # omitted BASE_URL/API_KEY must not pair a new model with the previous
     # endpoint/credential.
+    embedding_service._embedding_service = None
     apply_kb_embedding_env(env_keys)
     if not env_keys:
         return

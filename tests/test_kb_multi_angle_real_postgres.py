@@ -118,7 +118,7 @@ class _NullEmbeddings:
     embedding either, so the dense arm is empty on both paths and the lexical
     arms decide the ranking — which is what these tests are about."""
 
-    async def embed(self, text):
+    async def embed_query(self, text):
         return None
 
 

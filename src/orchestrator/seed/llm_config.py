@@ -118,7 +118,9 @@ import yaml
 from orchestrator.database.postgres import PostgresDB
 from orchestrator.security.crypto import credential_fingerprint
 from orchestrator.services.live.line_voices import DEFAULT_KINDS, default_setting
+from orchestrator.services.llm_endpoint_probe import embedding_pin_problem
 from orchestrator.services.readiness import try_auto_pin_required_defaults
+from shared.embedding_recipes import embedding_row_problem
 from shared.helm_provenance import (
     AUTO_PIN_BREADCRUMB,
     RECONCILE_MANIFEST_KEY,
@@ -864,6 +866,8 @@ async def _apply_model_row(
         )
     if problem is None and params.get(ROW_KEY) is not None:
         problem = row_problem(params[ROW_KEY], fields.get("capabilities"))
+    if problem is None and "embedding" in params:
+        problem = embedding_row_problem(params["embedding"], fields.get("capabilities"))
     if problem:
         # What Admin → Models refuses to save, the values cannot bring in.
         logger.error(
@@ -1136,6 +1140,12 @@ async def _seed_defaults(
                 capability,
             )
             continue
+        if kind == "embedding" and holder is not None:
+            problem = await embedding_pin_problem(db, holder)
+            if problem:
+                logger.error("Skipping default embedding model %s. %s", model, problem)
+                report.defaults_refused.append((kind, model, problem))
+                continue
         await db.set_default_llm_model(
             kind,
             model,
@@ -1242,7 +1252,17 @@ async def seed(
         await _seed_defaults(db, defaults, report)
     # After the declared defaults, so a declared pin always wins.
     if auto_pin:
-        report.defaults_auto_pinned = await try_auto_pin_required_defaults(db)
+        refused = next(
+            (
+                model
+                for kind, model, _ in report.defaults_refused
+                if kind == "embedding"
+            ),
+            None,
+        )
+        report.defaults_auto_pinned = await try_auto_pin_required_defaults(
+            db, refused_embedding=refused
+        )
     if record_manifest:
         await _write_manifest(db, report)
     return report

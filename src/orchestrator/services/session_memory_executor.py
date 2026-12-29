@@ -445,6 +445,7 @@ def _build_embedding_service(config: Any) -> EmbeddingService:
         base_url=str(base_url),
         api_key=str(api_key),
         provider=provider,
+        recipe=env.get("EMBEDDING_RECIPE"),
         expected_dimensions=dimensions,
         profile_identity=(
             str(env["EMBEDDING_PROFILE_ID"])

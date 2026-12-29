@@ -1242,7 +1242,8 @@ CREATE TABLE public.source_embeddings (
     chunk_index integer DEFAULT 0 NOT NULL,
     chunk_text text NOT NULL,
     embedding public.vector(4096),
-    created_at timestamp with time zone DEFAULT now() NOT NULL
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    embedding_version text
 );
 
 

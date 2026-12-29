@@ -3235,7 +3235,7 @@ class KnowledgeStore:
         if not effective_ids:
             return []
 
-        query_embedding = await self.embedding_service.embed(query)
+        query_embedding = await self.embedding_service.embed_query(query)
 
         if len(effective_ids) > 1:
             func_name = "knowledge_multi_project_hybrid_search"
@@ -3441,7 +3441,7 @@ class KnowledgeStore:
             else:
                 try:
                     query_embedding = self._prepare_embedding(
-                        await self.embedding_service.embed(query)
+                        await self.embedding_service.embed_query(query)
                     )
                 except Exception as exc:
                     # Only embedding failures degrade. Database errors still

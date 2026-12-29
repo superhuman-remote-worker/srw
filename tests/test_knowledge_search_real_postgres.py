@@ -51,7 +51,7 @@ def make_vault(pool):  # noqa: F811
             return meaning(text)
 
         vault.embeddings.embed_batch = embed_batch
-        vault.embeddings.embed = service.get("embed", embed)
+        vault.embeddings.embed_query = service.get("embed", embed)
         return vault
 
     return make
@@ -185,3 +185,65 @@ async def test_another_project_and_an_empty_query_answer_nothing(make_vault):
     vault.kb = uuid.uuid4()
     for model in (True, False):
         assert (await search(vault, "boiler", model=model))["notes"] == []
+
+
+@pytest.mark.asyncio
+async def test_short_model_orders_notes_like_native_cosine_and_ignores_other_stamps(
+    make_vault,
+):
+    from math import hypot
+
+    from shared.runtime.services.embedding_service import EmbeddingService
+
+    native = {
+        "party": [0.2, 0.9] + [0.0] * 766,
+        "desk": [0.9, 0.4] + [0.0] * 766,
+        "cellar": [0.7, 0.8] + [0.0] * 766,
+    }
+    query = [1.0] + [0.0] * 767
+    expected = sorted(native, key=lambda k: -native[k][0] / hypot(*native[k]))
+
+    async def create(*, input, model):
+        if isinstance(input, str):
+            assert input == "task: search result | query: unrelated"
+            return SimpleNamespace(data=[SimpleNamespace(embedding=query)])
+        data = []
+        for i, text in enumerate(input):
+            assert text.startswith("title: none | text: ")
+            key = next(
+                k
+                for k, word in (
+                    ("desk", "invoice"),
+                    ("party", "sausages"),
+                    ("cellar", "boiler"),
+                )
+                if word in text
+            )
+            data.append(SimpleNamespace(index=i, embedding=native[key]))
+        return SimpleNamespace(data=data)
+
+    vault = make_vault(FILES)
+    service = EmbeddingService(
+        model="embeddinggemma", expected_dimensions=768, api_key="test"
+    )
+    service._client.embeddings.create = create
+    vault.embeddings = service
+    await vault.reindex()
+    assert ids(await search(vault, "unrelated")) == expected
+    await vault.pool.execute(
+        "UPDATE knowledge_chunks SET embedding_version = 'different' WHERE note_row IN "
+        "(SELECT id FROM knowledge_index WHERE kb_id = $1 AND note_id = $2)",
+        vault.kb,
+        expected[0],
+    )
+    from shared.runtime.knowledge.chunker import embedding_version_for_service
+    from shared.runtime.services.knowledge_store import KnowledgeStore
+
+    # Recency may still return the old note. Its vector must have no vote.
+    hits = await KnowledgeStore(db=vault.pool, embedding_service=service).search_chunks(
+        [vault.kb],
+        "unrelated",
+        embedding_version=embedding_version_for_service(service),
+        tags=["absent"],
+    )
+    assert [r.note_id for r in hits if "dense" in r.matched_arms] == expected[1:]

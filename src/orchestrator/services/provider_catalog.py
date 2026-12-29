@@ -41,9 +41,11 @@ from shared.hidden_credentials import (
     take_out_hidden_values,
 )
 from orchestrator.security.config_redaction import restore_hidden_config_values
+from orchestrator.services.llm_endpoint_probe import embedding_pin_problem
 from orchestrator.services.readiness import try_auto_pin_required_defaults
 
 if TYPE_CHECKING:
+    from orchestrator.services.knowledge_index import KnowledgeIndexDependencies
     from orchestrator.services.llm_endpoint_probe import ProbeResult
     from orchestrator.services.subscription_discovery import (
         DiscoveryResult,
@@ -54,6 +56,10 @@ if TYPE_CHECKING:
 
 
 class ProviderCatalogStore(Protocol):
+    async def find_model_by_model_id(self, model_id: str) -> dict[str, Any] | None: ...
+    async def set_embedding_dimensions(
+        self, row: dict[str, Any], dimensions: int
+    ) -> None: ...
     async def list_system_api_keys(self) -> list[dict[str, Any]]: ...
     async def get_system_api_key(self, provider: str) -> str | None: ...
     async def upsert_system_api_key(
@@ -376,6 +382,7 @@ class ProviderCatalogService:
     subscriptions: SubscriptionDiscovery
     #: Whether the voice gateway takes talks from a page.
     page_talks: bool = False
+    knowledge_index: KnowledgeIndexDependencies | None = None
 
     async def _reconcile_manifest(self) -> dict[str, Any] | None:
         return _manifest_value(
@@ -1014,7 +1021,11 @@ class ProviderCatalogService:
             )
             return {"kind": kind, "model": None, "expert": body.expert}
         if body.model:
-            await self._refuse_an_unusable_default(kind, body.model)
+            row = await self._refuse_an_unusable_default(kind, body.model)
+            if kind == "embedding":
+                problem = await embedding_pin_problem(self.store, row)
+                if problem:
+                    raise HTTPException(status_code=400, detail=problem)
         await self.store.set_default_llm_model(
             kind, body.model or None, updated_by=str(admin.get("id")), source=SOURCE_UI
         )
@@ -1044,7 +1055,9 @@ class ProviderCatalogService:
 
         return await default_voices(self.store, page_talks=self.page_talks)
 
-    async def _refuse_an_unusable_default(self, kind: str, model_id: str) -> None:
+    async def _refuse_an_unusable_default(
+        self, kind: str, model_id: str
+    ) -> dict[str, Any]:
         row = await self.store.find_model_by_model_id(model_id)
         if row is None:
             raise HTTPException(
@@ -1074,6 +1087,39 @@ class ProviderCatalogService:
                     "everyone first"
                 ),
             )
+
+        return row
+
+    async def embedding_impact(self, model_id: str) -> dict[str, int]:
+        """Count work for a prospective pin without changing it or calling the model."""
+        from orchestrator.services.knowledge_index import build_kb_embedding_service
+        from shared.runtime.knowledge.chunker import embedding_version_for_service
+
+        await self._refuse_an_unusable_default("embedding", model_id)
+        index = self.knowledge_index
+        if index is None or index.vector_db is None:
+            raise HTTPException(
+                status_code=503, detail="The knowledge index is unavailable."
+            )
+        service = await build_kb_embedding_service(
+            dependencies=index, model_id=model_id
+        )
+        if service is None:
+            raise HTTPException(
+                status_code=400,
+                detail="Check the embedding endpoint and its key in Admin → Models.",
+            )
+        counts = await index.vector_db.fetchrow(
+            """
+            SELECT count(*) FILTER (WHERE embedding_version <> $1) AS notes,
+                   count(DISTINCT kb_id) FILTER (WHERE embedding_version <> $1) AS knowledge_bases,
+                   count(*) FILTER (WHERE embedding_version IS NULL) AS waiting
+              FROM knowledge_index
+             WHERE path IS NOT NULL AND blob_sha IS NOT NULL
+            """,
+            embedding_version_for_service(service),
+        )
+        return dict(counts)
 
     async def helm_managed_overview(self) -> dict[str, Any]:
         """Everything Admin → Models needs to badge Helm-managed rows.

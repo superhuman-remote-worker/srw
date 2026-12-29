@@ -117,6 +117,7 @@ def store():
     store = MagicMock()
     store.get_system_llm_endpoint = AsyncMock(return_value=endpoint_row())
     store.list_models = AsyncMock(return_value=[model_row()])
+    store.set_embedding_dimensions = AsyncMock()
     return store
 
 
@@ -460,16 +461,18 @@ async def test_tei_embedding_row_without_model_list_tests_ok(serve, store):
         "tls": None,
     }
     assert server.calls() == [
-        ("GET", f"{BASE_URL}/models"),
         ("POST", f"{BASE_URL}/embeddings"),
     ]
-    embed = server.requests[1]
+    store.set_embedding_dimensions.assert_awaited_once_with(
+        store.get_model.return_value, 2
+    )
+    embed = server.requests[0]
     assert json.loads(embed.content) == {
         "model": "Qwen/Qwen3-Embedding-8B",
         "input": "ping",
     }
     assert embed.headers["authorization"] == f"Bearer {API_KEY}"
-    assert [kwargs.get("timeout") for kwargs in server.client_kwargs] == [10.0, 10.0]
+    assert [kwargs.get("timeout") for kwargs in server.client_kwargs] == [10.0]
 
 
 @pytest.mark.asyncio
@@ -625,3 +628,41 @@ async def test_tei_fallback_goes_through_the_pin(tls_certs, store):
         ("GET", "/v1/models", f"Bearer {API_KEY}"),
         ("POST", "/v1/embeddings", f"Bearer {API_KEY}"),
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("value", [[0.5] * 4097, [], ["not a number"], None])
+async def test_invalid_length_or_payload_does_not_change_the_row(serve, store, value):
+    store.get_model = AsyncMock(return_value=model_row())
+    server = serve(
+        {
+            ("POST", "/v1/embeddings"): httpx.Response(
+                200, json={"data": [{"embedding": value}]}
+            )
+        }
+    )
+    body = (await post_row_test(store)).json()
+    assert not body["ok"]
+    if value and len(value) == 4097:
+        assert "4097" in body["error"] and "4096" in body["error"]
+    store.set_embedding_dimensions.assert_not_awaited()
+    assert len(server.requests) == 1
+
+
+@pytest.mark.asyncio
+async def test_system_key_row_measures_its_wire_model(serve, store):
+    store.get_model = AsyncMock(
+        return_value=model_row(
+            provider_kind="system",
+            provider_ref="openai",
+            model_id="openai/tiny",
+        )
+    )
+    store.get_system_api_key = AsyncMock(return_value="test-key")
+    server = serve({("POST", "/v1/embeddings"): EMBEDDINGS_OK})
+    assert (await post_row_test(store)).json()["ok"]
+    assert server.calls() == [("POST", "https://api.openai.com/v1/embeddings")]
+    assert json.loads(server.requests[0].content)["model"] == "tiny"
+    store.set_embedding_dimensions.assert_awaited_once_with(
+        store.get_model.return_value, 2
+    )

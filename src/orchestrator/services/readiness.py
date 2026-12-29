@@ -41,6 +41,7 @@ import logging
 import os
 from typing import Any
 
+from orchestrator.services.llm_endpoint_probe import embedding_pin_problem
 from shared.helm_provenance import AUTO_PIN_BREADCRUMB, SOURCE_DEFAULT
 
 logger = logging.getLogger(__name__)
@@ -165,7 +166,9 @@ async def compute_readiness(db: Any) -> dict[str, Any]:
     }
 
 
-async def auto_pin_required_defaults(db: Any) -> list[tuple[str, str]]:
+async def auto_pin_required_defaults(
+    db: Any, *, refused_embedding: str | None = None
+) -> list[tuple[str, str]]:
     """Pin a default for each required capability that has rows but no pin.
 
     The pinned row is the one dispatch already falls back to when no pin
@@ -191,6 +194,14 @@ async def auto_pin_required_defaults(db: Any) -> list[tuple[str, str]]:
         if not candidates:
             continue
         model_id = candidates[0]["model_id"]
+        if capability == "embedding":
+            # The declared seed default may already have failed measurement.
+            if model_id == refused_embedding:
+                continue
+            problem = await embedding_pin_problem(db, candidates[0])
+            if problem:
+                logger.error("Cannot pin embedding model %s. %s", model_id, problem)
+                continue
         if await db.pin_default_llm_model_if_unset(
             capability,
             model_id,
@@ -206,7 +217,9 @@ async def auto_pin_required_defaults(db: Any) -> list[tuple[str, str]]:
     return pinned_now
 
 
-async def try_auto_pin_required_defaults(db: Any) -> list[tuple[str, str]]:
+async def try_auto_pin_required_defaults(
+    db: Any, *, refused_embedding: str | None = None
+) -> list[tuple[str, str]]:
     """:func:`auto_pin_required_defaults` for write paths that must not fail.
 
     Called after catalog writes (admin API, seed Job, subscription import,
@@ -214,7 +227,7 @@ async def try_auto_pin_required_defaults(db: Any) -> list[tuple[str, str]]:
     pin, which is exactly the pre-auto-pin behaviour.
     """
     try:
-        return await auto_pin_required_defaults(db)
+        return await auto_pin_required_defaults(db, refused_embedding=refused_embedding)
     except Exception:
         logger.warning("auto-pinning required default models failed", exc_info=True)
         return []

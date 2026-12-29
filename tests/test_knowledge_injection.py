@@ -90,7 +90,7 @@ class TestBoundKnowledgeRetrieval:
         embedder = SimpleNamespace(
             model="missing-model",
             expected_dimensions=16,
-            embed=AsyncMock(side_effect=ConnectionError("offline")),
+            embed_query=AsyncMock(side_effect=ConnectionError("offline")),
         )
         store = KnowledgeStore(db=db, embedding_service=embedder)
         store.get_watermark = AsyncMock(return_value=None)

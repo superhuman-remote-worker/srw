@@ -39,6 +39,8 @@ from typing import Any, Callable
 from urllib.parse import urljoin
 
 from agent.core.source_embeddings import SourceEmbeddings
+from shared.embedding_recipes import VECTOR_SIZE
+from shared.runtime.knowledge.chunker import embedding_version_for_service
 from shared.runtime.citation_engine.models import (
     Annotation,
     AnnotationType,
@@ -294,7 +296,6 @@ class CitationEngine:
 
         # Embedding service (SRW singleton, lazy) + chunker
         self._embeddings = embeddings if embeddings is not None else SourceEmbeddings()
-        self._embedding_service = None
         self._chunker = None
 
         log.info(
@@ -1688,25 +1689,14 @@ class CitationEngine:
     # =========================================================================
 
     def _get_embedding_service(self):
-        """Lazy-resolve SRW's process-wide embedding service. None if unavailable.
+        """Read the process singleton again after a live model change."""
+        from shared.runtime.services.embedding_service import get_embedding_service
 
-        Phase 1: the citation engine shares SRW's embedding service
-        (``shared.runtime.services.embedding_service.get_embedding_service`` — 4096-dim,
-        matching the host ``source_embeddings.embedding vector(4096)`` column)
-        instead of carrying its own ``CITATION_EMBEDDING_*`` stack.
-        """
-        if self._embedding_service is None:
-            try:
-                from shared.runtime.services.embedding_service import (
-                    get_embedding_service,
-                )
-
-                self._embedding_service = get_embedding_service()
-            except Exception as e:
-                log.debug(f"SRW embedding service unavailable: {e}")
-                self._embedding_service = False  # Sentinel: tried, not available
-
-        return self._embedding_service if self._embedding_service is not False else None
+        try:
+            return get_embedding_service()
+        except Exception as exc:
+            log.debug("SRW embedding service unavailable: %s", exc)
+            return None
 
     def _get_chunker(self):
         """Lazy-init the chunker.
@@ -1805,9 +1795,11 @@ class CitationEngine:
         started = time.monotonic()
         try:
             cnt = await self.db.fetchval(
-                "SELECT COUNT(*) FROM source_embeddings WHERE source_id = $1 AND job_id = $2",
+                "SELECT COUNT(*) FROM source_embeddings WHERE source_id = $1 AND job_id = $2 "
+                "AND embedding_version = $3",
                 source_id,
                 job_uuid,
+                embedding_version_for_service(service),
             )
             if cnt and cnt > 0:
                 log.debug(f"Source [{source_id}] already embedded for job {job_uuid}")
@@ -1845,6 +1837,7 @@ class CitationEngine:
         # SRW's embedding service is async; pgvector codec on the pool connection
         # encodes List[float] → vector(4096) directly.
         service_started = time.monotonic()
+        stamp = embedding_version_for_service(service)
         embeddings = await service.embed_batch(chunks)
         service_seconds = time.monotonic() - service_started
 
@@ -1856,16 +1849,17 @@ class CitationEngine:
             ):
                 await conn.execute(
                     """
-                    INSERT INTO source_embeddings (source_id, job_id, chunk_index, chunk_text, embedding)
-                    VALUES ($1, $2, $3, $4, $5)
+                    INSERT INTO source_embeddings (source_id, job_id, chunk_index, chunk_text, embedding, embedding_version)
+                    VALUES ($1, $2, $3, $4, $5, $6)
                     ON CONFLICT (source_id, job_id, chunk_index)
-                    DO UPDATE SET chunk_text = EXCLUDED.chunk_text, embedding = EXCLUDED.embedding
+                    DO UPDATE SET chunk_text = EXCLUDED.chunk_text, embedding = EXCLUDED.embedding, embedding_version = EXCLUDED.embedding_version
                     """,
                     source_id,
                     job_uuid,
                     idx,
                     chunk_text,
                     embedding,
+                    stamp,
                 )
 
         log.info(
@@ -1946,7 +1940,7 @@ class CitationEngine:
         query_embedding = None
         if effective_mode in ("semantic", "hybrid") and service:
             try:
-                query_embedding = await service.embed(query)
+                query_embedding = await service.embed_query(query)
             except Exception as e:
                 log.warning(f"Query embedding failed, keyword-only: {e}")
                 if effective_mode == "semantic":
@@ -1969,6 +1963,8 @@ class CitationEngine:
                     semantic_hits = await semantic_search(
                         conn=conn,
                         query_embedding=query_embedding,
+                        embedding_version=embedding_version_for_service(service),
+                        include_unstamped=service.expected_dimensions == VECTOR_SIZE,
                         job_id=job_uuid,
                         top_k=fetch_k,
                         source_type=source_type,

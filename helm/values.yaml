@@ -4594,7 +4594,7 @@ llm:
   #
   # Jobs and sessions are refused (503) until the chat, auxiliary, embedding
   # and rerank capabilities each have an enabled model and a default pin, and
-  # the embedding model must return 4096-dimensional vectors. The smallest
+  # the embedding model must return 1 to 4,096 numbers. The smallest
   # seed that satisfies that is one OpenRouter key plus three catalog rows —
   # see the systemModels and defaults examples below and docs/models.md.
   #
@@ -4662,13 +4662,15 @@ llm:
     # to `embedding`, `rerank`, `vision`, `auxiliary`, or `whisper` to route
     # the row to the matching slot in Settings → Models → Defaults. A single
     # endpoint can back multiple capabilities (e.g., a vLLM host serving chat,
-    # a 4096-dim embedding model and a reranker) by listing the same
+    # an embedding model and a reranker) by listing the same
     # `apiKeyRef` once and adding one model row per physical model — a single
     # row can claim multiple capabilities via `capabilities: [...]` (see
-    # below). An embedding row must return 4096-dimensional vectors; a rerank
-    # row needs the Cohere-shaped `POST <baseUrl>/rerank` route. OpenRouter
-    # itself is better seeded as a provider key (systemApiKeys +
-    # systemModels below): chat then uses SRW's OpenRouter client, which
+    # below). An embedding model returns up to 4,096 numbers. If the model
+    # may be offline during installation, set its length on the row, e.g.
+    # `params: {embedding: {dimensions: 768}}`. A rerank row needs the
+    # Cohere-shaped `POST <baseUrl>/rerank` route. Seed OpenRouter as a
+    # provider key (systemApiKeys + systemModels below). Chat then uses
+    # SRW's OpenRouter client, which
     # sends OpenRouter's reasoning settings and rotates comma-separated keys.
     #
     # systemEndpoints:
@@ -4744,10 +4746,9 @@ llm:
     #
     # The one-key setup (docs/models.md): one OpenRouter key serves all four
     # required capabilities. Any chat model with tool calling works for chat +
-    # auxiliary; the embedding model must return 4096-dim vectors (Qwen3
-    # Embedding 8B does; OpenAI's text-embedding-3-large returns 3072 and
-    # cannot be used). OpenAI, Anthropic and Groq keys can serve chat, but
-    # none of them offers a 4096-dim embedding or a /rerank route.
+    # auxiliary. OpenAI can also serve embeddings. For rerank, use a
+    # provider with a /rerank route. During an upgrade, update all agents
+    # before switching to a shorter embedding model.
     #
     # systemModels:
     #   - provider: "openrouter"

@@ -27,6 +27,7 @@ from urllib.parse import urlsplit
 import openai
 from openai import AsyncOpenAI
 
+from shared.embedding_recipes import PREFIXES, VECTOR_SIZE, recipe_for_model
 from shared.tls_pinning import TlsPin, pinned_sdk_http_client
 
 logger = logging.getLogger(__name__)
@@ -36,7 +37,15 @@ _embedding_service: Optional["EmbeddingService"] = None
 _kb_embedding_service: Optional["EmbeddingService"] = None
 _kb_embedding_profile: Optional[
     tuple[
-        str, str, Optional[str], Optional[str], str, int, Optional[str], Optional[str]
+        str,
+        str,
+        Optional[str],
+        Optional[str],
+        str,
+        int,
+        Optional[str],
+        Optional[str],
+        Optional[str],
     ]
 ] = None
 KB_EMBEDDING_ENV_KEYS = (
@@ -46,6 +55,7 @@ KB_EMBEDDING_ENV_KEYS = (
     "KB_EMBEDDING_BASE_URL",
     "KB_EMBEDDING_API_KEY",
     "KB_EMBEDDING_DIMENSIONS",
+    "KB_EMBEDDING_RECIPE",
     "KB_EMBEDDING_PROFILE_ID",
     "KB_EMBEDDING_TLS_PINNED_CERT",
 )
@@ -106,11 +116,10 @@ def embedding_profile_fingerprint(
 
 
 class EmbeddingDimensionError(RuntimeError):
-    """Provider returned vectors that don't match the schema dimension.
+    """Provider returned vectors that don't match the model dimension.
 
-    Every memory/KB write and dense query would fail at INSERT/cast with a
-    raw DB error swallowed per call site, so the service latches degraded
-    and fails fast instead (knowledge-base/knowledge/issues/memory_bugs.md B4).
+    A different length can mean the server switched models. Latch the
+    failure so the next call cannot silently mix incompatible vectors.
     """
 
 
@@ -153,6 +162,7 @@ class EmbeddingService:
         profile_identity: Optional[str] = None,
         served_model: Optional[str] = None,
         tls_pin: Optional[TlsPin] = None,
+        recipe: Optional[str] = None,
     ):
         """Initialize the Embedding Service.
 
@@ -192,6 +202,7 @@ class EmbeddingService:
         self.provider = (provider or os.getenv("EMBEDDING_PROVIDER", "local")).lower()
         if model is None:
             served_model = served_model or served_model_from_env("EMBEDDING")
+            recipe = recipe or os.getenv("EMBEDDING_RECIPE")
         self.catalog_model = model or os.getenv("EMBEDDING_MODEL", "qwen3-embedding-8b")
         self.served_model = served_model or None
         # The request (and the vector stamp) carries the upstream string.
@@ -239,9 +250,8 @@ class EmbeddingService:
 
         self.model = wire_model_id(self.model, self.base_url)
 
-        # Schema columns are vector(4096); a provider returning any other
-        # dimensionality breaks every write/query. Override only together
-        # with a schema re-dimension (memory overhaul Phase 6 territory).
+        self.recipe = recipe or recipe_for_model(self.model)
+        self._query_prefix, self._text_prefix = PREFIXES[self.recipe]
         self.expected_dimensions = (
             expected_dimensions
             if expected_dimensions is not None
@@ -291,24 +301,18 @@ class EmbeddingService:
             f"wire={self.model}, base_url={self.base_url})"
         )
 
-    def _check_dimensions(self, vector: List[float]) -> None:
-        """Latch degraded + raise if the provider's dimensionality is wrong."""
-        if len(vector) == self.expected_dimensions:
-            return
+    def _padded(self, vector: List[float]) -> List[float]:
+        """Check the model's own length before padding for vector(4096)."""
+        if len(vector) == self.expected_dimensions and 0 < len(vector) <= VECTOR_SIZE:
+            if len(vector) < VECTOR_SIZE:
+                return vector + [0.0] * (VECTOR_SIZE - len(vector))
+            return vector
         self.degraded_reason = (
-            f"provider '{self.provider}' model '{self.model}' returned "
-            f"{len(vector)}-dim vectors; schema expects "
-            f"vector({self.expected_dimensions})"
+            f"Provider '{self.provider}' model '{self.model}' returned "
+            f"{len(vector)}-dim vectors. Expected {self.expected_dimensions} "
+            f"numbers, at most {VECTOR_SIZE}. Test the model in Admin → Models."
         )
-        # Design: knowledge-base/knowledge/issues/memory_bugs.md B4.
-        logger.error(
-            "EMBEDDING DIMENSION MISMATCH: %s — every memory/KB write and "
-            "dense query would fail at INSERT, so the dense path is disabled "
-            "loudly instead. Fix EMBEDDING_MODEL/EMBEDDING_BASE_URL (or set "
-            "EMBEDDING_DIMENSIONS alongside a schema re-dimension) and "
-            "restart. See https://docs.superhuman-remote-worker.com/models/.",
-            self.degraded_reason,
-        )
+        logger.error("EMBEDDING DIMENSION MISMATCH: %s", self.degraded_reason)
         raise EmbeddingDimensionError(self.degraded_reason)
 
     def _fail_fast_if_degraded(self) -> None:
@@ -316,26 +320,20 @@ class EmbeddingService:
             raise EmbeddingDimensionError(self.degraded_reason)
 
     async def embed(self, text: str) -> List[float]:
-        """Generate embedding for a single text.
+        """Embed text for storage."""
+        return await self._embed_one(self._text_prefix + text)
 
-        Args:
-            text: Text to embed
+    async def embed_query(self, text: str) -> List[float]:
+        """Embed a question for retrieval."""
+        return await self._embed_one(self._query_prefix + text)
 
-        Returns:
-            Embedding vector as list of floats
-
-        Raises:
-            EmbeddingDimensionError: provider dimensionality doesn't match
-                the schema (latched — subsequent calls fail without I/O).
-        """
+    async def _embed_one(self, text: str) -> List[float]:
         self._fail_fast_if_degraded()
         response = await self._client.embeddings.create(
             input=text,
             model=self.model,
         )
-        vector = response.data[0].embedding
-        self._check_dimensions(vector)
-        return vector
+        return self._padded(response.data[0].embedding)
 
     def _check_finite(self, vector: List[float], position: int) -> None:
         """Reject NaN/Inf vectors before they reach pgvector (typed)."""
@@ -362,7 +360,7 @@ class EmbeddingService:
 
         async def _attempt() -> List[List[float]]:
             response = await self._client.embeddings.create(
-                input=texts,
+                input=[self._text_prefix + text for text in texts],
                 model=self.model,
             )
             sorted_data = sorted(response.data, key=lambda x: x.index)
@@ -402,7 +400,7 @@ class EmbeddingService:
 
         Raises:
             EmbeddingDimensionError: provider dimensionality doesn't match
-                the schema (latched — subsequent calls fail without I/O).
+                the model (latched — subsequent calls fail without I/O).
             EmbeddingInvalidVectorError: provider returned NaN/Inf values.
         """
         self._fail_fast_if_degraded()
@@ -415,7 +413,7 @@ class EmbeddingService:
             vectors.extend(await self._embed_slice(texts[start : start + cap]))
 
         for position, vector in enumerate(vectors):
-            self._check_dimensions(vector)
+            vectors[position] = self._padded(vector)
             self._check_finite(vector, position)
         return vectors
 
@@ -497,6 +495,7 @@ def get_kb_embedding_service() -> EmbeddingService:
     base_url = os.getenv("KB_EMBEDDING_BASE_URL")
     api_key = os.getenv("KB_EMBEDDING_API_KEY", "")
     dimensions = int(os.getenv("KB_EMBEDDING_DIMENSIONS", "4096"))
+    recipe = os.getenv("KB_EMBEDDING_RECIPE")
     profile_identity = os.getenv("KB_EMBEDDING_PROFILE_ID")
     # With no KB base URL the service falls back to EMBEDDING_BASE_URL and its
     # own pin; a KB pin only travels with a KB URL.
@@ -512,6 +511,7 @@ def get_kb_embedding_service() -> EmbeddingService:
         base_url,
         api_key,
         dimensions,
+        recipe,
         profile_identity,
         tls_pin.sha256 if tls_pin else None,
     )
@@ -527,6 +527,7 @@ def get_kb_embedding_service() -> EmbeddingService:
             api_key=api_key,
             provider=provider,
             expected_dimensions=dimensions,
+            recipe=recipe,
             profile_identity=profile_identity,
             tls_pin=tls_pin,
         )

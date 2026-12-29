@@ -34,13 +34,13 @@ class KnowledgeIndexDependencies:
     gitea_client: Any
     logger: Any
     tasks: KbDatasourceTaskRegistry
-    inject_system_kb_embedding_profile: Callable[[dict[str, Any]], Awaitable[Any]]
+    inject_system_kb_embedding_profile: Callable[..., Awaitable[Any]]
     #: Tells this application's ``kb_embedder`` that a note was stored.
     wake_embedder: Callable[[], None] = lambda: None
 
 
 async def build_kb_embedding_service(
-    *, dependencies: KnowledgeIndexDependencies
+    *, dependencies: KnowledgeIndexDependencies, model_id: str | None = None
 ) -> Any | None:
     """EmbeddingService for the knowledge bases, catalog-first (slice 3 PR3).
 
@@ -57,7 +57,10 @@ async def build_kb_embedding_service(
     from shared.tls_pinning import TlsPin
 
     env: dict[str, Any] = {}
-    await dependencies.inject_system_kb_embedding_profile(env)
+    if model_id is None:
+        await dependencies.inject_system_kb_embedding_profile(env)
+    else:
+        await dependencies.inject_system_kb_embedding_profile(env, model_id=model_id)
     if env.get("KB_EMBEDDING_API_KEY"):
         # The pin belongs to the KB_EMBEDDING_BASE_URL dispatch wrote beside
         # it. One that can't be read skips indexing, like a missing key: the
@@ -79,6 +82,7 @@ async def build_kb_embedding_service(
             base_url=env.get("KB_EMBEDDING_BASE_URL"),
             api_key=env.get("KB_EMBEDDING_API_KEY"),
             provider=env.get("KB_EMBEDDING_PROVIDER"),
+            recipe=env.get("KB_EMBEDDING_RECIPE"),
             expected_dimensions=int(env.get("KB_EMBEDDING_DIMENSIONS", "4096")),
             profile_identity=env.get("KB_EMBEDDING_PROFILE_ID"),
             tls_pin=tls_pin,

@@ -247,7 +247,7 @@ async def main():
                     await svc._client.close()
 
             class HealthyEmbeddings:
-                async def embed(self, text):
+                async def embed_query(self, text):
                     return [1.0] + [0.0] * 4095
 
             healthy = knowledge_store.KnowledgeStore(db, HealthyEmbeddings())
@@ -264,7 +264,7 @@ async def main():
             direct = await connection.fetch(
                 "SELECT * FROM knowledge_chunk_hybrid_search($1,$2,$3,$4,$5,$6,$7,$8,$9)",
                 "authenticating requests",
-                await healthy.embedding_service.embed("q"),
+                await healthy.embedding_service.embed_query("q"),
                 [kb],
                 "old-model",
                 50,

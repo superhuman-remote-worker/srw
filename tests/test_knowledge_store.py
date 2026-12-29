@@ -33,6 +33,7 @@ def _make_store():
     mock_db = AsyncMock()
     mock_embed = AsyncMock()
     mock_embed.embed = AsyncMock(return_value=[0.1, 0.2, 0.3])
+    mock_embed.embed_query = AsyncMock(return_value=[0.1, 0.2, 0.3])
     store = KnowledgeStore(db=mock_db, embedding_service=mock_embed)
     return store, mock_db, mock_embed
 
@@ -625,7 +626,7 @@ class TestHybridSearch:
         mock_db.fetch.return_value = []
 
         await store.hybrid_search(project_id=uuid.uuid4(), query="search term")
-        mock_embed.embed.assert_called_once_with("search term")
+        mock_embed.embed_query.assert_awaited_once_with("search term")
 
     @pytest.mark.asyncio
     async def test_returns_knowledge_records(self):
