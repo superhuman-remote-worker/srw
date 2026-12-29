@@ -276,6 +276,11 @@ def legacy_completion_dependencies(
                     resources
                 ).unmerged_pr_gate_reason(*args, **kwargs)
             ),
+            archive_and_cleanup_workspace=lambda job_id: (
+                controls_composition.thread_retirement_operations(
+                    resources
+                ).archive_and_cleanup_workspace(job_id)
+            ),
         ),
         verification=legacy_job_completion_operations.LegacyVerificationDependencies(
             handle_critic_verdict=functools.partial(

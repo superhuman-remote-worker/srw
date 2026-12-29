@@ -29,6 +29,7 @@ from orchestrator.services.container_provisioner import (
     WORKSPACE_RUNTIME_INCARNATION_KEY,
     WorkspaceCleanupOutcome,
 )
+from orchestrator.services.job_end_teardown import start_reviewed_job_teardown
 from orchestrator.services.workspace_lifecycle import WorkspaceOwner
 from orchestrator.services.vm_provisioning_cleanup import (
     recycle_provisioning_vm,
@@ -129,6 +130,7 @@ class LegacyWorkspaceDependencies:
     check_vm_permission: CompletionCallback
     capture_freeze_snapshot: CompletionCallback
     unmerged_pr_gate_reason: CompletionCallback
+    archive_and_cleanup_workspace: CompletionCallback
 
 
 @dataclass(frozen=True, slots=True)
@@ -2734,14 +2736,16 @@ async def complete_job_legacy(
             async def _apply_critic_verdict() -> dict[str, Any]:
                 effect_actions: list[str] = []
                 try:
-                    await _handle_critic_verdict_on_complete(job, effect_actions)
+                    ended = await _handle_critic_verdict_on_complete(
+                        job, effect_actions
+                    )
                 except Exception as exc:
                     logger.error(
                         f"Error handling critic verdict for {job_id}: {exc}",
                         exc_info=True,
                     )
                     return {"actions": effect_actions, "error": str(exc)}
-                return {"actions": effect_actions}
+                return {"actions": effect_actions, **(ended or {})}
 
             critic_verdict = await _run_completion_effect(
                 None,
@@ -2850,7 +2854,7 @@ async def complete_job_legacy(
                 if completion_outcome_kind == "blocked_undelivered":
                     return {"actions": effect_actions}
                 try:
-                    await _trigger_verification_on_complete(
+                    ended = await _trigger_verification_on_complete(
                         job,
                         result,
                         effect_actions,
@@ -2861,7 +2865,7 @@ async def complete_job_legacy(
                         exc_info=True,
                     )
                     return {"actions": effect_actions, "error": str(exc)}
-                return {"actions": effect_actions}
+                return {"actions": effect_actions, **(ended or {})}
 
             verification_spawn = await _run_completion_effect(
                 None,
@@ -3135,6 +3139,16 @@ async def complete_job_legacy(
                 _effect_runner,
             )
             actions.extend(workspace_cleanup["actions"])
+
+        # 7b. The same for the job that this report took out of its review as
+        # completed, in the background as after Approve.
+        for review in (critic_verdict, verification_spawn):
+            if review.get("world_cas_won") and review.get("new_status") == "completed":
+                await start_reviewed_job_teardown(
+                    postgres_db,
+                    str(review["target_job_id"]),
+                    dependencies.workspace.archive_and_cleanup_workspace,
+                )
 
         # Fast path for the wake enqueued above. Every statement here
         # autocommits, so the terminal status is already durable; this only

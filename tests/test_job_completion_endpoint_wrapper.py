@@ -523,7 +523,7 @@ def _patch_normal_route_dependencies(
         (verification_workflow_module, "trigger_verification_on_complete"),
         (project_loop_advance_module, "advance_project_loop"),
     ):
-        monkeypatch.setattr(owner, helper, AsyncMock())
+        monkeypatch.setattr(owner, helper, AsyncMock(return_value=None))
 
     from orchestrator.services import completion as completion_service
 
@@ -754,7 +754,7 @@ async def test_effect_runner_reconstructs_normal_result_without_repeating_effect
         (verification_workflow_module, "trigger_verification_on_complete"),
         (project_loop_advance_module, "advance_project_loop"),
     ):
-        monkeypatch.setattr(owner, helper, AsyncMock())
+        monkeypatch.setattr(owner, helper, AsyncMock(return_value=None))
 
     from orchestrator.services import completion as completion_service
 

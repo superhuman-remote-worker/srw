@@ -6,7 +6,8 @@ snapshot from its live Kubernetes workspace and deletes the Pod. Approve, diff
 accept and diff reject end a job too, but they took no snapshot: their status
 write admits the cleanup that deletes the Pod. They now start the same teardown
 after that write, in the background, so the answer does not wait for the
-snapshot (about twelve seconds) and cannot fail on it.
+snapshot (about twelve seconds) and cannot fail on it. So does a report that
+ends the review of a job (:func:`start_reviewed_job_teardown`).
 
 The task is kept until it ends and is not drained at shutdown (ruling X6): a
 teardown cut off by a restart leaves the Pod to the cleanup, as before.
@@ -107,4 +108,31 @@ def start_job_end_teardown(
     return task
 
 
-__all__ = ["job_end_teardown_due", "start_job_end_teardown"]
+async def start_reviewed_job_teardown(
+    store: Any,
+    job_id: str,
+    teardown: Callable[[str], Awaitable[list[str]]] | None,
+) -> asyncio.Task | None:
+    """Start the teardown of a job whose review a report has just ended.
+
+    A critic's report can complete the job it judges, and a loop job's own
+    report ends its review when it gets no critic. Neither is an end that the
+    completion route tears down: that one is of the reporting job. For the last
+    step of the route, because a critic works in the Pod of the job it judges.
+
+    Only for the report that completed the job itself. Whoever else did it, by
+    an Approve for example, starts a teardown too, and a second one would stop
+    the processes of the first, its archive included.
+    """
+
+    job = await store.get_job(job_id)
+    if job is None or job.get("status") != "completed":
+        return None
+    return start_job_end_teardown(job_id, job, teardown, source="review")
+
+
+__all__ = [
+    "job_end_teardown_due",
+    "start_job_end_teardown",
+    "start_reviewed_job_teardown",
+]

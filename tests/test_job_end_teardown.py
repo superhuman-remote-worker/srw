@@ -15,6 +15,7 @@ import pytest
 from orchestrator.services.job_end_teardown import (
     job_end_teardown_due,
     start_job_end_teardown,
+    start_reviewed_job_teardown,
 )
 
 JOB_ID = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
@@ -180,3 +181,33 @@ async def test_a_job_that_is_not_due_starts_nothing():
     )
     await asyncio.sleep(0)
     assert calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("now", "torn_down"),
+    [
+        ("completed", [JOB_ID]),
+        ("pending_review", []),
+        # Resumed since the report.
+        ("processing", []),
+        (None, []),
+    ],
+)
+async def test_a_job_that_a_report_completed_is_torn_down(now, torn_down):
+    calls = []
+
+    class Store:
+        async def get_job(self, job_id):
+            assert job_id == JOB_ID
+            return None if now is None else _job(status=now)
+
+    async def teardown(job_id):
+        calls.append(job_id)
+        return []
+
+    task = await start_reviewed_job_teardown(Store(), JOB_ID, teardown)
+
+    if task is not None:
+        await task
+    assert calls == torn_down

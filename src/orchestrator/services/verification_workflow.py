@@ -515,21 +515,32 @@ async def run_critic_verdict_followups(
     return {"actions": actions}
 
 
+def _left_review(target_job_id: str, new_status: str) -> dict[str, Any]:
+    """What this report did, as the transactional path says it."""
+
+    return {
+        "world_cas_won": True,
+        "target_job_id": target_job_id,
+        "new_status": new_status,
+    }
+
+
 async def handle_critic_verdict_on_complete(
     job: dict[str, Any],
     actions: list[str],
     *,
     dependencies: VerificationDependencies,
-) -> None:
+) -> dict[str, Any] | None:
     """Apply the legacy completion path's ledger-driven critic outcome.
 
     It counts only while the target is in review, as in
     :func:`materialize_critic_verdict_transactional`: a person may have approved
-    the target or got it back in the meantime.
+    the target or got it back in the meantime. Returns the status this report
+    gave the target, None when it gave none or sent it back to work.
     """
 
     if not is_verification_critic(job):
-        return
+        return None
     job_id = str(job["id"])
     context = job.get("context")
     if isinstance(context, str):
@@ -546,12 +557,12 @@ async def handle_critic_verdict_on_complete(
             critic_status,
             target_job_id,
         )
-        return
+        return None
 
     target_job = await dependencies.store.get_job(target_job_id)
     if not target_job:
         logger.warning("Critic %s: target job %s not found", job_id, target_job_id)
-        return
+        return None
     rounds = verification_rounds(target_job)
     outcome, reason = resolve_critic_outcome(job_id, critic_status, rounds)
     effects = dependencies.effects
@@ -564,11 +575,18 @@ async def handle_critic_verdict_on_complete(
         new_status = await effects.set_target_to_autonomy_status(target_job_id)
         if new_status is None:
             actions.append(too_late)
-            return
+            return None
         actions.append(f"target {target_job_id} set to '{new_status}' (approved)")
         if is_curation_enabled(target_job):
-            await effects.trigger_curation_final_pass(target_job_id, target_job)
-            actions.append(f"curation final pass triggered for {target_job_id}")
+            try:
+                await effects.trigger_curation_final_pass(target_job_id, target_job)
+                actions.append(f"curation final pass triggered for {target_job_id}")
+            except Exception:
+                logger.exception(
+                    "Curation final pass of approved target %s failed (non-fatal)",
+                    target_job_id,
+                )
+        return _left_review(target_job_id, new_status)
     elif outcome == "returned":
         open_findings = fold_open_findings(rounds)
         feedback_lines = ["## Open findings", ""]
@@ -599,14 +617,16 @@ async def handle_critic_verdict_on_complete(
             else f"target {target_job_id} not resumed with feedback from critic "
             f"{job_id}"
         )
+        return None
     else:
         status = await effects.escalate_target(
             target_job_id, target_job, reason, expected_status="reviewing"
         )
         if status is None:
             actions.append(too_late)
-            return
+            return None
         actions.append(f"target {target_job_id} escalated to '{status}': {reason}")
+        return _left_review(target_job_id, status)
 
 
 def verification_gate_decision(
@@ -754,33 +774,36 @@ async def trigger_verification_on_complete(
     *,
     dependencies: VerificationDependencies,
     reconcile_existing_critic: bool = False,
-) -> None:
-    """Legacy path: create a fresh critic or fail closed to human review."""
+) -> dict[str, Any] | None:
+    """Legacy path: create a fresh critic or fail closed to human review.
+
+    Returns the status the job got instead of a critic, None with one.
+    """
 
     store = dependencies.store
     transaction = dependencies.transaction
     effects = dependencies.effects
     job_id = str(job["id"])
     if result.get("error") or not result.get("should_stop", False):
-        return
+        return None
     if job.get("parent_job_id") is not None:
         logger.debug("Skipping verification for %s — it is a sub-job", job_id)
-        return
+        return None
     if transaction.is_lite_config_override(job.get("config_override")):
         logger.info(
             "Critic skipped for job %s: lite workspace backend has no git "
             "workspace for the verification subjob handoff",
             job_id,
         )
-        return
+        return None
     if not is_verification_enabled(job):
         logger.debug("Verification not enabled for job %s", job_id)
-        return
+        return None
     if not is_job_completion_freeze(job) and job.get("status") != "reviewing":
         logger.debug(
             "Skipping verification for %s — not a job completion freeze", job_id
         )
-        return
+        return None
 
     verification_config = get_verification_config(job)
     freeze_data = _parse_freeze_data(job) or {}
@@ -794,15 +817,15 @@ async def trigger_verification_on_complete(
             or "The job-ending git push failed; deliverables were not delivered."
         )
         reason = f"Verification skipped — {reason}"
-        await effects.escalate_target(job_id, job, reason)
+        status = await effects.escalate_target(job_id, job, reason)
         actions.append(f"target {job_id} escalated: {reason}")
-        return
+        return _left_review(job_id, status)
 
     action, reason = verification_gate_decision(rounds, content_tree, max_rounds)
     if action == "escalate":
-        await effects.escalate_target(job_id, job, reason)
+        status = await effects.escalate_target(job_id, job, reason)
         actions.append(f"target {job_id} escalated: {reason}")
-        return
+        return _left_review(job_id, status)
 
     critic_config = verification_config.get("critic_config", "critic")
     if reconcile_existing_critic:
@@ -823,7 +846,7 @@ async def trigger_verification_on_complete(
             logger.info(
                 "Verification job %s reconciled for job %s", critic_job_id, job_id
             )
-            return
+            return None
 
     if await store.has_live_verification_critic(job_id):
         logger.info(
@@ -833,7 +856,7 @@ async def trigger_verification_on_complete(
             len(rounds) + 1,
         )
         actions.append(f"critic already in flight for {job_id} — spawn skipped")
-        return
+        return None
 
     config_name = job.get("config_name", "unknown")
     instructions = format_verification_instructions(
@@ -845,7 +868,7 @@ async def trigger_verification_on_complete(
     )
     if not instructions:
         logger.error("Failed to format verification instructions for job %s", job_id)
-        return
+        return None
     verification_description = (
         f"Verify deliverables of job {job_id} ({config_name}). "
         "Review output against original requirements and either approve or "
@@ -914,9 +937,9 @@ async def trigger_verification_on_complete(
             "Verification could not start because the target's connector "
             "selection is no longer authorized."
         )
-        await effects.escalate_target(job_id, job, reason)
+        status = await effects.escalate_target(job_id, job, reason)
         actions.append(f"target {job_id} escalated: connector access changed")
-        return
+        return _left_review(job_id, status)
     critic_owner_id = str(job["user_id"]) if job.get("user_id") else None
     critic_actor = await store.get_user(critic_owner_id) if critic_owner_id else None
     critic_datasource_provenance = await transaction.datasource_selection_provenance(
@@ -965,7 +988,7 @@ async def trigger_verification_on_complete(
                 f"critic round {len(rounds)} already exists for {job_id} — "
                 "spawn skipped"
             )
-            return
+            return None
         critic_job = await store.get_verification_critic_for_round(job_id, len(rounds))
         if critic_job is None:
             raise RuntimeError(
@@ -978,9 +1001,9 @@ async def trigger_verification_on_complete(
             "Verification could not start because the target's connector "
             "policy changed concurrently."
         )
-        await effects.escalate_target(job_id, job, reason)
+        status = await effects.escalate_target(job_id, job, reason)
         actions.append(f"target {job_id} escalated: connector policy changed")
-        return
+        return _left_review(job_id, status)
 
     critic_job_id = str(critic_job["id"])
     await setup_verification_critic_workspace(
@@ -997,6 +1020,7 @@ async def trigger_verification_on_complete(
     else:
         actions.append(f"critic job {critic_job_id} created")
         logger.info("Verification job %s created for job %s", critic_job_id, job_id)
+    return None
 
 
 async def materialize_verification_critic_transactional(
