@@ -301,6 +301,25 @@ def test_one_deadline_even_when_the_server_does_not_finish(run, monkeypatch):
         release.set()
 
 
+def test_search_and_read_keep_distinct_file_names(run):
+    ctx, fake = run
+    path = "knowledge/ my agenda:  week.txt"
+    contents = {path: "Monday", path + " ": "Tuesday"}
+
+    def server(request):
+        if request.method == "POST":
+            hits = [{**result(ctx), "path": p} for p in contents]
+            return httpx.Response(200, json={"files": hits})
+        return httpx.Response(200, content=contents[request.url.params["path"]])
+
+    fake.side_effect = server
+    bound = tools(ctx)
+    found = bound["kb_search"].invoke({"query": "agenda"})
+    for name, day in contents.items():
+        assert name + " —" in found
+        assert bound["kb_read"].invoke({"note": name}).endswith(day)
+
+
 def test_scoped_search_gives_a_path_that_opens_the_right_project(run):
     ctx, fake = run
     other = str(uuid4())
@@ -309,7 +328,7 @@ def test_scoped_search_gives_a_path_that_opens_the_right_project(run):
         datasources=[project_kb_connector(project) for project in ids], project_ids=ids
     )
     alias = ctx.knowledge_bindings[1].alias
-    path = "knowledge/pics/item: label.txt"
+    path = "knowledge/pics/item: label.txt "
     hit = {**result(ctx), "kb_id": other, "path": path, "media_type": "text/plain"}
     fake.side_effect = [
         httpx.Response(200, json={"files": [hit]}),

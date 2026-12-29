@@ -1802,8 +1802,10 @@ class KnowledgeStore:
                 await conn.execute(
                     """INSERT INTO knowledge_files AS f
                            (kb_id, path, blob_sha, size, words, target_key, first_seen_at, changed_at)
-                       SELECT $1, v.path, v.sha, v.size, v.words, v.key, COALESCE(old.first_seen_at, now()),
-                              CASE WHEN known THEN COALESCE(changed, old.first_seen_at, now()) END
+                       SELECT $1, v.path, v.sha, COALESCE(v.size, old.size), v.words, v.key,
+                              COALESCE(old.first_seen_at, now()),
+                              CASE WHEN known THEN COALESCE(changed, old.first_seen_at, now())
+                                   ELSE old.changed_at END
                        FROM unnest($2::text[], $3::text[], $4::bigint[], $5::text[],
                                    $6::text[], $7::timestamptz[], $8::boolean[])
                             AS v(path, sha, size, words, key, changed, known)
@@ -1814,6 +1816,7 @@ class KnowledgeStore:
                            words = EXCLUDED.words,
                            first_seen_at = EXCLUDED.first_seen_at, changed_at = EXCLUDED.changed_at
                        WHERE f.blob_sha <> EXCLUDED.blob_sha
+                          OR (f.size IS NULL AND EXCLUDED.size IS NOT NULL)
                           OR (f.changed_at IS NULL AND EXCLUDED.changed_at IS NOT NULL)""",
                     kb_id,
                     list(files),

@@ -16,6 +16,8 @@ from orchestrator.schemas.knowledge_bases import KnowledgeSearch
 from orchestrator.security.knowledge_access import KnowledgeBase
 from orchestrator.services import knowledge_bases as service
 from orchestrator.services import knowledge_index, knowledge_operations
+from orchestrator.services.kb_embedder import embed_due_notes
+from orchestrator.services.kb_files import READ_LIMIT
 from orchestrator.services.knowledge_index import picture_stamp
 from shared.runtime.services import knowledge_queries
 from shared.runtime.services.embedding_service import EmbeddingService
@@ -261,6 +263,46 @@ async def test_threshold_ranks_and_agent_marker(api, model):
         assert result["files_notice"] == NO_SCORE and paths(result)[-1] == "last.jpg"
 
 
+@pytest.mark.parametrize("metered", [False, True])
+async def test_shared_query_keeps_text_retries(api, model, metered):
+    server, pictures = model
+    api.embeddings = EmbeddingService(
+        model="colours",
+        base_url=server.base_url,
+        api_key="notes",
+        expected_dimensions=48,
+    )
+    api.forge.push(
+        REPO, {"knowledge/cup.md": "# Tea\nred cup", "knowledge/9.jpg": square("red")}
+    )
+    await api.sweep()
+    await embed_due_notes(api.store, api.embeddings)
+    await store(api, pictures, square("red"))
+    expected = await api.search(query="red", kind="note")
+    assert expected["mode"] == "hybrid" and expected["hits"]
+    server.calls.clear()
+    normal = server._embed
+
+    def fail_once(*args):
+        response = normal(*args)
+        if len(server.calls) == 1:
+            return 500, {"error": "Retry", "usage": {"total_tokens": 7}}
+        return response
+
+    server._embed = fail_once
+    if metered:
+        api.embeddings.record_usage = pictures.record_usage = AsyncMock()
+    found = await api.search(query="red")
+    assert found["mode"] == "hybrid" and found["hits"] == expected["hits"]
+    assert paths(found) == ["9.jpg"] and found["files_notice"] is None
+    assert [c["authorization"] for c in server.calls] == ["Bearer notes"] * 2
+    if metered:
+        assert [
+            call.args[0]["usage"]["total_tokens"]
+            for call in api.embeddings.record_usage.await_args_list
+        ] == [7, 1]
+
+
 @pytest.mark.parametrize("model", ["content", "messages"], indirect=True)
 async def test_shared_short_query_and_project_route(api, model):
     server, pictures = model
@@ -274,9 +316,11 @@ async def test_shared_short_query_and_project_route(api, model):
         expected_dimensions=48,
         api=pictures.api,
     )
+    api.embeddings.record_usage = pictures.record_usage = AsyncMock()
     server.calls.clear()
     found = await api.search(query="  green  ")
     assert len(server.calls) == 1 and server.calls[0]["text"].endswith("green")
+    assert server.calls[0]["authorization"] == "Bearer test"
     assert server.calls[0]["form"] == (
         "messages" if pictures.api == "messages" else "text"
     )
@@ -293,11 +337,21 @@ async def test_shared_short_query_and_project_route(api, model):
     server.failure = 500
     failed = await api.search(query="photo")
     assert failed["mode"] == "words" and paths(failed) == ["photo.png"]
-    assert failed["files_notice"] == UNAVAILABLE and len(server.calls) == 3
+    assert failed["files_notice"] == UNAVAILABLE
+    assert len(server.calls) == (3 if pictures.api == "messages" else 5)
+    assert api.embeddings.record_usage.await_count == len(server.calls)
     server.failure = None
+    server.calls.clear()
+    await api.search(query="green", kind="file")
+    await service.search_files(
+        [KnowledgeBase(HOME, "Home", "viewer")],
+        KnowledgeSearch(query="green"),
+        dependencies=api.service(),
+    )
+    assert [c["authorization"] for c in server.calls] == ["Bearer fixture"] * 2
     api.embeddings.catalog_model = "different"
     await api.search(query="green")
-    assert len(server.calls) == 5
+    assert len(server.calls) == 4
 
 
 async def test_deadline_and_independent_fallback(api, model, monkeypatch):
@@ -441,6 +495,7 @@ async def test_mixed_lengths_and_plans(api, model):
                 None,
                 None,
                 None,
+                READ_LIMIT,
                 5,
             )
 
@@ -521,6 +576,7 @@ async def test_large_picture_base(api, model, caplog):
         None,
         None,
         None,
+        READ_LIMIT,
         50,
     )
     print("\n".join(row[0] for row in plan))

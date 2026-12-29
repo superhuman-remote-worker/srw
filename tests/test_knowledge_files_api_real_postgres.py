@@ -67,6 +67,38 @@ async def raw(api, path, **kw):
     )
 
 
+async def test_search_only_indexes_downloadable_paths(api):
+    allowed = {
+        "knowledge/cost #3+?%.jpg",
+        "knowledge/ending space ",
+        "knowledge/🦆 鳥.png",
+    }
+    refused = {
+        "knowledge/foo\\bar.png",
+        "knowledge/line\nbreak.jpg",
+        "knowledge/space%09.jpg",
+    }
+    api.forge.push(REPO, dict.fromkeys(allowed | refused, PNG))
+    await api.sweep()
+    listed = {f["path"] for f in (await api.get(FILES))["files"]}
+    assert allowed | refused <= listed
+    for path in refused:
+        assert (await raw(api, quote(path))).status_code in (404, 422)
+    found = await api.search(query=".", kind="file", mode="regex")
+    paths = {f["path"] for f in found["files"]}
+    assert allowed <= paths and paths.isdisjoint(refused)
+    assert paths == set(await api.store.indexed_files(HOME))
+    for path in paths:
+        assert (await raw(api, quote(path))).status_code == 200
+
+
+async def test_public_search_uses_the_download_limit(api):
+    for size in (100 * MB, 100 * MB + 1):
+        await api.pool.execute("UPDATE knowledge_files SET size=$1", size)
+        found = await api.search(query="photo", mode="words")
+        assert bool(found["files"]) == (size == 100 * MB)
+
+
 async def test_file_round_trip_and_guards(api):
     url = f"{FILES}/{PIC}"
     first = await api.ask("PUT", url, content=PNG, headers={"If-None-Match": "*"})

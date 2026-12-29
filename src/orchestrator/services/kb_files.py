@@ -24,6 +24,7 @@ from shared.runtime.services.forge import git_blob_sha
 MB = 1024 * 1024
 MAX_NOTE_BYTES = 1_000_000
 READ_LIMIT = 100 * MB
+AGENT_READ_LIMIT = 25 * MB
 WAIT_SECONDS = 15.0
 BUDGET = 256 * MB
 

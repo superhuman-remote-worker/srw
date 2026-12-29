@@ -45,7 +45,7 @@ async def read_file(
         kb_files.check_path(path)
         history = await kb_history.history(bases[0], service, dependencies.feeds)
         ref, files = await history.file_at(path, None)
-        data = await history.read_bytes(ref, files, path, 25 * kb_files.MB)
+        data = await history.read_bytes(ref, files, path, kb_files.AGENT_READ_LIMIT)
     except HTTPException as error:
         if error.status_code in (403, 404, 409, 422):
             raise kb_files.missing(path) from None

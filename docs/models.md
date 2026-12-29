@@ -234,6 +234,12 @@ and open the reasons for any failures. If the count stops falling,
 To stop sending pictures for indexing, choose **Text only** and save.
 Selecting the same model again can reuse its stored picture vectors.
 
+If you replace a model at the same address and keep its name and vector
+length, SRW cannot detect the change. Set **Served model id** on the
+catalog row to the new name, or add a row with the new **Model ID** and
+select it in **Defaults**. SRW then creates new vectors for all pictures
+and notes that use the replacement.
+
 ### Adjust the lowest score
 
 Scores depend on the picture model. In **Catalog → Edit**, leave **Lowest
