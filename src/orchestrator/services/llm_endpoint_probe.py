@@ -553,6 +553,7 @@ async def measure_embedding_row(
     *,
     endpoint: dict[str, Any] | None = None,
     usage_ledger=None,
+    pictures: bool | None = None,
 ) -> ProbeResult:
     """Only a successful test can replace the stored length."""
     from orchestrator.services import endpoint_tls
@@ -581,7 +582,9 @@ async def measure_embedding_row(
 
     model = row.get("served_model_id") or row["model_id"]
     facts = (row.get("params_json") or {}).get("embedding", {})
-    if "media_embedding" in row.get("capabilities", []):
+    if pictures is None:  # Catalog Test covers the whole row.
+        pictures = "media_embedding" in row.get("capabilities", [])
+    if pictures:
         from orchestrator.services.usage_ledger import record_picture_usage
 
         result = await probe_picture_model(
@@ -611,11 +614,14 @@ async def measure_embedding_row(
 
 
 async def embedding_pin_problem(
-    store: Any, row: dict[str, Any], *, usage_ledger=None
+    store: Any, row: dict[str, Any], *, kind: str = "embedding", usage_ledger=None
 ) -> str | None:
     """Allow a temporary outage. Refuse an incompatible model."""
-    result = await measure_embedding_row(store, row, usage_ledger=usage_ledger)
-    if not result.ok and "media_embedding" in row.get("capabilities", []):
+    pictures = kind == "media_embedding"
+    result = await measure_embedding_row(
+        store, row, pictures=pictures, usage_ledger=usage_ledger
+    )
+    if not result.ok and pictures:
         if result.status in (400, 415, 422) or (
             result.status and 200 <= result.status < 300
         ):

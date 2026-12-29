@@ -1174,7 +1174,7 @@ async def _seed_defaults(
             continue
         if kind in ("embedding", "media_embedding") and holder is not None:
             report._embedding_rechecks.discard(model)
-            problem = await embedding_pin_problem(db, holder)
+            problem = await embedding_pin_problem(db, holder, kind=kind)
             if problem:
                 logger.error("Skipping default %s model %s. %s", kind, model, problem)
                 report.defaults_refused.append((kind, model, problem))
@@ -1292,7 +1292,13 @@ async def seed(
             and row["enabled"]
             and {"embedding", "media_embedding"} & set(row["capabilities"])
         ):
-            problem = await embedding_pin_problem(db, row)
+            pictures = "media_embedding" in row["capabilities"] and (
+                "embedding" not in row["capabilities"]
+                or await db.get_default_llm_model("media_embedding") == model
+            )
+            problem = await embedding_pin_problem(
+                db, row, kind="media_embedding" if pictures else "embedding"
+            )
             if problem:
                 logger.error("Cannot use embedding model %s. %s", model, problem)
     if auto_pin:

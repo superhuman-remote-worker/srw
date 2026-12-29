@@ -27,6 +27,7 @@ export interface Base {
   types: Record<string, number>;
   tags: Record<string, number>;
   index: {
+    pending?: number;
     skipped: {path: string; reason: string}[];
     files?: {
       total: number;

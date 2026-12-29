@@ -116,6 +116,9 @@ async def test_seed_offline_then_test_and_pin(db, measure, model_catalog_service
         True, 200, None, "", dimensions=1024
     )
     await pin()
+    measure.assert_not_awaited()
+    await db.set_default_llm_model("embedding", None)
+    await pin()
     assert measure.await_count == 1
     assert (await db.get_model(str(row["id"])))["params_json"]["embedding"][
         "dimensions"

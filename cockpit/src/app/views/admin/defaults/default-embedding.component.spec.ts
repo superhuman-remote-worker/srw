@@ -1,7 +1,7 @@
 import {CUSTOM_ELEMENTS_SCHEMA, signal, ɵresolveComponentResources} from '@angular/core';
 import {TestBed} from '@angular/core/testing';
 import {TranslocoPipe, TranslocoTestingModule} from '@jsverse/transloco';
-import {beforeAll, describe, expect, it, vi} from 'vitest';
+import {afterEach, beforeAll, describe, expect, it, vi} from 'vitest';
 import {of, Subject, throwError} from 'rxjs';
 import en from '../../../../assets/i18n/en.json';
 import de from '../../../../assets/i18n/de-DE.json';
@@ -22,10 +22,10 @@ function choice(text = 'text', pictures: string | null = null): EmbeddingChoice 
   };
 }
 
-function setup(language = 'en') {
+function setup(language = 'en', initial = choice()) {
   const request = (text?: string, pictures?: string | null) => of(choice(text, pictures));
   const admin = {
-    embeddingChoice: vi.fn(request),
+    embeddingChoice: vi.fn(request).mockReturnValueOnce(of(initial)),
     saveEmbeddingChoice: vi.fn(request),
     systemEndpoints: signal([{id: 'ep', base_url: 'https://photos.example.org/v1'}]),
     helmManaged: signal(null),
@@ -64,6 +64,33 @@ function setup(language = 'en') {
 describe('Search in notes and pictures', () => {
   beforeAll(async () => { await ɵresolveComponentResources(() => Promise.resolve('')); });
 
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  it('refreshes both queues for a saved choice until all vectors are current', () => {
+    vi.useFakeTimers();
+    const saved = {...choice('shared', 'shared'), pictures_waiting: 120,
+      notes: {notes: 1040, knowledge_bases: 12, waiting: 550}};
+    const {fixture, el, admin} = setup('en', saved);
+    const tick = () => { vi.advanceTimersByTime(30_000); fixture.detectChanges(); };
+    expect(el.textContent).toContain('1,590 notes and 120 pictures are still waiting for new vectors');
+    const visible = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden');
+    tick();
+    expect(admin.embeddingChoice).toHaveBeenCalledOnce();
+    visible.mockReturnValue('visible');
+    const ready = {...saved, pictures_waiting: 0, notes: {notes: 0, knowledge_bases: 0, waiting: 0}};
+    admin.embeddingChoice.mockReturnValueOnce(of({...ready, pictures_waiting: 12})).mockReturnValueOnce(of(ready));
+    tick();
+    expect(el.textContent).toContain('12 pictures');
+    expect(el.textContent).not.toContain('1,590');
+    tick();
+    expect(el.textContent).not.toContain('waiting');
+    tick();
+    expect(admin.embeddingChoice).toHaveBeenCalledTimes(3);
+  });
+
   it('only offers shared models for one and shows both consequences before the write', () => {
     const {fixture, el, clickMode, pick, admin, save} = setup();
     clickMode(2);
@@ -75,7 +102,8 @@ describe('Search in notes and pictures', () => {
     save.dispatchEvent(new CustomEvent('clicked'));
     fixture.detectChanges();
     expect(admin.saveEmbeddingChoice).toHaveBeenCalledExactlyOnceWith('shared', 'shared');
-    expect(el.textContent).not.toContain('2,140');
+    expect(el.textContent).not.toContain('2,140 notes in 12');
+    expect(el.textContent).toContain('2,140 notes');
     clickMode(0);
     save.dispatchEvent(new CustomEvent('clicked'));
     expect(admin.saveEmbeddingChoice).toHaveBeenLastCalledWith('shared', null);
