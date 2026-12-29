@@ -2712,6 +2712,10 @@ list. The points that cannot be undone, or that stop something until you act:
   `orchestrator.uploadRetentionDays: 0` in the same upgrade to keep them.
 - **Email connectors.** A mail server's certificate is now checked, and jobs, automations
   and officers only write drafts until you choose their **Mail delivery**.
+- **A proxy in front of SRW** has to accept uploads of `orchestrator.knowledgeFileMaxMb`
+  (25 MB) for files in knowledge bases.
+- **Keep the embedding model** until all agent Pods run 0.7.0. Changing it makes SRW build new
+  vectors for all notes.
 
 #### Going back to 0.6.1
 

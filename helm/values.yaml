@@ -4598,11 +4598,12 @@ llm:
   # to bring the stack up empty and configure models in the Cockpit
   # (Settings → Administration → Models).
   #
-  # Jobs and sessions are refused (503) until the chat, auxiliary, embedding
-  # and rerank capabilities each have an enabled model and a default pin, and
-  # the embedding model must return 1 to 4,096 numbers. The smallest
-  # seed that satisfies that is one OpenRouter key plus three catalog rows —
-  # see the systemModels and defaults examples below and docs/models.md.
+  # Jobs and sessions are refused (503) until the chat and auxiliary
+  # capabilities each have an enabled model and a default pin. One model can
+  # serve both. An embedding model (1 to 4,096 numbers) adds search by
+  # meaning, and embedding plus rerank add memory recall. One OpenRouter key
+  # and three catalog rows cover all four. See the systemModels and defaults
+  # examples below and docs/models.md.
   #
   # The Job is a post-upgrade hook that waits on the orchestrator's health
   # endpoint, so it also renders only while `orchestrator.replicas` is above
@@ -4677,7 +4678,7 @@ llm:
     # The request format applies to pictures, questions and stored text.
     # Use content (default) for llama.cpp and OpenRouter. For EmbeddingGemma 2
     # on llama.cpp, these are the defaults after measuring the length.
-    # params: {embedding: {api: content, dimensions: 768, recipe: gemma, min_score: 0.66}}
+    # params: {embedding: {api: content, dimensions: 768, recipe: gemma, min_score: 0.65}}
     # Use messages for Qwen3-VL-Embedding-2B on vLLM.
     # params: {embedding: {api: messages, recipe: qwen3-vl, min_score: 0.36}}
     # Omit min_score for the model default, or use null to keep all scores.
@@ -4762,7 +4763,7 @@ llm:
     #     servedModelId: "claude-opus-5-5"         # what Anthropic is sent
     #
     # The one-key setup (docs/models.md): one OpenRouter key serves all four
-    # required capabilities. Any chat model with tool calling works for chat +
+    # capabilities. Any chat model with tool calling works for chat +
     # auxiliary. OpenAI can also serve embeddings. For rerank, use a
     # provider with a /rerank route. During an upgrade, update all agents
     # before switching to a shorter embedding model.
