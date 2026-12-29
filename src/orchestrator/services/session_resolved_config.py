@@ -5,7 +5,9 @@ execution snapshot (``srw_execution_specs``, ``srw/resolved-config-v1``), and
 every settings update publishes a new generation of it. This read serves that
 current generation so the live pane can show the real values of settings that
 can no longer change. It never re-resolves anything: a historical session
-without a snapshot answers ``legacy`` with no configuration.
+without a snapshot answers ``legacy`` with no configuration. The one value that
+can differ from the stored one is an auxiliary model that came from a default
+and cannot run any more: the pane shows the one the session uses instead.
 
 The value is the blob the next attach delivers, minus what attach adds in
 flight (credentials, workspace endpoints, connector tool bindings). It gets
@@ -15,6 +17,7 @@ drops every transport key, so no endpoint or secret crosses this read.
 
 from __future__ import annotations
 
+import logging
 from typing import Any, Literal
 
 from fastapi import HTTPException
@@ -25,10 +28,16 @@ from orchestrator.security.config_redaction import (
     redact_public_config_override,
 )
 from orchestrator.services.manifest_execution_snapshot import (
+    AUXILIARY_SOURCE_KEY,
     read_execution,
     srw_snapshot_config,
 )
+from orchestrator.services.session_config_resolution import (
+    with_current_auxiliary_default,
+)
 from orchestrator.services.stateless_workspace_gate import thread_metadata_object
+
+logger = logging.getLogger(__name__)
 
 ResolvedConfigSource = Literal["snapshot", "legacy", "unavailable"]
 
@@ -102,6 +111,17 @@ async def read_session_resolved_config(
     agent = blob.get("agent")
     if isinstance(agent, dict):
         agent["interactive"] = {**(agent.get("interactive") or {}), **interactive}
+        try:
+            blob["agent"] = await with_current_auxiliary_default(
+                agent, thread, metadata, store=store
+            )
+        except Exception:  # noqa: BLE001 — show the stored model instead
+            logger.warning(
+                "Session %s: current auxiliary model not resolved for display",
+                thread_id,
+                exc_info=True,
+            )
+            agent.pop(AUXILIARY_SOURCE_KEY, None)
     result["source"] = "snapshot"
     result["config"] = owner_config_view(blob)
     return result

@@ -553,6 +553,71 @@ async def test_a_job_snapshot_records_where_its_model_came_from(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "kind, expert, layers, override, source",
+    [
+        ("Session", {}, [], {}, "default"),
+        ("Session", {"auxiliary": {"temperature": 0.1}}, [], {}, "default"),
+        ("Session", {"auxiliary": {"model": "aux"}}, [], {}, "chosen"),
+        ("Session", {}, [{"auxiliary": {"model": "aux"}}], {}, "chosen"),
+        ("Session", {}, [], {"auxiliary": {"model": "aux"}}, "chosen"),
+        ("Job", {"auxiliary": {"model": "aux"}}, [], {}, None),
+    ],
+)
+async def test_a_session_snapshot_records_whether_its_auxiliary_model_was_chosen(
+    monkeypatch, kind, expert, layers, override, source
+):
+    """The merged value alone cannot say it, and an inline Expert leaves
+    nothing else to look it up in."""
+    from orchestrator.services import session_config_resolution
+
+    async def can_run(*_args, **_kwargs):
+        return None
+
+    monkeypatch.setattr(
+        session_config_resolution, "stale_account_model_reason", can_run
+    )
+    db = SimpleNamespace(
+        get_user_settings=AsyncMock(return_value={}),
+        resolve_default_for_capability=AsyncMock(return_value="aux"),
+        get_system_setting=AsyncMock(return_value={"value": {"enabled": True}}),
+        get_user=AsyncMock(return_value={"id": USER, "is_admin": True}),
+    )
+    result = await snapshots.prepare_srw_snapshot(
+        db,
+        work_kind=kind,
+        work_id=WORK,
+        owner_id=USER,
+        project_ids=[],
+        config_name="worker_base" if kind == "Job" else "session_base",
+        expert_id=None,
+        description="Run a check",
+        config_override={"workspace": {"backend": "virtual"}, **override},
+        datasource_ids=[],
+        policy_revisions={},
+        expert_row={
+            "name": "native-inline",
+            "expert_type": "worker" if kind == "Job" else "session",
+            "config": expert,
+            "harness_config_layers": layers,
+            "prompts": {},
+        },
+    )
+    blob, policy = snapshots.srw_snapshot_config(result)
+    assert blob["agent"]["auxiliary"]["model"] == "aux"
+    assert blob["agent"].get(snapshots.AUXILIARY_SOURCE_KEY) == source
+    assert snapshots.AUXILIARY_SOURCE_KEY not in policy
+    if kind == "Session":
+        # A later settings change keeps the record.
+        from shared.runtime.core.session_config_patch import patch_frozen_session
+
+        patched, _policy, _delta = patch_frozen_session(
+            blob, policy, {"llm": {"temperature": 0.3}}
+        )
+        assert patched["agent"][snapshots.AUXILIARY_SOURCE_KEY] == source
+
+
+@pytest.mark.asyncio
 async def test_generic_expert_cannot_fall_through_empty_compatibility_config():
     db = SimpleNamespace(
         get_expert_by_id=AsyncMock(return_value={"harness_adapter": None, "config": {}})

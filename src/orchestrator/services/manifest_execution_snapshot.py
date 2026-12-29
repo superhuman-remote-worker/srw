@@ -38,6 +38,13 @@ SNAPSHOT_FORMAT = "srw/resolved-config-v1"
 # Loader-owned key of a job's frozen ``agent`` block: where its model came
 # from (see :func:`job_model_source`). No authored layer can write it.
 MODEL_SOURCE_KEY = "_model_source"
+# Whether a session's auxiliary model was ``chosen`` (by the request, its
+# Expert or the project's link to it) or is the ``default`` of its owner or the
+# installation. The merged value does not say, and only a default may be
+# replaced when it can no longer run
+# (session_config_resolution.with_current_auxiliary_default). A session created
+# before the record existed has none. Never delivered to the agent.
+AUXILIARY_SOURCE_KEY = "_auxiliary_model_source"
 # Next to it, what the default order skipped at admission: an account or
 # system default the job's user may not use (restricted_models.md § Build
 # decisions: job notices). The Job detail panel shows them.
@@ -683,6 +690,10 @@ async def prepare_srw_snapshot(
             blob["agent"][MODEL_SOURCE_KEY] = model_source
         if admission_notices:
             blob["agent"][MODEL_NOTICES_KEY] = admission_notices
+    else:
+        blob["agent"][AUXILIARY_SOURCE_KEY] = (
+            "chosen" if capture.get("auxiliary_model_chosen") else "default"
+        )
     # Written after the resolver's last pruning point, so neither an authored
     # `network` nor an Expert's own `$ignore_keys` decides what the agent is
     # told about its network: the row's tier does.

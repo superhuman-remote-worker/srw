@@ -565,10 +565,20 @@ def delivered_part(facts: StartFacts, errors: list[dict[str, str]]) -> dict[str,
             # A session hands over the snapshot row it delivered; its blob
             # is read out of the row only now, after the attach.
             from orchestrator.services.manifest_execution_snapshot import (
+                AUXILIARY_SOURCE_KEY,
                 srw_snapshot_config,
             )
 
             stored = srw_snapshot_config(dict(facts.execution))[0]
+            # For the server only, so its absence is not a change.
+            stored = {
+                **stored,
+                "agent": {
+                    key: value
+                    for key, value in stored["agent"].items()
+                    if key != AUXILIARY_SOURCE_KEY
+                },
+            }
         if facts.delivery_path == "snapshot" and not isinstance(stored, Mapping):
             raise ValueError("no stored snapshot blob")
         return delivered_changes(

@@ -1797,6 +1797,27 @@ class SessionAttachCoordinator:
                 aux_cfg.model,
                 aux_cfg.base_url or "default",
             )
+        elif _hydrated and effective_config.auxiliary:
+            # No auxiliary model this session may use: its main model does that
+            # work. The pod's own client has only the image's placeholder and
+            # no route.
+            from shared.runtime.core.loader import resolve_model_settings
+            from shared.runtime.services.auxiliary import AuxiliaryLLM
+
+            aux_cfg = effective_config.auxiliary
+            main_settings = resolve_model_settings(
+                effective_config.llm.model, effective_config._deployment_dir
+            )
+            auxiliary_llm = AuxiliaryLLM(
+                llm=llm,
+                max_iterations=aux_cfg.max_iterations,
+                timeout=aux_cfg.timeout,
+                max_context_tokens=effective_config.limits.model_max_context_tokens,
+                structured_output_method=main_settings.get(
+                    "structured_output_method", "json_schema"
+                ),
+            )
+            self._logger.info("No auxiliary model: using the session's main model")
 
         # Embedding override + scrub-on-claim (§5.6): replace the process-wide
         # embedding profile (memory + KB) with this attach's snapshot — pop-first

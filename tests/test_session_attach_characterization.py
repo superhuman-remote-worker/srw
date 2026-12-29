@@ -1560,6 +1560,50 @@ async def test_the_last_read_has_the_newest_configuration(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_without_an_auxiliary_model_the_session_uses_its_main_model(
+    monkeypatch,
+):
+    """The pod's own client was built from the image's placeholder, which has
+    no route: every title, summary and citation check on it would fail."""
+    import shared.runtime.core.loader as loader
+
+    answer = _configured("main-model")
+    answer["resolved_config"]["agent"]["auxiliary"] = {"model": "", "timeout": 77}
+    answer["resolved_config"]["agent"]["limits"] = {"model_max_context_tokens": 54321}
+    _answers(monkeypatch, answer, answer, answer)
+    main = SimpleNamespace(model_name="main-model")
+    monkeypatch.setattr(loader, "create_llm", MagicMock(return_value=main))
+
+    await attach(thread_id=TA)
+
+    (session,) = FakeSession.instances
+    auxiliary = session.setup_kwargs["auxiliary_llm"]
+    assert auxiliary is not pa._agent._auxiliary_llm
+    assert auxiliary.llm is main
+    assert auxiliary.timeout == 77
+    assert auxiliary.max_context_tokens == 54321
+
+
+@pytest.mark.asyncio
+async def test_a_dedicated_auxiliary_model_keeps_its_own_client(monkeypatch):
+    import shared.runtime.core.loader as loader
+
+    answer = _configured("main-model")
+    answer["resolved_config"]["agent"]["auxiliary"] = {"model": "aux-model"}
+    _answers(monkeypatch, answer, answer, answer)
+    monkeypatch.setattr(
+        loader,
+        "create_llm",
+        lambda config, *_a, **_k: SimpleNamespace(model_name=config.model),
+    )
+
+    await attach(thread_id=TA)
+
+    (session,) = FakeSession.instances
+    assert session.setup_kwargs["auxiliary_llm"].llm.model_name == "aux-model"
+
+
+@pytest.mark.asyncio
 async def test_a_ready_vm_hands_on_the_checked_configuration():
     from agent.api.session_workspace import poll_workspace_ready
 

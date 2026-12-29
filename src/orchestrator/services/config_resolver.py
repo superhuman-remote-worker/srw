@@ -64,6 +64,12 @@ def _names_model(layer: object) -> bool:
     return isinstance(llm, dict) and bool(llm.get("model"))
 
 
+def _names_auxiliary_model(layer: object) -> bool:
+    """True when an authored layer states ``auxiliary.model`` itself."""
+    auxiliary = layer.get("auxiliary") if isinstance(layer, dict) else None
+    return isinstance(auxiliary, dict) and bool(auxiliary.get("model"))
+
+
 #: ``capture`` key under which :func:`resolve_config` names the authored
 #: layers that set ``extra_body`` in a model slot (see
 #: :func:`authored_extra_body`).
@@ -649,6 +655,21 @@ def resolve_config(
         # default is reconciled by grandfathering existing users (migration 0030).
         capture["merged_fragment"] = copy.deepcopy(data)
         capture["model_layer"] = model_layer
+        capture["auxiliary_model_chosen"] = any(
+            _names_auxiliary_model(layer)
+            for layer in (
+                bundled_leaf,
+                *(
+                    [expert_cfg, *expert_row.get("harness_config_layers", [])]
+                    if expert_row is not None
+                    else []
+                ),
+                project_overrides,
+                db_overrides,
+                user_settings,
+                request_override,
+            )
+        )
         # Read from the layers as authored: the merged config no longer says
         # whether an extra_body came from one of them or from the matrix.
         capture[CALLER_EXTRA_BODY_CAPTURE] = authored_extra_body(

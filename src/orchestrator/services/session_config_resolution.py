@@ -72,7 +72,10 @@ from orchestrator.services.config_resolver import (
     inject_blob_credentials,
     resolve_config,
 )
-from orchestrator.services.dispatch_credentials import catalog_model_limits
+from orchestrator.services.dispatch_credentials import (
+    catalog_model_limits,
+    clear_section_route,
+)
 from orchestrator.services.grant_enforcement import (
     GrantDenied,
     strip_acknowledged_grants,
@@ -81,9 +84,10 @@ from orchestrator.services.model_availability import (
     REASON_NOT_ALLOWED,
     WHERE_SESSION,
     ModelUnavailable,
+    keeps_explicit_transport,
     stale_account_model_reason,
 )
-from orchestrator.services.model_grants import allowed_default
+from orchestrator.services.model_grants import allowed_default, resolve_model_grants
 from orchestrator.services.session_class_policy import protected_cloud_officer_active
 from orchestrator.services.session_runtime_admission import (
     protected_cloud_marker_state,
@@ -92,11 +96,14 @@ from orchestrator.services.session_tool_policy import (
     session_tool_group_disabled_markers,
 )
 from orchestrator.services.manifest_execution_snapshot import (
+    AUXILIARY_SOURCE_KEY,
     RUN_RECORD_EXECUTION_STATUS_KEY,
     apply_srw_delivery_bindings,
+    object_value,
     read_execution,
     srw_snapshot_config,
 )
+from orchestrator.services.thread_mount_rows import durable_project_ids
 from orchestrator.services.transient_errors import is_outage
 from orchestrator.services.workspace_tier_policy import thread_workspace_backend
 from shared.runtime.core.loader import MemoryConfig, canonical_config_name
@@ -275,6 +282,120 @@ async def resolve_default_models(
     if aux:
         out.setdefault("auxiliary", {})["model"] = aux
     return out
+
+
+async def _auxiliary_model_was_chosen(
+    model: str,
+    recorded: str | None,
+    thread: dict[str, Any],
+    metadata: dict[str, Any],
+    *,
+    store: Any,
+) -> bool:
+    """Whether somebody named ``model`` as the session's auxiliary model.
+
+    ``recorded`` is what was written down at creation. A session from before
+    that record is judged by the layers it was resolved from, as they are now:
+    its own settings, its Expert and its project's link to that Expert. For an
+    inline Expert nothing is left to read, so its model counts as a default.
+    """
+
+    def names_it(fragment: Any) -> bool:
+        auxiliary = object_value(fragment).get("auxiliary")
+        return isinstance(auxiliary, dict) and auxiliary.get("model") == model
+
+    if names_it(metadata.get("config_override")):
+        return True
+    if recorded is not None:
+        return recorded == "chosen"
+    expert_id = metadata.get("expert_id")
+    if not expert_id:
+        return False
+    expert = await store.get_expert_by_id(str(expert_id)) or {}
+    layers = [expert.get("config"), *(expert.get("harness_config_layers") or [])]
+    if any(names_it(layer) for layer in layers):
+        return True
+    if not thread.get("project_id"):
+        return False
+    link = await store.get_project_expert_link(
+        project_id=str(thread["project_id"]), expert_id=str(expert_id)
+    )
+    return names_it((link or {}).get("config_override"))
+
+
+async def with_current_auxiliary_default(
+    agent: dict[str, Any],
+    thread: dict[str, Any],
+    metadata: dict[str, Any],
+    *,
+    store: Any,
+) -> dict[str, Any]:
+    """A session's frozen ``agent`` settings, with an auxiliary model that
+    came from a default and cannot run any more replaced by today's default.
+
+    A session freezes the default it was created with, and the field cannot be
+    changed while it runs. Without this, switching that model off would stop
+    every older session, although its owner never chose the model
+    (unavailable_model_handling.md D2). Without a default the owner may use,
+    the slot is empty and the agent does that work with its main model, as for
+    any helper model (restricted_models.md B5). A model somebody chose is kept,
+    to be refused by name.
+
+    The message check, the delivery and the settings pane all read the frozen
+    settings through here. The input is not changed and nothing is stored: once
+    the model is on again, it is used again.
+    """
+    recorded = agent.get(AUXILIARY_SOURCE_KEY)
+    if recorded is not None:
+        agent = {k: v for k, v in agent.items() if k != AUXILIARY_SOURCE_KEY}
+    auxiliary = agent.get("auxiliary")
+    model = auxiliary.get("model") if isinstance(auxiliary, dict) else None
+    if not model:
+        return agent
+    model = str(model)
+    user_id = str(thread["user_id"]) if thread.get("user_id") else None
+    reason = await stale_account_model_reason(
+        model, user_id=user_id, capability="auxiliary", store=store
+    )
+    if reason is None or keeps_explicit_transport(auxiliary, reason):
+        return agent
+    if await _auxiliary_model_was_chosen(
+        model, recorded, thread, metadata, store=store
+    ):
+        return agent
+    # The delivery's scope: a session from before single projects counts all
+    # of its projects.
+    project_ids = (
+        [str(thread["project_id"])]
+        if thread.get("project_id")
+        else durable_project_ids(
+            thread, legacy_mounts=await store.list_thread_mounts(str(thread["id"]))
+        )
+    )
+    settings = await store.get_user_settings(user_id) or {} if user_id else {}
+    current = await _account_model_or_fallback(
+        settings.get("default_auxiliary_model"),
+        user_id=user_id,
+        capability="auxiliary",
+        slot="auxiliary",
+        source="account.default_auxiliary_model",
+        store=store,
+        notices=None,
+        grants=await resolve_model_grants(
+            store, user_id=user_id, project_ids=project_ids
+        ),
+    )
+    logger.info(
+        "Session %s: its default auxiliary model %r cannot run (%s); using %r",
+        thread.get("id"),
+        model,
+        reason,
+        current,
+    )
+    replaced = dict(auxiliary)
+    clear_section_route(replaced)
+    replaced["model"] = current or ""
+    return {**agent, "auxiliary": replaced}
 
 
 async def prefetch_roster_refs(
@@ -589,6 +710,12 @@ async def resolve_session_config(
                 project_ids=knowledge_project_ids,
                 datasource_ids=metadata.get("datasource_ids"),
             )
+            resolved["agent"] = await with_current_auxiliary_default(
+                resolved["agent"],
+                thread,
+                metadata,
+                store=dependencies.store,
+            )
             delivered = await inject_blob_credentials(
                 resolved,
                 lambda co: dependencies.inject_thread_dispatch_credentials(
@@ -809,10 +936,19 @@ async def resolve_session_config(
                 prepare_delivery_snapshot,
             )
 
+            stored = {
+                **resolved,
+                "agent": {
+                    **resolved["agent"],
+                    AUXILIARY_SOURCE_KEY: (
+                        "chosen" if _cap.get("auxiliary_model_chosen") else "default"
+                    ),
+                },
+            }
             status["_manifest_snapshot"] = prepare_delivery_snapshot(
                 thread,
                 metadata,
-                resolved,
+                stored,
                 _cap["merged_fragment"],
                 image=getattr(dependencies.store, "manifest_runtime_image", None)
                 or installed_srw_image(),
@@ -1065,4 +1201,5 @@ __all__ = [
     "resolve_session_config",
     "session_endpoint_violations",
     "session_grant_violations",
+    "with_current_auxiliary_default",
 ]

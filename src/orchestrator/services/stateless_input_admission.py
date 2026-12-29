@@ -21,6 +21,9 @@ from orchestrator.services.model_availability import (
     unavailable_slots,
 )
 from orchestrator.services.session_class_policy import require_stateless_workspace
+from orchestrator.services.session_config_resolution import (
+    with_current_auxiliary_default,
+)
 from orchestrator.services.stateless_workspace_gate import thread_metadata_object
 from shared.session_retirement import (
     PENDING_IDLE_RELEASE,
@@ -59,10 +62,13 @@ async def refuse_unavailable_session_models(
 
     Reads the models of the thread's current execution generation and asks the
     registry about each slot that does not inherit its parent's model — no
-    credential resolution. Raises 409 ``{code: "model.unavailable", message,
-    entries}``; the chat banner shows ``message`` and the message stays in the
-    outbox for a retry after a model switch. A failure of the check itself lets
-    the turn through: the claim-time refusal is the backstop.
+    credential resolution. An auxiliary model that came from a default is not
+    refused: the delivery uses today's default instead
+    (``with_current_auxiliary_default``). Raises 409
+    ``{code: "model.unavailable", message, entries}``; the chat banner shows
+    ``message`` and the message stays in the outbox for a retry after a model
+    switch. A failure of the check itself lets the turn through: the claim-time
+    refusal is the backstop.
     """
     from orchestrator.services.manifest_execution_snapshot import (
         read_execution,
@@ -82,8 +88,24 @@ async def refuse_unavailable_session_models(
             from shared.runtime.core import model_registry
 
             resolve_model = model_registry.resolve_model
+        agent = resolved.get("agent") if isinstance(resolved, dict) else None
+        if isinstance(agent, dict):
+            try:
+                agent = await with_current_auxiliary_default(
+                    agent,
+                    thread,
+                    thread_metadata_object(thread),
+                    store=dependencies.store,
+                )
+            except Exception:  # noqa: BLE001 — the other models are still checked
+                logger.warning(
+                    "Stateless admission: auxiliary model of thread %s not checked",
+                    thread.get("id"),
+                    exc_info=True,
+                )
+                agent = {k: v for k, v in agent.items() if k != "auxiliary"}
         found = await unavailable_slots(
-            resolved.get("agent") if isinstance(resolved, dict) else None,
+            agent,
             user_id=user_id,
             store=dependencies.store,
             resolve_model=resolve_model,

@@ -9,6 +9,7 @@ the user saw OpenAI's ``Incorrect API key provided: not-needed`` 401.
 from __future__ import annotations
 
 import logging
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
@@ -830,3 +831,414 @@ class TestAccountDefaultFallback:
             logger=logging.getLogger("test"),
         )
         assert kept is None
+
+
+# ---------------------------------------------------------------------------
+# An open Session whose auxiliary model came from a default and was switched
+# off since (open_sessions_stop_when_their_auxiliary_model_is_switched_off.md)
+# ---------------------------------------------------------------------------
+
+_SESSION = "11111111-2222-4333-8444-555555555555"
+_EXPERT = "22222222-2222-4333-8444-555555555555"
+_PROJECT = "33333333-2222-4333-8444-555555555555"
+
+
+def _frozen_session(
+    auxiliary: str = "MiniMax-M3", *, chat: str = "gpt-6-astra", source=None
+):
+    from orchestrator.services import manifest_execution_snapshot as mes
+
+    config = {
+        "llm": {"model": chat},
+        "auxiliary": {
+            "model": auxiliary,
+            "provider": None,
+            "base_url": None,
+            "served_model": "the-old-served-name",
+            "timeout": 120,
+        },
+        "workspace": {"backend": "virtual"},
+    }
+    recorded = {mes.AUXILIARY_SOURCE_KEY: source} if source else {}
+    frozen = mes.rendered_srw_snapshot(
+        {"agent": {**config, **recorded}, "prompts": {}},
+        config,
+        work_kind="Session",
+        work_id=_SESSION,
+        owner_id="u",
+        project_ids=[],
+        config_name="session_base",
+        description="Session",
+        datasource_ids=[],
+        policy_revisions={},
+        image="installed",
+        dependencies=[],
+    )
+    return {**frozen, "id": "99999999-2222-4333-8444-555555555555", "generation": 2}
+
+
+class TestFrozenAuxiliaryDefault:
+    @pytest.fixture(autouse=True)
+    def registry(self, monkeypatch):
+        from shared.runtime.core import model_registry
+
+        monkeypatch.setattr(model_registry, "lookups_registered", lambda: True)
+        monkeypatch.setattr(
+            model_registry, "resolve_model", AsyncMock(side_effect=_resolve)
+        )
+
+    _grants: dict | None = None
+
+    @pytest.fixture(autouse=True)
+    def grants(self, monkeypatch):
+        """The owner's model grants; None is an admin."""
+        from orchestrator.services import session_config_resolution as scr
+
+        holder: dict = {"value": None}
+        self._grants = holder
+
+        async def resolve(store, *, user_id, project_ids):
+            holder["projects"] = project_ids
+            return holder["value"]
+
+        monkeypatch.setattr(scr, "resolve_model_grants", resolve)
+        return holder
+
+    def _store(self, frozen, *, system="gpt-6-astra", settings=None, **rows):
+        async def default_for(capability):
+            return system if capability in ("chat", "auxiliary") else None
+
+        return _store(
+            fetchrow=AsyncMock(return_value=frozen),
+            get_user_settings=AsyncMock(return_value=settings or {}),
+            resolve_default_for_capability=AsyncMock(side_effect=default_for),
+            get_expert_by_id=AsyncMock(return_value=rows.get("expert")),
+            get_project_expert_link=AsyncMock(return_value=rows.get("link")),
+            list_thread_mounts=AsyncMock(return_value=[]),
+            list_models_by_capability_alphabetical=AsyncMock(
+                return_value=[{"model_id": "gpt-6-astra"}]
+            ),
+        )
+
+    async def _admit(self, store, thread=None):
+        await sia.refuse_unavailable_session_models(
+            {"id": _SESSION, "user_id": "u", **(thread or {})},
+            dependencies=sia.StatelessInputDependencies(
+                store=store,
+                schedule_stateless_workspace_ensure=lambda thread_id: None,
+                resolve_model=AsyncMock(side_effect=_resolve),
+            ),
+        )
+
+    async def _deliver(self, store, thread=None, metadata=None):
+        from orchestrator.services import session_config_resolution as scr
+
+        async def inject(co, **kwargs):
+            return await dc.inject_thread_dispatch_credentials(
+                co,
+                dependencies=replace(
+                    _deps(store),
+                    resolve_model_grants=AsyncMock(return_value=self._grants["value"]),
+                ),
+                **kwargs,
+            )
+
+        return await scr.resolve_session_config(
+            {"id": _SESSION, "user_id": "u", **(thread or {})},
+            metadata or {},
+            dependencies=SimpleNamespace(
+                store=store,
+                enforce_dispatch_grants=AsyncMock(),
+                thread_project_ids=AsyncMock(return_value=[]),
+                thread_has_knowledge_scope=AsyncMock(return_value=False),
+                inject_thread_dispatch_credentials=inject,
+            ),
+        )
+
+    @pytest.mark.asyncio
+    async def test_the_message_is_taken(self):
+        await self._admit(self._store(_frozen_session()))
+
+    @pytest.mark.asyncio
+    async def test_the_agent_gets_the_current_default_with_its_own_route(self):
+        frozen = _frozen_session()
+        delivered = await self._deliver(self._store(frozen))
+        auxiliary = delivered["agent"]["auxiliary"]
+        assert auxiliary["model"] == "gpt-6-astra"
+        assert auxiliary["base_url"] == PROXY_URL
+        assert auxiliary["api_key"] == "proxy-key"
+        assert "the-old-served-name" not in auxiliary.values()
+        # What is not about the model stays as the session froze it.
+        assert auxiliary["timeout"] == 120
+        # The stored generation is not rewritten.
+        assert frozen == _frozen_session()
+
+    @pytest.mark.asyncio
+    async def test_the_owners_own_default_comes_before_the_systems(self):
+        store = self._store(
+            _frozen_session(),
+            system=None,
+            settings={"default_auxiliary_model": "gpt-6-astra"},
+        )
+        await self._admit(store)
+        delivered = await self._deliver(store)
+        assert delivered["agent"]["auxiliary"]["model"] == "gpt-6-astra"
+
+    @pytest.mark.asyncio
+    async def test_an_auxiliary_model_that_can_run_is_left_alone(self):
+        store = self._store(_frozen_session("gpt-6-astra"), system="another-model")
+        await self._admit(store)
+        delivered = await self._deliver(store)
+        assert delivered["agent"]["auxiliary"]["model"] == "gpt-6-astra"
+        store.get_expert_by_id.assert_not_awaited()
+
+    @pytest.mark.parametrize("origin", ["session", "expert", "expert_layer", "project"])
+    @pytest.mark.asyncio
+    async def test_a_model_somebody_chose_is_still_refused(self, origin):
+        chosen = {"auxiliary": {"model": "MiniMax-M3"}}
+        metadata = {"expert_id": _EXPERT}
+        rows: dict = {"expert": {"config": {}}, "link": None}
+        if origin == "session":
+            metadata = {"config_override": chosen}
+        elif origin == "expert":
+            rows["expert"] = {"config": chosen}
+        elif origin == "expert_layer":
+            rows["expert"] = {"config": {}, "harness_config_layers": [chosen]}
+        else:
+            rows["link"] = {"config_override": chosen}
+        store = self._store(_frozen_session(), **rows)
+        thread = {"metadata": metadata, "project_id": _PROJECT}
+        with pytest.raises(HTTPException) as refused:
+            await self._admit(store, thread)
+        assert "auxiliary model" in refused.value.detail["message"]
+        with pytest.raises(ma.ModelUnavailable) as raised:
+            await self._deliver(store, thread, metadata)
+        assert [entry.slot for entry in raised.value.entries] == ["auxiliary"]
+
+    @pytest.mark.asyncio
+    async def test_nothing_of_the_old_models_route_stays(self):
+        from orchestrator.services import session_config_resolution as scr
+
+        agent = {
+            "auxiliary": {
+                "model": "MiniMax-M3",
+                "provider": "old-provider",
+                "base_url": "http://old.example/v1",
+                "served_model": "old-name",
+                "extra_headers": {"X-Old": "1"},
+                "timeout": 120,
+            }
+        }
+        replaced = await scr.with_current_auxiliary_default(
+            agent, {"id": _SESSION, "user_id": "u"}, {}, store=self._store(None)
+        )
+        assert replaced["auxiliary"] == {"model": "gpt-6-astra", "timeout": 120}
+        assert agent["auxiliary"]["model"] == "MiniMax-M3"
+
+    @pytest.mark.asyncio
+    async def test_a_self_hosted_model_the_catalog_does_not_know_is_kept(self):
+        from orchestrator.services import session_config_resolution as scr
+
+        agent = {"auxiliary": {"model": "own", "base_url": "http://own.example/v1"}}
+        kept = await scr.with_current_auxiliary_default(
+            agent, {"id": _SESSION, "user_id": "u"}, {}, store=self._store(None)
+        )
+        assert kept["auxiliary"] == agent["auxiliary"]
+
+    @pytest.mark.asyncio
+    async def test_an_expert_that_names_no_auxiliary_model_changes_nothing(self):
+        store = self._store(
+            _frozen_session(), expert={"config": '{"llm": {"model": "gpt-6-astra"}}'}
+        )
+        thread = {"metadata": {"expert_id": _EXPERT}}
+        await self._admit(store, thread)
+        delivered = await self._deliver(store, thread, thread["metadata"])
+        assert delivered["agent"]["auxiliary"]["model"] == "gpt-6-astra"
+
+    @pytest.mark.parametrize("cause", ["no default", "none the owner may use"])
+    @pytest.mark.asyncio
+    async def test_without_a_default_it_runs_on_the_main_model(self, grants, cause):
+        """A helper model nobody chose never stops a session: with an empty
+        slot the agent uses its main model (restricted_models.md B5;
+        test_session_attach_characterization has the agent's half)."""
+        if cause == "no default":
+            store = self._store(_frozen_session(), system=None)
+        else:
+            grants["value"] = {"model_selection": ["gpt-6-astra"]}
+            store = self._store(_frozen_session(), system="not-theirs")
+            store.list_models_by_capability_alphabetical = AsyncMock(
+                return_value=[{"model_id": "not-theirs"}]
+            )
+        await self._admit(store)
+        delivered = await self._deliver(store)
+        assert delivered["agent"]["llm"]["model"] == "gpt-6-astra"
+        assert delivered["agent"]["auxiliary"]["model"] == ""
+
+    @pytest.mark.parametrize("source, refused", [("chosen", True), ("default", False)])
+    @pytest.mark.asyncio
+    async def test_the_recorded_origin_decides(self, source, refused):
+        """An inline Expert has no id to look up, and a saved one can change
+        later: what was recorded at creation is the answer."""
+        store = self._store(
+            _frozen_session(source=source),
+            expert={
+                "config": {} if refused else {"auxiliary": {"model": "MiniMax-M3"}}
+            },
+        )
+        thread = {"metadata": {"expert_id": _EXPERT}}
+        if refused:
+            with pytest.raises(HTTPException):
+                await self._admit(store, thread)
+            with pytest.raises(ma.ModelUnavailable):
+                await self._deliver(store, thread, thread["metadata"])
+            return
+        await self._admit(store, thread)
+        delivered = await self._deliver(store, thread, thread["metadata"])
+        assert delivered["agent"]["auxiliary"]["model"] == "gpt-6-astra"
+
+    @pytest.mark.asyncio
+    async def test_a_model_set_on_a_running_session_is_a_choice(self):
+        store = self._store(_frozen_session(source="default"))
+        thread = {
+            "metadata": {"config_override": {"auxiliary": {"model": "MiniMax-M3"}}}
+        }
+        with pytest.raises(HTTPException):
+            await self._admit(store, thread)
+
+    @pytest.mark.asyncio
+    async def test_the_record_is_for_the_server_only(self):
+        from orchestrator.services import manifest_execution_snapshot as mes
+        from orchestrator.services.session_resolved_config import (
+            read_session_resolved_config,
+        )
+
+        store = self._store(_frozen_session("gpt-6-astra", source="default"))
+        delivered = await self._deliver(store)
+        shown = await read_session_resolved_config(
+            store, {"id": _SESSION, "user_id": "u"}
+        )
+        assert mes.AUXILIARY_SOURCE_KEY not in delivered["agent"]
+        assert mes.AUXILIARY_SOURCE_KEY not in shown["config"]["agent"]
+
+    @pytest.mark.asyncio
+    async def test_the_run_record_does_not_call_it_a_removed_setting(self):
+        from orchestrator.services import manifest_execution_snapshot as mes
+        from orchestrator.services import run_record_capture as rrc
+
+        frozen = _frozen_session("gpt-6-astra", source="default")
+        facts = rrc.StartFacts()
+        facts.delivery_path = "snapshot"
+        facts.execution = frozen
+        facts.delivered_config = await self._deliver(self._store(frozen))
+        errors: list = []
+        changes = rrc.delivered_part(facts, errors)
+        assert errors == [] and changes
+        assert mes.AUXILIARY_SOURCE_KEY not in str(changes)
+
+    @pytest.mark.parametrize("chosen", [True, False])
+    @pytest.mark.asyncio
+    async def test_the_first_attach_of_an_old_session_records_it_too(self, chosen):
+        """A session from before stored configurations gets one at its first
+        attach; the layers it is built from are known then."""
+        from orchestrator.services import manifest_execution_snapshot as mes
+        from orchestrator.services import session_config_resolution as scr
+
+        store = self._store(None)
+        store.manifest_runtime_image = "installed"
+        override: dict = {
+            "llm": {"model": "gpt-6-astra"},
+            "workspace": {"backend": "virtual"},
+        }
+        if chosen:
+            override["auxiliary"] = {"model": "gpt-6-astra"}
+        status: dict = {"_capture_manifest": True}
+
+        async def as_it_is(co, **_kwargs):
+            return co
+
+        delivered = await scr.resolve_session_config(
+            {"id": _SESSION, "user_id": "u", "title": "Old"},
+            {"config_override": override},
+            status=status,
+            dependencies=SimpleNamespace(
+                store=store,
+                is_experts_db_enabled=lambda: False,
+                user_experts_enabled=AsyncMock(return_value=False),
+                resolve_runner_grants=AsyncMock(return_value=None),
+                enforce_dispatch_grants=AsyncMock(),
+                gather_in_scope_skills=AsyncMock(return_value={}),
+                seed_registry_model_overrides=as_it_is,
+                inject_thread_dispatch_credentials=as_it_is,
+                thread_project_ids=AsyncMock(return_value=[]),
+                thread_has_knowledge_scope=AsyncMock(return_value=False),
+                prefetch_skill_refs=None,
+            ),
+        )
+        blob, _policy = mes.srw_snapshot_config(status["_manifest_snapshot"])
+        assert blob["agent"][mes.AUXILIARY_SOURCE_KEY] == (
+            "chosen" if chosen else "default"
+        )
+        assert mes.AUXILIARY_SOURCE_KEY not in delivered["agent"]
+
+    @pytest.mark.asyncio
+    async def test_every_reader_counts_all_projects_of_an_old_session(self, grants):
+        from orchestrator.services import session_config_resolution as scr
+
+        store = self._store(_frozen_session())
+        thread = {
+            "id": _SESSION,
+            "user_id": "u",
+            "project_id": None,
+            "metadata": {"project_ids": [_PROJECT, _EXPERT]},
+        }
+        await scr.with_current_auxiliary_default(
+            {"auxiliary": {"model": "MiniMax-M3"}},
+            thread,
+            thread["metadata"],
+            store=store,
+        )
+        assert grants["projects"] == [_PROJECT, _EXPERT]
+
+    @pytest.mark.asyncio
+    async def test_a_failed_lookup_does_not_hide_a_main_model_that_is_off(self):
+        store = self._store(_frozen_session(chat="MiniMax-M3"))
+        store.get_expert_by_id = AsyncMock(side_effect=RuntimeError("db down"))
+        thread = {"metadata": {"expert_id": _EXPERT}}
+        with pytest.raises(HTTPException) as refused:
+            await self._admit(store, thread)
+        assert [entry["slot"] for entry in refused.value.detail["entries"]] == ["llm"]
+
+    @pytest.mark.asyncio
+    async def test_a_failed_lookup_lets_a_message_through_and_shows_what_is_stored(
+        self,
+    ):
+        from orchestrator.services.session_resolved_config import (
+            read_session_resolved_config,
+        )
+
+        store = self._store(_frozen_session())
+        store.get_expert_by_id = AsyncMock(side_effect=RuntimeError("db down"))
+        thread = {"metadata": {"expert_id": _EXPERT}}
+        await self._admit(store, thread)
+        shown = await read_session_resolved_config(
+            store, {"id": _SESSION, "user_id": "u", **thread}
+        )
+        assert shown["config"]["agent"]["auxiliary"]["model"] == "MiniMax-M3"
+
+    @pytest.mark.asyncio
+    async def test_a_main_model_that_is_off_is_still_refused_alone(self):
+        store = self._store(_frozen_session(chat="MiniMax-M3"))
+        with pytest.raises(HTTPException) as refused:
+            await self._admit(store)
+        assert [entry["slot"] for entry in refused.value.detail["entries"]] == ["llm"]
+
+    @pytest.mark.asyncio
+    async def test_the_settings_show_the_model_in_use(self):
+        from orchestrator.services.session_resolved_config import (
+            read_session_resolved_config,
+        )
+
+        shown = await read_session_resolved_config(
+            self._store(_frozen_session()), {"id": _SESSION, "user_id": "u"}
+        )
+        assert shown["config"]["agent"]["auxiliary"]["model"] == "gpt-6-astra"

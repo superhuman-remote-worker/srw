@@ -503,6 +503,10 @@ The seed Job skips a row that the Cockpit would refuse, and logs the reason.
 - The auxiliary role does not have to use the chat model. A cheaper chat model
   with only the `auxiliary` capability, pinned as **Auxiliary**, keeps
   background work off the main model's budget.
+- When you switch a model off, a stateless Session that got it as its default
+  auxiliary model uses the current default from its next message on. One whose
+  main model is off takes no messages until someone chooses another model in its
+  settings. An open Session on a pinned agent notices neither until it resumes.
 
 SRW tunes prompts, context limits and reasoning settings per model family
 (`config/model_config_matrix.yaml`). A model from a family SRW does not know
