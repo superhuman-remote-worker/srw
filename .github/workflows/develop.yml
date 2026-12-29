@@ -929,7 +929,7 @@ jobs:
           echo "Test path detection: diffing $BASE..HEAD ($(git rev-list --count "$BASE..HEAD") commit(s))"
 
           if git diff --name-only "$BASE" HEAD -- \
-            'src/' 'tests/' 'config/' 'init.py' 'scripts/' 'policy/' '.github/workflows/' \
+            'src/' 'tests/' 'eval/kb_pictures/' 'config/' 'init.py' 'scripts/' 'policy/' '.github/workflows/' \
             'cli/' \
             '.github/actions/' \
             'docker/prepare-tokenizer-cache.py' \
