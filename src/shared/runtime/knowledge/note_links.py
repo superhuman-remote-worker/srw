@@ -195,6 +195,7 @@ class Link:
     code: bool = False
     related: bool = False
     embed: bool = False
+    label: str | None = None
 
     @property
     def slug(self) -> str:
@@ -310,16 +311,22 @@ def _code(body: str) -> bytearray:
     return mask
 
 
-def _target(raw: str, start: int, markdown: bool, **options: bool) -> Link | None:
+def _target(
+    raw: str, start: int, markdown: bool, label: str = "", **options: bool
+) -> Link | None:
     if not markdown:
-        raw = raw.partition("|")[0].rstrip("\\")
+        raw, _, label = raw.partition("|")
+        raw = raw.rstrip("\\")
     scan = _ESCAPE.sub("xx", raw) if markdown and "\\" in raw else raw
     raw = raw[: len(scan.partition("#")[0])]
     ref = raw.strip()
     if not ref or _external(ref):
         return None
     start += len(raw) - len(raw.lstrip())
-    return Link(ref, markdown, start, start + len(ref), **options)
+    label = storable_text(" ".join(label.split())[:500])
+    if not markdown and options.get("embed") and re.fullmatch(r"\d+(?:x\d+)?", label):
+        label = ""
+    return Link(ref, markdown, start, start + len(ref), label=label or None, **options)
 
 
 def _matches(body: str) -> Iterator[re.Match[str]]:
@@ -340,10 +347,19 @@ def body_links(body: str, *, related: bool = False) -> list[Link]:
     for match in _matches(body):
         matched = True
         kind = match.lastgroup
+        label = ""
+        if match["label"]:
+            start, end = match.span("label")
+            if match["label"].startswith("!["):
+                picture = _LINK.fullmatch(match.string, start + 1, end)
+                if picture and picture["label"] is not None:
+                    start, end = picture.span("label")
+            label = body[start:end]
         link = _target(
             body[slice(*match.span(kind))],
             match.start(kind),
             kind != "wiki",
+            label=label,
             angle=kind == "angle",
             embed=match.start() > 0 and body[match.start() - 1] == "!",
             code=bool(mask[match.start()]),

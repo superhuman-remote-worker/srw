@@ -44,7 +44,7 @@ class KnowledgeGitSnapshot(Protocol):
     """An immutable view of a knowledge repository at one git ref."""
 
     async def list_tree(self) -> list[dict[str, Any]]:
-        """Return safe Markdown blobs as ``{path, type, sha}`` entries."""
+        """Return tree entries including non-notes if the source lists files."""
 
     async def get_file(self, path: str) -> str | None:
         """Return a UTF-8 Markdown blob, or ``None`` when it is not in the tree."""
@@ -52,6 +52,8 @@ class KnowledgeGitSnapshot(Protocol):
 
 class KnowledgeGitSource(Protocol):
     """Provider-neutral source used by the KB reindexer."""
+
+    lists_files: bool
 
     async def get_head(self) -> str | None:
         """Resolve the configured branch (or remote default) to a commit SHA."""
@@ -1037,6 +1039,8 @@ class _GiteaSnapshot:
 class GiteaKnowledgeGitSource:
     """Thin source adapter over the native-project ``GiteaClient``."""
 
+    lists_files = True
+
     def __init__(
         self,
         gitea_client: object,
@@ -1156,6 +1160,8 @@ class _RemoteSnapshot:
 
 class RemoteKnowledgeGitSource:
     """Read an external git repository through disposable bare snapshots."""
+
+    lists_files = False
 
     def __init__(
         self,

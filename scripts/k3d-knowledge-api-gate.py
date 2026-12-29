@@ -24,6 +24,7 @@ Phases:
   read      lists by a header field, search by words and line by line, files
   changes   the feed while two applications write and somebody pushes with git;
             a copy kept from it ends as the list of files
+  file_index check the file rows and labels after a batch, push and delete
   history   move, delete and restore a note, read old texts, follow 130 commits
             and keep private files out of history
   structure rename a recipe with 20 links, move a folder of 30 notes, refuse,
@@ -158,12 +159,13 @@ def push(repo: str, work: str, message: str = "A push") -> list[str]:
     return done.stdout.splitlines()
 
 
-def psql(sql: str) -> str:
-    command = f"kubectl --context={CONTEXT} -n {NAMESPACE} exec -i srw-postgres-0"
+def psql(sql: str, *, vector: bool = False) -> str:
+    component, database = ("pgvector", "srw_vector") if vector else ("postgres", "srw")
+    command = f"kubectl --context={CONTEXT} -n {NAMESPACE} exec -i srw-{component}-0"
     done = subprocess.run(
         [
             *command.split(),
-            *"-c postgres -- psql -U postgres -d srw -At -v ON_ERROR_STOP=1".split(),
+            *f"-c {component} -- psql -U postgres -d {database} -At -v ON_ERROR_STOP=1".split(),
         ],
         input=sql,
         capture_output=True,
@@ -645,6 +647,127 @@ class Gate:
             f"({len(there)} files)",
             copy == there,
             {p: (copy.get(p), there.get(p)) for p in copy.keys() ^ there.keys()},
+        )
+
+    async def file_index(self) -> None:
+        folder = "knowledge/maps"
+        plan, key, photo = (
+            f"{folder}/{name}" for name in ("plan.svg", "key.txt", "gate.png")
+        )
+        svg = '<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"/>'
+        batch = await self.ask(
+            "POST",
+            f"{self.base}/changes",
+            200,
+            "write files and their notes together",
+            json={
+                "operations": [
+                    {"op": "put_file", "path": plan, "text": svg},
+                    {"op": "put_file", "path": key, "text": "North"},
+                    {
+                        "op": "create",
+                        "id": "park",
+                        "title": "Park",
+                        "folder": folder,
+                        "body": "![Park map](plan.svg) [Symbols](key.txt)",
+                    },
+                    {
+                        "op": "create",
+                        "id": "entry",
+                        "title": "Entry",
+                        "folder": folder,
+                        "body": "![[plan.svg|Route]] ![[gate.png|Entrance]]",
+                    },
+                ]
+            },
+        )
+
+        async def indexed(
+            commit: str, expected: dict[str, bytes], labels: list[str]
+        ) -> None:
+            deadline = time.monotonic() + 60
+            while True:
+                mark = await asyncio.to_thread(
+                    psql,
+                    f"SELECT files_commit FROM kb_index_watermark WHERE kb_id='{self.project}'",
+                    vector=True,
+                )
+                if mark == commit or time.monotonic() >= deadline:
+                    break
+                await asyncio.sleep(0.5)
+            self.check("the file index reached the commit", mark == commit, mark)
+            rows = psql(
+                f"""SELECT path, blob_sha, size FROM knowledge_files
+                    WHERE kb_id='{self.project}' AND path LIKE '{folder}/%' ORDER BY path""",
+                vector=True,
+            ).splitlines()
+            self.check(
+                "the index has exactly the expected files and versions",
+                rows
+                == [
+                    f"{path}|{blob_id(data)}|{len(data)}"
+                    for path, data in sorted(expected.items())
+                ],
+                rows,
+            )
+            links = psql(
+                f"""SELECT n.note_id, l.label, l.file_path FROM knowledge_file_links l
+                    JOIN knowledge_index n ON l.source_note_row=n.id
+                    WHERE l.kb_id='{self.project}' AND n.note_id IN ('park','entry')
+                    ORDER BY n.note_id, l.label""",
+                vector=True,
+            ).splitlines()
+            self.check(
+                "the notes keep their labels even when a file is absent",
+                links == labels,
+                links,
+            )
+
+        def sections() -> str:
+            return psql(
+                "SELECT count(*), count(embedding), count(*) FILTER "
+                "(WHERE embedding IS NULL AND embedding_version IS NOT NULL) "
+                f"FROM knowledge_chunks WHERE kb_id='{self.project}'",
+                vector=True,
+            )
+
+        files = {plan: svg.encode(), key: b"North"}
+        labels = [
+            "entry|Entrance|",
+            f"entry|Route|{plan}",
+            f"park|Park map|{plan}",
+            f"park|Symbols|{key}",
+        ]
+        await indexed(batch["commit"], files, labels)
+        # Give the embedder time to finish the notes before measuring a file-only change.
+        deadline = time.monotonic() + 60
+        before = sections()
+        while not before.endswith("|0") and time.monotonic() < deadline:
+            await asyncio.sleep(1)
+            before = sections()
+        [commit] = await asyncio.to_thread(
+            push,
+            self.repo,
+            f"echo {base64.b64encode(PNG).decode()} | base64 -d > {photo}",
+        )
+        await self.ask(
+            "POST", f"{self.base}/reindex", 202, "look at the pushed picture"
+        )
+        await indexed(commit, {**files, photo: PNG}, [labels[0] + photo, *labels[1:]])
+        after_push = sections()
+        gone = await self.ask(
+            "DELETE",
+            f"{self.base}/files/{photo}",
+            200,
+            "delete the pushed picture",
+            headers={**self.app, "If-Match": f'"{blob_id(PNG)}"'},
+        )
+        await indexed(gone["commit"], files, labels)
+        after_delete = sections()
+        self.check(
+            "the counts of sections and embedded sections stayed the same",
+            before == after_push == after_delete,
+            (before, after_push, after_delete),
         )
 
     async def history(self) -> None:
@@ -1616,6 +1739,7 @@ async def run(args: argparse.Namespace) -> int:
             gate.crowd,
             gate.read,
             gate.changes,
+            gate.file_index,
             gate.history,
             gate.structure,
             gate.files,

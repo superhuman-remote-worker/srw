@@ -358,3 +358,35 @@ async def test_dirty_vector_variants_still_require_operator_recovery(
             with pytest.raises(RuntimeError, match="dirty migration.*0025_"):
                 await run_migrations(pool, VECTOR_MIGRATIONS, dry_run=dry_run)
             assert await pool.fetch(LEDGER_QUERY) == before
+
+
+@pytest.mark.asyncio
+async def test_file_upgrade_preserves_live_skips_until_old_delete(
+    upgrade_pg_dsn, tmp_path
+):
+    async with _vector_database(upgrade_pg_dsn) as (_, cold_pool):
+        pool = await cold_pool()
+        for path in VECTOR_MIGRATIONS.glob("*.sql"):
+            if path.name < "0038_":
+                shutil.copyfile(path, tmp_path / path.name)
+        await run_migrations(pool, tmp_path)
+        kb = uuid4()
+        await pool.execute(
+            "INSERT INTO kb_index_watermark (kb_id, repo_name) VALUES ($1, 'garden')",
+            kb,
+        )
+        await pool.executemany(
+            "INSERT INTO knowledge_skipped_files (kb_id, path, blob_sha, reason) "
+            "VALUES ($1, 'knowledge/a.md', 'a', 'broken header')",
+            [(kb,), (uuid4(),)],
+        )
+        await run_migrations(pool, VECTOR_MIGRATIONS)
+        assert await pool.fetchval(
+            "SELECT files_commit IS NULL FROM kb_index_watermark"
+        )
+        assert [
+            r["kb_id"]
+            for r in await pool.fetch("SELECT kb_id FROM knowledge_skipped_files")
+        ] == [kb]
+        await pool.execute("DELETE FROM kb_index_watermark WHERE kb_id = $1", kb)
+        assert not await pool.fetch("SELECT * FROM knowledge_skipped_files")
