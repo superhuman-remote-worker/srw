@@ -307,7 +307,8 @@ call) to Asterisk, so Asterisk needs an address on your LAN:
 The phone-line connector needs no **greeting delay** (`greeting_delay_ms`). Without
 one, the gateway and `gpt-live-1.2` get the greeting as soon as the call runs, and
 `gpt-live-1`, which needs a wait, after 1.5 seconds. If you set one, it counts for
-every voice on the line.
+every voice on the line. A line that was set up in the Cockpit before SRW 0.7.0 has
+the old default, 1500, saved: clear the field, or `gpt-live-1.2` greets twice.
 
 A line can hang up by itself when nobody speaks any more: set `idle_hangup_s` in
 the phone-line connector (1 to 600 seconds; 0, the default, never). It never
