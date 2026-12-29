@@ -1057,6 +1057,25 @@ CREATE TABLE public.knowledge_file_links (
 
 
 --
+-- Name: knowledge_file_vectors; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.knowledge_file_vectors (
+    kb_id uuid NOT NULL,
+    blob_sha text NOT NULL,
+    part integer DEFAULT 0 NOT NULL,
+    stamp text NOT NULL,
+    dimensions integer,
+    embedding public.halfvec,
+    embed_attempts integer DEFAULT 0 NOT NULL,
+    embed_after timestamp with time zone,
+    embed_error text,
+    final boolean DEFAULT false NOT NULL,
+    CONSTRAINT knowledge_file_vectors_check CHECK (((embedding IS NULL) OR (public.vector_dims(embedding) = dimensions)))
+);
+
+
+--
 -- Name: knowledge_files; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -1459,6 +1478,14 @@ ALTER TABLE ONLY public.knowledge_file_link_notes
 
 ALTER TABLE ONLY public.knowledge_file_links
     ADD CONSTRAINT knowledge_file_links_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: knowledge_file_vectors knowledge_file_vectors_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.knowledge_file_vectors
+    ADD CONSTRAINT knowledge_file_vectors_pkey PRIMARY KEY (kb_id, blob_sha, part, stamp);
 
 
 --
@@ -2156,6 +2183,14 @@ ALTER TABLE ONLY public.knowledge_file_link_notes
 
 ALTER TABLE ONLY public.knowledge_file_links
     ADD CONSTRAINT knowledge_file_links_source_note_row_fkey FOREIGN KEY (source_note_row) REFERENCES public.knowledge_index(id) ON DELETE CASCADE;
+
+
+--
+-- Name: knowledge_file_vectors knowledge_file_vectors_kb_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.knowledge_file_vectors
+    ADD CONSTRAINT knowledge_file_vectors_kb_id_fkey FOREIGN KEY (kb_id) REFERENCES public.kb_index_watermark(kb_id) ON DELETE CASCADE;
 
 
 --
