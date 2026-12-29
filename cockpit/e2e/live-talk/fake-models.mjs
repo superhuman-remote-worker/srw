@@ -52,6 +52,8 @@ export class FakeModels {
         return [200, {families: ['default', 'elevenlabs'], defaults: {}}];
       case 'GET providers/defaults':
         return [200, {}];
+      case 'GET providers/embedding':
+        return [200, {text: null, pictures: null, mode: 'text', pictures_outside: null, notes: null}];
       case 'GET providers/subscriptions/availability':
         return [200, {available: false, reachable: false, error: null, account_count: 0, accounts: [], models: [], proxy_url: '', endpoint_id: null}];
       case 'GET helm-managed':

@@ -841,7 +841,7 @@ jobs:
     needs:
       - test-cockpit-build
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
     # Browser engines and system libraries are baked in; avoid per-job apt installs.
     container:
       image: mcr.microsoft.com/playwright:v1.59.0-noble

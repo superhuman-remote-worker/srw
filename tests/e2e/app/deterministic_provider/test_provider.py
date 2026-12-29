@@ -13,6 +13,7 @@ import pytest_asyncio
 import yaml
 import uvicorn
 
+from shared.embedding_recipes import embedding_request
 from tests.e2e.app.deterministic_provider.provider import (
     CHAT_MODEL_ID,
     EMBEDDING_DIMENSIONS,
@@ -1811,11 +1812,16 @@ async def test_armed_window_answers_and_accounts_every_expected_probe(
     control: httpx.AsyncClient,
     inference: httpx.AsyncClient,
 ) -> None:
-    armed = await arm_probe_window(control, "attach-dual-001", 2)
+    armed = await arm_probe_window(control, "attach-dual-001", 3)
     assert armed.status_code == 201
-    assert armed.json()["expected_probes"] == 2
+    assert armed.json()["expected_probes"] == 3
 
-    for request in (PROBE_REQUEST, {**PROBE_REQUEST, "input": ["dimension probe"]}):
+    for request in (
+        PROBE_REQUEST,
+        {**PROBE_REQUEST, "input": ["dimension probe"]},
+        # The model catalog's test before an embedding model becomes a default.
+        embedding_request(EMBEDDING_MODEL_ID, "ping", "content", "none"),
+    ):
         response = await inference.post("/v1/embeddings", json=request)
         assert response.status_code == 200
         body = response.json()
@@ -1825,11 +1831,11 @@ async def test_armed_window_answers_and_accounts_every_expected_probe(
         assert all(isinstance(value, float) for value in vector)
 
     state = (await control.get("/control/probe-windows/attach-dual-001")).json()
-    assert state["consumed_probes"] == 2
+    assert state["consumed_probes"] == 3
     assert state["excess_probes"] == 0
     assert state["settled"] is True
-    assert [call["outcome"] for call in state["calls"]] == ["success", "success"]
-    assert [call["sequence"] for call in state["calls"]] == [1, 2]
+    assert [call["outcome"] for call in state["calls"]] == ["success"] * 3
+    assert [call["sequence"] for call in state["calls"]] == [1, 2, 3]
     overview = (await control.get("/control/scenarios")).json()
     assert overview["unscoped_unexpected_calls"] == 0
     assert overview["active_probe_window"] == "attach-dual-001"

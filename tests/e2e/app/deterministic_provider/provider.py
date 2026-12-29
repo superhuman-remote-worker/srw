@@ -66,6 +66,9 @@ _MAX_UNSCOPED_DIAGNOSTICS: Final = 4096
 # session attach (and worker memory initialisation), without any run
 # correlation. Only this exact request shape can be absorbed by a probe window.
 STARTUP_PROBE_INPUT: Final = "dimension probe"
+#: What the model catalog sends before an embedding model becomes a default.
+CATALOG_PROBE_INPUT: Final = "ping"
+_STARTUP_PROBE_INPUTS: Final = (STARTUP_PROBE_INPUT, CATALOG_PROBE_INPUT)
 _STARTUP_PROBE_KEYS: Final = frozenset({"model", "input", "encoding_format"})
 _STARTUP_PROBE_FORMATS: Final = frozenset({"base64", "float"})
 _MAX_PROBE_WINDOWS: Final = 256
@@ -1672,13 +1675,15 @@ def _observed_at() -> str:
 
 
 def _is_startup_probe(payload: dict[str, Any]) -> bool:
-    """The exact uncorrelated request ``verify_dimensions()`` makes."""
+    """An exact uncorrelated request of ``verify_dimensions()`` or the catalog."""
 
     raw_input = payload.get("input")
+    if isinstance(raw_input, list) and len(raw_input) == 1:
+        raw_input = raw_input[0]
     return bool(
         set(payload) <= _STARTUP_PROBE_KEYS
         and payload.get("model") == EMBEDDING_MODEL_ID
-        and (raw_input == STARTUP_PROBE_INPUT or raw_input == [STARTUP_PROBE_INPUT])
+        and raw_input in _STARTUP_PROBE_INPUTS
         and payload.get("encoding_format", "float") in _STARTUP_PROBE_FORMATS
     )
 

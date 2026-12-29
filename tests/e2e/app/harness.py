@@ -2556,6 +2556,45 @@ class ApplicationE2EHarness:
         self._attest_cloud_backend_after_rollout(ledger, profile)
         self._mark_layer(ledger, "helm-workloads")
 
+    @contextmanager
+    def _seed_probe_window(self, ledger: dict[str, Any]) -> Iterator[None]:
+        """Expect the one test request that the model seed makes.
+
+        The seed tests an embedding model before it becomes the default, while
+        no scenario is armed. None or two requests fail the run.
+        """
+        headers = {
+            "Authorization": (
+                f"Bearer {self._load_secrets(ledger).provider_control_token}"
+            )
+        }
+        window_id = f"seed-{str(ledger['run_id'])[-12:]}"
+
+        def control(method: str, suffix: str = "", **request: Any) -> Any:
+            with PortForward(
+                kubeconfig=self._kubeconfig(ledger),
+                namespace=NAMESPACE,
+                resource="deployment/srw-e2e-model-fixture",
+                remote_port=8001,
+            ) as forward:
+                assert forward.local_port is not None
+                _, body = _http_request(
+                    f"http://127.0.0.1:{forward.local_port}"
+                    f"/control/probe-windows/{window_id}{suffix}",
+                    method=method,
+                    headers=headers,
+                    **request,
+                )
+            return _json_body(body, label="provider seed-probe window")
+
+        control("POST", "/arm", json_body={"expected_probes": 1}, expected=(201,))
+        yield
+        window = control("DELETE")
+        if not isinstance(window, dict) or window.get("settled") is not True:
+            raise HarnessError(
+                "the model seed did not test its embedding model exactly once"
+            )
+
     def _attest_cloud_backend_after_rollout(
         self, ledger: dict[str, Any], profile: ApplicationE2EProfile
     ) -> None:
@@ -2923,7 +2962,8 @@ class ApplicationE2EHarness:
         self.create_cluster(ledger)
         self.build_and_import_images(ledger)
         self.create_secrets_and_fixture(ledger)
-        self.deploy_chart(ledger)
+        with self._seed_probe_window(ledger):
+            self.deploy_chart(ledger)
         self.create_keycloak_users(ledger)
         self.provider_preflight(ledger)
         self._mark_layer(ledger, "ready-for-playwright")
