@@ -281,6 +281,7 @@ def test_distribution_inventory_tracks_actual_bundles_and_notices(tmp_path, prel
     build.distribution(tmp_path, [image], [digest] if preloaded else None, [])
     directory = tmp_path / "distribution"
     assert (directory / "k3s/NOTICES.txt").stat().st_size > 100_000
+    assert (directory / "k3s/alpine-libseccomp/APKBUILD").is_file()
     for name in ("NOTICE", "LICENSE", "THIRD_PARTY_LICENSES.md"):
         assert (directory / name).read_bytes() == (ROOT / name).read_bytes()
     lines = (directory / "inventory.txt").read_text().splitlines()
@@ -314,6 +315,8 @@ def test_the_k3s_notices_and_sources_belong_to_the_base_and_cover_the_copyleft()
     for checksum, name, url in sources:
         assert re.fullmatch("[0-9a-f]{64}", checksum)
         assert "/" not in name and url.startswith("https://")
+        # It answers GitHub's runners with 418, which stopped a trial build.
+        assert "alpinelinux.org" not in url
 
 
 def test_a_new_k3s_base_needs_new_notices(monkeypatch):

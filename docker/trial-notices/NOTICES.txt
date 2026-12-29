@@ -8,7 +8,8 @@ covered by /opt/srw/distribution/LICENSE. Everything else in this image is
 the unchanged K3s image named above, which contains the components below.
 The source archives of the components under the GPL, LGPL and MPL, with
 the build scripts and patches used for them, are in the image:
-/opt/srw/distribution/k3s/sources (listed in ../sources.txt).
+/opt/srw/distribution/k3s/sources (listed in ../sources.txt). Alpine's
+recipe and patches for libseccomp are in ../alpine-libseccomp.
 
 Components (name, version, licence, where)
 ==============================================================================

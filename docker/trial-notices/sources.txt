@@ -1,9 +1,5 @@
 # docker.io/rancher/k3s:v1.36.7-k3s1@sha256:554a006738a9a290295ac4bcd3c14ec850e75da3bec7b112da4131d5f9ab202f
 # sha256  file  url (written by scripts/trial-notices.py)
-64cb585ea9619879ac3cc4246db0e0291ae961ef887b75369d86390a3fe02ea4  alpine-libseccomp-2.6.1_APKBUILD  https://gitlab.alpinelinux.org/alpine/aports/-/raw/3e05bdc04e1cd023978e0671150ac6190076169b/main/libseccomp/APKBUILD
-f065f3759f1f66c064edb8a6ff70778f28d36b63588d4435c6ccddd84b9d6f97  alpine-libseccomp-2.6.1_busybox.patch  https://gitlab.alpinelinux.org/alpine/aports/-/raw/3e05bdc04e1cd023978e0671150ac6190076169b/main/libseccomp/busybox.patch
-24688c40e3bc33338a49f6ce4ff7038fb48848fc4f3be1cfe0cd574e1cab6ab3  alpine-libseccomp-2.6.1_py-shared.patch  https://gitlab.alpinelinux.org/alpine/aports/-/raw/3e05bdc04e1cd023978e0671150ac6190076169b/main/libseccomp/py-shared.patch
-e133750447fcf0f84504d7dff4a915e357cfce9961576c57fe63df669f8dc58a  alpine-libseccomp-2.6.1_remove-redefinition-prctl.patch  https://gitlab.alpinelinux.org/alpine/aports/-/raw/3e05bdc04e1cd023978e0671150ac6190076169b/main/libseccomp/remove-redefinition-prctl.patch
 9a0f33022512709eb876db2c27943b0e2acfe2d67616cd3882e0d8ce251cd8d1  buildroot-2025.02.18.tar.gz  https://github.com/buildroot/buildroot/archive/refs/tags/2025.02.18.tar.gz
 3311dff32e746499f4df0d5df04d7eb396382d7e108bb9250e7b519b837043a4  busybox-1.37.0.tar.bz2  https://sources.buildroot.net/busybox/busybox-1.37.0.tar.bz2
 099debcf57e81690ced57f516b493588a73518f48c14d656f823b29b4fc24b5d  conntrack-tools-1.4.7.tar.bz2  https://sources.buildroot.net/conntrack-tools/conntrack-tools-1.4.7.tar.bz2

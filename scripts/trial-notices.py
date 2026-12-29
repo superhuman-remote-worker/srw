@@ -2,11 +2,14 @@
 """Record the licence notices and the source archives of the trial's K3s base.
 
 Run it after changing the FROM line of docker/Dockerfile.trial. It needs Docker,
-Go and network access, takes a few minutes, and rewrites two committed files:
+Go and network access, takes a few minutes, and rewrites the committed files:
 
 * docker/trial-notices/NOTICES.txt: the components and their licence texts
 * docker/trial-notices/sources.txt: the source archives, by checksum, which
   scripts/build-trial.py puts into the image next to the binaries
+
+and docker/trial-notices/alpine-libseccomp, Alpine's recipe and patches for the
+libseccomp in runc.
 """
 
 from __future__ import annotations
@@ -107,7 +110,8 @@ class Notices:
             "the unchanged K3s image named above, which contains the components below.",
             "The source archives of the components under the GPL, LGPL and MPL, with",
             "the build scripts and patches used for them, are in the image:",
-            "/opt/srw/distribution/k3s/sources (listed in ../sources.txt).",
+            "/opt/srw/distribution/k3s/sources (listed in ../sources.txt). Alpine's",
+            "recipe and patches for libseccomp are in ../alpine-libseccomp.",
             "",
             "Components (name, version, licence, where)",
             rule,
@@ -282,7 +286,7 @@ def collect_buildroot(notices: Notices, k3s_root: str, work: Path):
     return sources
 
 
-def alpine_recipe(package: str, version: str, k3s: str) -> list[tuple[str, str, bytes]]:
+def alpine_recipe(package: str, version: str, k3s: str) -> dict[str, bytes]:
     """Alpine's build recipe and patches for a library linked into K3s."""
     dockerfile = raw("k3s-io/k3s", k3s, "Dockerfile")
     branch = re.search(r"^ARG GOLANG=\S+alpine([\d.]+)", dockerfile, re.M)[1]
@@ -299,15 +303,11 @@ def alpine_recipe(package: str, version: str, k3s: str) -> list[tuple[str, str, 
         if f"\npkgver={version}\n" not in recipe.decode():
             continue
         listed = re.search(r'^source="(.*?)"', recipe.decode(), re.M | re.S)[1]
-        files = ["APKBUILD", *(name for name in listed.split() if "/" not in name)]
-        return [
-            (
-                f"alpine-{package}-{version}_{name}",
-                f"{base}/{name}",
-                fetch(f"{base}/{name}"),
-            )
-            for name in files
-        ]
+        patches = [name for name in listed.split() if "/" not in name]
+        return {
+            "APKBUILD": recipe,
+            **{name: fetch(f"{base}/{name}") for name in patches},
+        }
     raise ValueError(f"Alpine {branch} has no {package} {version}")
 
 
@@ -356,7 +356,12 @@ def main():
         f"v{seccomp}/libseccomp-{seccomp}.tar.gz"
     )
     sources.append((f"libseccomp-{seccomp}.tar.gz", url, fetch(url)))
-    sources += alpine_recipe("libseccomp", seccomp, k3s)
+    # Committed, not downloaded by the build: Alpine's server refuses GitHub's
+    # runners.
+    shutil.rmtree(OUT / "alpine-libseccomp", ignore_errors=True)
+    (OUT / "alpine-libseccomp").mkdir(parents=True)
+    for name, content in alpine_recipe("libseccomp", seccomp, k3s).items():
+        (OUT / "alpine-libseccomp" / name).write_bytes(content)
     notices.add(
         "libseccomp", seccomp, "LGPL-2.1", "/bin/runc",
         [raw("seccomp/libseccomp", f"v{seccomp}", "LICENSE")],
