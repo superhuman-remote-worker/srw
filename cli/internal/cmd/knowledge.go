@@ -282,8 +282,9 @@ func (a *App) knowledgeSearch() *cobra.Command {
 			"count; --mode exact finds a text and --mode regex a regular expression, both line\n" +
 			"by line and in any upper or lower case. Without --status only active notes are\n" +
 			"searched, and without --kb every knowledge base you can reach.\n" +
-			"Files match paths and link labels. Find up to five alongside the notes,\n" +
-			"or use --kind file to apply --limit to files.",
+			"Files match paths and link labels. With a picture model, hybrid search also\n" +
+			"finds pictures by what they show. Up to five files appear beside the notes.\n" +
+			"Use --kind file to apply --limit to files and include weaker picture matches.",
 		Example: "  srw kb search 'how do we renew certificates'\n" +
 			"  srw kb search --kb Home --mode exact -- '- [ ]'\n" +
 			"  srw kb search --tag recipe --mode words soup\n" +
@@ -372,9 +373,11 @@ func (a *App) printHits(format output.Format, raw []byte) error {
 				} `json:"incoming"`
 			} `json:"links"`
 		} `json:"files"`
-		Notice  *string  `json:"notice"`
-		Unknown []string `json:"unknown_properties"`
-		Total   int      `json:"total"`
+		Notice       *string  `json:"notice"`
+		FilesNotice  *string  `json:"files_notice"`
+		PendingFiles int      `json:"pending_files"`
+		Unknown      []string `json:"unknown_properties"`
+		Total        int      `json:"total"`
 	}
 	if err := json.Unmarshal(raw, &answer); err != nil {
 		return exit.New(exit.Failed, "%s did not answer search hits", routes.KnowledgeSearch.Path)
@@ -382,6 +385,14 @@ func (a *App) printHits(format output.Format, raw []byte) error {
 	// A person and a script both need to know when less was searched.
 	if answer.Notice != nil {
 		fmt.Fprintf(a.Err, "note: %s.\n", *answer.Notice)
+	}
+	if answer.FilesNotice != nil {
+		fmt.Fprintf(a.Err, "note: %s.\n", clean(*answer.FilesNotice))
+	}
+	if answer.PendingFiles == 1 {
+		fmt.Fprintln(a.Err, "1 picture is not ready yet.")
+	} else if answer.PendingFiles > 1 {
+		fmt.Fprintf(a.Err, "%d pictures are not ready yet.\n", answer.PendingFiles)
 	}
 	a.warnUnknownFields(answer.Unknown)
 	switch format {

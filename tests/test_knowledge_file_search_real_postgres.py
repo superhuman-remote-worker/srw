@@ -1,5 +1,6 @@
 """File search from the HTTP request through the sweep to PostgreSQL."""
 
+import asyncio
 import hashlib
 import json
 import statistics
@@ -8,8 +9,9 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from orchestrator.services import knowledge_bases
+from orchestrator.services import knowledge_bases, knowledge_index
 from shared.runtime.services import knowledge_queries
+from shared.runtime.services.embedding_service import EmbeddingService
 from tests._forge_fake import blob_id
 from tests._kb_api import (  # noqa: F401
     BASE,
@@ -34,17 +36,57 @@ BEFORE = {
 }
 
 
-async def test_note_results(api):
+@pytest.mark.parametrize("model", ["off", "ready", "slow", "dead"])
+async def test_note_results(api, model, monkeypatch):
+    async def ask(text):
+        if model == "slow":
+            await asyncio.sleep(10)
+        if model == "dead":
+            raise ConnectionError
+        return [1.0, 0.0] + [0.0] * 4094
+
+    if model != "off":
+        picture = EmbeddingService(
+            model="picture",
+            api_key="fixture",
+            expected_dimensions=2,
+            picture_settings={"min_score": 0.5},
+        )
+        picture.embed_query = ask
+        monkeypatch.setattr(
+            knowledge_index, "build_kb_picture_service", AsyncMock(return_value=picture)
+        )
+        if model == "slow":
+            monkeypatch.setattr(
+                knowledge_bases, "QUERY_EMBEDDING_TIMEOUT_SECONDS", 0.04
+            )
     api.forge.write_outside(REPO, "knowledge/milk bread party.jpg", b"picture")
     await api.sweep()
+    if model != "off":
+        await api.pool.execute(
+            """INSERT INTO knowledge_file_vectors(kb_id, blob_sha, stamp, dimensions, embedding)
+               SELECT kb_id, blob_sha, $1, 2, '[1,0]' FROM knowledge_files
+               WHERE path = 'knowledge/photo.png'""",
+            knowledge_index.picture_stamp(picture),
+        )
     await api.pool.execute("UPDATE knowledge_index SET modified_at = changed_at")
     for mode, before in BEFORE.items():
         digest = hashlib.sha256()
         for query in ("milk", "party", "bread"):
             result = await api.search(query=query, mode=mode)
-            assert result.pop("files")[0]["path"] == "knowledge/milk bread party.jpg"
+            files = result.pop("files")
+            assert files[0]["path"] == "knowledge/milk bread party.jpg"
+            assert len(files) == (2 if mode == "hybrid" and model == "ready" else 1)
+            assert result.pop("pending_files") == (0 if model == "off" else 1)
+            notice = result.pop("files_notice")
+            assert bool(notice) == (mode == "hybrid" and model in ("slow", "dead"))
             notes = await api.search(query=query, mode=mode, kind="note")
-            assert notes == {**result, "files": []}
+            assert notes == {
+                **result,
+                "files": [],
+                "files_notice": None,
+                "pending_files": 0,
+            }
             data = json.dumps(
                 result, ensure_ascii=False, separators=(",", ":")
             ).replace(str(HOME), "HOME")

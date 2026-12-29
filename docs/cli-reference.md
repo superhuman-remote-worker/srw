@@ -953,8 +953,9 @@ Search by meaning and words, as the agents do. With --mode words only words
 count; --mode exact finds a text and --mode regex a regular expression, both line
 by line and in any upper or lower case. Without --status only active notes are
 searched, and without --kb every knowledge base you can reach.
-Files match paths and link labels. Find up to five alongside the notes,
-or use --kind file to apply --limit to files.
+Files match paths and link labels. With a picture model, hybrid search also
+finds pictures by what they show. Up to five files appear beside the notes.
+Use --kind file to apply --limit to files and include weaker picture matches.
 ```
 
 | Flag | Meaning |

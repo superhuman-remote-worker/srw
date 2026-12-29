@@ -67,7 +67,7 @@ async def build_kb_picture_service(
         env, model_id=model_id, capability="media_embedding"
     )
     return _service_from_profile(
-        dependencies, env, (row.get("params_json") or {}).get("embedding")
+        dependencies, env, (row.get("params_json") or {}).get("embedding") or {}
     )
 
 

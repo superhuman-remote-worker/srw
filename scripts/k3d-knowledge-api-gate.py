@@ -758,6 +758,8 @@ class Gate:
         self.check(
             "the reading token finds the map and both notes that show it",
             found["hits"] == []
+            and found["pending_files"] == 0
+            and "files_notice" in found
             and [f["path"] for f in found["files"]] == [plan]
             and found["files"][0]["version"] == blob_id(svg.encode())
             and found["files"][0]["links"] == listed["files"][0]["links"]

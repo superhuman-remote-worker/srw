@@ -12,8 +12,14 @@ import pytest_asyncio
 from orchestrator.application.preparation import runtime_connectors
 from orchestrator.routers import mail_runtime, session_runtime_knowledge
 from orchestrator.security import access
-from orchestrator.services import kb_files, knowledge_bases, runtime_actor
+from orchestrator.services import (
+    kb_files,
+    knowledge_bases,
+    knowledge_index,
+    runtime_actor,
+)
 from shared.connectors.platform import project_kb_key
+from shared.runtime.services.embedding_service import EmbeddingService
 from shared.runtime_actor import RUNTIME_ACTOR_HEADER
 from tests._forge_fake import Symlink
 from tests._kb_api import HOME, REPO, postgres, stage  # noqa: F401
@@ -45,14 +51,13 @@ async def web(api, db, monkeypatch):
     )
     # Every project would answer with the picture if a scope check were missing.
     repo = await knowledge_bases.resolve_kb_repo(db, str(HOME))
-    monkeypatch.setattr(
-        knowledge_bases, "resolve_kb_repo", AsyncMock(return_value=repo)
-    )
     api.forge.push(
         REPO, {PATH: DATA, "knowledge/menu.md": "![[photo.png]] [Bowl](photo.png)"}
     )
     api.http.headers["X-Internal-Key"] = "local"
-    return api.http
+    # Restore the API fixture's resolver before that fixture itself unwinds.
+    with patch.object(knowledge_bases, "resolve_kb_repo", AsyncMock(return_value=repo)):
+        yield api.http
 
 
 async def read(web, project, path=PATH):
@@ -209,6 +214,34 @@ async def test_search_only_the_selected_bases(web, db, home):
         body["bases"] = [home.project]
         assert (await web.post(f"{ROOT}/search-files", json=body)).status_code == 403
         search.assert_awaited_once()
+
+
+async def test_runtime_picture_search(web, api, db, home):
+    actor = await session(db, home)
+    web.headers[RUNTIME_ACTOR_HEADER] = actor.access_credential
+    await api.sweep(UUID(home.project))
+    pictures = EmbeddingService(
+        model="picture", api_key="fixture", expected_dimensions=2
+    )
+    pictures.embed_query = AsyncMock(return_value=[1.0, 0.0] + [0.0] * 4094)
+    await api.pool.execute(
+        """INSERT INTO knowledge_file_vectors(kb_id, blob_sha, stamp, dimensions, embedding)
+           SELECT kb_id, blob_sha, $1, 2, '[1,0]' FROM knowledge_files WHERE path=$2""",
+        knowledge_index.picture_stamp(pictures),
+        PATH,
+    )
+    with patch.object(
+        knowledge_index, "build_kb_picture_service", AsyncMock(return_value=pictures)
+    ):
+        for question in ("blue", "bowl"):
+            response = await web.post(
+                f"{ROOT}/search-files",
+                json={"query": question, "bases": [home.project, str(HOME)]},
+            )
+            (file,) = response.json()["files"]
+            assert file["path"] == PATH and file["kb_id"] == home.project
+            assert file.get("picture_only", False) == (question == "blue")
+            assert file["links"]["incoming"][0]["id"] == "menu"
 
 
 async def test_paths_internal_gate_size_and_budget(web, api, db, home):

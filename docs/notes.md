@@ -18,11 +18,19 @@ page address to share the note with another project member.
 
 ## Find a picture or a file
 
-Search for a word in the file name, folder or link label. For example,
-`![Garden plan](IMG_2041.jpg)` lets you find the picture by searching for
-`garden` or `2041`. The words in the picture itself are not searched.
-Clear any type or tag filters to include files. From the command line,
-use [`srw kb search --kind file garden`](cli.md#knowledge-bases).
+With a picture model enabled, describe what you remember, such as
+**a blue bowl on a table**. Search can find a picture even if its name
+is `IMG_2041.jpg`. Open a result to see which notes show it.
+
+You can always search for a word in the file name, folder or link label.
+For example, `![Garden plan](IMG_2041.jpg)` matches `garden` or `2041`.
+Clear any type or tag filters to include files. If pictures are still
+being indexed, the results tell you how many are waiting. If the model
+doesn't answer, you still get matches by name and label.
+
+An ordinary search shows up to five files. Choose **Show all** or use
+[`srw kb search --kind file garden`](cli.md#knowledge-bases) to include
+the closest pictures even when the match is weak.
 
 ## Write and link notes
 

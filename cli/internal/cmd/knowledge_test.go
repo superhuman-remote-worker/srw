@@ -314,6 +314,16 @@ func TestKnowledgeSearchFiles(t *testing.T) {
 	}
 }
 
+func TestKnowledgeSearchPictureNotice(t *testing.T) {
+	h := newHarness(t)
+	h.login()
+	h.record("POST /api/knowledge/search", 200, json.RawMessage(`{"hits":[],"files":[],"files_notice":"Pictures were searched by name only, because the picture model did not answer","pending_files":3}`))
+	out, errOut, code := h.run("", "kb", "search", "summer", "-o", "name")
+	if code != 0 || out != "" || !strings.Contains(errOut, "the picture model did not answer") || !strings.Contains(errOut, "3 pictures are not ready yet") {
+		t.Fatalf("code %d, out %q, err %q", code, out, errOut)
+	}
+}
+
 func TestKnowledgeSearchOldServer(t *testing.T) {
 	h := newHarness(t)
 	h.login()

@@ -282,6 +282,7 @@ class EmbeddingService:
         self.model = wire_model_id(self.model, self.base_url)
 
         self.recipe = recipe or recipe_for_model(self.model)
+        self._picture_model = picture_settings is not None
         self.min_score = (picture_settings or {}).get(
             "min_score", min_score_for_model(self.model)
         )
@@ -362,19 +363,25 @@ class EmbeddingService:
 
     async def embed_query(self, text: str) -> List[float]:
         """Embed a question for retrieval."""
+        if self._picture_model:
+            return self._padded(await self._embed_media(self._query_prefix + text))
         return await self._embed_one(self._query_prefix + text)
 
     async def embed_picture(self, data: bytes, media_type: str) -> list[float]:
         """One request. The worker owns retries and stores the original length."""
+        vector = await self._embed_media(picture_content(data, media_type))
+        self._check_dimensions(vector)
+        return vector
+
+    async def _embed_media(self, item: str | list[dict]) -> list[float]:
+        """Use the same single request and response checks as the model probe."""
         self._fail_fast_if_degraded()
         result = await self._client.with_options(max_retries=0).post(
             "/embeddings",
-            body={"model": self.model, "input": picture_content(data, media_type)},
+            body={"model": self.model, "input": item},
             cast_to=object,
         )
-        vector = single_vector(result)
-        self._check_dimensions(vector)
-        return vector
+        return single_vector(result)
 
     def same_model(self, other: "EmbeddingService") -> bool:
         """Can the two searches share one embed_query result?"""

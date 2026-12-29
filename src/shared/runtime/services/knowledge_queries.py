@@ -614,6 +614,14 @@ _FILE_WORDS = """
 """
 
 
+_FILE_FILTER = """
+    f.kb_id = ANY($1::uuid[])
+    AND ($4::text IS NULL OR starts_with(f.path, $4))
+    AND ($5::timestamptz IS NULL OR f.changed_at >= $5)
+    AND ($6::timestamptz IS NULL OR f.changed_at < $6)
+"""
+
+
 async def find_files(
     db: Any,
     kb_ids: Sequence[uuid.UUID],
@@ -654,10 +662,7 @@ async def find_files(
         {_FILE_WORDS if words else ""}
         SELECT f.kb_id, f.path, f.blob_sha, f.size, f.changed_at
         FROM knowledge_files f {source}
-        WHERE f.kb_id = ANY($1::uuid[])
-          AND ($4::text IS NULL OR starts_with(f.path, $4))
-          AND ($5::timestamptz IS NULL OR f.changed_at >= $5)
-          AND ($6::timestamptz IS NULL OR f.changed_at < $6)
+        WHERE {_FILE_FILTER}
           {condition}
         ORDER BY {order} f.changed_at DESC NULLS LAST, f.kb_id, f.path COLLATE "C"
         LIMIT $3::int
@@ -668,6 +673,50 @@ async def find_files(
             # Even an empty index must reject a bad expression.
             await conn.fetchval("SELECT '' ~* ('(?n)' || $1::text)", params[1])
         return await conn.fetch(statement, *params)
+
+
+# Each stamp has its own vector length. Keep distance out of WHERE, where
+# PostgreSQL may evaluate it before checking the stamp. Materialize only the
+# small result columns so the window counts need not buffer the embeddings.
+_PICTURES = rf"""
+    WITH pictures AS MATERIALIZED (
+        SELECT f.kb_id, f.path, f.blob_sha, f.size, f.changed_at,
+               v.embedding <=> $3::halfvec AS distance,
+               v.embedding IS NULL AND v.final IS NOT TRUE AS pending
+        FROM knowledge_files f
+        LEFT JOIN knowledge_file_vectors v
+          ON v.kb_id = f.kb_id AND v.blob_sha = f.blob_sha
+         AND v.kb_id = ANY($1::uuid[]) AND v.part = 0 AND v.stamp = $2
+        WHERE {_FILE_FILTER}
+          AND f.path ~* '\.(jpe?g|png|gif|webp)$'
+    )
+    SELECT *, count(distance) OVER () AS compared,
+           count(*) FILTER (WHERE pending) OVER () AS pending_files
+    FROM pictures
+    ORDER BY distance, kb_id, path COLLATE "C"
+    LIMIT $7
+"""
+
+
+async def find_pictures(
+    db: Any,
+    kb_ids: Sequence[uuid.UUID],
+    stamp: str,
+    vector: list[float] | None,
+    wanted: NoteFilter,
+    limit: int,
+) -> list:
+    """With no query vector, only count pictures still waiting for this model."""
+    return await db.fetch(
+        _PICTURES,
+        list(kb_ids),
+        stamp,
+        vector,
+        wanted.path_prefix,
+        wanted.modified_after,
+        wanted.modified_before,
+        limit if vector is not None else 1,
+    )
 
 
 async def read_file_links(db: Any, files: Sequence[tuple[uuid.UUID, str]]) -> dict:
@@ -716,6 +765,7 @@ __all__ = [
     "SearchWeights",
     "escape_like",
     "find_files",
+    "find_pictures",
     "line_search_sql",
     "list_notes_page",
     "read_file_links",

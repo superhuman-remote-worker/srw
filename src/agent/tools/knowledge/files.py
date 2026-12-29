@@ -164,7 +164,8 @@ def _search(
             raise ValueError("File search unavailable")
         for file in response.json()["files"]:
             path = bases[file["kb_id"]] + file["path"]
-            lines[path] = _line(file, path)
+            prefix = "may show it — " if file.get("picture_only") else ""
+            lines[path] = prefix + _line(file, path)
             if len(lines) == 3:
                 break
         if len(lines) == 3:

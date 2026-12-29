@@ -8,7 +8,8 @@ import httpx
 import pytest
 import pytest_asyncio
 
-from orchestrator.services import kb_materialize
+from orchestrator.services import kb_materialize, knowledge_index
+from shared.runtime.services.embedding_service import EmbeddingService
 from shared.orch_surface.client import AsyncCockpitClient
 from tests._kb_api import HOME, REPO, postgres, stage  # noqa: F401
 
@@ -226,3 +227,20 @@ async def test_file_paths_follow_notes(api, tools):
     assert "No knowledge" not in alone
     assert alone.endswith("Files:\n  knowledge/walk.pdf (3 bytes)")
     assert "Files:" not in await server.search_knowledge(str(HOME), "milk")
+
+
+@pytest.mark.asyncio
+async def test_picture_notice_without_matches(api, tools, monkeypatch):
+    server, _ = tools
+    api.forge.push(REPO, {"knowledge/one.jpg": b"one", "knowledge/two.png": b"two"})
+    await api.sweep()
+    api.model = False
+    picture = EmbeddingService(model="picture", api_key="fixture")
+    picture.embed_query = AsyncMock(side_effect=ConnectionError)
+    monkeypatch.setattr(
+        knowledge_index, "build_kb_picture_service", AsyncMock(return_value=picture)
+    )
+    found = await server.search_knowledge(str(HOME), "red")
+    assert "No knowledge" in found
+    assert "the picture model did not answer" in found
+    assert "3 pictures are not ready yet" in found
