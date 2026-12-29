@@ -38,11 +38,13 @@ def assert_fast(fn, arg, budget: float = BUDGET):
     """Run `fn(arg)` and fail if it took longer than `budget` seconds.
 
     The argument is built by the caller, so construction cost stays out of the
-    measurement and the number is the scan itself.
+    measurement and the number is the scan itself. It is CPU time, not time on
+    the clock: a shared CI runner can stand still for a second in the middle of
+    a scan of 13 ms.
     """
-    start = time.perf_counter()
+    start = time.process_time()
     result = fn(arg)
-    elapsed = time.perf_counter() - start
+    elapsed = time.process_time() - start
     assert elapsed < budget, f"{fn} took {elapsed:.3f}s on {len(arg)} chars"
     return result
 
