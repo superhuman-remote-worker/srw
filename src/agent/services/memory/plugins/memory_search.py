@@ -171,7 +171,7 @@ class MemorySearchExtension:
     async def search_records(self, store: Any, query: str, limit: int) -> List[Any]:
         """Memory rows for ``query``, best first: hybrid → scorers → policies → limit."""
         timeout = self.runtime.retrieval_timeout
-        embedding = await _bounded(store.embedding_service.embed(query), timeout)
+        embedding = await _bounded(store.embedding_service.embed_query(query), timeout)
         found = await _bounded(
             store.hybrid_search(query_text=query, query_embedding=embedding),
             timeout,

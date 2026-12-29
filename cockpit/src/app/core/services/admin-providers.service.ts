@@ -100,13 +100,24 @@ export type DefaultModelKind =
   | 'rerank'
   | 'live_voice'
   | 'live_voice_fallback'
-  | 'image_generation';
+  | 'image_generation'
+  | 'media_embedding';
+
+export interface EmbeddingChoice {
+  text: string | null;
+  pictures: string | null;
+  mode: 'text' | 'two' | 'one';
+  pictures_outside: boolean | null;
+  pictures_waiting?: number | null;
+  notes: {notes: number; knowledge_bases: number; waiting: number} | null;
+}
 
 export const DEFAULT_MODEL_KINDS: DefaultModelKind[] = [
   'chat',
   'browser',
   'citation',
   'embedding',
+  'media_embedding',
   'rerank',
   'live_voice',
   'image_generation',
@@ -124,6 +135,7 @@ const EMPTY_DEFAULTS: Record<DefaultModelKind, string | null> = {
   browser: null,
   citation: null,
   embedding: null,
+  media_embedding: null,
   vision: null,
   auxiliary: null,
   whisper: null,
@@ -352,6 +364,22 @@ export class AdminProvidersService {
       .get<Record<DefaultModelKind, string | null>>(`${this.baseUrl}/admin/providers/defaults`)
       .pipe(catchError(() => of({...EMPTY_DEFAULTS})))
       .subscribe((rec) => this.defaults.set({...EMPTY_DEFAULTS, ...rec}));
+  }
+
+  embeddingChoice(text?: string, pictures?: string | null): Observable<EmbeddingChoice> {
+    const params: Record<string, string> = {};
+    if (text) params['text'] = text;
+    if (pictures) params['pictures'] = pictures;
+    return this.http.get<EmbeddingChoice>(`${this.baseUrl}/admin/providers/embedding`, {params});
+  }
+
+  saveEmbeddingChoice(text: string, pictures: string | null): Observable<EmbeddingChoice> {
+    return this.http.put<EmbeddingChoice>(`${this.baseUrl}/admin/providers/embedding`, {text, pictures})
+      .pipe(tap(() => {
+        this.loadDefaults();
+        this.loadHelmManaged();
+        this.readiness.load();
+      }));
   }
 
   /** The voice of the installation and its backup, and which lines that one can help. */

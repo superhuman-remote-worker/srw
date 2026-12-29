@@ -53,7 +53,8 @@ one memory for its wake check and its worker.
   deletes them, with their history. A memory that an officer or an automation
   has cannot be deleted.
 - An agent cannot hand a memory on: a job that a session or an officer starts
-  has none.
+  has none. It can plan a later run of itself with its own memory
+  (`schedule_job` with `as_me`), never one as somebody else.
 
 **Your own notes** are different: they are about you, go along into your own
 sessions in every project, and nobody else sees them. Jobs never get them. They

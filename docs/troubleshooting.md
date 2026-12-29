@@ -38,12 +38,62 @@ what is missing under **Settings → Administration → Models**, as described i
 [Get started](getting-started.md#1-add-models). Memory recall requires both
 embedding and rerank. See [Models](models.md) for optional capabilities.
 
-**Also check the embedding size.** SRW stores embeddings as 4096-dimensional
-vectors, and the readiness check does not test the size. An embedding model
-that returns any other size passes the check, but the first embedding call
-then logs `EMBEDDING DIMENSION MISMATCH`, and that process switches off memory
-and knowledge-base vector search until it restarts. Choose an embedding model
-that returns 4096 dimensions.
+**Also check the embedding size.** If the log says
+`EMBEDDING DIMENSION MISMATCH`, the provider returned a different length
+from the one SRW expects. Check that the endpoint serves the intended model,
+then run **Test** on its row in **Admin → Models**. It must return 1 to 4,096
+numbers. A server that was offline when you set the default may still need
+this test to record its length. Restart affected agents so they pick up the
+corrected setting. During an upgrade, wait for all agents to run the new
+version before changing the embedding model. Notes remain searchable by
+their words while SRW builds the new vectors.
+
+## Pictures are not found
+
+In the project's **Knowledge** tab, clear the note filters and try a word
+from the file name. Connected knowledge bases have note search only.
+HEIC, SVG and PDF files can match a name, folder or link label. To search
+by what a picture shows, save it as JPEG, PNG, GIF or WebP.
+
+If a name works but a description doesn't, check **Admin → Models →
+Defaults → Search in notes and pictures**. **Text only** is the starting
+setting. Follow [Search in pictures](models.md#search-in-pictures) to turn
+it on. If the picture is ready, try a more specific description or lower
+**Lowest score** on the picture model's catalog row.
+
+If pictures stay **waiting**, check the count in **Knowledge**. A large
+collection can take time. If the count stops falling, run **Test** on
+the catalog row. Check the server address, key, request format and any
+provider rate limit. SRW retries temporary failures automatically. For a
+failed picture, open its details and read the reason. Replace a damaged
+file or save a smaller copy if it has too many pixels.
+
+## Test says the model does not read pictures
+
+The server can return a vector even when it ignores the picture. **Test**
+checks that red and blue squares give different results and that each
+description matches the right square.
+
+Check the model ID and that the server loaded its picture support. A model
+that describes pictures in chat may only embed text. In **Catalog → Edit**,
+choose **content** for llama.cpp or OpenRouter. For Qwen3-VL-Embedding on
+vLLM, set **Request format** to **messages** and **Text instructions**
+to **Qwen3-VL**.
+Save and test the row again. For EmbeddingGemma 2, use the
+[llama.cpp settings](models.md#without-a-graphics-card) and never use float16.
+
+## Search finds less after the text model changed
+
+SRW builds new vectors in the background. Until a note is ready, search
+for a word in it. Switching back also takes time because each section
+keeps only its current vector.
+
+If notes stay pending, run **Test** on the text model in **Admin → Models →
+Catalog**. Check the vector length and the request format. A slow server
+gets smaller batches on each retry. If indexing has finished and results
+are still worse, try **One model for text, one for pictures** in **Defaults**
+and choose the previous text model. A small shared model can miss notes
+the previous one found.
 
 ## A workspace claim stays Pending
 

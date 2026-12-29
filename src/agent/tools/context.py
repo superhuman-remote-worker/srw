@@ -391,11 +391,17 @@ class ToolContext:
         # audited_tools. Replaces the tactical->strategic boundary as the
         # drain point, which stops firing often enough as phases grow.
     )
+    # Messages of other agents that are in the conversation and not confirmed yet.
+    _unconfirmed_peer_keys: Set[str] = field(default_factory=set, init=False)
     _delivered_reply_keys: Set[str] = field(
         default_factory=set
     )  # Content keys of queued replies already appended to the conversation.
     # Pinned workers use this process-locally while their ack is in flight.
-    # Stateless workers hydrate it from checkpointed delivered_reply_keys.
+    # Every worker hydrates it from checkpointed delivered_reply_keys.
+    _restored_reply_keys: Set[str] = field(
+        default_factory=set, init=False
+    )  # Those of a pinned job's checkpoint: what the server still offers of them
+    # was read before, and its confirmation got lost with the Pod.
     _stateless_worker: bool = False
     _worker_lease_token: Optional[int] = None
     _parent_execution_authority: Optional["ParentExecutionAuthority"] = (
@@ -906,7 +912,9 @@ class ToolContext:
         """
         source_key = self._normalize_anchor_key(file_path)
         if source_key in self._source_registry:
-            return self._source_registry[source_key]
+            source_id = self._source_registry[source_key]
+            self.get_citation_engine().ensure_source_embedding(source_id)
+            return source_id
 
         if cloud_metadata is None:
             cloud_metadata = self.get_cloud_anchor(source_key)
@@ -959,6 +967,7 @@ class ToolContext:
         """
         if url in self._source_registry:
             source_id = self._source_registry[url]
+            self.get_citation_engine().ensure_source_embedding(source_id)
             fetch_error = self._inaccessible_sources.get(url)
             return source_id, fetch_error
 

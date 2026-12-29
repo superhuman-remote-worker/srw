@@ -36,6 +36,7 @@ logger = logging.getLogger(__name__)
 PIN_ONLY_KINDS = frozenset(
     {
         "image_generation",
+        "media_embedding",
         "search_fallback",
         "citation",
         "browser",

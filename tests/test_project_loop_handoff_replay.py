@@ -405,6 +405,29 @@ async def test_command_owned_reconciler_routes_finalizer_never_parallel_tail(
 
 
 @pytest.mark.asyncio
+async def test_ticket_close_keeps_the_critic_job_on_replay(monkeypatch):
+    job_id = str(uuid4())
+    output = {
+        "applicable": True,
+        "won": True,
+        "loop_id": str(uuid4()),
+        "completed_member_id": job_id,
+        "replay": {"close_ticket": {"note_id": "shopping", "status": "resolved"}},
+    }
+    deps = _deps(vector_store=MagicMock())
+    deps.store.get_project_loop.return_value = {"project_id": str(uuid4())}
+    close = AsyncMock(return_value=True)
+    monkeypatch.setattr(engine, "record_loop_job_outcome", AsyncMock())
+    monkeypatch.setattr(
+        "orchestrator.services.project_backlog.close_backlog_ticket", close
+    )
+    await engine.handoff_atomic_project_loop_advance(
+        {"id": job_id}, output, dependencies=deps
+    )
+    assert close.await_args.kwargs["job_id"] == job_id
+
+
+@pytest.mark.asyncio
 async def test_response_lost_provisioning_replays_exact_persisted_ids(monkeypatch):
     loop_id, member_id, successor_id = (str(uuid4()) for _ in range(3))
     loop = {"id": loop_id, "project_id": None, "owner_id": None}

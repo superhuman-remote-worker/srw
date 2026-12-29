@@ -345,16 +345,118 @@ srw kb list Home --tag family --sort title              # the notes of one
 srw kb list Home --property 'due<=2027-01-31' --sort property.due
 srw kb get Home shopping                                # a note's text
 srw kb search 'how do we renew certificates'            # by meaning and words
-srw kb search --mode exact --kb Home '- [ ]'            # every open item, with its line
+srw kb search --kind file receipts --kb Home --limit 10 # files including similar pictures
+srw kb search --kind file 'blue bowl on a table' --kb Home
+srw kb search --kind note receipts -o name              # note IDs only
+srw kb search --mode exact --kb Home -- '- [ ]'         # every open item, with its line
 
 srw kb create Home 'Summer party' --type plan --set due=2027-06-12 -f party.md
 srw kb edit Home shopping --old '- [ ] Milk' --new '- [x] Milk' --line
 srw kb edit Home shopping --append '- [ ] Soap' --section Drugstore
+srw kb mv Home shopping lists/                          # keep the file name
+srw kb mv Home shopping lists/groceries                 # rename it
+srw kb batch Home -f party.yaml --dry-run               # check the changes
+srw kb batch Home -f party.yaml --message 'Plan the party menu'
+
+srw kb history Home shopping --limit 5                  # the last five changes
+srw kb history Home shopping COMMIT                     # the text at that commit
+srw kb restore Home shopping COMMIT --id old-list       # a copy beside the original
+srw kb restore Home shopping COMMIT --version VERSION
+
 srw kb rm Home shopping
+srw kb deleted Home                                     # notes you can bring back
+srw kb restore Home shopping                            # undo the deletion
 ```
 
+`srw kb search` shows up to five matching files after the notes. Each path
+comes with its size and, when available, a label and the IDs of notes that
+show it. Use `--kind file` to search files alone and apply `--limit` to them.
+With [picture search](models.md#search-in-pictures) on, the default
+`hybrid` mode also looks at what pictures show. A files-only search
+includes the closest pictures even below the model's **Lowest score**.
+Use `--kind file --mode words` for names, folders and link labels alone.
+Picture search notices and the number of pictures still waiting for the
+model go to standard error.
+Use `--kind note` for notes alone. Giving both flags searches both.
+With `-o name`, `file/knowledge/…` lines follow the `note/ID` lines.
+Older servers can still search notes if you leave out `--kind`.
+
 An edit changes only what it names, in the newest text. `-f` replaces the whole
-text and needs `--version` or `--overwrite`.
+text and needs `--version` or `--overwrite`. The same goes for restoring a note
+that still exists. Use the `version` from `srw kb get Home shopping -o json`
+for `VERSION`. With `--overwrite` you replace whatever is there.
+
+`srw kb mv` keeps the note's ID. End a folder with `/` to keep the file
+name too. Use `knowledge/` to move a note back to the top folder.
+When moving by note ID, `srw` adds `.md` if missing. So `lists/groceries` becomes
+`knowledge/lists/groceries.md` and `test.v2` becomes `knowledge/test.v2.md`.
+Leave `[`, `]`, `#`, `^` and `|` out of the whole path and avoid `.md.md`
+at the end. Use `--message` for the commit and `--version` to move only
+the version you read.
+
+The command prints the new path and how many other files had
+[links updated](api.md#how-links-work). Use `-o json` to see which files,
+or `--no-links` to leave all links alone. A move skips paths outside the
+knowledge folder, code examples and links in reserved header fields other
+than `related`. A link in a code example can show as unresolved afterwards.
+
+`srw kb batch` reads one JSON or YAML file, or standard input with `-f -`.
+For example, save this as `party.yaml`.
+
+```yaml
+operations:
+  - op: create
+    title: Pie
+    folder: knowledge/recipes
+  - op: update
+    id: shopping
+    append: '- [ ] Flour'
+```
+
+The [operations](api.md#several-changes-at-once) run in order, in one
+commit. `--dry-run` checks them without writing anything. Flags override
+`dry_run`, `message` and `idempotency_key` in the file. Each move updates
+links by default. If you move a menu with `update_links: false`, that
+move leaves links alone. If you also move a recipe with `update_links: true`,
+links to the recipe change even in the menu.
+Use `put_file` for text, `delete_file` to delete by path and `move_file`
+to move a file in the same commit as its note. Upload pictures first with
+`kb upload`. See the [limits on moves](api.md#several-changes-at-once).
+
+You get one line per operation, or the whole answer with `-o json` or
+`-o yaml`. With `-o name` you get `note/ID`, or `file/PATH` for a file
+without a note ID. If the server refuses the batch, nothing is written. For
+`operations_refused`, `srw` exits with code 1 and prints one line per
+failed operation on stderr, counting from 1. With `-o json`, `error.errors`
+gives the server's indexes, counting from 0.
+
+**If the answer is lost**, `kb create`, `kb edit`, `kb mv`, `kb restore`
+and `kb batch` ask again with the same key. They do the same if the server
+says the change may have been written. You can give `--idempotency-key`
+yourself. If you leave it out of both the command and the file, `srw`
+makes a new key for each write.
+
+If the outcome stays unknown, `srw` exits with code 6 and prints the key
+on stderr (`error.idempotency_key` with `-o json`). Repeat the same
+command with `--idempotency-key KEY`, using that key and the same input,
+including any file or standard input. A new key can append a line twice.
+
+For `COMMIT`, copy the full ID from the `COMMIT` column of `srw kb history`.
+`FROM` gives the old path for a move and the source commit for a restore.
+History follows a note's ID across moves and works after you delete it too.
+If a push renames a file without an `id:` line and changes its ID, history
+under the new ID starts with `moved`. Use the old ID for earlier changes.
+`history` and `deleted` fetch all pages unless you set `--limit`. With
+`-o json` each list is in `items`.
+
+Leave out `COMMIT` to bring back the last version before deletion. With
+`--id` you create a new note whose history starts with `restored`. Use
+`--path knowledge/lists/shopping.md` to give a deleted note or a copy a
+different path. Use `--message` to explain a [restore](api.md#history-and-undo).
+
+`srw kb deleted` leaves out notes created and deleted by pushes between
+repository checks. Removing a note leaves its history in Git. Deleting
+the whole project also deletes its managed repository.
 
 A knowledge base is named by its name or its ID, a note by its ID. `--property`
 filters by any field of the notes' headers. A field that no note has is named on
@@ -362,6 +464,53 @@ stderr, and so is a search that could only compare words because the embedding
 model did not answer. A token can be limited to one knowledge base
 (`knowledge:read:<id>`); see
 [A token for one knowledge base](api.md#a-token-for-one-knowledge-base).
+
+### Files and pictures
+
+Use `srw kb files` to see paths, sizes in bytes and versions. Give a prefix
+to narrow the list. With `--json`, the entries are in `items`. With `-o name`
+you get one path per line.
+
+```bash
+srw kb upload Garden bowl.png knowledge/pics/
+srw kb files Garden knowledge/pics/ --json
+srw kb download Garden knowledge/pics/bowl.png -o copy.png
+srw kb mv Garden knowledge/pics/bowl.png knowledge/menu/
+srw kb rm Garden knowledge/menu/bowl.png --yes --json
+```
+
+`upload` creates `knowledge/<file name>` by default. Give the full path to
+name the file or end a folder with `/` to keep its name. For a note, upload
+the whole `.md` file, including its header. Use `--version VERSION` to replace
+only the version you saw in `kb files`. Use `--replace` to replace whatever
+is there. The server gives its limit if your file is too large.
+
+If the upload reply is lost, `srw` exits with code 6. You can repeat a
+guarded upload with the same bytes. A file that already has those bytes
+needs no new commit. Check the current version before repeating `--replace`
+so you do not overwrite another edit.
+
+`download` saves the file under its name in the current folder. Use `-o FILE`
+for another name, `-o DIR` for an existing folder or `-o -` for a pipe.
+`srw` refuses to print the bytes on a terminal. It replaces a local file
+only with `--force` and only after the download finishes. With a file on
+disk, `--json` prints the local destination, remote path, version and size.
+
+`mv` and `rm` take either a note ID or a path starting with `knowledge/`.
+When moving by path, give the complete new file name including any extension.
+A final `/` keeps the name. Use `--version` to guard either command.
+`rm` asks first on a terminal and needs `--yes` elsewhere.
+
+To [undo a file deletion](api.md#move-delete-and-undo), copy `previous_commit`
+from the `rm --json` answer above and use it for `COMMIT`.
+
+```bash
+srw kb download Garden knowledge/menu/bowl.png --commit COMMIT -o saved.png
+srw kb upload Garden saved.png knowledge/menu/bowl.png
+```
+
+These file commands need a project knowledge base and a server that lists
+`files` in `knowledge_api` at `GET /api/version`.
 
 ## Everything else
 
@@ -385,9 +534,11 @@ need an installation that runs VM workspaces.
 ## Output and exit codes
 
 Tables are for people. For a script, add `-o json`, `-o yaml` or `-o name`
-(`kind/id`, which every command accepts as input), or set `SRW_OUTPUT`. The
+(`kind/id`), or set `SRW_OUTPUT`. The
 format never depends on whether the output goes to a terminal.
 `validate`, `preview`, `apply` and `api` print JSON by default.
+All `kb` commands accept `--json`. On `kb download`, `-o` names the
+destination.
 
 | Code | Meaning |
 |---|---|
@@ -397,17 +548,18 @@ format never depends on whether the output goes to a terminal.
 | 3 | Not logged in, or the token may not do this |
 | 4 | Not found: the API says the object does not exist |
 | 5 | Conflict: something changed in between |
-| 6 | Outcome unknown: a change was sent and the answer was lost, or a proxy in front of the API answered it after passing it on (a 502 or a timeout) |
+| 6 | The outcome is unknown. A change was sent and the answer was lost, the server could not confirm the write, or a proxy answered after passing the request on (a 502 or a timeout). |
 | 7 | The API could not be reached, or its certificate was not accepted. Also a proxy's answer in the API's place, such as Cloudflare's 52x, unless the request was a change that may have reached the API (then 6) |
 | 8 | `wait`: the job failed or was cancelled |
 | 9 | `wait`: timed out |
 | 10 | `wait`: the job stopped and needs a person |
 | 130 | Interrupted |
 
-`srw validate`, `srw preview`, `srw export` and `srw kb search` change nothing,
-so they never end with code 6: a lost connection is tried again, and then it is code 7.
+`srw validate`, `srw preview`, `srw export`, `srw kb search` and
+`srw kb batch --dry-run` change nothing. If the connection breaks, `srw`
+asks again. If it still gets no answer, it exits with code 7.
 
-Errors go to standard error: one line for a person, or
+Errors go to standard error, one line per issue for a person, or
 `{"error": {...}}` when the command's output is JSON.
 
 ## Token scopes per command
@@ -418,8 +570,8 @@ Errors go to standard error: one line for a person, or
 | `get`, `describe`, `logs`, `wait`, `files`, `cp`, `record`, `validate`, `preview`, `export`, `cache list` | `jobs:read` |
 | `get sessions`, `record session/ID` | `chat:read` |
 | `record --project … --kind session` | `jobs:read` and `chat:read` |
-| `kb list`, `kb get`, `kb search` | `knowledge:read`, or `knowledge:read:ID` for one knowledge base |
-| `kb create`, `kb edit`, `kb rm` | `knowledge:write`, or `knowledge:write:ID`; also `knowledge:read` to name a knowledge base by its name |
+| `kb list`, `kb get`, `kb search`, `kb history`, `kb deleted`, `kb files`, `kb download` | `knowledge:read`, or `knowledge:read:ID` for one knowledge base |
+| `kb create`, `kb edit`, `kb mv`, `kb batch`, `kb rm`, `kb restore`, `kb upload` | `knowledge:write` and also `knowledge:read` to look up a name, or `knowledge:write:ID` for one knowledge base, which includes reading |
 | `memory` | `memory:read`, or `memory:write` to change something; also `jobs:read` to name a project by its name |
 | `legion` | `jobs:read`; your sessions show only with `chat:read` as well |
 | `run`, `cancel`, `pause`, `resume`, `approve`, `delete job` | `jobs:write`; also `jobs:read` for names, id prefixes and `delete job` |

@@ -50,6 +50,9 @@ GET    /api/admin/providers/codex/availability                                  
 GET    /api/admin/providers/defaults                                                    pat=admin           admin:_require_admin
 GET    /api/admin/providers/defaults/live-voices                                        pat=admin           admin:_require_admin
 PUT    /api/admin/providers/defaults/{kind}                                             pat=admin           admin:_require_admin
+GET    /api/admin/providers/embedding                                                   pat=admin           admin:_require_admin
+PUT    /api/admin/providers/embedding                                                   pat=admin           admin:_require_admin
+GET    /api/admin/providers/embedding/impact                                            pat=admin           admin:_require_admin
 GET    /api/admin/providers/endpoints                                                   pat=admin           admin:_require_admin
 POST   /api/admin/providers/endpoints                                                   pat=admin           admin:_require_admin
 DELETE /api/admin/providers/endpoints/{endpoint_id}                                     pat=admin           admin:_require_admin
@@ -389,15 +392,20 @@ POST   /api/jobs/{target_job_id}/verification/rounds                            
 GET    /api/knowledge/bases                                                             pat=knowledge:read  gated:require_knowledge_reader
 GET    /api/knowledge/bases/{kb_id}                                                     pat=knowledge:read  gated:require_knowledge_base
 GET    /api/knowledge/bases/{kb_id}/changes                                             pat=knowledge:read  gated:require_knowledge_base
+POST   /api/knowledge/bases/{kb_id}/changes                                             pat=knowledge:write gated:require_knowledge_base
+GET    /api/knowledge/bases/{kb_id}/deleted                                             pat=knowledge:read  gated:require_knowledge_base
 GET    /api/knowledge/bases/{kb_id}/files                                               pat=knowledge:read  gated:require_knowledge_base
 DELETE /api/knowledge/bases/{kb_id}/files/{path:path}                                   pat=knowledge:write gated:require_knowledge_base
 GET    /api/knowledge/bases/{kb_id}/files/{path:path}                                   pat=knowledge:read  gated:require_knowledge_base
+PATCH  /api/knowledge/bases/{kb_id}/files/{path:path}                                   pat=knowledge:write gated:require_knowledge_base
 PUT    /api/knowledge/bases/{kb_id}/files/{path:path}                                   pat=knowledge:write gated:require_knowledge_base
 GET    /api/knowledge/bases/{kb_id}/notes                                               pat=knowledge:read  gated:require_knowledge_base
 POST   /api/knowledge/bases/{kb_id}/notes                                               pat=knowledge:write gated:require_knowledge_base
 DELETE /api/knowledge/bases/{kb_id}/notes/{note_id}                                     pat=knowledge:write gated:require_knowledge_base
 GET    /api/knowledge/bases/{kb_id}/notes/{note_id}                                     pat=knowledge:read  gated:require_knowledge_base
 PATCH  /api/knowledge/bases/{kb_id}/notes/{note_id}                                     pat=knowledge:write gated:require_knowledge_base
+POST   /api/knowledge/bases/{kb_id}/notes/{note_id}/restore                             pat=knowledge:write gated:require_knowledge_base
+GET    /api/knowledge/bases/{kb_id}/notes/{note_id}/versions                            pat=knowledge:read  gated:require_knowledge_base
 POST   /api/knowledge/bases/{kb_id}/reindex                                             pat=knowledge:write gated:require_knowledge_base
 POST   /api/knowledge/search                                                            pat=knowledge:read  gated:require_knowledge_reader
 GET    /api/live/voice-models                                                           pat=jobs:read       gated:require_approved_user
@@ -528,7 +536,6 @@ GET    /api/projects/{project_id}/jobs                                          
 POST   /api/projects/{project_id}/jobs                                                  pat=jobs:write      gated:require_project_member
 GET    /api/projects/{project_id}/knowledge                                             pat=knowledge:read  gated:require_project_member
 POST   /api/projects/{project_id}/knowledge/delete                                      pat=refused         internal:require_internal_service
-POST   /api/projects/{project_id}/knowledge/export                                      pat=knowledge:read  gated:require_project_member
 POST   /api/projects/{project_id}/knowledge/materialize                                 pat=refused         internal:require_internal_service
 POST   /api/projects/{project_id}/knowledge/materialize/{intent_id}/projection          pat=refused         internal:require_internal_service
 POST   /api/projects/{project_id}/knowledge/reindex                                     pat=knowledge:write gated:require_project_member
@@ -598,6 +605,8 @@ POST   /api/scheduled-jobs                                                      
 DELETE /api/scheduled-jobs/{scheduled_id}                                               pat=jobs:write      gated:require_scheduled_job_control
 GET    /api/scheduled-jobs/{scheduled_id}                                               pat=jobs:read       gated:require_scheduled_job_access
 PATCH  /api/scheduled-jobs/{scheduled_id}                                               pat=jobs:write      gated:require_scheduled_job_control
+GET    /api/session-runtime/knowledge/file                                              pat=refused         internal:require_internal_service
+POST   /api/session-runtime/knowledge/search-files                                      pat=refused         internal:require_internal_service
 GET    /api/session-runtime/memories                                                    pat=refused         internal:require_internal_service
 POST   /api/session-runtime/memories/edits                                              pat=refused         internal:require_internal_service
 GET    /api/session-runtime/officer-memory                                              pat=refused         internal:require_internal_service
@@ -605,6 +614,8 @@ POST   /api/session-runtime/officer-memory/edits                                
 POST   /api/session-runtime/past-sessions/list                                          pat=refused         internal:require_internal_service
 POST   /api/session-runtime/past-sessions/read                                          pat=refused         internal:require_internal_service
 POST   /api/session-runtime/past-sessions/search                                        pat=refused         internal:require_internal_service
+GET    /api/session-runtime/peers                                                       pat=refused         internal:require_internal_service
+POST   /api/session-runtime/peers/messages                                              pat=refused         internal:require_internal_service
 GET    /api/session-runtime/personal-memory                                             pat=refused         internal:require_internal_service
 POST   /api/session-runtime/personal-memory/edits                                       pat=refused         internal:require_internal_service
 GET    /api/sessions/{thread_id}/connection                                             pat=chat:write      gated:require_approved_user

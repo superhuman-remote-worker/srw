@@ -28,5 +28,14 @@ def server_version(environment: Mapping[str, str] | None = None) -> dict[str, An
         "manifest_api_versions": [API_VERSION],
         "cockpit_url": cockpit_url or None,
         "job_idempotency_key": True,
-        "knowledge_api": ["read", "write", "changes"],
+        "knowledge_api": [
+            "read",
+            "write",
+            "changes",
+            "history",
+            "move",
+            "batch",
+            "files",
+            "pictures",
+        ],
     }

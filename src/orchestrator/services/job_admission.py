@@ -443,7 +443,7 @@ async def _admit(
                 or command.thread_id
                 or command.parent_job_id
                 or scope.creator_grant_id
-            ):
+            ) and command.memory != actor.own_memory:
                 memory_connectors.refuse_for_agents(command.memory)
             store = dependencies.creation().store
             memory_id = await memory_connectors.pick_memory(

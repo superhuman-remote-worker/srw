@@ -269,7 +269,7 @@ class TestEmbeddingServiceEmbed:
         service = EmbeddingService()
         result = await service.embed("test text")
 
-        assert result == [0.1, 0.2, 0.3]
+        assert result == [0.1, 0.2, 0.3] + [0.0] * 4093
         mock_client.embeddings.create.assert_awaited_once_with(
             input="test text",
             model="qwen3-embedding-8b",
@@ -298,7 +298,7 @@ class TestEmbeddingServiceEmbed:
         result = await service.embed_batch(["hello", "world"])
 
         # Should be sorted by index
-        assert result == [[0.2], [0.1]]
+        assert result == [[0.2] + [0.0] * 4095, [0.1] + [0.0] * 4095]
 
     @pytest.mark.asyncio
     async def test_embed_batch_empty(self, mock_env, mock_openai_client):
@@ -585,7 +585,10 @@ class TestEmbeddingPin:
             monkeypatch.setenv("EMBEDDING_API_KEY", "k")
             monkeypatch.setenv("EMBEDDING_TLS_PINNED_CERT", pin_of(tls_certs.leaf).wire)
             service = EmbeddingService(model="m1", expected_dimensions=2)
-            assert await service.embed("hi") == [0.1, 0.2]
+            assert await service.embed("hi") == [0.1, 0.2] + [0.0] * 4094
+            service.record_usage = AsyncMock()
+            assert await service.embed_query("hi") == [0.1, 0.2] + [0.0] * 4094
+            service.record_usage.assert_awaited_once()
             await service._client.close()
         assert server.requests[0]["path"] == "/v1/embeddings"
 
@@ -720,7 +723,7 @@ class TestKbEmbeddingPin:
                 "KB_EMBEDDING_TLS_PINNED_CERT", pin_of(tls_certs.leaf).wire
             )
             service = get_kb_embedding_service()
-            assert await service.embed("hi") == [0.1, 0.2]
+            assert await service.embed("hi") == [0.1, 0.2] + [0.0] * 4094
             await service._client.close()
         assert server.requests[0]["authorization"] == "Bearer kb-key"
 
@@ -751,3 +754,117 @@ class TestKbEmbeddingPin:
         monkeypatch.setenv("KB_EMBEDDING_TLS_PINNED_CERT", UNREADABLE_PIN)
         with pytest.raises(ValueError, match="KB_EMBEDDING_TLS_PINNED_CERT"):
             get_kb_embedding_service()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "model,recipe,question,stored",
+    [
+        ("other", None, "where", "here"),
+        (
+            "Qwen/Qwen3-Embedding-8B",
+            None,
+            "Instruct: Given a web search query, retrieve relevant passages that answer the query\nQuery:where",
+            "here",
+        ),
+        (
+            "google/EmbeddingGemma",
+            None,
+            "task: search result | query: where",
+            "title: none | text: here",
+        ),
+        (
+            "gemini-embedding-2",
+            None,
+            "task: search result | query: where",
+            "title: none | text: here",
+        ),
+        ("embeddinggemma", "none", "where", "here"),
+        (
+            "other",
+            "gemma",
+            "task: search result | query: where",
+            "title: none | text: here",
+        ),
+    ],
+)
+async def test_embedding_recipes(mock_openai_client, model, recipe, question, stored):
+    from shared.runtime.services.embedding_service import EmbeddingService
+
+    client, _ = mock_openai_client
+    create = client.embeddings.create = AsyncMock(
+        return_value=MagicMock(data=[MagicMock(index=0, embedding=[0.25])])
+    )
+    service = EmbeddingService(model=model, recipe=recipe, expected_dimensions=1)
+    assert await service.embed_query("where") == [0.25] + [0.0] * 4095
+    await service.embed("here")
+    await service.embed_batch(["here"])
+    assert [call.kwargs["input"] for call in create.await_args_list] == [
+        question,
+        stored,
+        [stored],
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("actual", [767, 769, 4096, 4097])
+async def test_short_model_mismatch_latches(mock_openai_client, actual):
+    from shared.runtime.services.embedding_service import (
+        EmbeddingService,
+        EmbeddingDimensionError,
+    )
+
+    client, _ = mock_openai_client
+    create = client.embeddings.create = AsyncMock(
+        return_value=MagicMock(data=[MagicMock(index=0, embedding=[0.25] * actual)])
+    )
+    service = EmbeddingService(expected_dimensions=768)
+    with pytest.raises(EmbeddingDimensionError, match="Admin → Models"):
+        await service.embed_query("where")
+    with pytest.raises(EmbeddingDimensionError):
+        await service.embed_batch(["here"])
+    assert create.await_count == 1
+
+
+def test_only_storage_changes_the_embedding_stamp(mock_openai_client):
+    from shared.runtime.knowledge.chunker import embedding_version_for_service
+    from shared.runtime.services.embedding_service import EmbeddingService
+
+    def stamp(recipe, size=4096):
+        return embedding_version_for_service(
+            EmbeddingService(
+                model="qwen3-embedding-8b",
+                base_url="https://example.org/v1",
+                provider="local",
+                expected_dimensions=size,
+                recipe=recipe,
+            )
+        )
+
+    assert (
+        stamp(None)
+        == stamp("none")
+        == stamp("qwen3")
+        == "qwen3-embedding-8b:4096:c1:pf-f2ff363b52897c15"
+    )
+    assert stamp("gemma") != stamp(None)
+    assert stamp("none", 768) != stamp(None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("indices", [[0], [0, 0], [0, 2], [0, 1, 2]])
+async def test_batch_requires_one_result_for_each_input(mock_openai_client, indices):
+    from shared.runtime.services.embedding_service import (
+        EmbeddingService,
+        EmbeddingInvalidVectorError,
+    )
+
+    client, _ = mock_openai_client
+    client.embeddings.create = AsyncMock(
+        return_value=MagicMock(
+            data=[MagicMock(index=i, embedding=[1.0]) for i in indices]
+        )
+    )
+    with pytest.raises(EmbeddingInvalidVectorError):
+        await EmbeddingService(expected_dimensions=1).embed_batch(["one", "two"])
+    assert client.embeddings.create.await_count == 1

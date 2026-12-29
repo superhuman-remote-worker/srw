@@ -371,7 +371,7 @@ class TestThePassAtRest:
         assert db.acquire.call_count == 1
         statement = conn.fetch.await_args.args[0]
         assert "officer_role = 'wake'" in statement
-        assert "last_read_wake_job_id" in statement and "? 'waiting'" in statement
+        assert "last_read_wake_job_id" in statement and "scheduled_jobs" in statement
 
 
 class TestTheTickCallsThePass:

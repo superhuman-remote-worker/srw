@@ -55,7 +55,7 @@ class _ProjectMemoryConfig:
 
 
 class _StubEmbedding:
-    async def embed(self, text: str):
+    async def embed_query(self, text: str):
         return [1.0] + [0.0] * (DIMS - 1)
 
 

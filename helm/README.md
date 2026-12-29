@@ -29,7 +29,7 @@ server, etc.) — see [Production install](#production-install-bring-your-own).
 | `databases.vector` | pgvector for embeddings, citations, memories | internal or external |
 | `databases.keycloak` | Dedicated Postgres for the bundled Keycloak (only relevant when `keycloak.internal: true`) | internal or external |
 | `databases.audit` | Audit trail — LLM/agent/chat traces (optional but recommended) | internal or external |
-| `databases.neo4j` | Project knowledge graph, **off by default** (`databases.neo4j.enabled`). The knowledge base runs on the Postgres store without it; Neo4j adds only the typed graph edges behind `kb_contradictions`, `kb_provenance` and `kb_unanswered`, the graph projection of note updates and deletes, and the knowledge export. `edition: community` (default) or `enterprise` (set `acceptLicense` to `"yes"` for Startup Program / commercial, or `"eval"` for non-production). | internal or external |
+| `databases.neo4j` | Project knowledge graph, **off by default** (`databases.neo4j.enabled`). The knowledge base runs on the Postgres store without it; Neo4j adds only the typed graph edges behind `kb_contradictions`, `kb_provenance` and `kb_unanswered`, and the graph projection of note updates and deletes. `edition: community` (default) or `enterprise` (set `acceptLicense` to `"yes"` for Startup Program / commercial, or `"eval"` for non-production). | internal or external |
 | `keycloak` | OIDC provider | internal or external |
 | `gitea` | Git server for agent code workspaces | internal or external |
 | `opencloud` / `nextcloud` | Cloud storage backend | one or external |
@@ -55,6 +55,11 @@ first, especially on shared Fedora hosts or when volumes must use a separate dis
   installs unless using the [small profile](#small-profile-for-local-trials)
   or enabling `secrets.generateMissing`.
 - **A `dockerconfigjson` pull secret** if you're pulling private GHCR images. Public images need no credentials.
+
+For knowledge base uploads, set `orchestrator.knowledgeFileMaxMb` to 1–100 MB
+(default 25, with 1 MB = 1,048,576 bytes). Allow request bodies at least that
+large at every reverse proxy in front of SRW. The nginx default is 1 MB.
+Each version of a file stays in the Git repository at full size.
 
 Optional but recommended:
 - **External Secrets Operator** + a backing store (Vault, AWS Secrets Manager, etc.) — see `externalSecrets.*`
@@ -1335,6 +1340,7 @@ orchestrator:
 
 | Key | Shipped value | Meaning |
 |---|---|---|
+| `orchestrator.knowledgeFileMaxMb` | `25` | Largest knowledge file to write or move in MB (1 to 100). Every version stays in the repository at full size. |
 | `orchestrator.containerIdleRelease.enabled` | `false` | Release container workspaces that wait for a person |
 | `orchestrator.containerIdleRelease.waitMinutes` | `15` | Minutes a workspace stays warm after the wait starts, or after the last IDE or SSH connection ends, whichever is later |
 | `orchestrator.containerIdleRelease.maxFailuresPastMark` | `5` | How many passes of a Session's release may fail after its processes were stopped before the release is held |
@@ -2541,8 +2547,8 @@ templates, not tested).
 ### Neo4j is off by default (0.2.0)
 
 Since 0.2.0 `databases.neo4j.enabled` defaults to `false`: the knowledge base
-runs on the Postgres store, and Neo4j adds only the typed graph edges, the
-graph projection of note updates and deletes, and the knowledge export. Since
+runs on the Postgres store, and Neo4j adds only the typed graph edges and the
+graph projection of note updates and deletes. Since
 0.6.1 a note's linked notes come from the Postgres store as well.
 
 An install that ran the bundled Neo4j only because of the old default loses

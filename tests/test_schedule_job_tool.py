@@ -88,6 +88,13 @@ class TestPlanning:
         await schedule_job(client, SESSION, "x", start_in="3h", report_back=False)
         assert server.sent[0][2]["request"]["wake_on_complete"] is False
 
+    async def test_as_itself_is_said_beside_the_request(self, client, server):
+        server.on("POST", "/api/scheduled-jobs", body=ROW)
+        await schedule_job(client, SESSION, "x", start_in="3h", as_me=True)
+        body = server.sent[0][2]
+        assert body["as_me"] is True
+        assert "as_me" not in body["request"] and "memory" not in body["request"]
+
     async def test_a_job_names_no_session_and_stays_in_its_project(
         self, client, server
     ):
@@ -149,6 +156,30 @@ class TestTheList:
         assert lines[1].endswith("…")
         assert lines[2].endswith("DID NOT START: The project is archived.")
         assert "No jobs" in text
+
+    async def test_who_starts_and_why_it_waits(self, client, server):
+        text = "It waits: the officer is on hold."
+        shown = [
+            {
+                **ROW,
+                "description": None,
+                "officer": "jarvis",
+                "delayed": True,
+                "waits_for": "on_hold",
+                "status_text": text,
+            },
+            {**ROW, "description": "Ring them", "memory_name": "Anna"},
+        ]
+        server.on(
+            "GET",
+            "/api/scheduled-jobs",
+            body={"scheduled_jobs": shown, "has_more": False},
+        )
+        lines = (await list_jobs(client, SESSION, status="planned")).splitlines()
+        assert lines[1].endswith(
+            f"| what is due then | run of the officer jarvis | {text}"
+        )
+        assert lines[2].endswith("| Ring them | with the memory Anna")
 
     async def test_only_planned_ones(self, client, server):
         server.on(

@@ -23,7 +23,7 @@ import json
 import re
 import sys
 import time
-from collections import OrderedDict
+from collections import OrderedDict, defaultdict, deque
 from collections.abc import Awaitable, Callable, Hashable, Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
@@ -38,6 +38,7 @@ from orchestrator.services.kb_reindex import (
     note_fields,
 )
 from shared.runtime.knowledge.gardener import parse_note_md
+from shared.runtime.services.forge import FileRead
 
 #: The longest an application may have its question held open.
 MAX_WAIT_SECONDS = 30
@@ -53,8 +54,8 @@ MARK_SECONDS = 1.0
 CATCH_UP_SECONDS = 15.0
 #: From this many files on one archive is read instead of single files.
 _ARCHIVE_FROM = 25
-_READERS = 8
-_COMMIT = re.compile(r"[0-9a-f]{40,64}")
+READERS = 8
+COMMIT = re.compile(r"[0-9a-f]{40,64}")
 
 
 # =============================================================================
@@ -111,6 +112,10 @@ class Files:
     versions: Mapping[str, str]
     #: The paths of those that are notes.
     notes: frozenset[str]
+    sizes: Mapping[str, int] = field(default_factory=dict)
+    modes: Mapping[str, str] = field(default_factory=dict)
+    #: Submodules and a file in place of the knowledge folder block writes.
+    blocked: frozenset[str] = frozenset()
 
 
 _NO_FILES = Files({}, frozenset())
@@ -119,6 +124,24 @@ _NO_FILES = Files({}, frozenset())
 # =============================================================================
 # Cursors
 # =============================================================================
+
+
+def encode_cursor(*parts: Any) -> str:
+    return (
+        base64.urlsafe_b64encode(json.dumps(parts, ensure_ascii=False).encode())
+        .decode()
+        .rstrip("=")
+    )
+
+
+def decode_cursor(cursor: str) -> list:
+    padded = cursor + "=" * (-len(cursor) % 4)
+    parts = json.loads(
+        base64.b64decode(padded.encode("ascii"), altchars=b"-_", validate=True)
+    )
+    if not isinstance(parts, list):
+        raise ValueError("Expected a list")
+    return parts
 
 
 @dataclass(frozen=True)
@@ -133,23 +156,20 @@ class Position:
 
     def cursor(self) -> str:
         page = [] if self.until is None else [self.until, self.after]
-        text = json.dumps([self.since, *page])
-        return base64.urlsafe_b64encode(text.encode()).decode().rstrip("=")
+        return encode_cursor(self.since, *page)
 
     @classmethod
     def read(cls, cursor: str) -> Position:
         try:
-            padded = cursor + "=" * (-len(cursor) % 4)
-            parts = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")))
-            since, *page = parts
+            since, *page = decode_cursor(cursor)
             if page:
                 until, after = page
-                if _COMMIT.fullmatch(until) and isinstance(after, str):
-                    if since is None or _COMMIT.fullmatch(since):
+                if COMMIT.fullmatch(until) and isinstance(after, str):
+                    if since is None or COMMIT.fullmatch(since):
                         return cls(since, until, after)
-            elif _COMMIT.fullmatch(since):
+            elif COMMIT.fullmatch(since):
                 return cls(since)
-        except (ValueError, TypeError):
+        except (ValueError, TypeError, RecursionError):
             pass
         raise KnowledgeApiError(
             422,
@@ -181,7 +201,9 @@ class _View:
 
 
 @dataclass(frozen=True)
-class _Feed:
+class Git:
+    """Immutable reads shared by the change feed and note history."""
+
     kb: KnowledgeBase
     ref: Any
     client: Any
@@ -227,9 +249,41 @@ class _Feed:
                 if entry.get("type") == "blob"
                 and str(entry.get("path") or "").startswith(f"{reads.ROOT}/")
             }
-            return Files(versions, frozenset(knowledge_blob_map(tree, reads.ROOT)))
+            return Files(
+                versions,
+                frozenset(knowledge_blob_map(tree, reads.ROOT)),
+                {
+                    e["path"]: e["size"]
+                    for e in tree
+                    if e.get("path") in versions and e.get("size") is not None
+                },
+                {
+                    e["path"]: str(e.get("mode") or "")
+                    for e in tree
+                    if e.get("path") in versions
+                },
+                frozenset(
+                    e["path"]
+                    for e in tree
+                    if (
+                        e.get("type") == "commit"
+                        and e["path"].startswith(f"{reads.ROOT}/")
+                    )
+                    or (
+                        e.get("type") in ("blob", "commit")
+                        and e.get("path") == reads.ROOT
+                    )
+                ),
+            )
 
         return await self.memory.files.get((*self.repository, commit), read)
+
+    async def file(self, commit: str, path: str) -> FileRead:
+        """A missing file at a known commit can mean a deletion."""
+        file = await self.client.read_text_file(self.ref.repo, path, ref=commit)
+        if file.status == "unavailable":
+            raise reads.storage_unavailable()
+        return file
 
     async def texts(self, commit: str, paths: Iterable[str]) -> dict[str, str | None]:
         """The files' text at that commit; None for one that is no text."""
@@ -244,11 +298,11 @@ class _Feed:
                     raise await self._gone_or_silent(commit)
                 return {path: await snapshot.get_file(path) for path in paths}
 
-        places = asyncio.Semaphore(_READERS)
+        places = asyncio.Semaphore(READERS)
 
         async def one(path: str) -> str | None:
             async with places:
-                file = await read(self.ref.repo, path, ref=commit)
+                file = await self.file(commit, path)
             if file.status in ("found", "unreadable"):
                 return file.text if file.status == "found" else None
             raise await self._gone_or_silent(commit)
@@ -256,13 +310,17 @@ class _Feed:
         found = await asyncio.gather(*(one(path) for path in paths))
         return dict(zip(paths, found, strict=True))
 
+
+class _Feed(Git):
     # -- the index --------------------------------------------------------------
 
     async def mark(self) -> tuple[Any, ...]:
-        """Another value after every note that SRW stored or removed, by any
-        orchestrator."""
+        """Notice a stored note or a new Git head on any orchestrator."""
         row = await self.dependencies.vector_db.fetchrow(
-            "SELECT COUNT(*), MAX(indexed_at) FROM knowledge_index WHERE kb_id = $1",
+            """SELECT COUNT(*), MAX(indexed_at),
+                      (SELECT source_head FROM kb_index_watermark WHERE kb_id = $1),
+                      (SELECT status = 'indexing' FROM kb_index_watermark WHERE kb_id = $1)
+               FROM knowledge_index WHERE kb_id = $1""",
             self.kb.id,
         )
         return tuple(row)
@@ -364,7 +422,7 @@ class _Feed:
             return {}
         ids = {}
         for path, text in (await self.texts(since, paths)).items():
-            if note := _read_note(path, text)[0]:
+            if note := identify(path, text)[0]:
                 ids[path] = note[0]
         return ids
 
@@ -396,15 +454,22 @@ class _Feed:
                 **more,
             }
 
-        for path in altered - notes:
-            entries[path] = entry("changed", path, False)
+        by_version = defaultdict(deque)
+        for path in sorted(gone - old.notes):
+            by_version[old.versions[path]].append(path)
+        for path in sorted(altered - notes):
+            previous = by_version[new.versions[path]]
+            moved = previous.popleft() if previous else None
+            if moved:
+                gone.remove(moved)
+            entries[path] = entry("changed", path, False, moved_from=moved)
         for path, reason in view.broken.items():
             entries[path] = entry("unreadable", path, True, error=reason)
         for path, (note_id, title) in view.notes.items():
             entries[path] = entry("changed", path, True, id=note_id, title=title)
         unknown = notes - entries.keys()
         for path, text in (await self.texts(until, unknown)).items():
-            note, error = _read_note(path, text)
+            note, error = identify(path, text)
             if note is None:
                 entries[path] = entry("unreadable", path, True, error=error)
             else:
@@ -437,9 +502,7 @@ class _Feed:
         return [entries[path] for path in sorted(entries)]
 
 
-def _read_note(
-    path: str, text: str | None
-) -> tuple[tuple[str, str] | None, str | None]:
+def identify(path: str, text: str | None) -> tuple[tuple[str, str] | None, str | None]:
     """A file's id and title, or why it is no note."""
     if text is None:
         return None, "it is not UTF-8 text, or too large to read"
@@ -510,12 +573,26 @@ async def list_changes(
                 return _answer([], position, head, limit)
             await asyncio.sleep(min(MARK_SECONDS, rest))
             before, mark = mark, await feed.mark()
-            if mark != before or time.monotonic() - looked >= look_every:
+            # A running sweep may have read HEAD before a file-only write.
+            refreshing = dependencies.knowledge_index.tasks.refreshing(str(kb.id))
+            if (
+                refreshing
+                or mark[-1]
+                or mark != before
+                or time.monotonic() - looked >= look_every
+            ):
                 head, looked = await feed.head(), time.monotonic()
 
 
 __all__ = [
+    "COMMIT",
     "FeedMemory",
+    "Files",
+    "Git",
+    "READERS",
+    "decode_cursor",
+    "encode_cursor",
+    "identify",
     "MAX_WAIT_SECONDS",
     "PAGE_DEFAULT",
     "PAGE_MAX",

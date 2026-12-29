@@ -169,6 +169,38 @@ starts with one is told so.
 - **A name is data too.** Whoever makes a memory chooses its name, so the model
   gets it beside the text and not in SRW's own words.
 
+## Messages between agents
+
+An agent whose expert names `list_peers` sees the other running agents of its
+project that name it too. With `message_peer` it can write to them. Both are
+off unless an expert names them.
+
+- **The tool list is the switch.** An agent that talks with strangers, for
+  example on a phone line, should get `list_peers` alone or neither.
+- **Who is in reach.** The jobs of the project, and the sessions of the
+  person the agent works for. A session of another member is never shown,
+  and an administrator's agent sees nothing extra. The role in the project is
+  asked at every call. A viewer's agent sees the jobs and can write only to
+  work of its own person.
+- **Who wrote can be answered,** also out of reach: once for each message, and
+  only while its person is still a member of the project.
+- **A call runs as the owner of the line,** not as whoever is speaking. That
+  person can therefore have the agent say that the owner has a session open,
+  and write into it. They cannot read it, and a call is shown no titles.
+- **A message is no order and no approval.** It is labelled as coming from
+  another agent, and the recipient keeps its own tools and permission mode.
+  This is a label, not a wall: a job asks nobody before it acts, so it can do
+  what a message asks for.
+- **A session asks its person before it writes**, in every mode that asks
+  before an action outside the session. One answer to a message needs no click,
+  in the turn that read it: such a turn often runs while nobody is there. A
+  call that the person refused stays refused.
+- **Every member of the project can read a job's record,** and with it what
+  was written to that job.
+- **Two agents that answer each other without end** are stopped after 20
+  messages within an hour (`orchestrator.peerMessagesPerHour`, `0` turns this
+  off).
+
 ## Workspace boundaries
 
 | Tier | Security properties | Main residual risk |
@@ -527,7 +559,8 @@ that must stay offline sets `workspace.defaults.network: no-internet`.
   automation that an agent saves (with the `catalog_authoring` grant) starts
   jobs that don't inherit the agent's network, a session that continues
   another of its user's jobs with feedback steers that job on the job's own
-  network, and personal memory holds what other sessions learned.
+  network, an agent with `message_peer` can ask another one that is online, and
+  personal memory holds what other sessions learned.
 - **Enforcement is the cluster's.** NetworkPolicy works only when the
   cluster's CNI enforces it. The start-up check below detects a cluster that
   does not. It checks the start only: a policy that stops being enforced

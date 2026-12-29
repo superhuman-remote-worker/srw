@@ -63,14 +63,18 @@ support and approval to send before enabling unattended delivery.
 
 **Run now** counts toward the daily limit. It does not move the next scheduled run.
 The run-now API accepts a one-off prompt. At the limit it returns 409. A held
-project officer refuses manual starts on both automations. A busy officer
-worker can keep one waiting run. A second request returns 409.
+project officer refuses manual starts on both automations. An officer does one
+run at a time: runs asked for while it is busy wait in line, each with its own
+prompt, and stand under **Upcoming** in **Jobs**, where they can be cancelled.
+The same line holds the runs an officer plans for itself with `schedule_job` and
+`as_me`, for something that has to happen at a clock time.
 
 An answer to an officer's message can start another worker job after its
 previous job ends. Answers queued during a job carry over if it ends before
 reading them. A hold or daily limit keeps them waiting. Several answers can
 share a job; the Officers tab shows a waiting run. An outside run request
-keeps its own prompt and runs separately. An answer by email counts too, when
+keeps its own prompt and runs separately; what has waited longest goes first. An
+answer by email counts too, when
 it comes from the owner's address to the message's reply address. A sender
 address can be forged, so the officer asks for a confirmation in the app
 before anything that costs money or cannot be undone.

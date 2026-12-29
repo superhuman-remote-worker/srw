@@ -178,6 +178,7 @@ from agent.core.toolcall_recovery import (
 from agent.core.workspace import WorkspaceManager
 from shared.runtime.core.workspace_backend import WorkspaceUnavailableError
 from shared.runtime.llm.exceptions import ContextOverflowError
+from shared import peer_messages
 from shared.job_steering import queued_reply_key
 from shared.task_status import could_not_do
 from shared.tool_arg_coercion import coerce_tool_args
@@ -2002,6 +2003,7 @@ def create_execute_node(
                     )
                     if _ack_ids:
                         _ack_supervisor_guidance(job_id, guidance_ids=_ack_ids)
+                _confirm_peer_messages(job_id, tool_context)
 
                 # Repair/scrub malformed tool-call arguments BEFORE anything
                 # else reads the response — an unparseable call otherwise
@@ -4017,6 +4019,11 @@ def _is_subagent_reply(reply: Dict[str, Any]) -> bool:
     return str(reply.get("source") or "").strip().lower() == "subagent"
 
 
+def _is_peer_message(reply: Dict[str, Any]) -> bool:
+    """Whether an entry is a message of another running agent."""
+    return reply.get("source") == peer_messages.SOURCE
+
+
 def _format_subagent_replies(replies: List[Dict[str, Any]]) -> str:
     """Render child completions as events containing untrusted evidence."""
     lines = [
@@ -4056,6 +4063,8 @@ def _drained_reply_messages(
     Human mail remains a normal human message. Contiguous child reports share
     a ``role=event`` carrier — the portable provider representation for a
     system event — so persistence and UI surfaces never call them user input.
+    A message of another agent is an event too, each on its own: the server
+    wrote its whole text, with who sent it and what it may not do.
     """
     messages: List[HumanMessage] = []
     group: List[Dict[str, Any]] = []
@@ -4079,6 +4088,15 @@ def _drained_reply_messages(
         group = []
 
     for reply in replies:
+        if _is_peer_message(reply):
+            flush()
+            messages.append(
+                HumanMessage(
+                    content=str(reply.get("message", "")),
+                    additional_kwargs={PERSIST_ROLE_KEY: PERSIST_ROLE_EVENT},
+                )
+            )
+            continue
         is_subagent = _is_subagent_reply(reply)
         if group and is_subagent != group_is_subagent:
             flush()
@@ -4262,6 +4280,11 @@ def _deliver_queued_replies(
     Entries are persistent rather than transient. Human mail uses an ordinary
     ``HumanMessage``. Child reports use the provider-portable HumanMessage
     carrier marked ``role=event`` and explicitly framed as evidence.
+
+    A message of another agent goes in on the next tool pass like a child's
+    report, but not in the step that ends the job: nobody would read it, and
+    its sender would be told that it was read. It is confirmed when the step
+    that holds it is saved, see :func:`_confirm_peer_messages`.
     """
     inbox = _merge_local_subagent_deliveries(_get_queued_replies(job_id), tool_context)
 
@@ -4273,6 +4296,23 @@ def _deliver_queued_replies(
     # persistent, so a duplicate would sit in history forever.
     delivered = tool_context._delivered_reply_keys
     pending = [r for r in inbox if _reply_key(r) not in delivered]
+    if tool_context._restored_reply_keys:
+        again = tool_context._restored_reply_keys & {
+            _reply_key(r) for r in inbox if not _is_peer_message(r)
+        }
+        if again:
+            tool_context._restored_reply_keys -= again
+            _ack_supervisor_guidance(job_id, reply_keys=sorted(again))
+    if any(map(_is_peer_message, inbox)):
+        # Read already, but the server still offers it: its confirmation was
+        # lost, or came from a Pod that died.
+        tool_context._unconfirmed_peer_keys.update(
+            _reply_key(r)
+            for r in inbox
+            if _is_peer_message(r) and _reply_key(r) in delivered
+        )
+        if _decision_state_mirror(job_id):
+            pending = [r for r in pending if not _is_peer_message(r)]
 
     if not pending:
         # Clear any stale break flag so it can't fire against later mail.
@@ -4281,18 +4321,26 @@ def _deliver_queued_replies(
 
     at_break = tool_context.consume_reply_drain()
     max_wait = float(getattr(config.limits, "queued_reply_max_wait_seconds", 300) or 0)
-    human_replies = [reply for reply in pending if not _is_subagent_reply(reply)]
+    human_replies = [
+        reply
+        for reply in pending
+        if not _is_subagent_reply(reply) and not _is_peer_message(reply)
+    ]
     deliver_human = (
         at_break or not todo_tool_bound or _replies_overdue(human_replies, max_wait)
     )
-    replies = [reply for reply in pending if _is_subagent_reply(reply) or deliver_human]
+    replies = [
+        reply for reply in pending if reply not in human_replies or deliver_human
+    ]
     if not replies:
         return
+    from_peers = {_reply_key(reply) for reply in replies if _is_peer_message(reply)}
 
     workspace = getattr(tool_context, "workspace_manager", None)
-    if workspace is not None:
+    archived = [reply for reply in replies if not _is_peer_message(reply)]
+    if workspace is not None and archived:
         try:
-            _write_reply_files(job_id, workspace, replies)
+            _write_reply_files(job_id, workspace, archived)
         except Exception as e:
             # The archive is best-effort; the conversation delivery below is
             # the part that actually makes the agent act.
@@ -4309,13 +4357,17 @@ def _deliver_queued_replies(
     result["delivered_reply_keys"] = sorted(delivered)
 
     if not tool_context._stateless_worker:
-        _ack_supervisor_guidance(
-            job_id,
-            reply_keys=sorted({_reply_key(reply) for reply in replies}),
-        )
+        tool_context._unconfirmed_peer_keys.update(from_peers)
+        if archived:
+            _ack_supervisor_guidance(
+                job_id,
+                reply_keys=sorted({_reply_key(reply) for reply in archived}),
+            )
     immediate = sum(1 for reply in replies if _is_subagent_reply(reply))
-    human = len(replies) - immediate
+    human = len(replies) - immediate - len(from_peers)
     cadence = []
+    if from_peers:
+        cadence.append(f"{len(from_peers)} message(s) of other agents immediately")
     if immediate:
         cadence.append(f"{immediate} child event(s) immediately")
     if human:
@@ -4329,6 +4381,19 @@ def _deliver_queued_replies(
     logger.info(
         f"[{job_id}] Delivered {len(replies)} queued reply(ies): {', '.join(cadence)}"
     )
+
+
+def _confirm_peer_messages(job_id: str, tool_context: Optional["ToolContext"]) -> None:
+    """Confirm the messages of other agents that the model has answered with
+    in view. Its answer took long enough for the step that holds them to be
+    saved, so a Pod that dies now neither loses nor repeats one. A stateless
+    job confirms from its checkpoint instead (``CheckpointSteeringAcker``)."""
+    if tool_context is None or tool_context._stateless_worker:
+        return
+    keys = sorted(tool_context._unconfirmed_peer_keys)
+    if keys:
+        tool_context._unconfirmed_peer_keys.clear()
+        _ack_supervisor_guidance(job_id, reply_keys=keys)
 
 
 def _ack_supervisor_guidance(
@@ -5856,7 +5921,10 @@ def create_audited_tool_node(
         # budgets, so the batch runs without the SSH-wedge watchdog — and a
         # co-batched workspace call must not ride along unbounded. Those
         # calls are rejected per call (same merge as the phase gate) and
-        # re-issued by the model in the next turn.
+        # re-issued by the model in the next turn. A call to another agent
+        # rides along: it touches no workspace and has a deadline of its own,
+        # and behind a ``then_wait`` it would leave minutes after the caller
+        # heard that it was passed on.
         delegation_idx = {
             i
             for i, tc in enumerate(tool_calls_info)
@@ -5870,6 +5938,11 @@ def create_audited_tool_node(
             delegation_idx = set()
         cobatched_idx: set = set()
         delegation_batch = bool(delegation_idx)
+        delegation_run_idx = delegation_idx | {
+            i
+            for i, tc in enumerate(tool_calls_info)
+            if i not in rejected_idx and _get_tool_category(tc["name"]) == "peers"
+        }
         delegation_spawn_count = sum(
             1 for i in delegation_idx if tool_calls_info[i]["name"] == "delegate_agent"
         )
@@ -5877,10 +5950,10 @@ def create_audited_tool_node(
             cobatched_idx = {
                 i
                 for i in range(len(tool_calls_info))
-                if i not in rejected_idx and i not in delegation_idx
+                if i not in rejected_idx and i not in delegation_run_idx
             }
             legal_calls = [
-                tc for i, tc in enumerate(tool_calls_info) if i in delegation_idx
+                tc for i, tc in enumerate(tool_calls_info) if i in delegation_run_idx
             ]
         rejected_idx_all = rejected_idx | cobatched_idx
         cobatched_calls = {id(tool_calls_info[i]) for i in cobatched_idx}

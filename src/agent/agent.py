@@ -451,7 +451,6 @@ def export_job_env_keys(env_keys: Optional[Dict[str, Any]]) -> None:
     ):
         for key in MEMORY_EMBEDDING_ENV_KEYS + VECTOR_AVAILABILITY_ENV_KEYS:
             os.environ.pop(key, None)
-    embedding_service._embedding_service = None
     # A served model string belongs to the block that named it: a later job
     # that pins its own {PREFIX}_MODEL must not inherit the previous job's
     # upstream name.
@@ -463,6 +462,7 @@ def export_job_env_keys(env_keys: Optional[Dict[str, Any]]) -> None:
     # Clear every old KB field before applying the new in-flight block: an
     # omitted BASE_URL/API_KEY must not pair a new model with the previous
     # endpoint/credential.
+    embedding_service._embedding_service = None
     apply_kb_embedding_env(env_keys)
     if not env_keys:
         return
@@ -1392,14 +1392,16 @@ class UniversalAgent:
                         job_id,
                     )
                 delivered_reply_keys = values.get("delivered_reply_keys") or []
-                if (
-                    stateless_worker
-                    and self._tool_context is not None
-                    and isinstance(delivered_reply_keys, list)
+                if self._tool_context is not None and isinstance(
+                    delivered_reply_keys, list
                 ):
                     self._tool_context._delivered_reply_keys = {
                         str(key) for key in delivered_reply_keys if key is not None
                     }
+                    if not stateless_worker:
+                        self._tool_context._restored_reply_keys = set(
+                            self._tool_context._delivered_reply_keys
+                        )
                 if stateless_worker and self._tool_context is not None:
                     restored_instruction_reads = self._restore_worker_instruction_reads(
                         values

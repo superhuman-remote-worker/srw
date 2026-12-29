@@ -355,34 +355,13 @@ def save_workspace_file(
     return f"Saved: {_absolute(workspace, path)} ({len(data):,} bytes)"
 
 
-def create_file_tools(context: ToolContext) -> List[Any]:
-    """Create file operation tools with injected context.
+# Line-based reading constants (matching Claude Code behavior)
+DEFAULT_LINE_LIMIT = 2000
+MAX_LINE_LIMIT = 2000
+MAX_LINE_LENGTH = 2000  # Truncate lines longer than this
 
-    Args:
-        context: ToolContext with workspace_manager
 
-    Returns:
-        List of LangChain tool functions
-
-    Raises:
-        ValueError: If context doesn't have a workspace_manager
-    """
-    if not context.has_workspace():
-        raise ValueError("ToolContext must have a workspace_manager for file tools")
-
-    workspace = context.workspace_manager
-
-    def _seen_at_line(data: bytes, is_region: bool) -> str:
-        return _seen_at_line_for(data, context.get_config("image_max_edge"), is_region)
-
-    def _file_not_found(path: str) -> str:
-        resolved_path = workspace.get_path(path)
-        return (
-            f"Error: File not found: {resolved_path}\n"
-            f'  (resolved from workspace root; you passed "{path}")\n'
-            "  Use `search_files` to locate it if you expected it elsewhere."
-        )
-
+def read_word_limit(context: ToolContext) -> int:
     # Get word limit (with backward compatibility fallback)
     max_read_words = context.get_config("max_read_words")
     if max_read_words is None:
@@ -403,13 +382,82 @@ def create_file_tools(context: ToolContext) -> List[Any]:
         if derived_cap < max_read_words:
             max_read_words = max(derived_cap, 1_000)
 
+    return max_read_words
+
+
+def show_image(
+    context: ToolContext,
+    data: bytes,
+    mime: str,
+    *,
+    describe: Optional[str] = None,
+    local_path: Optional[Path] = None,
+    region: Optional[List[float]] = None,
+) -> str:
+    """Give the model the picture or a fenced description of it."""
+    if context.get_phase_multimodal():
+        return IMAGE_DATA_TAG_TEMPLATE.format(
+            mime=mime, b64=base64.b64encode(data).decode()
+        )
+
+    unseen = "[You did not see this image. The vision model could not describe it.]"
+    try:
+        from agent.services.description_cache import get_description_cache
+        from agent.services.vision_helper import get_vision_helper, vision_failed
+
+        cache_query = (
+            describe if region is None else f"{describe or ''}|region={list(region)}"
+        )
+        if local_path is not None:
+            cache = get_description_cache()
+            cached = cache.get(local_path, query=cache_query)
+            if cached and not vision_failed(cached):
+                return _fence_description(cached)
+
+        description = get_vision_helper().describe_image_sync(
+            data, mime_type=mime, query=describe, job_id=context.job_id
+        )
+        if vision_failed(description):
+            return description if local_path is not None and description else unseen
+        if local_path is not None:
+            cache.set(local_path, description, query=cache_query)
+        return _fence_description(description)
+    except WorkspaceUnavailableError:
+        raise
+    except Exception as error:
+        logger.warning("Cannot describe image: %s", type(error).__name__)
+        return unseen
+
+
+def create_file_tools(context: ToolContext) -> List[Any]:
+    """Create file operation tools with injected context.
+
+    Args:
+        context: ToolContext with workspace_manager
+
+    Returns:
+        List of LangChain tool functions
+
+    Raises:
+        ValueError: If context doesn't have a workspace_manager
+    """
+    if not context.has_workspace():
+        raise ValueError("ToolContext must have a workspace_manager for file tools")
+
+    workspace = context.workspace_manager
+
+    def _file_not_found(path: str) -> str:
+        resolved_path = workspace.get_path(path)
+        return (
+            f"Error: File not found: {resolved_path}\n"
+            f'  (resolved from workspace root; you passed "{path}")\n'
+            "  Use `search_files` to locate it if you expected it elsewhere."
+        )
+
+    max_read_words = read_word_limit(context)
+
     # Initialize PDF reader with word limit
     pdf_reader = PDFReader(max_words_per_read=max_read_words)
-
-    # Line-based reading constants (matching Claude Code behavior)
-    DEFAULT_LINE_LIMIT = 2000
-    MAX_LINE_LIMIT = 2000
-    MAX_LINE_LENGTH = 2000  # Truncate lines longer than this
 
     def _read_pdf_file(
         full_path,
@@ -487,92 +535,27 @@ def create_file_tools(context: ToolContext) -> List[Any]:
                 f"{crop.source_width}×{crop.source_height} px → "
                 f"{crop.width}×{crop.height} px\n"
             )
+        data = crop.data if region is not None else local_path.read_bytes()
+        mime = crop.mime_type if region is not None else _get_mime_type(local_path)
+        header = f"[IMAGE: {name}]\n"
         if context.get_phase_multimodal():
-            # Return image for multimodal model to see directly
-            try:
-                if region is not None:
-                    image_data = crop.data
-                    mime_type = crop.mime_type
-                else:
-                    image_data = local_path.read_bytes()
-                    mime_type = _get_mime_type(local_path)
-                base64_image = base64.b64encode(image_data).decode()
-                seen_line = _seen_at_line(image_data, region is not None)
-
-                # The tag is stripped + replaced with a marker by the
-                # graph-side post-processor (`extract_image_tags` in
-                # `src/services/image_content.py`), which also appends a
-                # synthesized HumanMessage carrying the image as a real
-                # provider content block. Multimodal primary models see
-                # the actual image; the cleaned ToolMessage stays small.
-                return (
-                    f"[IMAGE: {name}]\n"
-                    f"Type: {mime_type}\n"
-                    f"Size: {len(image_data):,} bytes\n"
-                    + region_line
-                    + seen_line
-                    + "\n"
-                    + IMAGE_DATA_TAG_TEMPLATE.format(mime=mime_type, b64=base64_image)
-                )
-            except WorkspaceUnavailableError:
-                raise
-            except Exception as e:
-                logger.error(f"Error reading image {local_path}: {e}")
-                return f"Error reading image: {str(e)}"
-        else:
-            # Get AI description for text-only model
-            try:
-                from agent.services.vision_helper import get_vision_helper
-                from agent.services.description_cache import get_description_cache
-
-                cache = get_description_cache()
-                vision = get_vision_helper()
-
-                # Check cache first
-                from agent.services.vision_helper import vision_failed
-
-                cache_query = describe
-                if region is not None:
-                    cache_query = f"{describe or ''}|region={list(region)}"
-                cached = cache.get(local_path, query=cache_query)
-                if cached and not vision_failed(cached):
-                    logger.debug(f"Cache hit for image: {name}")
-                    return (
-                        f"[IMAGE: {name}]\n{region_line}\n{_fence_description(cached)}"
-                    )
-
-                # Generate description
-                if region is not None:
-                    image_data, describe_mime = crop.data, crop.mime_type
-                else:
-                    image_data = local_path.read_bytes()
-                    describe_mime = _get_mime_type(local_path)
-                description = vision.describe_image_sync(
-                    image_data,
-                    mime_type=describe_mime,
-                    query=describe,
-                    job_id=context.job_id,
-                )
-
-                # Cache only a real description: a failure must be retried
-                # next time, not served from the cache.
-                if not vision_failed(description):
-                    cache.set(local_path, description, query=cache_query)
-                    description = _fence_description(description)
-
-                return f"[IMAGE: {name}]\n{region_line}\n{description}"
-
-            except ImportError as e:
-                logger.warning(f"Vision services not available: {e}")
-                return (
-                    f"[IMAGE: {name}]\n"
-                    f"(Visual description not available - vision services not configured)"
-                )
-            except WorkspaceUnavailableError:
-                raise
-            except Exception as e:
-                logger.error(f"Error describing image {local_path}: {e}")
-                return f"[IMAGE: {name}]\n(Error generating description: {str(e)})"
+            header += f"Type: {mime}\nSize: {len(data):,} bytes\n"
+            region_line += _seen_at_line_for(
+                data, context.get_config("image_max_edge"), region is not None
+            )
+        return (
+            header
+            + region_line
+            + "\n"
+            + show_image(
+                context,
+                data,
+                mime,
+                describe=describe,
+                local_path=local_path,
+                region=region,
+            )
+        )
 
     def _handle_audio_file(
         local_path: Path,

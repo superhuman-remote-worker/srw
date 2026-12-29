@@ -152,13 +152,7 @@ async def admin_test_catalog_model(
 ) -> dict[str, Any]:
     """Probe a catalog row's transport.
 
-    For ``provider_kind='endpoint'``, calls ``GET {endpoint.base_url}/models``
-    via the existing endpoint-probe helper; on a 404 there an embedding or
-    rerank row is judged by one minimal call of its own capability. For
-    ``provider_kind='system'``,
-    confirms the ``system_api_keys`` row exists and returns ``ok=True``
-    without round-tripping the provider — vendor-specific health probes
-    are out of scope for v1.
+    Testing an embedding model measures and saves its vector length.
     """
     await dependencies.require_admin(request)
     return await dependencies.service.test_catalog_model(catalog_id=catalog_id)

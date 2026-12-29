@@ -15,7 +15,7 @@ design says:
   row 4  while a worker job is unfinished no wake check fires over three due
          times; the skip is the automation's last status and is not counted
   row 5  run-now with a prompt reaches the job; while a worker job is
-         unfinished it is kept (202) and started afterwards; a second is 409
+         unfinished further ones wait in line (202) and start one after another
   row 7  a held officer fires nothing and refuses run-now; after release the
          checks return
   row 8  an officer described by nothing gets the defaults; one half cannot
@@ -101,6 +101,7 @@ OUTSIDE_PROMPT = WAIT_PROMPT + (
     "From outside: the boiler in the cellar is leaking. Note it and finish."
 )
 QUEUED_PROMPT = "From outside, queued: the roofer called back. Note it and finish."
+THIRD_PROMPT = "From outside, last in line: the gate is open. Note it and finish."
 
 FIXTURE_SERVER = r"""
 import json, time
@@ -1417,11 +1418,11 @@ class Gate:
             status == 202 and isinstance(body, dict) and body.get("queued") is True,
             f"HTTP {status} {str(body)[:120]}",
         )
-        status, body = self.call("POST", url, {"prompt": "a third"})
+        status, body = self.call("POST", url, {"prompt": THIRD_PROMPT})
         self.check(
             "5",
-            "a second waiting run is refused (409)",
-            status == 409,
+            "so is the next one (202)",
+            status == 202 and isinstance(body, dict) and body.get("queued") is True,
             f"HTTP {status} {str(body)[:120]}",
         )
         self.check(
@@ -1454,8 +1455,32 @@ class Gate:
         )
         self.check(
             "5",
+            "the one after it still waits its turn",
+            not any(j["description"] == THIRD_PROMPT for j in self.jobs(self.worker)),
+        )
+        if queued is not None and self.finish_delivery("5", queued["id"]):
+            third = self.wait(
+                "the loop to start the last run in line",
+                lambda: next(
+                    (
+                        j
+                        for j in self.jobs(self.worker)
+                        if j["description"] == THIRD_PROMPT
+                    ),
+                    None,
+                ),
+                timeout=150,
+            )
+            self.check("5", "it starts after that one has ended", third is not None)
+        status, listed = self.call("GET", "/api/scheduled-jobs")
+        self.check(
+            "5",
             "nothing is left waiting",
-            "waiting" not in (self.automation(self.worker).get("officer_state") or {}),
+            status == 200
+            and not any(
+                row.get("automation_id") == self.worker
+                for row in listed["scheduled_jobs"]
+            ),
         )
         self.free_the_officer()
         self.call("POST", f"/api/automations/{self.wake}/resume")

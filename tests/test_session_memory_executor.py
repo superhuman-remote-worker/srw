@@ -681,6 +681,7 @@ def test_embedding_profile_is_explicit_and_does_not_touch_process_env() -> None:
         "api_key": "tenant-secret",
         "provider": "openrouter",
         "expected_dimensions": 4096,
+        "recipe": None,
         "profile_identity": "tenant:endpoint",
         "tls_pin": None,
     }
@@ -695,6 +696,8 @@ def test_embedding_profile_carries_the_rows_served_model() -> None:
                 "EMBEDDING_PROVIDER": "local",
                 "EMBEDDING_MODEL": "qwen/qwen3-embedding-8b-local",
                 "EMBEDDING_SERVED_MODEL": "qwen/qwen3-embedding-8b",
+                "EMBEDDING_DIMENSIONS": "768",
+                "EMBEDDING_RECIPE": "none",
                 "EMBEDDING_BASE_URL": "https://tenant.invalid/v1",
                 "EMBEDDING_API_KEY": "tenant-secret",
             }
@@ -705,6 +708,8 @@ def test_embedding_profile_carries_the_rows_served_model() -> None:
 
     assert service.catalog_model == "qwen/qwen3-embedding-8b-local"
     assert service.model == "qwen/qwen3-embedding-8b"
+    assert service.expected_dimensions == 768
+    assert service.recipe == "none"
     assert os.environ == before
 
 

@@ -236,6 +236,9 @@ VECTOR_MIGRATIONS = (
 class _FixedEmbedding:
     """Embedding stub matching knowledge_index's vector(4096) column."""
 
+    model = "fixed"
+    expected_dimensions = 4096
+
     async def embed(self, text: str) -> List[float]:
         return [0.0] * 4096
 
@@ -470,3 +473,63 @@ async def test_get_note_revisions_newest_first_with_limit(store):
 
     limited = await store.get_note_revisions(project_id, "evolving", limit=2)
     assert [r["content"] for r in limited] == ["v3", "v2"]
+
+
+@pytest.mark.asyncio
+async def test_git_keeps_the_words_and_the_delete_keeps_the_location(store):
+    base = uuid.uuid4()
+    path = "knowledge/menu.md"
+    common = dict(
+        kb_id=base,
+        note_id="menu",
+        path=path,
+        title="Menu",
+        note_type="plan",
+        embedding_version=None,
+    )
+    await store.upsert_kb_note(**common, blob_sha="a" * 40, content="Soup")
+    await store.upsert_kb_note(**common, blob_sha="b" * 40, content="Salad")
+    # A new reader can extract different words from the same Git blob.
+    await store.upsert_kb_note(**common, blob_sha="b" * 40, content="Salad\n")
+    assert not await _revisions(store, base, "menu")
+    await store.delete_kb_note(base, path)
+    (row,) = await _revisions(store, base, "menu")
+    assert (row["action"], row["content"]) == ("delete", None)
+    assert (row["kb_id"], row["path"], row["blob_sha"]) == (base, path, "b" * 40)
+
+
+@pytest.mark.asyncio
+async def test_an_older_writer_cannot_leave_its_own_text_marked_as_a_git_blob(store):
+    base = uuid.uuid4()
+    common = dict(note_id="dinner", title="Dinner", note_type="plan")
+    file = dict(
+        **common, kb_id=base, path="knowledge/dinner.md", embedding_version=None
+    )
+    await store.upsert_kb_note(**file, content="Soup", blob_sha="a" * 40)
+    await store.upsert_note(**common, project_id=base, content="Pie")
+    await store.upsert_kb_note(**file, content="Soup", blob_sha="a" * 40)
+    (row,) = await _revisions(store, base, "dinner")
+    assert (row["action"], row["content"], row["blob_sha"]) == ("update", "Pie", None)
+    await store.upsert_note(**common, project_id=base, content="Pudding")
+    await store.delete_note(base, "dinner")
+    latest, _ = await _revisions(store, base, "dinner")
+    assert (latest["action"], latest["content"], latest["blob_sha"]) == (
+        "delete",
+        "Pudding",
+        None,
+    )
+
+
+@pytest.mark.asyncio
+async def test_the_recovery_registry_recognizes_the_live_deletion_index(store):
+    from orchestrator.database.migrate import (
+        _concurrent_index_state,
+        _is_expected_concurrent_index,
+    )
+    from orchestrator.database.migration_recovery import NOTX_RECOVERIES
+
+    recovery = NOTX_RECOVERIES["0036_knowledge_deleted_notes_index.notx.sql"]
+    assert not recovery.required
+    async with store.db.acquire() as connection:
+        state = await _concurrent_index_state(connection, recovery)
+    assert _is_expected_concurrent_index(state, recovery)

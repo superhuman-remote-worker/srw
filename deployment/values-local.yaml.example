@@ -427,7 +427,7 @@ databases:
   neo4j:
     # Off, as in the chart default (JVM + ~1Gi working memory + 5Gi PVC). The
     # knowledge base runs on the Postgres store; only the graph-only features
-    # (typed edges, note relationships, the knowledge export) are off. Set
+    # (typed edges and graph projections) are off. Set
     # true when working on those: the agents and the orchestrator then get
     # NEO4J_URL and the NEO4J_USERNAME/NEO4J_PASSWORD from secrets.values above.
     enabled: false

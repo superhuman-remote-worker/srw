@@ -403,6 +403,7 @@ func contains(list []string, wanted string) bool {
 
 // serverInfo is what GET /api/version answers.
 type serverInfo struct {
+	KnowledgeAPI        []string `json:"knowledge_api"`
 	ReleaseVersion      string   `json:"release_version"`
 	SourceRevision      string   `json:"source_revision"`
 	ManifestAPIVersions []string `json:"manifest_api_versions"`

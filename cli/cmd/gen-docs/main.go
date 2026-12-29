@@ -65,7 +65,7 @@ func write(w io.Writer) error {
 	root := cmd.Reference()
 	var page strings.Builder
 	page.WriteString(header)
-	page.WriteString("## Global flags\n\nThese work with every command.\n\n")
+	page.WriteString("## Global flags\n\nOn `srw kb download`, `-o` names a destination. Use `--json` for JSON output.\n\n")
 	flags(&page, root.PersistentFlags())
 	page.WriteString("## Environment variables\n\n| Variable | Meaning |\n|---|---|\n")
 	for _, variable := range environment {
@@ -92,6 +92,9 @@ func section(page *strings.Builder, command *cobra.Command) {
 	// or read as tags.
 	if long := strings.TrimSpace(command.Long); long != "" && long != command.Short {
 		fmt.Fprintf(page, "```text\n%s\n```\n\n", long)
+	}
+	if command.PersistentFlags().HasAvailableFlags() {
+		flags(page, command.PersistentFlags())
 	}
 	if command.LocalNonPersistentFlags().HasAvailableFlags() {
 		flags(page, command.LocalNonPersistentFlags())

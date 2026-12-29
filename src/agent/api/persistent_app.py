@@ -124,7 +124,7 @@ from agent.services.workspace_undo import (
 from agent.api.lease_context import LeaseLostError
 from agent.api.lease_context import current_lease as _current_lease_var
 from agent.api.pinned_write_fence import PROCESS_PINNED_WRITE_FENCE
-from shared import event_journal as _event_journal
+from shared import event_journal as _event_journal, peer_messages
 from shared.content_redaction import sanitize_text
 from shared.hidden_credentials import hide_transport_credentials
 from shared.pinned_session_identity import PINNED_SESSION_READY_IDENTITY_CONTRACT
@@ -6367,6 +6367,36 @@ def _gate_needed(mode: str, tool_name: str) -> bool:
     return tool_name == "email_send" or effect_asks(mode, tool_effect(tool_name))
 
 
+async def _asks_first(mode: str, tool_name: str, args: Any, tool_call_id: str) -> bool:
+    """:func:`_gate_needed` for one call. An answer to another agent needs no
+    click: a session that its question woke has nobody there to click. One
+    answer to each message, in the turn that read it, and never for a call that
+    a person was already asked about (``peer_messages.ANSWERS_SQL``)."""
+    if not _gate_needed(mode, tool_name):
+        return False
+    if tool_name != "message_peer":
+        return True
+    address = peer_messages.address_in((args or {}).get("to"))
+    if (
+        address is None
+        or _session is None
+        or _session.postgres_conn is None
+        or _session_identity.thread_id is None
+    ):
+        return True
+    try:
+        async with _session.postgres_conn.acquire() as conn:
+            return not await conn.fetchval(
+                peer_messages.ANSWERS_SQL,
+                UUID(str(_session_identity.thread_id)),
+                address[1],
+                tool_call_id,
+            )
+    except Exception as e:
+        logger.warning("Could not tell whether a message is an answer: %s", e)
+        return True
+
+
 async def _has_terminal_permission_decision(tool_call_id: str) -> bool:
     """True if this tool_call_id already has an approved/denied row for the
     current thread.
@@ -6632,7 +6662,13 @@ async def _loop_announce_permission_batch(tool_calls: List[Dict[str, Any]]) -> N
     # rows sit pending behind a fresh one.
     await _retire_announced_permission_rows("superseded by a new batch")
     mode = _session.permission_mode
-    gated = [tc for tc in tool_calls if _gate_needed(mode, tc.get("name", ""))]
+    gated = [
+        tc
+        for tc in tool_calls
+        if await _asks_first(
+            mode, tc.get("name", ""), tc.get("args"), tc.get("id") or ""
+        )
+    ]
     if not gated:
         return
 
@@ -7095,7 +7131,7 @@ async def _loop_permission_check(
     # so sweep them here, scoped by the mode so a call that still gates keeps
     # the row its own gate is about to claim. Without announced rows the sweep
     # returns at once, so a read in read_only costs nothing.
-    if not _gate_needed(mode, tool_name):
+    if not await _asks_first(mode, tool_name, tool_args, tool_call_id):
         await _retire_announced_permission_rows(
             f"mode {mode} runs the call without asking", mode
         )
@@ -11423,6 +11459,8 @@ _LIVE_EMBEDDING_ENV_KEYS = (
     "EMBEDDING_PROVIDER",
     "EMBEDDING_MODEL",
     "EMBEDDING_SERVED_MODEL",
+    "EMBEDDING_DIMENSIONS",
+    "EMBEDDING_RECIPE",
     "EMBEDDING_BASE_URL",
     "EMBEDDING_API_KEY",
     "EMBEDDING_TLS_PINNED_CERT",

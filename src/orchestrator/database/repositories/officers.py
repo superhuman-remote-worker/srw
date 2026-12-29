@@ -53,9 +53,7 @@ _UNFINISHED_SQL = "(" + ", ".join(f"'{status}'" for status in UNFINISHED_STATUSE
 #: On the wake row's ``officer_state``: the id of the last wake job the loop
 #: has read (acted on).
 STATE_LAST_READ_WAKE_JOB = "last_read_wake_job_id"
-#: On the worker row's ``officer_state``: one run asked for from outside
-#: while a worker job was unfinished, ``{prompt, fired_by, at}``.
-STATE_WAITING_TRIGGER = "waiting"
+#: On the worker row's ``officer_state``: answers to the officer's messages.
 # References only; reply bodies stay in message_log.
 STATE_PENDING_REPLIES = "pending_replies"
 
@@ -93,7 +91,8 @@ def officer_state(row: Mapping[str, Any] | None) -> dict[str, Any]:
 
 async def officers_with_work(conn: Any, now: datetime | None = None) -> list[str]:
     """The wake automations the loop has something to do for: the last wake
-    check has not been read, or a run from outside waits and the worker is
+    check has not been read, or a run is due in the worker's line
+    (``repositories.scheduled_jobs``) or an answer waits and the worker is
     switched on, or the worker may need attention. Include held officers
     with overdue jobs. An officer at rest costs one statement per pass."""
     rows = await conn.fetch(
@@ -112,8 +111,10 @@ async def officers_with_work(conn: Any, now: datetime | None = None) -> list[str
                      wake.officer_state->>'{STATE_LAST_READ_WAKE_JOB}')
                 OR (wake.enabled AND worker.enabled AND wake.last_job_id IS NOT NULL
                     AND NOT (wake.officer_state ? 'wake_health'))
-                OR (worker.enabled
-                    AND worker.officer_state ? '{STATE_WAITING_TRIGGER}')
+                OR (worker.enabled AND EXISTS (
+                    SELECT 1 FROM scheduled_jobs run
+                     WHERE run.automation_id = worker.id
+                       AND run.state = 'planned' AND run.start_at <= now()))
                 OR (worker.enabled
                     AND jsonb_array_length(COALESCE(
                         worker.officer_state->'{STATE_PENDING_REPLIES}', '[]'::jsonb)) > 0)
@@ -346,35 +347,6 @@ async def mark_wake_job_read(
     )
 
 
-async def set_waiting_trigger(
-    conn: Any, worker_automation_id: str | UUID, waiting: Mapping[str, Any]
-) -> None:
-    """Keep one run asked for from outside until the running job has ended."""
-    await conn.execute(
-        f"""
-        UPDATE automations
-           SET officer_state = officer_state
-                   || jsonb_build_object('{STATE_WAITING_TRIGGER}', $2::jsonb),
-               updated_at = now()
-         WHERE id = $1
-        """,
-        UUID(str(worker_automation_id)),
-        json.dumps(dict(waiting)),
-    )
-
-
-async def clear_waiting_trigger(conn: Any, worker_automation_id: str | UUID) -> None:
-    await conn.execute(
-        f"""
-        UPDATE automations
-           SET officer_state = officer_state - '{STATE_WAITING_TRIGGER}',
-               updated_at = now()
-         WHERE id = $1
-        """,
-        UUID(str(worker_automation_id)),
-    )
-
-
 async def set_pending_replies(conn: Any, worker_id: Any, replies: list[dict]) -> None:
     """Replace the queue under the worker row lock, preserving other state."""
     await conn.execute(
@@ -569,7 +541,10 @@ async def officer_rows(
     rows = await conn.fetch(
         """
         SELECT a.*, j.status AS last_job_status, j.created_at AS last_job_created_at,
-               j.freeze_data->>'outcome' AS last_outcome, m.name AS memory_name
+               j.freeze_data->>'outcome' AS last_outcome, m.name AS memory_name,
+               EXISTS (SELECT 1 FROM scheduled_jobs run
+                        WHERE run.automation_id = a.id AND run.state = 'planned'
+                          AND run.start_at <= now()) AS run_waits
           FROM automations a
           LEFT JOIN jobs j ON j.id = a.last_job_id AND j.automation_id = a.id
           LEFT JOIN agent_memories m ON m.id = a.memory_id AND m.deleted_at IS NULL
@@ -678,9 +653,7 @@ __all__ = [
     "ROLE_WORKER",
     "STATE_LAST_READ_WAKE_JOB",
     "STATE_PENDING_REPLIES",
-    "STATE_WAITING_TRIGGER",
     "UNFINISHED_STATUSES",
-    "clear_waiting_trigger",
     "decode_automation_row",
     "delete_officer_rows",
     "insert_officer_row",
@@ -695,7 +668,6 @@ __all__ = [
     "officers_with_work",
     "set_last_status",
     "set_pending_replies",
-    "set_waiting_trigger",
     "unfinished_worker_job",
     "update_officer_row",
 ]

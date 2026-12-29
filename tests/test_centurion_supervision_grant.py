@@ -1,4 +1,5 @@
-"""The universal Centurion has the job caller's nine controls and bounded reads.
+"""The universal Centurion has the job caller's nine controls, ``schedule_job`` and
+bounded reads.
 
 Explicit lists grant the reviewed evidence and supervision tools. The three
 routed message actions belong only to a commissioned legacy session. That
@@ -40,7 +41,8 @@ def _declared(group: str) -> list[str]:
 class TestCenturionJobGrantMirrorsJobDefaults:
     def test_job_control_is_exactly_the_job_lane(self):
         declared = _declared("job_control")
-        expected = caller_default_names("job", "job_control")
+        # Beyond a job's defaults: an officer plans its own next run.
+        expected = [*caller_default_names("job", "job_control"), "schedule_job"]
         assert set(declared) == set(expected), (
             "config/experts/centurion job_control drifted from the generated "
             f"job defaults. Missing: {sorted(set(expected) - set(declared))}; "

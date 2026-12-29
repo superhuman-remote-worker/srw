@@ -9,6 +9,7 @@ import {AppToastService} from '../../../ui/toast';
 import {AppSelectComponent} from '../../../ui/select';
 import {AppFormFieldComponent} from '../../../ui/form-field';
 import {AppInputComponent} from '../../../ui/input';
+import {DefaultEmbeddingComponent} from './default-embedding.component';
 import {DefaultVoicesComponent} from './default-voices.component';
 
 @Component({
@@ -18,6 +19,7 @@ import {DefaultVoicesComponent} from './default-voices.component';
   imports: [
     TranslocoPipe,
     DefaultVoicesComponent,
+    DefaultEmbeddingComponent,
     HelmManagedBadgeComponent,
     AppSelectComponent,
     AppFormFieldComponent,
@@ -25,6 +27,7 @@ import {DefaultVoicesComponent} from './default-voices.component';
   ],
   template: `
     <div class="admin-defaults">
+      <app-default-embedding [rows]="openRows()" />
       <section class="admin-section">
         <h2 class="section-title">{{ 'admin.providers.defaults.title' | transloco }}</h2>
         <p class="section-desc">{{ 'admin.providers.defaults.desc' | transloco }}</p>
@@ -134,7 +137,9 @@ import {DefaultVoicesComponent} from './default-voices.component';
       display: block;
     }
     .admin-defaults {
-      display: block;
+      display: grid;
+      grid-template-columns: minmax(0, 1fr);
+      gap: 16px;
     }
     .admin-section {
       background: var(--panel-bg);
@@ -194,13 +199,13 @@ export class AdminDefaultsComponent implements OnInit {
   readonly modelLabel = chatModelLabel;
   private readonly transloco = inject(TranslocoService);
 
-  readonly defaultKinds: DefaultModelKind[] = DEFAULT_MODEL_KINDS;
+  readonly defaultKinds = DEFAULT_MODEL_KINDS.filter(k => k !== 'embedding' && k !== 'media_embedding');
 
   /** The admin catalog's enabled rows (not the user-facing list, which an
    *  admin's "View as user" would filter). */
   private readonly enabledRows = computed(() => this.catalog.models().filter((row) => row.enabled));
   /** Rows a default may name: a restricted model can never be a system default. */
-  private readonly openRows = computed(() =>
+  readonly openRows = computed(() =>
     this.enabledRows().filter((row) => row.access !== 'restricted'),
   );
   /** capability → options, in catalog order. */
@@ -281,7 +286,6 @@ export class AdminDefaultsComponent implements OnInit {
 /** Default kind → the helper capability whose rows it offers. Kinds not
  *  listed (chat, browser, citation) offer the chat rows. */
 const HELPER_KIND_CAPABILITY: Partial<Record<DefaultModelKind, CatalogCapability>> = {
-  embedding: 'embedding',
   image_generation: 'image_generation',
   rerank: 'rerank',
   vision: 'vision',

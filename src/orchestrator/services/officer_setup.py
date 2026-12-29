@@ -610,9 +610,7 @@ def officer_view(rows: dict[str, dict[str, Any]]) -> dict[str, Any]:
     any_row = next(iter(rows.values()))
     settings = (rows.get(ROLE_WORKER) or any_row).get("officer_settings") or {}
     held = all(not row.get("enabled") for row in rows.values())
-    waiting = store.officer_state(rows.get(ROLE_WORKER)).get(
-        store.STATE_WAITING_TRIGGER
-    )
+    worker = rows.get(ROLE_WORKER) or {}
     return {
         "name": any_row["officer"],
         "project_id": str(any_row["project_id"]),
@@ -625,11 +623,10 @@ def officer_view(rows: dict[str, dict[str, Any]]) -> dict[str, Any]:
         ).model_dump(),
         "wake": _half_view(rows[ROLE_WAKE]) if ROLE_WAKE in rows else None,
         "worker": _half_view(rows[ROLE_WORKER]) if ROLE_WORKER in rows else None,
+        # A run that is due, or an answer: it starts when the officer is free.
         "waiting_run": bool(
-            waiting
-            or store.officer_state(rows.get(ROLE_WORKER)).get(
-                store.STATE_PENDING_REPLIES
-            )
+            worker.get("run_waits")
+            or store.officer_state(worker).get(store.STATE_PENDING_REPLIES)
         ),
     }
 

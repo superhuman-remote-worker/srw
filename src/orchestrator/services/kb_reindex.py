@@ -30,37 +30,37 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Set, Tuple
 from urllib.parse import urlparse
+from weakref import WeakValueDictionary
 
-from shared.runtime.services.forge import parse_owner_repo
-from shared.runtime.services.knowledge_store import (
-    ANY_VERSION,
-    WEDGE_STREAK_THRESHOLD,
-)
+from orchestrator.security.knowledge_access import KnowledgeApiError
+from orchestrator.services import kb_files
+from orchestrator.services.kb_forge import kb_client_for_repo
 from shared.backlog_tags import normalize_tags
-
 from shared.runtime.knowledge.chunker import (
     chunk_note,
     embedding_version_for_service,
 )
-from shared.runtime.knowledge.note_header import body_line, header_json, split_note
-
-# _internal_link_targets is the same body-markdown link parser the dead-link lint
-# rule uses (external URLs / anchors / images excluded, `.md` basename returned) —
-# reused here so the link table and the linter agree on what a "link" is.
-from shared.runtime.knowledge.gardener import (
-    _internal_link_targets,
-    frontmatter_link_targets,
-    parse_note_md,
+from shared.runtime.knowledge.gardener import parse_note_md
+from shared.runtime.knowledge.note_header import (
+    body_line,
+    header_json,
+    split_note,
+    storable_text,
 )
-
-from orchestrator.services.kb_forge import kb_client_for_repo
+from shared.runtime.knowledge.note_links import file_words, link_targets
+from shared.runtime.services.forge import parse_owner_repo
+from shared.runtime.services.knowledge_store import (
+    ANY_VERSION,
+    WEDGE_STREAK_THRESHOLD,
+    FileNames,
+)
 
 logger = logging.getLogger(__name__)
 
 # Sweeper cadence. Coarse by design: the post-merge trigger covers the loop's
 # hot write path instantly; the sweep only catches out-of-band edits (human
-# pushes, recovered partial reindexes), and the up-to-date short-circuit makes
-# a no-op check one HEAD fetch + one watermark row per KB.
+# pushes, recovered partial reindexes). An unchanged HEAD needs no tree read
+# and no note text.
 SWEEP_TICK_SECONDS = int(os.getenv("KB_REINDEX_SWEEP_SECONDS", "900"))
 
 # Delay before the sweeper's FIRST pass, which doubles as crash recovery: an
@@ -157,7 +157,7 @@ async def _native_kb_datasource_ref(
 # Bump when OKF parsing semantics change independently of the chunker. The
 # watermark pipeline stamp also includes the normalized root, while chunk rows
 # retain the embedding-only version used to filter query vectors.
-OKF_PARSER_VERSION = "okf-parser-v1"
+OKF_PARSER_VERSION = "okf-parser-v3"
 
 # OKF reserved filenames — generated navigation/history, never indexed
 # (mirrors gardener._RESERVED; index.md carries no frontmatter by spec).
@@ -256,6 +256,13 @@ def _text_pipeline(pipeline_version: str) -> List[str]:
     return pipeline_version.rsplit(":", 2)[1:]
 
 
+def _indexable_path(path: str) -> bool:
+    # The B-tree tuple has 2,704 bytes for its header, UUID and text.
+    return (
+        len(path) <= 1000 and storable_text(path) == path and len(path.encode()) <= 2676
+    )
+
+
 def knowledge_blob_map(
     tree: List[Dict[str, str]], root_path: Optional[str] = "knowledge"
 ) -> Dict[str, str]:
@@ -275,12 +282,48 @@ def knowledge_blob_map(
         path = str(entry.get("path", ""))
         if prefix and not path.startswith(prefix):
             continue
-        if not path.endswith(".md"):
+        if not path.endswith(".md") or not _indexable_path(path):
             continue
         if posixpath.basename(path) in _RESERVED_BASENAMES:
             continue
         result[path] = str(entry.get("sha", ""))
     return result
+
+
+def indexable_file(entry: dict) -> bool:
+    """Whether a Git entry under the knowledge root belongs in the file index."""
+    path = entry.get("path") or ""
+    if (
+        entry.get("type") != "blob"
+        or str(entry.get("mode")) in ("120000", "160000")
+        or path.lower().endswith(".md")
+        or any(part.startswith(".") for part in path.split("/"))
+        or not _indexable_path(path)
+    ):
+        return False
+    try:
+        # A search offers only what can be opened.
+        kb_files.check_path(path)
+    except KnowledgeApiError:
+        return False
+    return True
+
+
+def _knowledge_files(
+    tree: list[dict], root_path: str
+) -> dict[str, tuple[str, int | None, str]]:
+    prefix = f"{root_path}/" if root_path else ""
+    files = {}
+    for entry in tree:
+        path = entry.get("path") or ""
+        if not path.startswith(prefix) or not indexable_file(entry):
+            continue
+        files[path] = (
+            entry["sha"],
+            entry.get("size"),
+            file_words(path.removeprefix(prefix)),
+        )
+    return files
 
 
 def plan_reindex(
@@ -450,7 +493,7 @@ def note_fields(path: str, fm: Optional[Dict[str, Any]], body: str) -> Dict[str,
         if not isinstance(raw_priority, bool):
             try:
                 as_rank: Optional[int] = int(raw_priority)
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 as_rank = None
             if as_rank in PRIORITY_RANKS.values():
                 priority = as_rank
@@ -551,6 +594,8 @@ async def index_single_note(
     job_id: Optional[uuid.UUID] = None,
     changed_at: Optional[datetime] = None,
     keep_vectors: bool = True,
+    root_path: str = "knowledge",
+    file_names: FileNames | None = None,
 ) -> NoteIndexOutcome:
     """Store ONE note in the disposable index: its text, words and links.
 
@@ -583,7 +628,9 @@ async def index_single_note(
     outcome for unparseable frontmatter, which is not an error here.
     """
     try:
-        fm, body = parse_note_md(text)
+        if re.search(r"[\x00\ud800-\udfff]", text):
+            text = await asyncio.to_thread(storable_text, text)
+        fm, body = await asyncio.to_thread(parse_note_md, text)
     except ValueError as exc:
         return NoteIndexOutcome(status="malformed", detail=str(exc))
 
@@ -606,7 +653,7 @@ async def index_single_note(
             body=body,
             blob_sha=blob_sha,
             chunks=chunks,
-            links=_internal_link_targets(body) + frontmatter_link_targets(fm),
+            links=await asyncio.to_thread(link_targets, text),
             embedding_version=embedding_stamp,
             expected=expected,
             movable_paths=movable_paths,
@@ -615,6 +662,8 @@ async def index_single_note(
             body_line=body_line(text),
             changed_at=changed_at,
             keep_vectors=keep_vectors,
+            root_path=root_path,
+            file_names=file_names,
         )
     except Exception as exc:
         raise NoteIndexError(exc, note_id) from exc
@@ -795,21 +844,14 @@ def _combined_advisory(
     return part[:2000] if part else None
 
 
-_kb_locks: Dict[uuid.UUID, asyncio.Lock] = {}
+_kb_locks: WeakValueDictionary[
+    tuple[asyncio.AbstractEventLoop, uuid.UUID], asyncio.Lock
+] = WeakValueDictionary()
 
 
 def _kb_lock(kb_id: uuid.UUID) -> asyncio.Lock:
-    """Per-KB serialization for reindex runs (PR3.1).
-
-    Two post-merge triggers ~30s apart ran concurrent full rebuilds against the
-    same KB on dev (interleaved chunk delete+insert batches). All in-process
-    entry points (post-merge trigger, sweeper tick, operator endpoint) funnel
-    through :func:`reindex_kb`, so an asyncio lock suffices — the sweeper is
-    leader-gated and loop advances run on the leader. The second replica's
-    operator endpoint can still race in theory; the up-to-date short-circuit
-    under the lock makes the overlap window one HEAD read.
-    """
-    return _kb_locks.setdefault(kb_id, asyncio.Lock())
+    """Share a lock among active sweeps on this loop. PostgreSQL orders other loops."""
+    return _kb_locks.setdefault((asyncio.get_running_loop(), kb_id), asyncio.Lock())
 
 
 @asynccontextmanager
@@ -1155,6 +1197,18 @@ async def _reindex_kb_unlocked(
         embedding_version_for_service(embedding_service) if embedding_service else None
     )
     current_version = reindex_pipeline_version(embedding_stamp, root_path)
+    # A worker can finish with the previous model after the watermark
+    # advanced. Check the notes even when the repository is up to date.
+    if embedding_stamp is not None:
+        due = await store.mark_notes_for_embedding(kb_id, embedding_stamp)
+        if due:
+            logger.info(
+                "kb_reindex[%s]: %d note(s) were embedded by another model and get "
+                "new vectors",
+                kb_id,
+                due,
+            )
+
     # The mark says that every header was read once. Notes stored since then by
     # a version that did not know `body_line` lack it and are read again.
     headers_read = (
@@ -1162,13 +1216,19 @@ async def _reindex_kb_unlocked(
         and wm.headers_read_at is not None
         and not await store.has_notes_without_body_line(kb_id)
     )
-    if (
+    notes_current = (
         wm is not None
+        and wm.status == "ready"
         and wm.indexed_commit == head
         and wm.pipeline_version == current_version
         and headers_read
         and not force_full
         and not await store.has_notes_without_change_date(kb_id)
+    )
+    if (
+        notes_current
+        and (not source.lists_files or wm.files_commit == head)
+        and not await store.has_unread_file_links(kb_id)
     ):
         await _set_reindex_status(
             store,
@@ -1208,16 +1268,6 @@ async def _reindex_kb_unlocked(
             status="indexing",
             last_error=None,
         )
-    if embedding_stamp is not None:
-        due = await store.mark_notes_for_embedding(kb_id, embedding_stamp)
-        if due:
-            logger.info(
-                "kb_reindex[%s]: %d note(s) were embedded by another model and get "
-                "new vectors",
-                kb_id,
-                due,
-            )
-
     await _set_reindex_status(
         store,
         kb_id,
@@ -1244,6 +1294,8 @@ async def _reindex_kb_unlocked(
                 keep_vectors=not force_full,
                 previous_indexed_commit=previous_indexed_commit,
                 headers_read=headers_read,
+                lists_files=source.lists_files,
+                notes_current=notes_current,
             )
     except Exception as exc:
         detail = str(exc)[-2000:] or "Git snapshot failed"
@@ -1275,6 +1327,7 @@ async def _read_indexed_headers(
     kb_id: uuid.UUID,
     current_map: Dict[str, str],
     indexed_now: Set[str],
+    root_path: str,
 ) -> None:
     """Store what the headers of already indexed notes say, once per KB.
 
@@ -1333,6 +1386,7 @@ async def _read_indexed_headers(
                 blob_sha=sha,
                 embedding_stamp=embedding_stamp,
                 expected=sha,
+                root_path=root_path,
             )
             continue
         fields = await asyncio.to_thread(read_header, path, text)
@@ -1374,8 +1428,8 @@ async def _read_indexed_headers(
 
 
 async def _date_changes(
-    *, snapshot: Any, store: Any, kb_id: uuid.UUID, changed: Set[str]
-) -> None:
+    *, snapshot: Any, store: Any, kb_id: uuid.UUID, changed: Set[str], files: set[str]
+) -> dict[str, datetime | None]:
     """Note down when each file last changed, for the notes that lack it.
 
     A file that is another one than the index held (``changed``) gets the time
@@ -1385,6 +1439,7 @@ async def _date_changes(
     """
     undated = await store.list_notes_without_change_date(kb_id)
     ask = {p for p, (header, _) in undated.items() if p in changed or header is None}
+    ask.update(files)
     look_up = getattr(snapshot, "last_changes", None)
     committed = await look_up(ask) if ask and look_up is not None else {}
     dates = {}
@@ -1395,6 +1450,7 @@ async def _date_changes(
         dates[path] = first or second or indexed_at
     if dates:
         await store.store_change_dates(kb_id, dates)
+    return committed
 
 
 async def _reindex_snapshot(
@@ -1413,7 +1469,9 @@ async def _reindex_snapshot(
     plan_full: bool,
     keep_vectors: bool,
     previous_indexed_commit: Optional[str],
-    headers_read: bool = True,
+    headers_read: bool,
+    lists_files: bool,
+    notes_current: bool,
 ) -> Dict[str, Any]:
     """Index one immutable source snapshot, which owns all blob reads.
 
@@ -1446,6 +1504,92 @@ async def _reindex_snapshot(
         }
 
     current_map = knowledge_blob_map(tree, root_path)
+    previous_files = {}
+    excluded = set()
+    if lists_files:
+        try:
+            previous_files = await store.indexed_files(kb_id)
+            excluded = await store.excluded_file_names(kb_id)
+        except Exception as exc:
+            logger.warning(
+                "kb_reindex[%s]: could not read indexed files: %r", kb_id, exc
+            )
+    # Share one lookup across note transactions. Until the tree is published,
+    # only a file from the previous sweep can be a target.
+    file_names = await asyncio.to_thread(
+        FileNames,
+        previous_files,
+        [*current_map, *excluded],
+        root=root_path,
+    )
+
+    async def finish_files(changed: set[str]) -> None:
+        try:
+            await store.read_indexed_file_links(kb_id, file_names)
+        except Exception as exc:
+            logger.warning(
+                "kb_reindex[%s]: reading stored file links failed: %r", kb_id, exc
+            )
+        files = (
+            await asyncio.to_thread(_knowledge_files, tree, root_path)
+            if lists_files
+            else {}
+        )
+        undated = {
+            path
+            for path, (sha, _, _) in files.items()
+            if path not in previous_files
+            or previous_files[path][0] != sha
+            or previous_files[path][1] is None
+        }
+        dates = {}
+        try:
+            dates = await _date_changes(
+                snapshot=snapshot,
+                store=store,
+                kb_id=kb_id,
+                changed=changed,
+                files=undated,
+            )
+        except Exception as exc:
+            logger.warning("kb_reindex[%s]: dates not stored: %r", kb_id, exc)
+        if lists_files:
+            try:
+                # The move planner sees every blob, including symlinks,
+                # hidden paths and notes which could not be indexed.
+                prefix = root_path + "/" if root_path else ""
+                other = {
+                    path
+                    for entry in tree
+                    if entry.get("type") == "blob"
+                    and (path := entry.get("path") or "").startswith(prefix)
+                    and path not in files
+                    and storable_text(path) == path
+                }
+                await store.replace_files(
+                    kb_id,
+                    head,
+                    files,
+                    dates,
+                    root_path=root_path,
+                    other=other,
+                )
+            except Exception as exc:
+                logger.warning("kb_reindex[%s]: files not stored: %r", kb_id, exc)
+
+    if notes_current:
+        # An older writer covered this commit, including any skipped notes.
+        await finish_files(set())
+        await _set_reindex_status(
+            store,
+            kb_id,
+            "ready",
+            source_label=source_label,
+            branch=branch,
+            source_head=head,
+        )
+        return _empty_summary("completed", indexed_commit=head)
+
     upsert_paths, delete_paths = plan_reindex(indexed_map, current_map, full=plan_full)
 
     # Bulk-fetch the snapshot as ONE archive download when the batch is big
@@ -1489,7 +1633,9 @@ async def _reindex_snapshot(
         if path not in indexed_map:
             return
         try:
-            if await store.delete_kb_note(kb_id, path, expected=indexed_map[path]):
+            if await store.delete_kb_note(
+                kb_id, path, expected=indexed_map[path], defer_links=True
+            ):
                 deleted += 1
         except Exception as exc:
             logger.warning("kb_reindex[%s]: delete error on %s: %s", kb_id, path, exc)
@@ -1522,6 +1668,8 @@ async def _reindex_snapshot(
                     expected=indexed_map.get(path),
                     movable_paths=delete_paths,
                     keep_vectors=keep_vectors,
+                    root_path=root_path,
+                    file_names=file_names,
                 )
             except NoteIndexError as err:
                 if err.note_id:
@@ -1625,6 +1773,15 @@ async def _reindex_snapshot(
     except Exception as exc:
         logger.warning("kb_reindex[%s]: reconcile pass skipped: %s", kb_id, exc)
 
+    # A writer may have stored every changed blob already, or a previous
+    # run may have stopped between storing the files and resolving links.
+    try:
+        await store.resolve_note_links(kb_id, root_path=root_path)
+    except Exception as exc:
+        logger.warning("kb_reindex[%s]: resolving links failed: %s", kb_id, exc)
+        errors += 1
+        note_errors.append(f"links: {exc}")
+
     covered = head if errors == 0 and not moved else previous_indexed_commit
     if errors == 0:
         await store.upsert_watermark(
@@ -1668,6 +1825,7 @@ async def _reindex_snapshot(
                 kb_id=kb_id,
                 current_map=current_map,
                 indexed_now=indexed_now,
+                root_path=root_path,
             )
         except Exception as exc:
             logger.warning(
@@ -1677,17 +1835,11 @@ async def _reindex_snapshot(
                 exc,
             )
 
-    # Neither may fail the reindex: what is missing is found by the next one.
     try:
         await store.replace_skipped_files(kb_id, not_notes)
-        await _date_changes(
-            snapshot=snapshot,
-            store=store,
-            kb_id=kb_id,
-            changed={p for p in indexed_now if indexed_map.get(p)},
-        )
     except Exception as exc:
-        logger.warning("kb_reindex[%s]: dates not stored: %r", kb_id, exc)
+        logger.warning("kb_reindex[%s]: skipped files not stored: %r", kb_id, exc)
+    await finish_files({p for p in indexed_now if indexed_map.get(p)})
 
     # Final progress reflects what durably landed this run so the bar doesn't
     # stall between the last throttled bump and completion (best-effort).
@@ -1856,6 +2008,7 @@ async def kb_sweep_tick(
     for intent in due:
         try:
             await retry_knowledge_materialization_intent(
+                store=store,
                 postgres_db=postgres_db,
                 gitea_client=gitea_client,
                 intent=intent,

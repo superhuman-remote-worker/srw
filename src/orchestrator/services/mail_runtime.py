@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
-from typing import Any
 
 from fastapi import HTTPException
 
 from orchestrator.services.completion import get_autonomy_level
 from orchestrator.services.runtime_actor import (
+    RuntimeConnectors as MailDependencies,
     authorize_mail_runtime,
+    live_worker_job,
     _thread_project_ids,
 )
 from orchestrator.services.system_settings import mail_disclosure_settings
@@ -37,14 +38,7 @@ class MailScope:
     full: bool
 
 
-@dataclass(frozen=True)
-class MailDependencies:
-    store: Any
-    job_connectors: Any
-    thread_connectors: Any
-
-
-async def scope_for(deps, request, connector_id):
+async def scope_for(deps: MailDependencies, request, connector_id):
     db = deps.store
     actor = await authorize_mail_runtime(db, request)
     session = actor.caller_kind != "worker"
@@ -62,16 +56,7 @@ async def scope_for(deps, request, connector_id):
         choice = {"access": _object(meta.get("datasource_access")).get(connector_id)}
         full = False
     else:
-        async with db.acquire() as conn:
-            job = await conn.fetchrow(
-                """SELECT j.id, j.config_override, j.resolved_config, j.config_name
-                FROM officer_job_grants g JOIN jobs j ON j.id=g.job_id
-                WHERE g.grant_id=$1::uuid AND j.status='processing'
-                AND (g.lease_token IS NULL OR EXISTS (SELECT 1 FROM run_queue q
-                WHERE q.unit_id=j.id AND q.unit_kind='worker_batch' AND q.state='leased' AND q.lease_token=g.lease_token
-                AND q.leased_until>now()))""",
-                actor.grant_id,
-            )
+        job = await live_worker_job(db, actor) if actor.user_id else None
         if not job:
             raise HTTPException(403, "The job no longer holds a live mail grant")
         run_id = str(job["id"])

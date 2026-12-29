@@ -59,6 +59,7 @@ def capture_vault(
         retrieval_messages=None,
         expected_blob_sha=None,
         mode=None,
+        session_id=None,
     ):
         return answer(
             slug,
@@ -67,13 +68,16 @@ def capture_vault(
                 "slug": slug,
                 "content": content,
                 "job_id": job_id,
+                "session_id": session_id,
                 "retrieval_messages": retrieval_messages,
                 "expected_blob_sha": expected_blob_sha,
                 "mode": mode,
             },
         )
 
-    def post_change(project_id, slug, change, job_id, expected_blob_sha=None):
+    def post_change(
+        project_id, slug, change, job_id, expected_blob_sha=None, session_id=None
+    ):
         # Over the wire and back, like the real one.
         change = NoteChange.from_json(change.to_json())
         existing = row(slug)
@@ -87,6 +91,7 @@ def capture_vault(
                 "before": before,
                 "content": apply_note_change(before, change),
                 "job_id": job_id,
+                "session_id": session_id,
                 "retrieval_messages": None,
                 "expected_blob_sha": expected_blob_sha,
                 "mode": "update",

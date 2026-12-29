@@ -412,6 +412,10 @@ async def test_migration_backfills_live_identity_without_inventing_old_settlemen
         await run_migrations(pool, previous)
         # Today's create_thread names it; 0641 adds it only when it is missing.
         await pool.execute("ALTER TABLE threads ADD COLUMN memory_id uuid")
+        # Today's choice of a default model reads it; 0649 does the same.
+        await pool.execute(
+            "ALTER TABLE models ADD COLUMN embedding_refused boolean NOT NULL DEFAULT false"
+        )
         store = PostgresDB(connection_string=dsn, min_connections=1, max_connections=4)
         await store.connect()
         current, original, retirement = await _ready_to_delete(

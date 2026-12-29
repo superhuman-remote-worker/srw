@@ -31,7 +31,7 @@ from orchestrator.database.migrate import run_migrations
 from orchestrator.database.postgres import PostgresDB
 from orchestrator.database.repositories import officers as store
 from orchestrator.routers import automations as routes
-from orchestrator.services import cron_dispatcher, officer_loop
+from orchestrator.services import cron_dispatcher, officer_line, officer_loop
 from orchestrator.services.default_experts import ExpertSelectionError
 from orchestrator.services.manifest_execution_retirement import (
     lock_manifest_execution_catalog,
@@ -40,6 +40,9 @@ from orchestrator.services.manifest_officers import officer_edit
 
 ROOT = Path(__file__).resolve().parents[1]
 MIGRATIONS = ROOT / "src/orchestrator/database/migrations/app"
+_IN_LINE = (
+    "SELECT count(*) FROM scheduled_jobs WHERE automation_id = $1 AND state = 'planned'"
+)
 OUTCOMES = {"completion": {"outcomes": ["wake", "no_wake"]}}
 
 
@@ -766,9 +769,19 @@ class TestTheRuleForADueWakeCheck:
     async def test_it_does_not_fire_while_a_run_from_outside_waits(self, db, home):
         officer = await _officer(db, home)
         async with db.acquire() as conn:
-            await store.set_waiting_trigger(conn, officer.worker, {"prompt": "now"})
+            await officer_line.queue_run(
+                conn,
+                await store.lock_automation(conn, officer.worker),
+                prompt="now",
+                asked_by=home.owner,
+            )
 
-        assert await self._rule(db, officer) == officer_loop.SKIP_TRIGGER_WAITING
+        assert await self._rule(db, officer) == officer_loop.SKIP_RUN_WAITING
+        # One that is planned for later holds nothing.
+        await db.execute(
+            "UPDATE scheduled_jobs SET start_at = now() + interval '1 hour'"
+        )
+        assert await self._rule(db, officer) is None
 
     @pytest.mark.asyncio
     async def test_a_wake_job_deleted_before_it_was_read_holds_nothing(self, db, home):
@@ -902,10 +915,9 @@ class TestTheTick:
 
 
 class TestRunNow:
-    CALLER = "11111111-1111-4111-8111-111111111111"
-
     async def _run(self, db, automation_id: str, prompt: str | None = None):
-        context = {"automation_fired_by": self.CALLER}
+        owner = (await _row(db, automation_id))["owner_id"]
+        context = {"automation_fired_by": str(owner)}
         if prompt is not None:
             context["automation_prompt_source"] = "request"
         return await routes._fire_officer_automation_now(
@@ -923,7 +935,7 @@ class TestRunNow:
         assert stored["description"] == "The boiler is leaking."
         assert stored["officer_role"] == "worker"
         assert stored["context"]["automation_trigger"] == "manual"
-        assert stored["context"]["automation_fired_by"] == self.CALLER
+        assert stored["context"]["automation_fired_by"] == home.owner
         assert stored["context"]["automation_prompt_source"] == "request"
         worker = await _row(db, officer.worker)
         assert worker["prompt"] == "Do what is due."
@@ -931,49 +943,65 @@ class TestRunNow:
         assert str(worker["last_job_id"]) == str(job["id"])
 
     @pytest.mark.asyncio
-    async def test_a_run_asked_for_while_the_worker_runs_waits_for_its_end(
-        self, db, home
-    ):
+    async def test_runs_asked_for_while_the_worker_runs_wait_in_line(self, db, home):
         officer = await _officer(db, home)
         first = await self._run(db, officer.worker)
 
         assert await self._run(db, officer.worker, "And the cellar.") is None
+        assert await self._run(db, officer.worker, "And the attic.") is None
 
-        waiting = (await _state(db, officer.worker))[store.STATE_WAITING_TRIGGER]
-        assert waiting["prompt"] == "And the cellar."
-        assert waiting["fired_by"] == self.CALLER
-        assert datetime.fromisoformat(waiting["at"]).tzinfo is not None
         assert len(await _jobs(db, officer.worker)) == 1
-        # A second one is refused, and nothing is replaced.
-        with pytest.raises(HTTPException) as refused:
-            await self._run(db, officer.worker, "And the attic.")
-        assert refused.value.status_code == 409
-        assert refused.value.detail == routes.OFFICER_TRIGGER_ALREADY_WAITING
-        assert (await _state(db, officer.worker))[store.STATE_WAITING_TRIGGER][
-            "prompt"
-        ] == "And the cellar."
-
         # Nothing starts while the first job runs.
         assert await officer_loop.officer_pass(db) == 0
         await _end(db, first["id"], "completed", {"status": "job_completed"})
-        # A later request cannot overtake the accepted one between completion
-        # and the scheduler's next pass.
-        with pytest.raises(HTTPException) as refused:
-            await self._run(db, officer.worker, "And the attic.")
-        assert refused.value.status_code == 409
-        assert refused.value.detail == routes.OFFICER_TRIGGER_ALREADY_WAITING
-        assert await officer_loop.officer_pass(db) == 1
+        # A later one cannot overtake those that wait, also when the worker is
+        # free and the scheduler has not come round yet.
+        assert await self._run(db, officer.worker, "And the roof.") is None
+        assert len(await _jobs(db, officer.worker)) == 1
 
-        jobs = await _jobs(db, officer.worker)
-        assert [job["description"] for job in jobs] == [
-            "Do what is due.",
-            "And the cellar.",
-        ]
-        assert jobs[1]["context"]["automation_fired_by"] == self.CALLER
-        assert jobs[1]["context"]["automation_prompt_source"] == "request"
-        assert jobs[1]["context"]["automation_trigger"] == "manual"
-        assert store.STATE_WAITING_TRIGGER not in await _state(db, officer.worker)
-        assert (await _row(db, officer.worker))["fires_today_count"] == 2
+        for number, text in enumerate(
+            ("And the cellar.", "And the attic.", "And the roof."), 2
+        ):
+            assert await officer_loop.officer_pass(db) == 1
+            # One at a time.
+            assert await officer_loop.officer_pass(db) == 0
+            jobs = await _jobs(db, officer.worker)
+            assert len(jobs) == number
+            job = jobs[-1]
+            assert job["description"] == text
+            assert job["context"]["automation_fired_by"] == home.owner
+            assert job["context"]["automation_prompt_source"] == "request"
+            assert job["context"]["automation_trigger"] == "manual"
+            row = await db.fetchrow(
+                "SELECT state, request::text FROM scheduled_jobs WHERE job_id = $1",
+                job["id"],
+            )
+            assert tuple(row) == ("started", "{}")
+            await _end(db, job["id"], "completed", {"status": "job_completed"})
+        assert await _with_work(db) == []
+        assert (await _row(db, officer.worker))["fires_today_count"] == 4
+
+    @pytest.mark.asyncio
+    async def test_a_second_run_without_a_text_is_the_first_one(self, db, home):
+        officer = await _officer(db, home)
+        await self._run(db, officer.worker)
+        for _ in range(3):
+            assert await self._run(db, officer.worker) is None
+        assert await db.fetchval(_IN_LINE, UUID(officer.worker)) == 1
+        assert await self._run(db, officer.worker, "The gate is open.") is None
+        assert await db.fetchval(_IN_LINE, UUID(officer.worker)) == 2
+
+    @pytest.mark.asyncio
+    async def test_the_line_has_an_end(self, db, home, monkeypatch):
+        monkeypatch.setattr(officer_line, "LONGEST_LINE", 2)
+        officer = await _officer(db, home)
+        await self._run(db, officer.worker)
+        for text in ("one", "two"):
+            assert await self._run(db, officer.worker, text) is None
+        with pytest.raises(HTTPException) as refused:
+            await self._run(db, officer.worker, "three")
+        assert refused.value.status_code == 409
+        assert refused.value.detail == officer_line.LINE_FULL
 
     @pytest.mark.asyncio
     async def test_a_waiting_run_without_a_prompt_uses_the_stored_one(self, db, home):
@@ -2112,8 +2140,11 @@ class TestPersonAnswers:
     async def test_outside_trigger_and_answers_get_separate_runs(self, db, home):
         officer, job = await _reply_home(db, home)
         async with db.acquire() as conn:
-            await store.set_waiting_trigger(
-                conn, officer.worker, {"prompt": "Outside task", "fired_by": home.owner}
+            await officer_line.queue_run(
+                conn,
+                await store.lock_automation(conn, officer.worker),
+                prompt="Outside task",
+                asked_by=home.owner,
             )
         await _person_reply(db, job)
         assert await officer_loop.officer_pass(db) == 1
@@ -2125,6 +2156,24 @@ class TestPersonAnswers:
         assert (await _jobs(db, officer.worker))[-1]["description"].startswith(
             "Do what is due."
         )
+
+    @pytest.mark.asyncio
+    async def test_an_answer_that_came_first_goes_first(self, db, home):
+        officer, job = await _reply_home(db, home)
+        await _person_reply(db, job)
+        async with db.acquire() as conn:
+            await officer_line.queue_run(
+                conn,
+                await store.lock_automation(conn, officer.worker),
+                prompt="Outside task",
+                asked_by=home.owner,
+            )
+        assert await officer_loop.officer_pass(db) == 1
+        jobs = await _jobs(db, officer.worker)
+        assert jobs[-1]["description"].startswith("Do what is due.")
+        await _end(db, jobs[-1]["id"], "completed")
+        assert await officer_loop.officer_pass(db) == 1
+        assert (await _jobs(db, officer.worker))[-1]["description"] == "Outside task"
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("delete", ["job", "message"])

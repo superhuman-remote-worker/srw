@@ -26,6 +26,7 @@ LLM_MODEL_CAPABILITIES = (
     "rerank",
     "live_voice",
     "image_generation",
+    "media_embedding",
 )
 
 
@@ -57,6 +58,7 @@ VALID_CATALOG_CAPABILITIES = (
     "rerank",
     "live_voice",
     "image_generation",
+    "media_embedding",
 )
 
 #: Capabilities a catalog row must carry alone (a contradiction otherwise).
@@ -66,7 +68,7 @@ EXCLUSIVE_CATALOG_CAPABILITIES = ("live_voice", "image_generation")
 #: slot stays empty until an admin (or the user) pins a model, because an
 #: enabled row of this kind spends money per call (image_generation decision
 #: D1, 2026-11-17), or would speak though nobody chose it (live_voice).
-PIN_ONLY_CAPABILITIES = ("live_voice", "image_generation")
+PIN_ONLY_CAPABILITIES = ("live_voice", "image_generation", "media_embedding")
 
 
 VALID_CATALOG_PROVIDER_KINDS = ("system", "endpoint")
@@ -84,6 +86,7 @@ CatalogCapabilityLiteral = Literal[
     "rerank",
     "live_voice",
     "image_generation",
+    "media_embedding",
 ]
 
 
@@ -95,6 +98,8 @@ def exclusive_capability_problem(capabilities: list[str] | None) -> str | None:
     any other slot, so each is the row's only capability.
     """
     caps = list(capabilities or [])
+    if "media_embedding" in caps and set(caps) - {"embedding", "media_embedding"}:
+        return "Picture search can only be combined with embedding."
     for cap in EXCLUSIVE_CATALOG_CAPABILITIES:
         if cap in caps and len(set(caps)) > 1:
             return f"{cap} must be the only capability of a catalog row"

@@ -17,6 +17,7 @@ import httpx
 import pytest
 
 from orchestrator.services import gitea as gitea_mod
+from shared.runtime.services.forge import git_blob_sha
 from orchestrator.services import project_loops, subjob_output
 from orchestrator.services.cloud.base import SessionFolderHandle
 from orchestrator.services.job_export import JobExportDependencies, deliver_job_outbox
@@ -51,23 +52,27 @@ class _Gitea:
                 "encoding": "base64",
                 "size": len(body),
                 "content": base64.b64encode(shown).decode(),
-                "sha": "blob1",
+                "sha": git_blob_sha(body),
                 "last_commit_sha": "commit1",
             },
         )
 
     def client(self) -> gitea_mod.GiteaClient:
-        client = gitea_mod.GiteaClient()
-        client._url = "http://gitea"
-        client._user = "srw"
-        client._initialized = True
-        client._client = httpx.AsyncClient(transport=httpx.MockTransport(self))
-        return client
+        return _client(self)
 
     def routes(self) -> list[str]:
         return [
             r.url.path.removeprefix(f"{ROOT}/").split("/")[0] for r in self.requests
         ]
+
+
+def _client(handler) -> gitea_mod.GiteaClient:
+    client = gitea_mod.GiteaClient()
+    client._url = "http://gitea"
+    client._user = "srw"
+    client._initialized = True
+    client._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    return client
 
 
 @pytest.fixture(scope="module")
@@ -132,7 +137,7 @@ class TestRead:
         read = await _Gitea({"m.md": video}).client().read_text_file("job-1", "m.md")
         empty = await _Gitea({"m.md": b""}).client().read_text_file("job-1", "m.md")
 
-        assert (read.status, read.blob_sha) == ("unreadable", "blob1")
+        assert (read.status, read.blob_sha) == ("unreadable", git_blob_sha(video))
         assert (empty.status, empty.text) == ("found", "")
 
 
@@ -266,3 +271,56 @@ async def test_deliverables_too_large_for_one_commit_merge_through_git():
     forge.merge_pr.assert_awaited_once()
     forge.get_file_bytes.assert_not_awaited()
     forge.change_files.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("length", [None, "40", "2"])
+async def test_blob_stops_at_the_limit_with_or_without_a_size(length):
+    class Body(httpx.AsyncByteStream):
+        closed = False
+
+        async def __aiter__(self):
+            assert length != "40", "An oversize body should stay unread"
+            yield b"12"
+            yield b"34"
+            raise AssertionError("The first block over the limit must stop the read")
+
+        async def aclose(self):
+            self.closed = True
+
+    body = Body()
+
+    def handler(request):
+        assert request.url.raw_path == (
+            f"{ROOT}/raw/knowledge/a%20%23.bin?ref=old".encode()
+        )
+        headers = {"Content-Length": length} if length else {}
+        return httpx.Response(200, stream=body, headers=headers)
+
+    client = _client(handler)
+    result = await client.read_blob(
+        "job-1",
+        "knowledge/a #.bin",
+        ref="old",
+        version=git_blob_sha(b"12"),
+        max_bytes=2,
+    )
+    assert result.status == "too_large" and not result.data
+    assert result.size == (40 if length == "40" else None)
+    assert body.closed
+    await client.close()
+
+
+@pytest.mark.asyncio
+async def test_blob_does_not_return_a_prefix_after_a_timeout():
+    class Body(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b"12"
+            raise httpx.ReadTimeout("no more data")
+
+    client = _client(lambda request: httpx.Response(200, stream=Body()))
+    result = await client.read_blob(
+        "job-1", "knowledge/a.bin", ref="old", version=git_blob_sha(b"12"), max_bytes=2
+    )
+    assert result.status == "unavailable" and not result.data
+    await client.close()

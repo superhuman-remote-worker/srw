@@ -221,7 +221,10 @@ def test_the_subscription_lane_asks_the_quota_and_skips_the_cap(tmp_path, monkey
     with patch("agent.core.archiver.get_archiver", return_value=None):
         out = asyncio.run(tool.ainvoke({"prompt": "Proxy foxes", "n": 4}))
     assert "subscription" in out
-    assert adapter.requests[0].n == 2  # at most 2 per call on the proxy
+    # The backend draws one image per call: at most 2 calls of one image each.
+    assert [r.n for r in adapter.requests] == [1, 1]
+    assert "proxy-foxes-1.png" in out and "proxy-foxes-2.png" in out
+    assert "Asked for 4, got 2 (a subscription model makes at most 2 per call)" in out
     store.reserve_image_generation.assert_not_awaited()
 
 
@@ -310,3 +313,176 @@ def test_an_existing_file_is_kept_unless_overwrite(tmp_path, monkeypatch):
 )
 def test_target_paths(path, prompt, count, expected):
     assert image_tool._target_paths(path, prompt, count, "image/png") == expected
+
+
+def _proxy_tool(tmp_path, monkeypatch, adapter, *, store=None):
+    monkeypatch.setitem(image_tool.ADAPTERS, "openai-images", adapter)
+    monkeypatch.setattr(
+        image_tool, "_proxy_quota_verdict", AsyncMock(return_value={"allowed": True})
+    )
+    return _tool(_workspace(tmp_path), PROXY, store=store or _store())
+
+
+def test_the_subscription_gets_the_shape_in_the_prompt_and_says_what_came_back(
+    tmp_path, monkeypatch
+):
+    tall = _png((220, 20, 20), size=(1024, 1536))
+    adapter = _adapter([tall])
+    tool = _proxy_tool(tmp_path, monkeypatch, adapter)
+    with patch("agent.core.archiver.get_archiver", return_value=None):
+        out = asyncio.run(
+            tool.ainvoke(
+                {"prompt": "A red fox", "size": "1024x1536", "path": "output/fox.png"}
+            )
+        )
+    sent = adapter.requests[0]
+    assert (
+        sent.prompt == "A red fox\n\nImage format: vertical portrait, 2:3 aspect ratio."
+    )
+    assert sent.size == "1024x1536"  # still sent, in case it is ever honoured
+    assert "output/fox.png (1024x1536)" in out
+    assert "Warning" not in out and "Shape:" not in out  # exactly what was asked
+    provenance = json.loads(
+        (tmp_path / "workspace/.provenance/output/fox.png.json").read_text()
+    )
+    assert provenance["prompt"] == "A red fox"
+    assert provenance["prompt_sent"] == sent.prompt
+    assert provenance["rendered_by"].startswith("not reported")
+
+
+def test_exact_pixels_the_subscription_cannot_make_are_explained(tmp_path, monkeypatch):
+    wide = _png((20, 20, 220), size=(1672, 941))
+    tool = _proxy_tool(tmp_path, monkeypatch, _adapter([wide]))
+    with patch("agent.core.archiver.get_archiver", return_value=None):
+        out = asyncio.run(tool.ainvoke({"prompt": "A train", "size": "1920x1080"}))
+    assert "(1672x941)" in out
+    assert "Shape: 16:9 as asked for 1920x1080" in out
+    assert "resize or crop" in out
+
+
+def test_a_shape_the_subscription_did_not_draw_is_a_warning(tmp_path, monkeypatch):
+    wide = _png((20, 20, 220), size=(1536, 1024))
+    tool = _proxy_tool(tmp_path, monkeypatch, _adapter([wide]))
+    with patch("agent.core.archiver.get_archiver", return_value=None):
+        out = asyncio.run(tool.ainvoke({"prompt": "A tower", "size": "portrait"}))
+    assert "Warning: the subscription drew 1536x1024, not the 2:3 shape" in out
+
+
+def test_a_prompt_with_its_own_shape_is_sent_as_written(tmp_path, monkeypatch):
+    adapter = _adapter([RED])
+    tool = _proxy_tool(tmp_path, monkeypatch, adapter)
+    with patch("agent.core.archiver.get_archiver", return_value=None):
+        out = asyncio.run(
+            tool.ainvoke({"prompt": "A fox, 4:5 portrait", "size": "1536x1024"})
+        )
+    assert adapter.requests[0].prompt == "A fox, 4:5 portrait"
+    assert "your prompt names its own shape" in out
+
+
+def test_the_one_image_calls_run_side_by_side(tmp_path, monkeypatch):
+    started: list[int] = []
+    both = asyncio.Event()
+
+    async def adapter(section, request):
+        started.append(request.n)
+        if len(started) == 2:
+            both.set()
+        # Each call waits for the other: sequential calls would time out.
+        await asyncio.wait_for(both.wait(), timeout=2)
+        return ImageCallResult(images=[GeneratedImage(RED, "image/png")])
+
+    tool = _proxy_tool(tmp_path, monkeypatch, adapter)
+    with patch("agent.core.archiver.get_archiver", return_value=None):
+        out = asyncio.run(tool.ainvoke({"prompt": "Two foxes", "n": 2}))
+    assert started == [1, 1]
+    assert "two-foxes-1.png" in out and "two-foxes-2.png" in out
+    assert "Asked for" not in out
+
+
+def test_the_images_that_came_back_are_kept_when_one_call_fails(tmp_path, monkeypatch):
+    calls = []
+
+    async def adapter(section, request):
+        calls.append(request)
+        if len(calls) == 2:
+            raise ImageProviderError("moderation", "HTTP 400: moderation_blocked")
+        return ImageCallResult(
+            images=[GeneratedImage(RED, "image/png")],
+            usage={"output_image_tokens": 500},
+        )
+
+    tool = _proxy_tool(tmp_path, monkeypatch, adapter)
+    archived = MagicMock()
+    with patch("agent.core.archiver.get_archiver", return_value=archived):
+        out = asyncio.run(tool.ainvoke({"prompt": "Two foxes", "n": 2}))
+    assert "Generated 1 image(s)" in out
+    assert "1 of 2 calls failed (moderation)" in out
+    assert "Asked for 2, got 1" in out
+    meta = archived.archive.call_args.kwargs["auxiliary_metadata"]["image_generation"]
+    assert meta["count"] == 1 and meta["requested"] == 2
+
+
+def test_when_every_call_fails_the_first_failure_is_the_answer(tmp_path, monkeypatch):
+    adapter = _adapter(
+        [], error=ImageProviderError("rate_limit", "HTTP 429: slow down")
+    )
+    tool = _proxy_tool(tmp_path, monkeypatch, adapter)
+    out = asyncio.run(tool.ainvoke({"prompt": "Two foxes", "n": 2}))
+    assert out.startswith("Error: no image was generated (rate_limit)")
+    assert len(adapter.requests) == 2
+
+
+def test_the_model_the_reply_names_is_reported_and_recorded(tmp_path, monkeypatch):
+    async def adapter(section, request):
+        return ImageCallResult(
+            images=[GeneratedImage(RED, "image/png")],
+            usage={"input_text_tokens": 20, "output_image_tokens": 515},
+            reported={"model": "gpt-image-2-codex", "size": "auto"},
+        )
+
+    tool = _proxy_tool(tmp_path, monkeypatch, adapter)
+    archived = MagicMock()
+    with patch("agent.core.archiver.get_archiver", return_value=archived):
+        out = asyncio.run(tool.ainvoke({"prompt": "A fox", "path": "output/fox.png"}))
+    assert "The provider reports the image was drawn by gpt-image-2-codex." in out
+    provenance = json.loads(
+        (tmp_path / "workspace/.provenance/output/fox.png.json").read_text()
+    )
+    assert provenance["rendered_by"] == "gpt-image-2-codex"
+    assert provenance["reported_by_provider"] == {
+        "model": "gpt-image-2-codex",
+        "size": "auto",
+    }
+    kwargs = archived.archive.call_args.kwargs
+    # The audit list shows these instead of "?/?/?".
+    assert kwargs["response"].usage_metadata == {
+        "input_tokens": 20,
+        "output_tokens": 515,
+        "total_tokens": 535,
+    }
+    assert kwargs["auxiliary_metadata"]["image_generation"]["reported"]["model"] == (
+        "gpt-image-2-codex"
+    )
+
+
+def test_the_description_says_what_the_subscription_ignores(tmp_path, monkeypatch):
+    proxy = _proxy_tool(tmp_path, monkeypatch, _adapter([RED]))
+    assert "runs on a ChatGPT subscription" in proxy.description
+    assert "quality has no effect" in proxy.description
+    (tmp_path / "paid").mkdir()
+    paid = _tool(_workspace(tmp_path / "paid"), PAID, store=_store())
+    assert "subscription" not in paid.description
+
+
+def test_a_paid_model_that_changes_the_size_says_so(tmp_path, monkeypatch):
+    workspace = _workspace(tmp_path)
+    monkeypatch.setitem(
+        image_tool.ADAPTERS,
+        "openai-images",
+        _adapter([_png((220, 20, 20), size=(816, 816))]),
+    )
+    tool = _tool(workspace, PAID, store=_store())
+    with patch("agent.core.archiver.get_archiver", return_value=None):
+        out = asyncio.run(tool.ainvoke({"prompt": "An icon", "size": "512x512"}))
+    assert "Size: asked for 512x512, the model made 816x816" in out
+    assert "Image format" not in out

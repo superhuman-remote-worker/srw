@@ -13,10 +13,8 @@ It holds no key and no address, only whether an address is outside the house.
 from __future__ import annotations
 
 import asyncio
-import ipaddress
 from dataclasses import dataclass
 from typing import Any, Mapping
-from urllib.parse import urlsplit
 
 from orchestrator.services.live.exchange import LivePinnedEndpoint, live_engine
 from orchestrator.services.live.gateway import (
@@ -53,10 +51,8 @@ from shared.live_voice.schema import (
     STAGES,
 )
 from shared.runtime.core.model_access import model_allowed
-from shared.url_safety import public_address_refusal
+from shared.url_safety import is_outside as _is_outside
 
-#: Looking up where a server stands must not hold the page.
-_LOOK_UP_SECONDS = 2.0
 _DESCRIPTION_CHARS = 300
 
 
@@ -67,20 +63,6 @@ def _formats(stage: str) -> dict[str, dict[str, Any]]:
         name: engine_schema({stage: {"api": name}})["properties"][stage]
         for name in names
     }
-
-
-async def _is_outside(address: str) -> bool | None:
-    """Whether what a stage hears, reads or says leaves the house: its server has
-    a public address. ``None`` when its name leads nowhere from here."""
-    host = urlsplit(address).hostname or ""
-    try:
-        found = await asyncio.wait_for(
-            asyncio.get_running_loop().getaddrinfo(host, None), _LOOK_UP_SECONDS
-        )
-        places = {ipaddress.ip_address(info[4][0].partition("%")[0]) for info in found}
-    except (OSError, ValueError, TimeoutError):
-        return None
-    return any(public_address_refusal(place) is None for place in places)
 
 
 def _choice(

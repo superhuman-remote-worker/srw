@@ -1,7 +1,9 @@
 import {CUSTOM_ELEMENTS_SCHEMA, signal, ɵresolveComponentResources} from '@angular/core';
 import {TestBed} from '@angular/core/testing';
 import {provideRouter, RouterLink} from '@angular/router';
+import {TranslocoPipe, TranslocoTestingModule} from '@jsverse/transloco';
 import {beforeAll, beforeEach, describe, expect, it, vi} from 'vitest';
+import en from '../../../../assets/i18n/en.json';
 import {ReadinessService, SystemReadiness} from '../../../core/services/readiness.service';
 import {UserService} from '../../../core/services/user.service';
 import {ReadinessGateBannerComponent} from '../../../shell/readiness-gate-banner/readiness-gate-banner.component';
@@ -20,7 +22,14 @@ describe('Model setup', () => {
   beforeEach(() => {
     state.set(ready);
     TestBed.configureTestingModule({
-      imports: [ReadinessGateBannerComponent, AdminModelsComponent],
+      imports: [
+        ReadinessGateBannerComponent,
+        AdminModelsComponent,
+        TranslocoTestingModule.forRoot({
+          langs: {en},
+          translocoConfig: {availableLangs: ['en'], defaultLang: 'en'},
+        }),
+      ],
       providers: [
         provideRouter([]),
         {provide: UserService, useValue: {isAuthenticated: () => true, currentUser: () => ({is_admin: true})}},
@@ -28,7 +37,7 @@ describe('Model setup', () => {
       ],
     });
     TestBed.overrideComponent(AdminModelsComponent, {
-      set: {imports: [RouterLink], schemas: [CUSTOM_ELEMENTS_SCHEMA]},
+      set: {imports: [RouterLink, TranslocoPipe], schemas: [CUSTOM_ELEMENTS_SCHEMA]},
     });
   });
 

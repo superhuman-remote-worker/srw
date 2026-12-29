@@ -19,7 +19,7 @@ import json
 import logging
 import math
 import os
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, AsyncIterator
@@ -52,6 +52,7 @@ from shared.operator_pause_hold import (
     operator_pause_hold_present,
     operator_pause_hold_present_sql,
 )
+from shared.peer_messages import waiting_for_job
 from shared.vm_replacement import vm_replacement_open
 from shared.workspace_recovery import RecoveryAttemptDisposition
 
@@ -392,6 +393,8 @@ class WorkerRenewal:
     job_context: dict[str, Any]
     pending_guidance: tuple[dict[str, Any], ...]
     queued_replies: tuple[dict[str, Any], ...]
+    #: Messages of other running agents; None when they could not be read.
+    peer_messages: list[dict[str, str]] | None = None
 
     @property
     def preempted(self) -> bool:
@@ -1177,6 +1180,20 @@ async def claim_worker_batch(
             return None
 
 
+async def _peer_messages(conn: Any, unit_id: UUID | str) -> list[dict[str, str]] | None:
+    """The messages of other agents that wait for this job; None when they
+    could not be read. No lease is lost over a message: the read has a savepoint
+    of its own, and an executor can start before the table exists. An executor
+    hands over its pool, where every read stands alone."""
+    apart = conn.transaction() if hasattr(conn, "transaction") else nullcontext()
+    try:
+        async with apart:
+            return await waiting_for_job(conn, unit_id)
+    except Exception:
+        logger.warning("peer messages of job %s not read", unit_id, exc_info=True)
+        return None
+
+
 async def renew_worker_batch(
     conn: Any,
     *,
@@ -1201,6 +1218,7 @@ async def renew_worker_batch(
         job_context=context,
         pending_guidance=_dict_entries(context.get("pending_guidance")),
         queued_replies=_dict_entries(context.get("queued_replies")),
+        peer_messages=await _peer_messages(conn, unit_id),
     )
 
 

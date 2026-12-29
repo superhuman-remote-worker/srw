@@ -150,6 +150,13 @@ describe('project officers', () => {
     expect(mount(false).host.querySelector('[data-action="remove"]')).toBeNull();
   });
 
+  it('asks for another run while one waits: they stand in line', () => {
+    const {service, host} = mount(true);
+    expect(host.textContent).toContain(en.projectOfficers.queued);
+    host.querySelector('[data-action="run"]')!.dispatchEvent(new Event('clicked'));
+    expect(service.runNow).toHaveBeenCalledWith('work');
+  });
+
   it('shows a refusal and never starts a held worker', () => {
     const {service, host, fixture} = mount(true, [{...officer, state: 'Held'}]);
     expect(host.querySelector('[data-action="run"]')).toBeNull();

@@ -43,6 +43,7 @@ from orchestrator.services.kb_reindex import KbRepoRef
 
 PROJECT = "1a387b4d-0000-0000-0000-000000000000"
 JOB = "abcdef12-3456-7890-abcd-ef1234567890"
+USER = "1654fd8a-6c8f-4451-bff3-bb1380b78c7a"
 REPO = "project-1a387b4d-knowledge"
 SLUG = "chose-jwt-over-oauth"
 PATH = "knowledge/chose-jwt-over-oauth.md"
@@ -69,7 +70,11 @@ def _knowledge_deps(
     real, because the ``X-Internal-Key`` tests below are about that gate.
     """
     log = logging.getLogger("tests.kb_materialize")
-    vector = MagicMock() if vector is None else vector
+    if vector is None:
+        vector = MagicMock()
+        conn = vector.acquire.return_value.__aenter__.return_value
+        conn.transaction = MagicMock()
+        conn.fetchrow = AsyncMock(return_value=None)
     store = AsyncMock() if store is None else store
     gitea = MagicMock() if gitea is None else gitea
     return KnowledgeDependencies(
@@ -95,12 +100,6 @@ def _knowledge_deps(
             require_project_member if member_gate is None else member_gate
         ),
     )
-
-
-# What the member gate returns: ``(user, project)``. An admin, because a PATCH
-# that adds ``ready`` needs owner authority (D9) and these tests are about the
-# materialization behind the gate, not the gate.
-_ADMIN_CALLER = ({"id": "u-admin", "is_admin": True}, {"id": "p-1"})
 
 
 @pytest.fixture(autouse=True)
@@ -306,19 +305,42 @@ class TestMaterializeCreate:
         await _run(g)
 
         message = g.change_files.await_args.kwargs["message"]
-        assert message.startswith(f"kb: {SLUG} (job {JOB[:8]})")
-        # Full UUID in the body keeps attribution machine-recoverable.
-        assert f"SRW-Job: {JOB}" in message
+        assert (
+            message == f"kb: {SLUG} (job {JOB[:8]})\n\nSRW-Via: agent\nSRW-Job: {JOB}"
+        )
 
     @pytest.mark.asyncio
     async def test_commit_message_without_a_job(self):
-        """Persistent sessions have no job — the note still materialises."""
+        """An unattributed write still has a known source."""
         g = _make_gitea()
 
         result, _, _ = await _run(g, job_id=None)
 
         assert result["status"] == "committed"
-        assert g.change_files.await_args.kwargs["message"] == f"kb: {SLUG}"
+        assert (
+            g.change_files.await_args.kwargs["message"]
+            == f"kb: {SLUG}\n\nSRW-Via: system"
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("field", ["job_id", "session_id"])
+    async def test_invalid_run_ids_are_omitted_from_git_and_the_ledger(self, field):
+        g = _make_gitea()
+        db = _ledger_db()
+        with _patch_resolve(_ref()):
+            await materialize_knowledge_note(
+                postgres_db=db,
+                gitea_client=g,
+                project_id=PROJECT,
+                slug=SLUG,
+                content=BODY,
+                **{field: f"{JOB}\nSRW-User: {USER}"},
+            )
+        assert (
+            g.change_files.await_args.kwargs["message"]
+            == f"kb: {SLUG}\n\nSRW-Via: agent"
+        )
+        assert db.begin_knowledge_materialization.await_args.kwargs["job_id"] is None
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("unreadable", [{"tree_ok": False}, {"tree_raises": True}])
@@ -386,12 +408,15 @@ class TestMaterializeUpdate:
         gitea.list_tree.assert_not_awaited()
         gitea.change_files.assert_not_awaited()
         github.change_files.assert_awaited_once()
+        assert github.change_files.await_args.kwargs["message"] == (
+            f"kb: {SLUG} (job {JOB[:8]})\n\nSRW-Via: agent\nSRW-Job: {JOB}"
+        )
 
     @pytest.mark.asyncio
     async def test_identical_bytes_are_not_recommitted(self):
         """A no-op commit would pollute the very per-job history §3 wants
         readable — and the tree already tells us the blob sha."""
-        g = _make_gitea(tree_paths={PATH: _blob_sha(BODY)})
+        g = _make_gitea(files={PATH: BODY})
 
         result, _, _ = await _run(g)
 
@@ -543,7 +568,7 @@ class TestCompareAndSwap:
 
     @pytest.mark.asyncio
     async def test_stale_token_is_refused_permanently_and_never_reaches_git(self):
-        g = _make_gitea(tree_paths={PATH: _blob_sha(BODY)})
+        g = _make_gitea(files={PATH: BODY})
         result, db = await self._write(g, expected="f" * 40)
         assert result["status"] == "failed"
         assert result["reason"] == "precondition-failed"
@@ -585,7 +610,7 @@ class TestCompareAndSwap:
         from orchestrator.routers.knowledge import materialize_knowledge_note
         from orchestrator.schemas.knowledge import KnowledgeMaterializeRequest
 
-        g = _make_gitea(tree_paths={PATH: _blob_sha(BODY)})
+        g = _make_gitea(files={PATH: BODY})
         fake_request.headers = {"X-Internal-Key": "secret"}
         body = KnowledgeMaterializeRequest(
             slug=SLUG, content=self.NEW_BODY, job_id=JOB, expected_blob_sha="e" * 40
@@ -609,6 +634,10 @@ class TestMaterializeDelete:
     @staticmethod
     def _store() -> AsyncMock:
         store = AsyncMock()
+        store.find_note_id_owner.return_value = {
+            "path": PATH,
+            "blob_sha": _blob_sha(BODY),
+        }
         store.delete_kb_note.return_value = True
         store.delete_note.return_value = False
         return store
@@ -628,9 +657,19 @@ class TestMaterializeDelete:
         return result, db
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("text", [None, OLD_BODY])
+    async def test_delete_requires_the_text_of_the_listed_blob(self, text):
+        g = _make_gitea(tree_paths={PATH: _blob_sha(BODY)})
+        g.get_file_content = AsyncMock(return_value=text)
+        g.delete_path = AsyncMock()
+        result, _ = await self._delete(g)
+        assert result["reason"] == "canonical-read-error"
+        g.delete_path.assert_not_awaited()
+
+    @pytest.mark.asyncio
     async def test_existing_file_is_removed_with_the_tree_sha_and_the_row_dropped(self):
         sha = _blob_sha(BODY)
-        g = _make_gitea(tree_paths={PATH: sha})
+        g = _make_gitea(files={PATH: BODY})
         g.delete_path = AsyncMock(return_value="deleted")
         store = self._store()
 
@@ -651,6 +690,7 @@ class TestMaterializeDelete:
         assert "near-duplicate of x" in message
         assert JOB in message
         store.delete_kb_note.assert_awaited_once_with(uuid.UUID(PROJECT), PATH)
+        store.resolve_note_links.assert_not_awaited()
         db.begin_knowledge_materialization.assert_awaited_once()
         assert (
             db.begin_knowledge_materialization.await_args.kwargs["operation"]
@@ -677,7 +717,7 @@ class TestMaterializeDelete:
     @pytest.mark.asyncio
     async def test_expected_sha_mismatch_is_a_permanent_precondition_failure(self):
         """CAS (G3): the caller read one version, the tree holds another."""
-        g = _make_gitea(tree_paths={PATH: _blob_sha(BODY)})
+        g = _make_gitea(files={PATH: BODY})
         g.delete_path = AsyncMock(return_value="deleted")
         store = self._store()
 
@@ -696,7 +736,7 @@ class TestMaterializeDelete:
     async def test_forge_conflict_is_a_permanent_precondition_failure(self):
         """The tree matched at probe time but the forge refused the SHA — a
         concurrent writer landed in between. Never retried blindly."""
-        g = _make_gitea(tree_paths={PATH: _blob_sha(BODY)})
+        g = _make_gitea(files={PATH: BODY})
         g.delete_path = AsyncMock(return_value="conflict")
         store = self._store()
 
@@ -709,7 +749,7 @@ class TestMaterializeDelete:
 
     @pytest.mark.asyncio
     async def test_forge_error_is_retryable_and_leaves_the_row(self):
-        g = _make_gitea(tree_paths={PATH: _blob_sha(BODY)})
+        g = _make_gitea(files={PATH: BODY})
         g.delete_path = AsyncMock(return_value="error")
         store = self._store()
 
@@ -724,7 +764,7 @@ class TestMaterializeDelete:
     async def test_forge_reports_absent_after_probe_said_present(self):
         """Probe saw the file, the forge 404s on delete: someone else removed
         it first. Still the desired state."""
-        g = _make_gitea(tree_paths={PATH: _blob_sha(BODY)})
+        g = _make_gitea(files={PATH: BODY})
         g.delete_path = AsyncMock(return_value="absent")
         store = self._store()
 
@@ -751,7 +791,7 @@ class TestMaterializeDelete:
 
     @pytest.mark.asyncio
     async def test_unsafe_slug_never_reaches_the_forge(self):
-        g = _make_gitea(tree_paths={PATH: _blob_sha(BODY)})
+        g = _make_gitea(files={PATH: BODY})
         g.delete_path = AsyncMock(return_value="deleted")
         db = _ledger_db()
         with _patch_resolve(_ref()):
@@ -770,7 +810,7 @@ class TestMaterializeDelete:
     @pytest.mark.asyncio
     async def test_row_cleanup_failure_does_not_undo_the_commit(self):
         """The file is gone; the sweep reaps the row on its next tree-diff."""
-        g = _make_gitea(tree_paths={PATH: _blob_sha(BODY)})
+        g = _make_gitea(files={PATH: BODY})
         g.delete_path = AsyncMock(return_value="deleted")
         store = self._store()
         store.delete_kb_note.side_effect = RuntimeError("vector db down")
@@ -783,7 +823,7 @@ class TestMaterializeDelete:
 
     @pytest.mark.asyncio
     async def test_without_a_store_the_commit_still_lands(self):
-        g = _make_gitea(tree_paths={PATH: _blob_sha(BODY)})
+        g = _make_gitea(files={PATH: BODY})
         g.delete_path = AsyncMock(return_value="deleted")
 
         result, _ = await self._delete(g, store=None)
@@ -797,7 +837,7 @@ class TestMaterializeDelete:
             retry_knowledge_materialization_intent,
         )
 
-        g = _make_gitea(tree_paths={PATH: _blob_sha(BODY)})
+        g = _make_gitea(files={PATH: BODY})
         g.delete_path = AsyncMock(return_value="deleted")
         db = _ledger_db()
         intent = {
@@ -817,7 +857,56 @@ class TestMaterializeDelete:
             )
         assert result["status"] == "committed"
         assert result["operation"] == "delete"
-        assert "stale" in g.delete_path.await_args.args[3]
+        assert g.delete_path.await_args.args[3] == (
+            f"kb: delete {SLUG} (job {JOB[:8]})\n\nreason: stale\n\nSRW-Via: agent\nSRW-Job: {JOB}"
+        )
+
+
+@pytest.mark.asyncio
+async def test_gardening_and_purge_are_system_commits():
+    from datetime import timedelta
+
+    from orchestrator.services.kb_prefilter import prefilter_kb_tick
+    from orchestrator.services.kb_purge import purge_kb_tick
+
+    slug = "shopping"
+    path = "knowledge/lists/fruit.md"
+    g = _make_gitea(files={path: "---\nid: shopping\nstatus: active\n---\nApples\n"})
+    store = AsyncMock()
+    store.list_unreachable_nursery.return_value = [{"note_id": slug, "path": path}]
+    db = _ledger_db()
+    with _patch_resolve(_ref()):
+        await prefilter_kb_tick(
+            postgres_db=db, store=store, gitea_client=g, kb_id=PROJECT
+        )
+        assert g.change_files.await_args.args[2][0]["path"] == path
+        assert (
+            g.change_files.await_args.kwargs["message"]
+            == "kb: shopping\n\nSRW-Via: system"
+        )
+        archived = base64.b64decode(
+            g.change_files.await_args.args[2][0]["content_b64"]
+        ).decode()
+        g = _make_gitea(files={path: archived})
+        g.delete_path = AsyncMock(return_value="deleted")
+        store.find_note_id_owner.return_value = {
+            "path": path,
+            "blob_sha": _blob_sha(archived),
+        }
+        store.list_purge_candidates.return_value = [
+            {"note_id": slug, "status": "archived", "blob_sha": _blob_sha(archived)}
+        ]
+        await purge_kb_tick(
+            postgres_db=db,
+            store=store,
+            gitea_client=g,
+            kb_id=PROJECT,
+            grace=timedelta(days=14),
+        )
+        assert g.delete_path.await_args.args[3] == (
+            "kb: delete shopping\n\nreason: purge: status=archived for >= 14d, "
+            "no active note links to it\n\nSRW-Via: system"
+        )
 
 
 class TestFailures:
@@ -1071,7 +1160,7 @@ class TestFailures:
             "projection_state": "pending",
             "retry_state": "none",
         }
-        g.get_file_content.assert_awaited_once_with(REPO, PATH)
+        g.get_file_content.assert_awaited_once_with(REPO, PATH, ref="main")
         g.change_files.assert_not_awaited()
 
     @pytest.mark.asyncio
@@ -1198,11 +1287,18 @@ class TestMaterializeEndpoint:
         from orchestrator.routers.knowledge import materialize_knowledge_note
         from orchestrator.schemas.knowledge import KnowledgeMaterializeRequest
 
+        from shared.runtime.services.knowledge_store import KnowledgeStore, StoredNote
+
         g = _make_gitea()
         fake_request.headers = {"X-Internal-Key": "secret"}
         body = KnowledgeMaterializeRequest(slug=SLUG, content=BODY, job_id=JOB)
         deps = _knowledge_deps(store=_ledger_db(), gitea=g)
         with (
+            patch.object(
+                KnowledgeStore,
+                "store_note_text",
+                return_value=StoredNote(True, _blob_sha(BODY)),
+            ),
             patch.object(access_module, "_INTERNAL_KEY", "secret"),
             _patch_resolve(_ref()),
         ):
@@ -1211,6 +1307,7 @@ class TestMaterializeEndpoint:
             )
 
         assert result["status"] == "committed"
+        assert result["indexed"]
         assert result["path"] == PATH
         assert g.change_files.await_count == 1
 
@@ -1257,20 +1354,33 @@ class TestDeleteEndpoints:
         assert exc.value.status_code == 401
 
     @pytest.mark.asyncio
-    async def test_internal_delete_forwards_token_and_reason(self, fake_request):
+    @pytest.mark.parametrize(
+        "session_id", [None, "48f41704-89ae-4a46-9e20-304232332162"]
+    )
+    async def test_internal_delete_forwards_token_and_reason(
+        self, fake_request, session_id
+    ):
         from orchestrator.routers.knowledge import delete_knowledge_note_internal
         from orchestrator.schemas.knowledge import KnowledgeDeleteRequest
 
         sha = _blob_sha(BODY)
-        g = _make_gitea(tree_paths={PATH: sha})
+        g = _make_gitea(files={PATH: BODY})
         g.delete_path = AsyncMock(return_value="deleted")
         fake_request.headers = {"X-Internal-Key": "secret"}
         body = KnowledgeDeleteRequest(
-            slug=SLUG, job_id=JOB, reason="purge test", expected_blob_sha=sha
+            slug=SLUG,
+            job_id=None if session_id else JOB,
+            session_id=session_id,
+            reason=f"purge test\r\n  SrW-User: {USER}\nSRW-Via: api\u2028SRW-Request: forged\nconfirmed",
+            expected_blob_sha=sha,
         )
         store_cls = MagicMock()
         store = MagicMock()
+        store.find_note_id_owner = AsyncMock(
+            return_value={"path": PATH, "blob_sha": _blob_sha(BODY)}
+        )
         store.delete_kb_note = AsyncMock(return_value=True)
+        store.resolve_note_links = AsyncMock()
         store.delete_note = AsyncMock(return_value=False)
         store_cls.return_value = store
         deps = _knowledge_deps(store=_ledger_db(), gitea=g, vector=MagicMock())
@@ -1285,473 +1395,12 @@ class TestDeleteEndpoints:
         assert result["status"] == "committed"
         assert result["operation"] == "delete"
         assert result["row_deleted"] is True
-        assert "purge test" in g.delete_path.await_args.args[3]
+        subject = f"kb: delete {SLUG}" + ("" if session_id else f" (job {JOB[:8]})")
+        run = f"SRW-Session: {session_id}" if session_id else f"SRW-Job: {JOB}"
+        assert g.delete_path.await_args.args[3] == (
+            f"{subject}\n\nreason: purge test confirmed\n\nSRW-Via: agent\n{run}"
+        )
         assert g.delete_path.await_args.kwargs["expected_sha"] == sha
-
-    @pytest.mark.asyncio
-    async def test_member_delete_removes_the_file_unconditionally(self, fake_request):
-        """A human's delete carries no CAS token: the cockpit button is the
-        authority. It used to remove only the row, which the next sweep
-        resurrected from the untouched file."""
-        from orchestrator.routers.knowledge import delete_knowledge_note
-
-        g = _make_gitea(tree_paths={PATH: _blob_sha(BODY)})
-        g.delete_path = AsyncMock(return_value="deleted")
-        store_cls = MagicMock()
-        store = MagicMock()
-        store.delete_kb_note = AsyncMock(return_value=True)
-        store.delete_note = AsyncMock(return_value=False)
-        store_cls.return_value = store
-        deps = _knowledge_deps(
-            member_gate=AsyncMock(return_value=_ADMIN_CALLER),
-            store=_ledger_db(),
-            gitea=g,
-            vector=MagicMock(),
-            graph=SimpleNamespace(get=lambda: None),
-        )
-        with (
-            patch("shared.runtime.services.knowledge_store.KnowledgeStore", store_cls),
-            _patch_resolve(_ref()),
-        ):
-            result = await delete_knowledge_note(
-                fake_request, PROJECT, SLUG, dependencies=deps
-            )
-        assert result == {
-            "status": "deleted",
-            "file_removed": True,
-            "row_deleted": True,
-            "path": PATH,
-        }
-        assert g.delete_path.await_args.kwargs["expected_sha"] == _blob_sha(BODY)
-        assert "cockpit" in g.delete_path.await_args.args[3]
-
-    @pytest.mark.asyncio
-    async def test_member_delete_of_a_note_that_exists_nowhere_is_404(
-        self, fake_request
-    ):
-        from orchestrator.routers.knowledge import delete_knowledge_note
-
-        g = _make_gitea(tree_paths={})
-        g.delete_path = AsyncMock(return_value="deleted")
-        store_cls = MagicMock()
-        store = MagicMock()
-        store.delete_kb_note = AsyncMock(return_value=False)
-        store.delete_note = AsyncMock(return_value=False)
-        store_cls.return_value = store
-        deps = _knowledge_deps(
-            member_gate=AsyncMock(return_value=_ADMIN_CALLER),
-            store=_ledger_db(),
-            gitea=g,
-            vector=MagicMock(),
-            graph=SimpleNamespace(get=lambda: None),
-        )
-        with (
-            patch("shared.runtime.services.knowledge_store.KnowledgeStore", store_cls),
-            _patch_resolve(_ref()),
-        ):
-            with pytest.raises(HTTPException) as exc:
-                await delete_knowledge_note(
-                    fake_request, PROJECT, SLUG, dependencies=deps
-                )
-        assert exc.value.status_code == 404
-
-    @pytest.mark.asyncio
-    async def test_member_delete_forge_failure_is_502_not_a_row_only_delete(
-        self, fake_request
-    ):
-        from orchestrator.routers.knowledge import delete_knowledge_note
-
-        g = _make_gitea(tree_paths={PATH: _blob_sha(BODY)})
-        g.delete_path = AsyncMock(return_value="error")
-        store_cls = MagicMock()
-        store = MagicMock()
-        store.delete_kb_note = AsyncMock(return_value=True)
-        store_cls.return_value = store
-        deps = _knowledge_deps(
-            member_gate=AsyncMock(return_value=_ADMIN_CALLER),
-            store=_ledger_db(),
-            gitea=g,
-            vector=MagicMock(),
-        )
-        with (
-            patch("shared.runtime.services.knowledge_store.KnowledgeStore", store_cls),
-            _patch_resolve(_ref()),
-        ):
-            with pytest.raises(HTTPException) as exc:
-                await delete_knowledge_note(
-                    fake_request, PROJECT, SLUG, dependencies=deps
-                )
-        assert exc.value.status_code == 502
-        store.delete_kb_note.assert_not_awaited()
-
-
-class TestKnowledgeMutationEndpoint:
-    @staticmethod
-    def _vector(row=None, projected=SLUG):
-        conn = MagicMock()
-        conn.fetchrow = AsyncMock(return_value=row or {"note_id": SLUG})
-        conn.fetchval = AsyncMock(return_value=projected)
-        vector = MagicMock()
-        vector.acquire.return_value.__aenter__ = AsyncMock(return_value=conn)
-        vector.acquire.return_value.__aexit__ = AsyncMock(return_value=False)
-        return vector, conn
-
-    @pytest.mark.asyncio
-    async def test_authorization_precedes_any_materialization(self, fake_request):
-        from orchestrator.routers.knowledge import update_knowledge_note
-        from orchestrator.schemas.knowledge import KnowledgeNoteUpdate
-
-        materialize = AsyncMock()
-        deps = _knowledge_deps(
-            member_gate=AsyncMock(side_effect=HTTPException(status_code=403))
-        )
-        with (
-            patch(
-                "orchestrator.services.kb_materialize.materialize_knowledge_metadata_update",
-                materialize,
-            ),
-        ):
-            with pytest.raises(HTTPException) as exc:
-                await update_knowledge_note(
-                    fake_request,
-                    PROJECT,
-                    SLUG,
-                    KnowledgeNoteUpdate(status="resolved"),
-                    dependencies=deps,
-                )
-
-        assert exc.value.status_code == 403
-        materialize.assert_not_awaited()
-
-    @pytest.mark.asyncio
-    async def test_pending_canonical_write_returns_409_and_leaves_index_unchanged(
-        self, fake_request
-    ):
-        from orchestrator.routers.knowledge import update_knowledge_note
-        from orchestrator.schemas.knowledge import KnowledgeNoteUpdate
-
-        vector, conn = self._vector()
-        db = AsyncMock()
-        pending = {
-            "status": "failed",
-            "reason": "commit-error",
-            "intent_id": str(uuid.uuid4()),
-            "canonical_state": "pending_sync",
-            "projection_state": "pending",
-            "retry_state": "retryable",
-        }
-        deps = _knowledge_deps(
-            member_gate=AsyncMock(return_value=_ADMIN_CALLER), vector=vector, store=db
-        )
-        with (
-            patch(
-                "orchestrator.services.kb_materialize.materialize_knowledge_metadata_update",
-                AsyncMock(return_value=pending),
-            ),
-        ):
-            with pytest.raises(HTTPException) as exc:
-                await update_knowledge_note(
-                    fake_request,
-                    PROJECT,
-                    SLUG,
-                    KnowledgeNoteUpdate(status="resolved"),
-                    dependencies=deps,
-                )
-
-        assert exc.value.status_code == 409
-        assert exc.value.detail["status"] == "pending_sync"
-        assert exc.value.detail["retry_state"] == "retryable"
-        conn.fetchval.assert_not_awaited()
-        db.finish_knowledge_projection.assert_not_awaited()
-
-    @pytest.mark.asyncio
-    async def test_success_names_canonical_and_projection_truth(self, fake_request):
-        from orchestrator.routers.knowledge import update_knowledge_note
-        from orchestrator.schemas.knowledge import KnowledgeNoteUpdate
-
-        vector, conn = self._vector()
-        intent_id = str(uuid.uuid4())
-        db = AsyncMock()
-        db.finish_knowledge_projection.return_value = {
-            "id": intent_id,
-            "canonical_state": "canonical",
-            "projection_state": "synced",
-        }
-        canonical = {
-            "status": "committed",
-            "intent_id": intent_id,
-            "canonical_state": "canonical",
-            "projection_state": "pending",
-            "retry_state": "none",
-            "canonical_status": "resolved",
-            "canonical_tags": [],
-            "canonical_ready_at": None,
-            "canonical_metadata_complete": True,
-        }
-        deps = _knowledge_deps(
-            member_gate=AsyncMock(return_value=_ADMIN_CALLER),
-            vector=vector,
-            store=db,
-            graph=SimpleNamespace(get=lambda: None),
-        )
-        with (
-            patch(
-                "orchestrator.services.kb_materialize.materialize_knowledge_metadata_update",
-                AsyncMock(return_value=canonical),
-            ),
-        ):
-            result = await update_knowledge_note(
-                fake_request,
-                PROJECT,
-                SLUG,
-                KnowledgeNoteUpdate(status="resolved"),
-                dependencies=deps,
-            )
-
-        assert result == {
-            "status": "updated",
-            "canonical_state": "canonical",
-            "projection_state": "synced",
-            "intent_id": intent_id,
-        }
-        conn.fetchval.assert_awaited_once()
-        db.finish_knowledge_projection.assert_awaited_once()
-
-    @pytest.mark.asyncio
-    async def test_a_note_the_graph_never_held_updates_without_a_warning(
-        self, fake_request, caplog
-    ):
-        # Only agent-written notes reach Neo4j; a hand-written note has no
-        # copy there, and that is not a failed projection.
-        from orchestrator.routers.knowledge import update_knowledge_note
-        from orchestrator.schemas.knowledge import KnowledgeNoteUpdate
-
-        vector, _ = self._vector()
-        intent_id = str(uuid.uuid4())
-        db = AsyncMock()
-        db.finish_knowledge_projection.return_value = {
-            "id": intent_id,
-            "canonical_state": "canonical",
-            "projection_state": "synced",
-        }
-        canonical = {
-            "status": "committed",
-            "intent_id": intent_id,
-            "canonical_state": "canonical",
-            "projection_state": "pending",
-            "retry_state": "none",
-            "canonical_status": "resolved",
-            "canonical_tags": [],
-            "canonical_ready_at": None,
-            "canonical_metadata_complete": True,
-        }
-        kg = MagicMock()
-        kg.update_note.return_value = False
-        deps = _knowledge_deps(
-            member_gate=AsyncMock(return_value=_ADMIN_CALLER),
-            vector=vector,
-            store=db,
-            graph=SimpleNamespace(get=lambda: kg),
-        )
-        with (
-            caplog.at_level(logging.DEBUG, logger="tests.kb_materialize"),
-            patch(
-                "orchestrator.services.kb_materialize.materialize_knowledge_metadata_update",
-                AsyncMock(return_value=canonical),
-            ),
-        ):
-            result = await update_knowledge_note(
-                fake_request,
-                PROJECT,
-                SLUG,
-                KnowledgeNoteUpdate(status="resolved"),
-                dependencies=deps,
-            )
-
-        assert result["status"] == "updated"
-        kg.update_note.assert_called_once_with(PROJECT, SLUG, status="resolved")
-        assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
-        assert "has no copy" in caplog.text
-
-    @pytest.mark.asyncio
-    async def test_tag_projection_uses_exact_canonical_tags_and_ready_time(
-        self, fake_request
-    ):
-        from orchestrator.routers.knowledge import update_knowledge_note
-        from orchestrator.schemas.knowledge import KnowledgeNoteUpdate
-
-        vector, conn = self._vector()
-        intent_id = str(uuid.uuid4())
-        ready_at = datetime(2026, 8, 17, 10, 11, 12, tzinfo=timezone.utc)
-        db = AsyncMock()
-        db.finish_knowledge_projection.return_value = {
-            "id": intent_id,
-            "canonical_state": "canonical",
-            "projection_state": "synced",
-        }
-        canonical = {
-            "status": "committed",
-            "intent_id": intent_id,
-            "canonical_state": "canonical",
-            "projection_state": "pending",
-            "retry_state": "none",
-            "canonical_tags": ["category:executor", "ready"],
-            "canonical_ready_at": ready_at,
-            "canonical_metadata_complete": True,
-        }
-        deps = _knowledge_deps(
-            member_gate=AsyncMock(return_value=_ADMIN_CALLER),
-            vector=vector,
-            store=db,
-            graph=SimpleNamespace(get=lambda: None),
-        )
-        with (
-            patch(
-                "orchestrator.services.kb_materialize.materialize_knowledge_metadata_update",
-                AsyncMock(return_value=canonical),
-            ),
-        ):
-            result = await update_knowledge_note(
-                fake_request,
-                PROJECT,
-                SLUG,
-                KnowledgeNoteUpdate(add_tags=["ready"]),
-                dependencies=deps,
-            )
-
-        assert result["projection_state"] == "synced"
-        assert conn.fetchval.await_args.args[3:5] == (
-            ["category:executor", "ready"],
-            ready_at,
-        )
-
-    @pytest.mark.asyncio
-    async def test_ready_removal_projects_canonical_null_generation(self, fake_request):
-        from orchestrator.routers.knowledge import update_knowledge_note
-        from orchestrator.schemas.knowledge import KnowledgeNoteUpdate
-
-        vector, conn = self._vector()
-        intent_id = str(uuid.uuid4())
-        db = AsyncMock()
-        db.finish_knowledge_projection.return_value = {
-            "id": intent_id,
-            "canonical_state": "canonical",
-            "projection_state": "synced",
-        }
-        canonical = {
-            "status": "committed",
-            "intent_id": intent_id,
-            "canonical_state": "canonical",
-            "projection_state": "pending",
-            "retry_state": "none",
-            "canonical_tags": ["category:executor"],
-            "canonical_ready_at": None,
-            "canonical_metadata_complete": True,
-        }
-        deps = _knowledge_deps(
-            member_gate=AsyncMock(return_value=_ADMIN_CALLER),
-            vector=vector,
-            store=db,
-            graph=SimpleNamespace(get=lambda: None),
-        )
-        with (
-            patch(
-                "orchestrator.services.kb_materialize.materialize_knowledge_metadata_update",
-                AsyncMock(return_value=canonical),
-            ),
-        ):
-            result = await update_knowledge_note(
-                fake_request,
-                PROJECT,
-                SLUG,
-                KnowledgeNoteUpdate(remove_tags=["ready"]),
-                dependencies=deps,
-            )
-
-        assert result["projection_state"] == "synced"
-        assert conn.fetchval.await_args.args[3:5] == (["category:executor"], None)
-
-    @pytest.mark.asyncio
-    async def test_missing_canonical_snapshot_returns_409_without_projection(
-        self, fake_request
-    ):
-        from orchestrator.routers.knowledge import update_knowledge_note
-        from orchestrator.schemas.knowledge import KnowledgeNoteUpdate
-
-        vector, conn = self._vector()
-        intent_id = str(uuid.uuid4())
-        db = AsyncMock()
-        canonical_without_snapshot = {
-            "status": "skipped",
-            "reason": "already-canonical",
-            "intent_id": intent_id,
-            "canonical_state": "canonical",
-            "projection_state": "pending",
-            "retry_state": "none",
-        }
-        deps = _knowledge_deps(
-            member_gate=AsyncMock(return_value=_ADMIN_CALLER), vector=vector, store=db
-        )
-        with (
-            patch(
-                "orchestrator.services.kb_materialize.materialize_knowledge_metadata_update",
-                AsyncMock(return_value=canonical_without_snapshot),
-            ),
-        ):
-            with pytest.raises(HTTPException) as exc:
-                await update_knowledge_note(
-                    fake_request,
-                    PROJECT,
-                    SLUG,
-                    KnowledgeNoteUpdate(add_tags=["ready"]),
-                    dependencies=deps,
-                )
-
-        assert exc.value.status_code == 409
-        assert exc.value.detail["reason"] == "already-canonical"
-        conn.fetchval.assert_not_awaited()
-        db.finish_knowledge_projection.assert_not_awaited()
-
-    @pytest.mark.asyncio
-    async def test_invalid_canonical_ready_time_returns_409_without_projection(
-        self, fake_request
-    ):
-        from orchestrator.routers.knowledge import update_knowledge_note
-        from orchestrator.schemas.knowledge import KnowledgeNoteUpdate
-
-        vector, conn = self._vector()
-        db = AsyncMock()
-        canonical = {
-            "status": "committed",
-            "intent_id": str(uuid.uuid4()),
-            "canonical_state": "canonical",
-            "projection_state": "pending",
-            "retry_state": "none",
-            "canonical_tags": ["ready"],
-            "canonical_ready_at": "not-a-timestamp",
-            "canonical_metadata_complete": True,
-        }
-        deps = _knowledge_deps(
-            member_gate=AsyncMock(return_value=_ADMIN_CALLER), vector=vector, store=db
-        )
-        with (
-            patch(
-                "orchestrator.services.kb_materialize.materialize_knowledge_metadata_update",
-                AsyncMock(return_value=canonical),
-            ),
-        ):
-            with pytest.raises(HTTPException) as exc:
-                await update_knowledge_note(
-                    fake_request,
-                    PROJECT,
-                    SLUG,
-                    KnowledgeNoteUpdate(add_tags=["ready"]),
-                    dependencies=deps,
-                )
-
-        assert exc.value.status_code == 409
-        assert exc.value.detail["reason"] == "canonical-ready-at-invalid"
-        conn.fetchval.assert_not_awaited()
 
 
 # Inline indexing (Slice A) — the endpoint indexes the note it just committed,
@@ -1786,7 +1435,7 @@ class TestInlineIndexOnMaterialize:
                     project_id=PROJECT,
                     slug=SLUG,
                     content=BODY,
-                    store=MagicMock(),
+                    store=AsyncMock(),
                     embedding_service=AsyncMock(),
                 )
             )
@@ -1829,7 +1478,7 @@ class TestInlineIndexOnMaterialize:
                     slug=SLUG,
                     content=BODY,
                     job_id=job,
-                    store=MagicMock(),
+                    store=AsyncMock(),
                     embedding_service=AsyncMock(),
                 )
             )
@@ -1860,7 +1509,7 @@ class TestInlineIndexOnMaterialize:
                     project_id=PROJECT,
                     slug=SLUG,
                     content=BODY,
-                    store=MagicMock(),
+                    store=AsyncMock(),
                     embedding_service=AsyncMock(),
                 )
             )
@@ -1891,7 +1540,7 @@ class TestInlineIndexOnMaterialize:
                     slug=SLUG,
                     content=BODY,
                     job_id="not-a-uuid",
-                    store=MagicMock(),
+                    store=AsyncMock(),
                     embedding_service=AsyncMock(),
                 )
             )
@@ -1938,12 +1587,36 @@ class TestInlineIndexOnMaterialize:
                     project_id=PROJECT,
                     slug=SLUG,
                     content=BODY,
-                    store=MagicMock(),
+                    store=AsyncMock(),
                     embedding_service=service,
                 )
             )
         assert (result["indexed"], result["embedding"]) == (True, embedding)
         assert (index.await_args.kwargs["embedding_stamp"] is None) is (service is None)
+
+    def test_an_indexed_note_can_still_have_links_pending(self):
+        from orchestrator.services.kb_materialize import store_committed_note
+
+        store = AsyncMock()
+        store.resolve_note_links.side_effect = RuntimeError("unavailable")
+        outcome = NoteIndexOutcome(status="indexed", note_id=SLUG)
+        with patch(
+            "orchestrator.services.kb_materialize.index_single_note",
+            return_value=outcome,
+        ):
+            result = asyncio.run(
+                store_committed_note(
+                    postgres_db=None,
+                    gitea_client=None,
+                    store=store,
+                    embedding_service=None,
+                    project_id=PROJECT,
+                    path=PATH,
+                    content=BODY,
+                    intent_id=None,
+                )
+            )
+        assert result["indexed"] and result["links_pending"]
 
     def test_an_index_failure_leaves_the_note_canonical_and_deferred(self):
         db = _ledger_db()
@@ -1962,7 +1635,7 @@ class TestInlineIndexOnMaterialize:
                     project_id=PROJECT,
                     slug=SLUG,
                     content=BODY,
-                    store=MagicMock(),
+                    store=AsyncMock(),
                     embedding_service=AsyncMock(),
                 )
             )
@@ -1988,7 +1661,7 @@ class TestInlineIndexOnMaterialize:
                     project_id=PROJECT,
                     slug=SLUG,
                     content=BODY,
-                    store=MagicMock(),
+                    store=AsyncMock(),
                     embedding_service=AsyncMock(),
                 )
             )

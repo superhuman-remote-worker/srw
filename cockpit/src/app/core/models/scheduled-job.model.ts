@@ -21,6 +21,11 @@ export interface ScheduledJob {
   expert?: string | null;
   starting: boolean;
   delayed: boolean;
+  /** An officer's run whose time has come: why the officer has not started it yet. */
+  waits_for?: 'in_line' | 'on_hold' | 'daily_limit' | null;
+  /** The officer this is a run of, or the memory the job starts with, by name. */
+  officer?: string | null;
+  memory_name?: string | null;
   /** When it will run, in words. In the answer to planning or changing it. */
   message?: string;
 }

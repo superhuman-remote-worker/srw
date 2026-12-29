@@ -915,7 +915,8 @@ export type LlmModelCapability =
   | 'fetch'
   | 'rerank'
   | 'live_voice'
-  | 'image_generation';
+  | 'image_generation'
+  | 'media_embedding';
 
 /**
  * A user-registered OpenAI-compatible LLM endpoint. Models attached to this
@@ -1108,14 +1109,15 @@ export type CatalogCapability =
   | 'fetch'
   | 'rerank'
   | 'live_voice'
-  | 'image_generation';
+  | 'image_generation'
+  | 'media_embedding';
 
 /** Provider anchor for a catalog row. */
 export type CatalogProviderKind = 'system' | 'endpoint';
 
 export const CATALOG_CAPABILITIES: CatalogCapability[] = [
   'chat', 'auxiliary', 'embedding', 'vision', 'whisper', 'tts', 'search', 'fetch',
-  'rerank', 'live_voice', 'image_generation',
+  'rerank', 'live_voice', 'image_generation', 'media_embedding',
 ];
 
 /**
@@ -2529,106 +2531,6 @@ export interface PersistentThreadHistory {
   messages: PersistentThreadMessage[];
   total: number;
   has_more: boolean;
-}
-
-// =============================================================================
-// Knowledge Base Models
-// =============================================================================
-
-/**
- * Knowledge note types.
- */
-export type KnowledgeNoteType =
-  | 'goal'
-  | 'plan'
-  | 'decision'
-  | 'learning'
-  | 'code'
-  | 'source'
-  | 'question'
-  | 'state'
-  | 'retrospective';
-
-/**
- * Knowledge note status types.
- */
-export type KnowledgeNoteStatus = 'active' | 'resolved' | 'superseded' | 'archived';
-
-/**
- * Knowledge note summary (list view).
- */
-export interface KnowledgeNote {
-  id: string;
-  note_id: string;
-  title: string;
-  note_type: KnowledgeNoteType;
-  status: KnowledgeNoteStatus;
-  confidence?: string | null;
-  tags: string[];
-  keywords: string[];
-  job_id?: string | null;
-  phase?: number | null;
-  content_preview?: string;
-  content?: string;
-  created_at: string;
-  modified_at: string;
-}
-
-/**
- * A note directly linked with the opened note, in either direction, as the
- * orchestrator reads it from the knowledge base's link table.
- */
-export interface KnowledgeRelationship {
-  /** The kind of link; `references` for every link read from the link table. */
-  type: string;
-  /** From the opened note's side. Missing in answers of an older orchestrator. */
-  direction?: 'outgoing' | 'incoming' | 'both' | null;
-  target: string;
-  target_title?: string | null;
-  target_type?: string | null;
-}
-
-/**
- * Full knowledge note detail (single note view).
- */
-export interface KnowledgeNoteDetail extends KnowledgeNote {
-  content: string;
-  retrieval_messages?: string[];
-  content_hash?: string;
-  relationships: KnowledgeRelationship[];
-  /** All direct links of the note; `relationships` holds at most 100 of them. */
-  relationships_total?: number;
-}
-
-/**
- * Knowledge base summary statistics.
- */
-export interface KnowledgeSummary {
-  total: number;
-  by_type: Record<string, number>;
-  by_status: Record<string, number>;
-  recent: { note_id: string; title: string; note_type: string; status: string; modified_at: string }[];
-}
-
-/**
- * Paginated knowledge note list response.
- */
-export interface KnowledgeListResponse {
-  notes: KnowledgeNote[];
-  total: number;
-  limit: number;
-  offset: number;
-}
-
-/**
- * Knowledge search response.
- */
-export interface KnowledgeSearchResponse {
-  notes: KnowledgeNote[];
-  query: string;
-  total: number;
-  /** `words` when no embedding model answered. Missing from an older orchestrator. */
-  mode?: 'hybrid' | 'words';
 }
 
 // =============================================================================

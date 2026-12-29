@@ -28,6 +28,7 @@ from orchestrator.routers import knowledge_bases as routes  # noqa: E402
 from orchestrator.services import kb_changes, knowledge_index  # noqa: E402
 from orchestrator.services import knowledge_bases as service  # noqa: E402
 from orchestrator.services.kb_embedder import embed_due_notes  # noqa: E402
+from orchestrator.services.kb_files import BatchUploads  # noqa: E402
 from orchestrator.services.kb_reindex import KbRepoRef, reindex_kb  # noqa: E402
 from orchestrator.services.kb_task_registry import (  # noqa: E402
     KbDatasourceTaskRegistry,
@@ -85,6 +86,7 @@ class Embeddings:
     """Meaning as a handful of topics: a stand-in for the embedding server."""
 
     model, expected_dimensions = "model-a", 4096
+    catalog_model, profile_fingerprint, recipe = model, None, "none"
     topics = ("party guests neighbours celebration", "milk bread shopping food")
 
     def __init__(self):
@@ -100,7 +102,7 @@ class Embeddings:
             found.append([*lead, *([0.0] * 4094)])
         return found
 
-    async def embed(self, text):
+    async def embed_query(self, text):
         return (await self.embed_batch([text]))[0]
 
 
@@ -147,6 +149,9 @@ class People:
             "scopes": list(scopes),
         }
         return token
+
+    async def resolve_default_for_capability(self, capability):
+        return None
 
     async def get_auth_token_by_hash(self, digest):
         return self.tokens.get(digest)
@@ -220,7 +225,8 @@ class Api:
             tasks=KbDatasourceTaskRegistry(),
             inject_system_kb_embedding_profile=AsyncMock(),
         )
-        app = FastAPI()
+        self.app = app = FastAPI()
+        app.add_middleware(BatchUploads)
         app.include_router(routes.router)
         dependencies = routes.KnowledgeBasesDependencies(
             store=self.people,
@@ -295,6 +301,7 @@ async def stage(pg_dsn):
     ) as pool:
         for table in (
             "knowledge_index",
+            "knowledge_note_revisions",
             "kb_index_watermark",
             "knowledge_skipped_files",
             "knowledge_write_requests",
@@ -314,7 +321,10 @@ async def stage(pg_dsn):
             assert (await api.sweep())["errors"] == 0
             await embed_due_notes(api.store, api.embeddings)
             async with api.http:
-                yield api
+                try:
+                    yield api
+                finally:
+                    await api.index.tasks.drain()
 
 
 BASE = f"/bases/{HOME}"

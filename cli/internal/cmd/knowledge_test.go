@@ -154,9 +154,16 @@ func TestKnowledgeSearch(t *testing.T) {
 		t.Fatalf("sent %v", (*sent)[0])
 	}
 
-	out, errOut, code = h.run("", "kb", "search", "[ ]", "--mode", "exact")
+	help, _, _ := h.run("", "kb", "search", "--help")
+	if !strings.Contains(help, "srw kb search --kb Home --mode exact -- '- [ ]'") {
+		t.Fatal("the example needs -- before a query starting with a dash")
+	}
+	out, errOut, code = h.run("", "kb", "search", "--kb", "Home", "--mode", "exact", "--", "- [ ]")
 	if code != 0 || out != "shopping:7: - [ ] Milk\n" || !strings.Contains(errOut, "4 more matching lines") {
 		t.Fatalf("code %d, out %q, err %q", code, out, errOut)
+	}
+	if (*sent)[1]["query"] != "- [ ]" {
+		t.Fatalf("sent %v", (*sent)[1])
 	}
 	for _, args := range [][]string{
 		{"kb", "search", "x", "--mode", "fuzzy"},
@@ -278,5 +285,63 @@ func TestKnowledgeRemove(t *testing.T) {
 	out, _, code := h.run("", "kb", "rm", "Home", "shopping", "--yes", "--version", "v1")
 	if code != 0 || out != "note/shopping deleted (knowledge/shopping.md)\n" || (*sent)[0]["If-Match"] != `"v1"` {
 		t.Fatalf("code %d, out %q, sent %v", code, out, *sent)
+	}
+}
+
+func TestKnowledgeSearchFiles(t *testing.T) {
+	h := newHarness(t)
+	h.info["knowledge_api"] = []string{"pictures"}
+	h.login()
+	const route = "POST /api/knowledge/search"
+	files := `[{"path":"knowledge/a.png","size":20,"links":{"incoming":[
+		{"id":"menu","label":null},{"id":"party","label":"Summer"},{"id":"soup","label":"Winter"}]}},
+		{"path":"knowledge/b.png","size":null,"links":{"incoming":[]}}]`
+	sent := h.record(route, 200, json.RawMessage(`{"hits":[],"files":`+files+`}`))
+	out, errOut, code := h.run("", "kb", "search", "summer", "--kind", "file")
+	if code != 0 || errOut != "" || out != "Files:\n  knowledge/a.png — \"Summer\" (20 bytes), shown in menu, party, soup\n  knowledge/b.png\n" {
+		t.Fatalf("code %d, out %q, err %q", code, out, errOut)
+	}
+	if !reflect.DeepEqual((*sent)[0]["kind"], []any{"file"}) {
+		t.Fatalf("sent %v", *sent)
+	}
+	sent = h.record(route, 200, json.RawMessage(`{"hits":[{"note":{"id":"party"},"text":"Summer"}],"files":`+files+`}`))
+	out, _, code = h.run("", "kb", "search", "summer", "--kind", "file", "--kind", "note", "-o", "name")
+	if code != 0 || out != "note/party\nfile/knowledge/a.png\nfile/knowledge/b.png\n" || !reflect.DeepEqual((*sent)[0]["kind"], []any{"file", "note"}) {
+		t.Fatalf("code %d, out %q, sent %v", code, out, *sent)
+	}
+	if _, _, code = h.run("", "kb", "search", "summer", "--kind", "picture"); code != exit.Usage {
+		t.Fatalf("invalid kind: code %d", code)
+	}
+}
+
+func TestKnowledgeSearchPictureNotice(t *testing.T) {
+	h := newHarness(t)
+	h.login()
+	h.record("POST /api/knowledge/search", 200, json.RawMessage(`{"hits":[],"files":[],"files_notice":"Pictures were searched by name only, because the picture model did not answer","pending_files":3}`))
+	out, errOut, code := h.run("", "kb", "search", "summer", "-o", "name")
+	if code != 0 || out != "" || !strings.Contains(errOut, "the picture model did not answer") || !strings.Contains(errOut, "3 pictures are not ready yet") {
+		t.Fatalf("code %d, out %q, err %q", code, out, errOut)
+	}
+}
+
+func TestKnowledgeSearchOldServer(t *testing.T) {
+	h := newHarness(t)
+	h.login()
+	const route = "POST /api/knowledge/search"
+	sent := h.record(route, 422, json.RawMessage(`{"detail":[{"loc":["body","kind"],"type":"extra_forbidden"}]}`))
+	for i := 0; i < 2; i++ {
+		// During an upgrade, version and search can reach different servers.
+		if i == 1 {
+			h.info["knowledge_api"] = []string{"pictures"}
+		}
+		out, errOut, code := h.run("", "kb", "search", "receipt", "--kind", "file")
+		if code != exit.Failed || out != "" || !strings.Contains(errOut, "too old for --kind") || len(*sent) != i {
+			t.Fatalf("code %d, out %q, err %q, sent %v", code, out, errOut, *sent)
+		}
+	}
+	h.record(route, 422, json.RawMessage(`{"detail":{"code":"invalid_pattern","message":"Bad pattern"}}`))
+	_, errOut, code := h.run("", "kb", "search", "(", "--mode", "regex", "--kind", "file")
+	if code == 0 || !strings.Contains(errOut, "Bad pattern") {
+		t.Fatalf("code %d, err %q", code, errOut)
 	}
 }

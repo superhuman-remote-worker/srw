@@ -23,6 +23,7 @@ from typing import Any, Mapping, Optional
 from uuid import UUID, uuid4
 
 from orchestrator.security.knowledge_access import KnowledgeApiError
+from orchestrator.services.kb_files import storage_unavailable
 from shared.runtime.services.knowledge_store import json_object
 
 #: A request is over by then, whatever happened to it.
@@ -66,7 +67,8 @@ async def begin(
     caller = UUID(str(caller_id))
     await db.execute(
         "DELETE FROM knowledge_write_requests "
-        "WHERE started_at < now() - make_interval(days => $1)",
+        "WHERE started_at < now() - make_interval(days => $1) "
+        "AND (finished_at IS NOT NULL OR outcome IS NULL)",
         KEPT_DAYS,
     )
     began = time.monotonic()
@@ -121,9 +123,7 @@ async def begin(
             if taken is not None:
                 return WriteRequest(taken, caller, key, planned=outcome)
         await asyncio.sleep(_LOOK_AGAIN_SECONDS)
-    raise KnowledgeApiError(
-        503,
-        "storage_unavailable",
+    raise storage_unavailable(
         "The first request with this idempotency key is still at work. Try again soon",
     )
 
@@ -150,13 +150,14 @@ async def finish(db: Any, request: WriteRequest, outcome: Mapping[str, Any]) -> 
 
 
 async def give_back(db: Any, request: WriteRequest) -> None:
-    """The write was refused and nothing happened: the key is free again."""
+    """Only an unsent request can free its key. A repeat may still need the plan."""
     if request.key is not None:
         await db.execute(
             "DELETE FROM knowledge_write_requests "
-            "WHERE request_id = $1 AND finished_at IS NULL",
+            "WHERE request_id = $1 AND finished_at IS NULL AND outcome IS NULL",
             request.id,
         )
+        await let_go(db, request)
 
 
 async def let_go(db: Any, request: WriteRequest) -> None:

@@ -47,6 +47,15 @@ def _is_secret_key(key: str) -> bool:
 _IN_FLIGHT_ONLY_KEY = "tls_pinned_cert"
 _IN_FLIGHT_ONLY_SUFFIX = "_tls_pinned_cert"
 
+# Delivery merges into the saved job. Drop old facts before the merge so
+# an omitted recipe stays absent.
+_EMBEDDING_ROW_KEYS = {
+    "embedding_dimensions",
+    "embedding_recipe",
+    "kb_embedding_dimensions",
+    "kb_embedding_recipe",
+}
+
 
 def _is_request_fields_key(key: str) -> bool:
     """A catalog row's request fields (``shared.request_fields``), in a model
@@ -63,6 +72,7 @@ def _is_in_flight_only_key(key: str) -> bool:
         k == _IN_FLIGHT_ONLY_KEY
         or k.endswith(_IN_FLIGHT_ONLY_SUFFIX)
         or _is_request_fields_key(k)
+        or k in _EMBEDDING_ROW_KEYS
     )
 
 

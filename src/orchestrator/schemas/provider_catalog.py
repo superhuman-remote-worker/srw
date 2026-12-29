@@ -61,6 +61,11 @@ class LlmEndpointUpdate(BaseModel):
     allow_insecure: bool = False
 
 
+class EmbeddingChoice(BaseModel):
+    text: str = Field(min_length=1)
+    pictures: str | None = Field(min_length=1)
+
+
 class AdminDefaultModelSet(BaseModel):
     """Request body for setting a default LLM model on the system.
 
@@ -115,6 +120,7 @@ VALID_DEFAULT_MODEL_KINDS = {
     "live_voice",
     "live_voice_fallback",
     "image_generation",
+    "media_embedding",
 }
 
 
@@ -137,6 +143,7 @@ DEFAULT_PIN_CAPABILITY_BY_KIND: dict[str, str] = {
     "live_voice": "live_voice",
     "live_voice_fallback": "live_voice",
     "image_generation": "image_generation",
+    "media_embedding": "media_embedding",
 }
 
 

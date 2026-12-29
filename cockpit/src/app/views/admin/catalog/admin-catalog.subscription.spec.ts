@@ -1,4 +1,4 @@
-import {CUSTOM_ELEMENTS_SCHEMA, signal, ɵresolveComponentResources} from '@angular/core';
+import {CUSTOM_ELEMENTS_SCHEMA, Pipe, signal, ɵresolveComponentResources} from '@angular/core';
 import {TestBed} from '@angular/core/testing';
 import {TranslocoService} from '@jsverse/transloco';
 import {beforeAll, beforeEach, describe, expect, it, vi} from 'vitest';
@@ -110,6 +110,11 @@ function makeProviders(endpoints: LlmEndpoint[]) {
   };
 }
 
+@Pipe({name: 'transloco', standalone: true})
+class TestTranslocoPipe {
+  transform(key: string): string { return key; }
+}
+
 function setup(providers: ReturnType<typeof makeProviders>) {
   TestBed.resetTestingModule();
   TestBed.configureTestingModule({
@@ -125,7 +130,7 @@ function setup(providers: ReturnType<typeof makeProviders>) {
     ],
   });
   TestBed.overrideComponent(AdminCatalogComponent, {
-    set: {imports: [], schemas: [CUSTOM_ELEMENTS_SCHEMA]},
+    set: {imports: [TestTranslocoPipe], schemas: [CUSTOM_ELEMENTS_SCHEMA]},
   });
   return TestBed.createComponent(AdminCatalogComponent);
 }

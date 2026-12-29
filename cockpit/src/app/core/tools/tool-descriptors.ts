@@ -39,7 +39,8 @@ export type ToolCategory =
     | 'graph'
     | 'cloud'
     | 'communication'
-    | 'delegation';
+    | 'delegation'
+    | 'peers';
 
 export interface ToolDescriptor {
     /** i18n key `toolCard.titles.<tool>` is tried first; this literal is the fallback. */
@@ -240,6 +241,24 @@ export const TOOL_DESCRIPTORS: Record<string, ToolDescriptor> = {
         params: [],
         result: {kind: 'json'},
     },
+    list_peers: {
+        title: 'List other agents',
+        icon: 'diversity_3',
+        category: 'peers',
+        params: [],
+        result: {kind: 'text'},
+    },
+    message_peer: {
+        title: 'Message another agent',
+        icon: 'forum',
+        category: 'peers',
+        params: [
+            {key: 'to', label: 'To', kind: 'text'},
+            {key: 'message', label: 'Message', kind: 'text'},
+        ],
+        result: {kind: 'text'},
+        subtitle: (a) => pickArg(a, 'to'),
+    },
     // notify_user renders as a first-class officer→user bubble (see `notify`
     // on ToolCardView); this descriptor is the fallback surface only.
     notify_user: {title: 'Message the user', icon: 'campaign', category: 'communication', params: [{key: 'subject', label: 'Subject', kind: 'text'}, {key: 'message', label: 'Message', kind: 'text'}, {key: 'urgency', label: 'Urgency', kind: 'text'}], result: {kind: 'text'}, subtitle: (a) => pickArg(a, ['subject', 'message'])},
@@ -271,6 +290,7 @@ export const TOOL_DESCRIPTORS: Record<string, ToolDescriptor> = {
             {key: 'start_at', label: 'Start', kind: 'text'},
             {key: 'start_in', label: 'Starts in', kind: 'text'},
             {key: 'timezone', label: 'Time zone', kind: 'text'},
+            {key: 'as_me', label: 'As itself', kind: 'text'},
             {key: 'instructions', label: 'Instructions', kind: 'text'},
         ],
         result: {kind: 'text'},

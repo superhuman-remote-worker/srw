@@ -12,6 +12,7 @@ import logging
 import os
 from typing import Any
 
+from orchestrator.services.llm_endpoint_probe import embedding_pin_problem
 from shared.helm_provenance import AUTO_PIN_BREADCRUMB, SOURCE_DEFAULT
 
 logger = logging.getLogger(__name__)
@@ -58,7 +59,15 @@ async def compute_readiness(db: Any) -> dict[str, Any]:
             ref = str(model["provider_ref"])
             caps = set(model.get("capabilities") or [])
             if endpoint_service_adapter([model]) or (
-                caps and caps <= {"search", "fetch", "live_voice", "image_generation"}
+                caps
+                and caps
+                <= {
+                    "search",
+                    "fetch",
+                    "live_voice",
+                    "image_generation",
+                    "media_embedding",
+                }
             ):
                 research_only.add(ref)
             else:
@@ -131,7 +140,9 @@ async def compute_readiness(db: Any) -> dict[str, Any]:
     }
 
 
-async def auto_pin_required_defaults(db: Any) -> list[tuple[str, str]]:
+async def auto_pin_required_defaults(
+    db: Any, *, checked_embeddings: set[str] | None = None, usage_ledger=None
+) -> list[tuple[str, str]]:
     """Pin each unpinned conversational or vector role that has enabled rows.
 
     The pinned row is the one dispatch already falls back to when no pin
@@ -154,9 +165,20 @@ async def auto_pin_required_defaults(db: Any) -> list[tuple[str, str]]:
         if capability in pinned:
             continue
         candidates = await db.list_models_by_capability_alphabetical(capability)
-        if not candidates:
+        for candidate in candidates:
+            model_id = candidate["model_id"]
+            if capability != "embedding" or (
+                checked_embeddings and model_id in checked_embeddings
+            ):
+                break
+            problem = await embedding_pin_problem(
+                db, candidate, usage_ledger=usage_ledger
+            )
+            if not problem:
+                break
+            logger.error("Cannot pin embedding model %s. %s", model_id, problem)
+        else:
             continue
-        model_id = candidates[0]["model_id"]
         if await db.pin_default_llm_model_if_unset(
             capability,
             model_id,
@@ -172,7 +194,9 @@ async def auto_pin_required_defaults(db: Any) -> list[tuple[str, str]]:
     return pinned_now
 
 
-async def try_auto_pin_required_defaults(db: Any) -> list[tuple[str, str]]:
+async def try_auto_pin_required_defaults(
+    db: Any, *, checked_embeddings: set[str] | None = None, usage_ledger=None
+) -> list[tuple[str, str]]:
     """:func:`auto_pin_required_defaults` for write paths that must not fail.
 
     Called after catalog writes (admin API, seed Job, subscription import,
@@ -180,7 +204,9 @@ async def try_auto_pin_required_defaults(db: Any) -> list[tuple[str, str]]:
     pin, which is exactly the pre-auto-pin behaviour.
     """
     try:
-        return await auto_pin_required_defaults(db)
+        return await auto_pin_required_defaults(
+            db, checked_embeddings=checked_embeddings, usage_ledger=usage_ledger
+        )
     except Exception:
         logger.warning("auto-pinning required default models failed", exc_info=True)
         return []

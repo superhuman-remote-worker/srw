@@ -19,6 +19,7 @@ from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from functools import partial
 from typing import Any
 from uuid import UUID
 
@@ -34,13 +35,60 @@ class KnowledgeIndexDependencies:
     gitea_client: Any
     logger: Any
     tasks: KbDatasourceTaskRegistry
-    inject_system_kb_embedding_profile: Callable[[dict[str, Any]], Awaitable[Any]]
+    inject_system_kb_embedding_profile: Callable[..., Awaitable[Any]]
     #: Tells this application's ``kb_embedder`` that a note was stored.
     wake_embedder: Callable[[], None] = lambda: None
+    wake_picture_embedder: Callable[[], None] = lambda: None
+    usage_ledger: Any = None
+
+
+PICTURE_EDGE = 1024
+PICTURE_JPEG_QUALITY = 85
+
+
+def picture_stamp(service: Any) -> str:
+    return (
+        f"{service.model}:{service.profile_fingerprint}:{service.expected_dimensions}:"
+        f"{service.recipe}-v1:{PICTURE_EDGE}:{PICTURE_JPEG_QUALITY}"
+    )
+
+
+async def build_kb_picture_service(
+    dependencies: KnowledgeIndexDependencies,
+) -> Any | None:
+    """Only an explicitly chosen picture model may receive knowledge-base pictures."""
+    model_id = await dependencies.store.resolve_default_for_capability(
+        "media_embedding"
+    )
+    if not model_id:
+        return None
+    row = await dependencies.store.find_model_by_model_id(model_id)
+    if not row:
+        return None
+    env = {}
+    await dependencies.inject_system_kb_embedding_profile(
+        env, model_id=model_id, capability="media_embedding"
+    )
+    service = _service_from_profile(
+        dependencies, env, (row.get("params_json") or {}).get("embedding") or {}
+    )
+    if service:
+        service.display_label = row.get("display_label") or model_id
+        _meter_pictures(service, dependencies)
+    return service
+
+
+def _meter_pictures(service, dependencies):
+    from orchestrator.services.usage_ledger import record_picture_usage
+
+    if ledger := getattr(dependencies, "usage_ledger", None):
+        service.record_usage = partial(
+            record_picture_usage, ledger, service.catalog_model
+        )
 
 
 async def build_kb_embedding_service(
-    *, dependencies: KnowledgeIndexDependencies
+    *, dependencies: KnowledgeIndexDependencies, model_id: str | None = None
 ) -> Any | None:
     """EmbeddingService for the knowledge bases, catalog-first (slice 3 PR3).
 
@@ -52,12 +100,34 @@ async def build_kb_embedding_service(
     set EMBEDDING_*. Returns ``None`` when no usable key resolves: notes are
     then stored without vectors and found by their words.
     """
+    env: dict[str, Any] = {}
+    if model_id is None:
+        await dependencies.inject_system_kb_embedding_profile(env)
+    else:
+        await dependencies.inject_system_kb_embedding_profile(env, model_id=model_id)
+    service = _service_from_profile(dependencies, env)
+    # A shared query may go through the text service instead of the picture one.
+    if (
+        service
+        and getattr(dependencies, "usage_ledger", None) is not None
+        and (
+            await dependencies.store.get_default_llm_model("media_embedding")
+            == service.catalog_model
+        )
+    ):
+        _meter_pictures(service, dependencies)
+    return service
+
+
+def _service_from_profile(
+    dependencies: KnowledgeIndexDependencies,
+    env: dict,
+    picture_settings: dict | None = None,
+) -> Any | None:
     from shared.runtime.core.transport_resolution import served_model_from_env
     from shared.runtime.services.embedding_service import EmbeddingService
     from shared.tls_pinning import TlsPin
 
-    env: dict[str, Any] = {}
-    await dependencies.inject_system_kb_embedding_profile(env)
     if env.get("KB_EMBEDDING_API_KEY"):
         # The pin belongs to the KB_EMBEDDING_BASE_URL dispatch wrote beside
         # it. One that can't be read skips indexing, like a missing key: the
@@ -79,6 +149,8 @@ async def build_kb_embedding_service(
             base_url=env.get("KB_EMBEDDING_BASE_URL"),
             api_key=env.get("KB_EMBEDDING_API_KEY"),
             provider=env.get("KB_EMBEDDING_PROVIDER"),
+            recipe=env.get("KB_EMBEDDING_RECIPE"),
+            picture_settings=picture_settings,
             expected_dimensions=int(env.get("KB_EMBEDDING_DIMENSIONS", "4096")),
             profile_identity=env.get("KB_EMBEDDING_PROFILE_ID"),
             tls_pin=tls_pin,
@@ -324,6 +396,8 @@ async def reindex_project_kb(
         force_full=force_full,
     )
     dependencies.wake_embedder()
+    if result.get("status") in {"completed", "partial"}:
+        dependencies.wake_picture_embedder()
     if result.get("status") in {"completed", "up-to-date"}:
         # A successful rebuild is also the recovery path for a canonical Git
         # mutation whose direct projection failed.  The scheduled sweep

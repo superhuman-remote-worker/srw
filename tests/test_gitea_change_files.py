@@ -166,6 +166,7 @@ async def test_get_commits_uses_repo_commits_endpoint():
         {
             "sha": "abc123",
             "message": "feat: thing",
+            "parents": [],
             "author": "dev",
             "date": "2026-07-03T00:00:00Z",
         }
@@ -267,3 +268,42 @@ async def test_commits_between_head_listing_failure_returns_none():
     gc.get_branch_head_sha = AsyncMock(return_value=None)
 
     assert await gc.get_commits_between("repo", "a" * 40, "gone-branch") is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("raw", [True, False])
+async def test_commit_streams_large_files_in_small_blocks(raw):
+    import base64
+
+    import httpx
+
+    data = b"\xff" * (25 * 1024 * 1024)
+    content = base64.b64encode(data).decode()
+
+    class Receiver(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request):
+            assert request.headers["Content-Type"] == "application/json"
+            size = 0
+            async for block in request.stream:
+                assert len(block) <= 64 * 1024
+                size += len(block)
+            assert len(content) < size < len(content) + 256
+            return httpx.Response(201, json={"commit": {"sha": "next"}})
+
+    client = gitea_mod.GiteaClient()
+    client._initialized, client._url = True, "http://gitea"
+    async with httpx.AsyncClient(transport=Receiver()) as http:
+        client._client = http
+        result = await client.commit_files(
+            "vault",
+            "main",
+            [
+                {
+                    "operation": "create",
+                    "path": "knowledge/garden",
+                    **({"content": data} if raw else {"content_b64": content}),
+                }
+            ],
+            "Garden",
+        )
+    assert result.status == "committed" and result.commit_sha == "next"

@@ -29,6 +29,7 @@ the site; edit it on GitHub and the site follows.
 
 ## Guides
 
+- [Work with project notes](notes.md) — write, link and restore notes in the Cockpit.
 - [Models](models.md) — choosing and connecting the models SRW runs on.
 - [Local Kubernetes with k3d](local-kubernetes.md) — single-machine
   evaluation and development, smoke tests, lifecycle and troubleshooting.

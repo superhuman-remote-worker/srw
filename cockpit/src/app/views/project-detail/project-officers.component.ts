@@ -64,7 +64,7 @@ import {AppIconComponent} from '../../ui/icon';
             <div class="actions">
               @if (run() && officer.state === 'Active' && officer.worker?.enabled) {
                 <app-button variant="primary" size="sm" data-action="run"
-                  [disabled]="busy() || officer.waiting_run" (clicked)="runWorker(officer)">
+                  [disabled]="busy()" (clicked)="runWorker(officer)">
                   {{ 'automations.list.runNow' | transloco }}
                 </app-button>
               }
@@ -292,7 +292,7 @@ export class ProjectOfficersComponent {
   }
 
   runWorker(officer: ProjectOfficer): void {
-    if (!this.run() || !officer.worker?.enabled || officer.state === 'Held' || officer.waiting_run) return;
+    if (!this.run() || !officer.worker?.enabled || officer.state === 'Held') return;
     this.perform(this.service.runNow(officer.worker.automation_id));
   }
 

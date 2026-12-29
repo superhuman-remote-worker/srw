@@ -483,6 +483,7 @@ async def schedule_job(
     project_id: str | None = None,
     network_tier: NetworkTier | None = None,
     report_back: bool = True,
+    as_me: bool = False,
 ) -> str:
     """Plan a job that starts once at a later time.
 
@@ -508,6 +509,9 @@ async def schedule_job(
             agent's own or its project's.
         report_back: Whether this session gets a message when the job ends.
             False for work whose result nobody here waits for.
+        as_me: True plans your own next run: you go on with it then, with your
+            memory, expert and connectors. Leave out expert, project_id and
+            network_tier. False starts a worker that knows only the description.
 
     Returns:
         The planned time in words and the ID of the planned job
@@ -527,6 +531,7 @@ async def schedule_job(
             thread_id=None if caller.kind == "job" else caller.thread_id,
             network_tier=network_tier,
             report_back=report_back,
+            as_me=as_me,
         )
     except MutationOutcomeUnknown as error:
         return format_action_error("schedule", "N/A", error)

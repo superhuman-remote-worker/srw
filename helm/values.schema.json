@@ -2256,6 +2256,12 @@
         "manifestContractCutoverEnabled": {
           "type": "boolean"
         },
+        "knowledgeFileMaxMb": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100,
+          "default": 25
+        },
         "sessionComposer": {
           "type": "string",
           "enum": ["off", "queue", "steer"],

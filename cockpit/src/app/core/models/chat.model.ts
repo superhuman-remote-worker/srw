@@ -25,6 +25,8 @@ export interface ChatInput {
   /** Full body; absent in lean listings when it exceeds the preview. */
   content?: string;
   content_preview: string;
+  /** Nobody typed it: a subagent's report or a message of another agent. */
+  event?: boolean;
   /** Lean listing: full content available via entry hydration. */
   truncated?: boolean;
   /** Full content length, when truncated. */

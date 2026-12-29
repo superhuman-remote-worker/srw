@@ -45,6 +45,8 @@ DEFAULT_MODEL = "claude-haiku-5-5"
 ORCHESTRATOR = ("deploy/srw-orchestrator", "-c", "orchestrator")
 JOB_ENDED_WELL = ("completed", "pending_review")
 JOB_ENDED = (*JOB_ENDED_WELL, "failed", "cancelled")
+#: A job that waits for its review cannot be deleted.
+JOB_DELETABLE = ("completed", "failed", "cancelled")
 
 MODEL_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/:-]{0,99}$")
 LABEL = re.compile(r"^[A-Za-z0-9._-]{1,40}$")
@@ -637,12 +639,12 @@ class LiveGate:
         return self.scrub(f"HTTP {status} {row}")[:300]
 
     async def _end_job(self, job_id: str) -> None:
-        if await self.job_status(job_id) in JOB_ENDED:
+        if await self.job_status(job_id) in JOB_DELETABLE:
             return
         await self.call("PUT", f"/api/jobs/{job_id}/cancel")
 
         async def ended() -> bool:
-            return await self.job_status(job_id) in JOB_ENDED
+            return await self.job_status(job_id) in JOB_DELETABLE
 
         await self.poll(ended, 180, interval=3)
 

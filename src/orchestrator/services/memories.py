@@ -879,15 +879,25 @@ async def history(
     _must_be_there(access)
     if not await _ensure_forge(deps):
         raise NotSaved()
-    commits = await deps.forge.get_commits(
-        access.vault.name,
-        sha=access.vault.branch,
-        page=max(1, page),
-        limit=limit,
-        path=access.memory.path,
-    )
-    if commits is None:
-        raise NotSaved()
+    # Gitea always pages a file's history in groups of 50.
+    size = 50
+    before, offset = divmod((max(1, page) - 1) * limit, size)
+    commits = []
+    while len(commits) < limit:
+        batch = await deps.forge.get_commits(
+            access.vault.name,
+            sha=access.vault.branch,
+            page=before + 1,
+            limit=size,
+            path=access.memory.path,
+        )
+        if batch is None:
+            raise NotSaved()
+        commits.extend(batch[offset : offset + limit - len(commits)])
+        if len(batch) < size:
+            break
+        before += 1
+        offset = 0
     return [
         {
             "commit": c["sha"],

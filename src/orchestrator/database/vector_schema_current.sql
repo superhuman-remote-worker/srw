@@ -390,6 +390,24 @@ $_$;
 
 
 --
+-- Name: knowledge_file_terms(text); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.knowledge_file_terms(words text) RETURNS text[]
+    LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE
+    AS $$
+    SELECT ARRAY(
+        SELECT DISTINCT form
+        FROM string_to_table(words, ' ') AS word
+        CROSS JOIN LATERAL ts_lexize('pg_catalog.english_stem', word) AS en
+        CROSS JOIN LATERAL ts_lexize('pg_catalog.german_stem', word) AS de
+        CROSS JOIN LATERAL unnest(ARRAY['=' || word, 'e:' || en[1], 'd:' || de[1]]) AS form
+        WHERE word <> '' AND en[1] IS NOT NULL AND de[1] IS NOT NULL
+    )
+$$;
+
+
+--
 -- Name: knowledge_hybrid_search(text, public.vector, uuid, integer, double precision, double precision, double precision, integer); Type: FUNCTION; Schema: public; Owner: -
 --
 
@@ -441,22 +459,30 @@ CREATE FUNCTION public.knowledge_index_capture_revision() RETURNS trigger
     LANGUAGE plpgsql
     AS $$
 DECLARE
-    v_action TEXT := 'delete';
-    v_replaced_by UUID := NULL;        -- a deleted version was replaced by nothing
+    in_git BOOLEAN := OLD.path IS NOT NULL AND OLD.blob_sha IS NOT NULL;
+    action_taken TEXT := 'delete';
+    replaced_by UUID;
 BEGIN
     IF TG_OP = 'UPDATE' THEN
-        v_action := 'update';
-        v_replaced_by := NEW.job_id;
+        -- Giving a file another id removes the old note even if the body stayed.
+        IF NEW.note_id = OLD.note_id THEN
+            IF in_git THEN
+                RETURN NEW;
+            END IF;
+            action_taken := 'update';
+            replaced_by := NEW.job_id;
+        END IF;
     END IF;
-    INSERT INTO knowledge_note_revisions (
-        project_id, note_id, title, note_type, status, confidence,
-        tags, keywords, job_id, phase, content, created_at, modified_at,
+    INSERT INTO public.knowledge_note_revisions (
+        kb_id, path, blob_sha, project_id, note_id, title, note_type, status,
+        confidence, tags, keywords, job_id, phase, content, created_at, modified_at,
         action, replaced_by_job_id
     ) VALUES (
-        OLD.project_id, OLD.note_id, OLD.title, OLD.note_type, OLD.status,
-        OLD.confidence, OLD.tags, OLD.keywords, OLD.job_id, OLD.phase,
-        OLD.content, OLD.created_at, OLD.modified_at,
-        v_action, v_replaced_by
+        OLD.kb_id, OLD.path, OLD.blob_sha, OLD.project_id, OLD.note_id, OLD.title,
+        COALESCE(OLD.derived_type, OLD.note_type), OLD.status, OLD.confidence,
+        OLD.tags, OLD.keywords, OLD.job_id, OLD.phase,
+        CASE WHEN NOT in_git THEN OLD.content END, OLD.created_at, OLD.modified_at,
+        action_taken, replaced_by
     );
     IF TG_OP = 'DELETE' THEN
         RETURN OLD;
@@ -967,6 +993,8 @@ CREATE TABLE public.kb_index_watermark (
     advisory text,
     types_derived_at timestamp with time zone,
     headers_read_at timestamp with time zone,
+    files_commit character varying(64),
+    file_link_revision bigint DEFAULT 0 NOT NULL,
     CONSTRAINT kb_index_watermark_status_valid CHECK ((status = ANY (ARRAY['pending'::text, 'indexing'::text, 'ready'::text, 'partial'::text, 'failed'::text])))
 );
 
@@ -990,6 +1018,83 @@ CREATE TABLE public.knowledge_chunks (
 
 
 --
+-- Name: knowledge_file_exclusions; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.knowledge_file_exclusions (
+    kb_id uuid NOT NULL,
+    path text NOT NULL,
+    target_key text NOT NULL
+);
+
+
+--
+-- Name: knowledge_file_link_notes; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.knowledge_file_link_notes (
+    note_row uuid NOT NULL,
+    kb_id uuid NOT NULL,
+    path text NOT NULL,
+    target_key text NOT NULL,
+    blob_sha text NOT NULL
+);
+
+
+--
+-- Name: knowledge_file_links; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.knowledge_file_links (
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
+    source_note_row uuid NOT NULL,
+    kb_id uuid NOT NULL,
+    target_ref text NOT NULL,
+    target_key text NOT NULL,
+    target_markdown boolean NOT NULL,
+    label text,
+    words text,
+    file_path text
+);
+
+
+--
+-- Name: knowledge_file_vectors; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.knowledge_file_vectors (
+    kb_id uuid NOT NULL,
+    blob_sha text NOT NULL,
+    part integer DEFAULT 0 NOT NULL,
+    stamp text NOT NULL,
+    dimensions integer,
+    embedding public.halfvec,
+    embed_attempts integer DEFAULT 0 NOT NULL,
+    embed_after timestamp with time zone,
+    embed_result_at timestamp with time zone,
+    embed_error text,
+    final boolean DEFAULT false NOT NULL,
+    CONSTRAINT knowledge_file_vectors_check CHECK (((embedding IS NULL) OR (public.vector_dims(embedding) = dimensions)))
+);
+
+
+--
+-- Name: knowledge_files; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.knowledge_files (
+    kb_id uuid NOT NULL,
+    path text NOT NULL,
+    blob_sha text NOT NULL,
+    size bigint,
+    words text NOT NULL,
+    target_key text NOT NULL,
+    first_seen_at timestamp with time zone DEFAULT now() NOT NULL,
+    changed_at timestamp with time zone
+);
+
+
+--
 -- Name: knowledge_links; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -1000,7 +1105,10 @@ CREATE TABLE public.knowledge_links (
     source_id character varying(100) NOT NULL,
     target_id character varying(100) NOT NULL,
     rel_type text DEFAULT 'references'::text NOT NULL,
-    created_at timestamp with time zone DEFAULT now()
+    created_at timestamp with time zone DEFAULT now(),
+    target_ref text,
+    target_markdown boolean,
+    target_key text
 );
 
 
@@ -1020,12 +1128,15 @@ CREATE TABLE public.knowledge_note_revisions (
     keywords text[] DEFAULT '{}'::text[],
     job_id uuid,
     phase integer,
-    content text NOT NULL,
+    content text,
     created_at timestamp with time zone,
     modified_at timestamp with time zone,
     action character varying(10) NOT NULL,
     replaced_by_job_id uuid,
     changed_at timestamp with time zone DEFAULT now() NOT NULL,
+    kb_id uuid,
+    path text,
+    blob_sha text,
     CONSTRAINT valid_revision_action CHECK (((action)::text = ANY ((ARRAY['update'::character varying, 'delete'::character varying])::text[])))
 );
 
@@ -1188,7 +1299,8 @@ CREATE TABLE public.source_embeddings (
     chunk_index integer DEFAULT 0 NOT NULL,
     chunk_text text NOT NULL,
     embedding public.vector(4096),
-    created_at timestamp with time zone DEFAULT now() NOT NULL
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    embedding_version text
 );
 
 
@@ -1355,6 +1467,38 @@ ALTER TABLE ONLY public.kb_index_watermark
 
 ALTER TABLE ONLY public.knowledge_chunks
     ADD CONSTRAINT knowledge_chunks_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: knowledge_file_link_notes knowledge_file_link_notes_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.knowledge_file_link_notes
+    ADD CONSTRAINT knowledge_file_link_notes_pkey PRIMARY KEY (note_row);
+
+
+--
+-- Name: knowledge_file_links knowledge_file_links_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.knowledge_file_links
+    ADD CONSTRAINT knowledge_file_links_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: knowledge_file_vectors knowledge_file_vectors_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.knowledge_file_vectors
+    ADD CONSTRAINT knowledge_file_vectors_pkey PRIMARY KEY (kb_id, blob_sha, part, stamp);
+
+
+--
+-- Name: knowledge_files knowledge_files_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.knowledge_files
+    ADD CONSTRAINT knowledge_files_pkey PRIMARY KEY (kb_id, path);
 
 
 --
@@ -1628,10 +1772,73 @@ CREATE INDEX idx_knowledge_content_trgm ON public.knowledge_index USING gin (con
 
 
 --
+-- Name: idx_knowledge_deleted_notes; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_knowledge_deleted_notes ON public.knowledge_note_revisions USING btree (kb_id, note_id, changed_at DESC, id DESC) WHERE (((action)::text = 'delete'::text) AND (path IS NOT NULL));
+
+
+--
 -- Name: idx_knowledge_embedding_halfvec; Type: INDEX; Schema: public; Owner: -
 --
 
 CREATE INDEX idx_knowledge_embedding_halfvec ON public.knowledge_index USING hnsw (((public.subvector(embedding, 1, 4000))::public.halfvec(4000)) public.halfvec_cosine_ops) WITH (m='16', ef_construction='256');
+
+
+--
+-- Name: idx_knowledge_file_exclusions_key; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_knowledge_file_exclusions_key ON public.knowledge_file_exclusions USING btree (kb_id, target_key);
+
+
+--
+-- Name: idx_knowledge_file_link_notes_key; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_knowledge_file_link_notes_key ON public.knowledge_file_link_notes USING btree (kb_id, target_key);
+
+
+--
+-- Name: idx_knowledge_file_links_file; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_knowledge_file_links_file ON public.knowledge_file_links USING btree (kb_id, file_path);
+
+
+--
+-- Name: idx_knowledge_file_links_key; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_knowledge_file_links_key ON public.knowledge_file_links USING btree (kb_id, target_key);
+
+
+--
+-- Name: idx_knowledge_file_links_source; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_knowledge_file_links_source ON public.knowledge_file_links USING btree (source_note_row);
+
+
+--
+-- Name: idx_knowledge_file_links_terms; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_knowledge_file_links_terms ON public.knowledge_file_links USING gin (public.knowledge_file_terms(words)) WHERE (file_path IS NOT NULL);
+
+
+--
+-- Name: idx_knowledge_files_key; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_knowledge_files_key ON public.knowledge_files USING btree (kb_id, target_key);
+
+
+--
+-- Name: idx_knowledge_files_terms; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_knowledge_files_terms ON public.knowledge_files USING gin (public.knowledge_file_terms(words));
 
 
 --
@@ -1960,7 +2167,7 @@ CREATE TRIGGER trg_knowledge_index_revision_delete BEFORE DELETE ON public.knowl
 -- Name: knowledge_index trg_knowledge_index_revision_update; Type: TRIGGER; Schema: public; Owner: -
 --
 
-CREATE TRIGGER trg_knowledge_index_revision_update BEFORE UPDATE ON public.knowledge_index FOR EACH ROW WHEN (((old.content IS DISTINCT FROM new.content) OR (old.title IS DISTINCT FROM new.title))) EXECUTE FUNCTION public.knowledge_index_capture_revision();
+CREATE TRIGGER trg_knowledge_index_revision_update BEFORE UPDATE ON public.knowledge_index FOR EACH ROW WHEN (((old.content IS DISTINCT FROM new.content) OR (old.title IS DISTINCT FROM new.title) OR ((old.note_id)::text IS DISTINCT FROM (new.note_id)::text))) EXECUTE FUNCTION public.knowledge_index_capture_revision();
 
 
 --
@@ -1996,11 +2203,59 @@ ALTER TABLE ONLY public.knowledge_chunks
 
 
 --
+-- Name: knowledge_file_exclusions knowledge_file_exclusions_kb_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.knowledge_file_exclusions
+    ADD CONSTRAINT knowledge_file_exclusions_kb_id_fkey FOREIGN KEY (kb_id) REFERENCES public.kb_index_watermark(kb_id) ON DELETE CASCADE;
+
+
+--
+-- Name: knowledge_file_link_notes knowledge_file_link_notes_note_row_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.knowledge_file_link_notes
+    ADD CONSTRAINT knowledge_file_link_notes_note_row_fkey FOREIGN KEY (note_row) REFERENCES public.knowledge_index(id) ON DELETE CASCADE;
+
+
+--
+-- Name: knowledge_file_links knowledge_file_links_source_note_row_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.knowledge_file_links
+    ADD CONSTRAINT knowledge_file_links_source_note_row_fkey FOREIGN KEY (source_note_row) REFERENCES public.knowledge_index(id) ON DELETE CASCADE;
+
+
+--
+-- Name: knowledge_file_vectors knowledge_file_vectors_kb_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.knowledge_file_vectors
+    ADD CONSTRAINT knowledge_file_vectors_kb_id_fkey FOREIGN KEY (kb_id) REFERENCES public.kb_index_watermark(kb_id) ON DELETE CASCADE;
+
+
+--
+-- Name: knowledge_files knowledge_files_kb_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.knowledge_files
+    ADD CONSTRAINT knowledge_files_kb_id_fkey FOREIGN KEY (kb_id) REFERENCES public.kb_index_watermark(kb_id) ON DELETE CASCADE;
+
+
+--
 -- Name: knowledge_links knowledge_links_source_note_row_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
 ALTER TABLE ONLY public.knowledge_links
     ADD CONSTRAINT knowledge_links_source_note_row_fkey FOREIGN KEY (source_note_row) REFERENCES public.knowledge_index(id) ON DELETE CASCADE;
+
+
+--
+-- Name: knowledge_skipped_files knowledge_skipped_files_kb_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.knowledge_skipped_files
+    ADD CONSTRAINT knowledge_skipped_files_kb_id_fkey FOREIGN KEY (kb_id) REFERENCES public.kb_index_watermark(kb_id) ON DELETE CASCADE NOT VALID;
 
 
 --

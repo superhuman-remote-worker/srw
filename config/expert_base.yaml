@@ -215,6 +215,10 @@ tools:
   # (src/agent/tools/delegation/); every name is bound only when the expert names it
   # here AND sets delegation.enabled. Children strip this whole category.
   delegation: []
+  # The other running agents of the project: list_peers shows them
+  # (src/shared/orch_surface/peers/). Naming it here also makes this expert
+  # visible to them. Off by default; children never have it.
+  peers: []
   # Orchestrator tools - job delegation for persistent agents (src/agent/tools/orchestrator/)
   # Empty by default; persistent agents auto-load these via PersistentSession
   orchestrator: [ ]

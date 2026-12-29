@@ -751,6 +751,34 @@ class TestDelegationBatch:
             "re-issue it in the next turn — delegation runs in a turn of its own"
         )
 
+    @pytest.mark.asyncio
+    async def test_a_message_to_another_agent_does_not_wait_for_the_caller(
+        self, tool_node
+    ):
+        """ "I passed it on" and the message itself are one step on a call:
+        behind the wait it would leave when the caller speaks again."""
+        self._echoing(tool_node)
+        audited = create_audited_tool_node(
+            [tool(n) for n in ("message_agent", "message_peer", "web_search")],
+            FakeConfig(),
+            tool_context=self._with_children(voice=True),
+        )
+        answer = {"handle": "voice", "message": "Passed on", "then_wait": True}
+        result = await audited(
+            state(
+                [
+                    tc("message_peer", "c1", {"to": "job:1a2b3c4d", "message": "m"}),
+                    tc("message_agent", "c2", answer),
+                    tc("web_search", "c3", {"query": "q"}),
+                ],
+                is_strategic=False,
+                phase_number=4,
+            )
+        )
+        by_id = {m.tool_call_id: m.content for m in tool_messages(result)}
+        assert by_id["c1"] == by_id["c2"] == "ran"
+        assert by_id["c3"].startswith("Not executed: `web_search`")
+
 
 class TestStrategicTools:
     """``phase_settings.strategic_tools`` opens named tactical tools in the

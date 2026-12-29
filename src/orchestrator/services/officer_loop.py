@@ -14,7 +14,8 @@ the officer's own logic, three functions:
 
 * :func:`officer_pass`, called from the scheduler's tick: read the last wake
   check of each officer and start the worker when the answer is wake; start
-  a run that was asked for from outside while a worker job was unfinished.
+  the next run that is due in its line (``services.officer_line``): one it
+  planned itself, or one asked for from outside while it was busy.
 * :func:`start_officer_worker`, the one way a worker job starts (the pass,
   Run now, the worker's own schedule): never beside an unfinished one.
 * :func:`wake_check_may_fire`, the rule for a due wake check: it does not
@@ -51,16 +52,20 @@ from zoneinfo import ZoneInfo
 import asyncpg
 from croniter import croniter
 
-from orchestrator.database.repositories import officer_memory, officers as store
+from orchestrator.database.repositories import (
+    officer_memory,
+    officers as store,
+    scheduled_jobs as line,
+)
 from orchestrator.database.repositories.officers import (
     ROLE_WAKE,
     ROLE_WORKER,
     STATE_LAST_READ_WAKE_JOB,
     STATE_PENDING_REPLIES,
-    STATE_WAITING_TRIGGER,
     UNFINISHED_STATUSES,
     officer_state,
 )
+from orchestrator.services import officer_line
 from orchestrator.services.automations import (
     FIRE_FAILED_STATUS,
     classify_fire_error,
@@ -72,6 +77,7 @@ from orchestrator.services.manifest_execution_retirement import (
 )
 from orchestrator.services.notification_service import notification_service
 from orchestrator.services.project_status import PROJECT_ARCHIVED_DETAIL
+from shared.start_time import say_time
 from shared.task_status import could_not_do
 
 logger = logging.getLogger(__name__)
@@ -84,6 +90,8 @@ OUTCOME_NO_WAKE = "no_wake"
 #: ``context.automation_trigger`` of a worker job the loop started because a
 #: wake check said wake. Run now keeps ``manual``, the schedule ``cron``.
 TRIGGER_OFFICER = "officer"
+#: The same for a run the officer planned itself.
+TRIGGER_PLANNED = "planned"
 
 #: A wake job that has not ended when its third next slot has come is
 #: cancelled, and the cancelled job reads as wake. Jobs have no time limit of
@@ -103,11 +111,12 @@ WAKE_ALERT_THRESHOLD = 3
 STARTED_BY_SCHEDULE = "Started by the officer's own schedule."
 STARTED_BY_ANSWER = "Started by an answer to one of its messages."
 STARTED_BY_REQUEST = "Started by a run request, by hand or from outside."
+STARTED_BY_ITSELF = "The officer planned this run itself: {note}"
 
 # Why a due wake check did not fire (the automation's ``last_status``).
 SKIP_WORKER_UNFINISHED = "Skipped: the officer's worker job {job} has not ended."
 SKIP_REPLIES_WAITING = "Skipped: answers to the officer are waiting."
-SKIP_TRIGGER_WAITING = "Skipped: a run of the worker from outside is waiting."
+SKIP_RUN_WAITING = "Skipped: a run of the officer is due and starts next."
 SKIP_WAKE_UNFINISHED = "Skipped: the previous wake check {job} has not ended."
 SKIP_WAKE_UNREAD = "Skipped: the previous wake check {job} has not been read yet."
 
@@ -133,11 +142,15 @@ REFUSED_UNFINISHED = "unfinished"
 REFUSED_AT_CAP = "at_cap"
 REFUSED_MISSING = "missing"
 REFUSED_ARCHIVED = "archived"
+REFUSED_NOT_READY = "not_ready"
 REFUSED_SETUP = "refused"
 REFUSED_FAILED = "failed"
 VAULT_PENDING = (
     "The officer is waiting for its managed knowledge vault. Try again shortly."
 )
+
+#: The officer cannot run now and can later: a run in its line keeps waiting.
+NOT_NOW = (REFUSED_UNFINISHED, REFUSED_HELD, REFUSED_AT_CAP, REFUSED_NOT_READY)
 
 #: The unique index that allows one unfinished worker job per officer
 #: (migration 0607).
@@ -314,8 +327,9 @@ async def wake_check_may_fire(conn: Any, wake: Mapping[str, Any]) -> str | None:
     text for the automation's ``last_status``.
 
     A wake check does not fire while a worker job of the officer is
-    unfinished, while a run from outside waits, or while the previous wake
-    check is unfinished or not yet read. The caller holds the wake row.
+    unfinished, while a run or an answer waits in the officer's line, or while
+    the previous wake check is unfinished or not yet read. The caller holds
+    the wake row.
     """
     if await officer_memory.vault_pending(conn, wake["project_id"]):
         return VAULT_PENDING
@@ -328,8 +342,8 @@ async def wake_check_may_fire(conn: Any, wake: Mapping[str, Any]) -> str | None:
             return SKIP_WORKER_UNFINISHED.format(job=short_id(running))
         if officer_state(worker).get(STATE_PENDING_REPLIES):
             return SKIP_REPLIES_WAITING
-        if officer_state(worker).get(STATE_WAITING_TRIGGER):
-            return SKIP_TRIGGER_WAITING
+        if await line.waiting_in_line(conn, worker["id"]):
+            return SKIP_RUN_WAITING
     last = wake.get("last_job_id")
     if last is None or str(last) == officer_state(wake).get(STATE_LAST_READ_WAKE_JOB):
         return None
@@ -377,7 +391,7 @@ async def start_officer_worker(
     if not worker.get("enabled"):
         return StartResult(refusal=REFUSED_HELD, detail=NOT_RUN_HELD)
     if await officer_memory.vault_pending(conn, worker["project_id"]):
-        return StartResult(refusal=REFUSED_SETUP, detail=VAULT_PENDING)
+        return StartResult(refusal=REFUSED_NOT_READY, detail=VAULT_PENDING)
     running = await store.unfinished_worker_job(conn, automation_id)
     if running is not None:
         return StartResult(
@@ -475,6 +489,8 @@ class _AfterCommit:
     cancel: dict[str, Any] | None = None
     switched_off: dict[str, str] | None = None
     start_notice: str | None = None
+    #: A run in the line that can never start, and why.
+    refused_run: tuple[dict[str, Any], str] | None = None
 
 
 async def _notify_worker(
@@ -592,9 +608,7 @@ async def _pass_for_officer(
                         conn, worker, now, hours
                     )
                 if worker is not None:
-                    await _start_waiting_trigger(db, conn, worker, after)
-                    if after.started is None:
-                        await _start_pending_replies(db, conn, worker, after)
+                    await _start_from_the_line(db, conn, worker, after)
                 if unread and after.started is None:
                     retried_job = str(last)
                     await _read_last_wake_job(db, conn, wake, worker, now, after)
@@ -649,6 +663,8 @@ async def _pass_for_officer(
             )
         except Exception:
             logger.exception("officer: could not record wake notice for %s", wake_id)
+    if after.refused_run is not None:
+        await _tell_run_refused(*after.refused_run)
     if after.switched_off is not None:
         await _tell_owner_worker_switched_off(after.switched_off)
     if after.cancel is not None and cancel_job is not None:
@@ -743,33 +759,66 @@ async def _read_last_wake_job(
     await store.mark_wake_job_read(conn, wake["id"], last)
 
 
-async def _start_waiting_trigger(
+async def _start_from_the_line(
     db: Any, conn: Any, worker: Mapping[str, Any], after: _AfterCommit
 ) -> None:
-    """Step 2 of the pass: a run asked for from outside while a worker job
-    was unfinished starts when that job has ended."""
-    waiting = officer_state(worker).get(STATE_WAITING_TRIGGER)
-    if not isinstance(waiting, Mapping):
-        return
-    result = await start_officer_worker(
-        db,
-        conn,
-        worker,
-        trigger_kind="manual",
-        prompt=waiting.get("prompt") or None,
-        fired_by=waiting.get("fired_by") or None,
-    )
-    if result.started:
-        after.started = result.job
-        await store.clear_waiting_trigger(conn, worker["id"])
-        return
-    if result.refusal in (REFUSED_UNFINISHED, REFUSED_HELD, REFUSED_AT_CAP):
-        # Still running, on hold, or out of runs for today: it keeps waiting.
-        return
-    # It can never run as the automation is set up now. Dropped, with the
-    # reason where the owner sees it.
-    await store.clear_waiting_trigger(conn, worker["id"])
-    await store.set_last_status(conn, worker["id"], result.detail)
+    """Step 2 of the pass: start one of what waits for the officer, a due run or
+    the answers of a person, whichever has waited longer."""
+    run = await line.next_in_line(conn, worker["id"])
+    answers = [
+        datetime.fromisoformat(ref["at"])
+        for ref in officer_state(worker).get(STATE_PENDING_REPLIES) or []
+        if ref.get("at")
+    ]
+    answers_first = run is not None and any(at < run["start_at"] for at in answers)
+    if answers_first:
+        await _start_pending_replies(db, conn, worker, after)
+    if run is not None and after.started is None:
+        await _start_due_run(db, conn, worker, run, after)
+    if not answers_first and after.started is None:
+        await _start_pending_replies(db, conn, worker, after)
+
+
+async def _start_due_run(
+    db: Any,
+    conn: Any,
+    worker: Mapping[str, Any],
+    run: dict[str, Any],
+    after: _AfterCommit,
+) -> None:
+    """Start a run whose time has come. It keeps waiting while the officer cannot
+    run now; one that can never run is settled, and its person is told."""
+    note = run["request"].get("description")
+    own = officer_line.planned_itself(run)
+    async with db.using_connection(conn):
+        refused = await officer_line.why_not(db, run, worker["owner_id"])
+    if refused is None:
+        prompt = note or None
+        if own:
+            prompt = officer_line.planned_prompt(
+                worker, run, datetime.now(timezone.utc)
+            )
+        result = await start_officer_worker(
+            db,
+            conn,
+            worker,
+            trigger_kind=TRIGGER_PLANNED if own else "manual",
+            prompt=prompt,
+            prompt_source=TRIGGER_PLANNED if own else "request",
+            fired_by=None if own else str(run["user_id"]),
+        )
+        if result.job is not None:
+            await officer_line.settle_started(conn, run, result.job["id"])
+            after.started = result.job
+            if own:
+                after.start_notice = STARTED_BY_ITSELF.format(note=note or "")
+            return
+        if result.refusal in NOT_NOW:
+            return
+        refused = result.detail
+    if await line.settle_failed(conn, run, refused):
+        after.refused_run = (run, refused)
+    await store.set_last_status(conn, worker["id"], refused)
 
 
 # Bound each kickoff, leaving the rest of the queue for the next run.
@@ -884,6 +933,22 @@ async def _start_pending_replies(
     await store.set_pending_replies(conn, worker["id"], keep)
 
 
+async def _tell_run_refused(run: Mapping[str, Any], reason: str) -> None:
+    """Best-effort: the row shows the reason either way."""
+    try:
+        await notification_service.record_scheduled_job_failed(
+            user_id=str(run["user_id"]),
+            scheduled_id=str(run["id"]),
+            project_id=str(run["project_id"]),
+            description=str(run["request"].get("description") or ""),
+            planned_for=say_time(run["start_at"], run["timezone"]),
+            attempt=run["attempts"],
+            reason=reason,
+        )
+    except Exception:
+        logger.exception("officer: the notice for refused run %s failed", run["id"])
+
+
 async def _tell_owner_worker_switched_off(payload: Mapping[str, str]) -> None:
     """Best-effort: the switch-off is the safety, the notice is the prompt."""
     if not notification_service.is_available:
@@ -917,11 +982,12 @@ __all__ = [
     "REFUSED_FAILED",
     "REFUSED_HELD",
     "REFUSED_MISSING",
+    "REFUSED_NOT_READY",
     "REFUSED_SETUP",
     "REFUSED_UNFINISHED",
     "ROLE_WAKE",
     "ROLE_WORKER",
-    "SKIP_TRIGGER_WAITING",
+    "SKIP_RUN_WAITING",
     "SKIP_WAKE_UNFINISHED",
     "SKIP_WAKE_UNREAD",
     "SKIP_WORKER_UNFINISHED",

@@ -72,6 +72,31 @@ describe('Upcoming', () => {
     vi.useRealTimers();
   });
 
+  it('says why a run of an officer waits, and whose it is', () => {
+    const {page} = mount([
+      row('a', {delayed: true, waits_for: 'in_line', status_text: 'x', officer: 'jarvis', description: null}),
+      row('b', {delayed: true, waits_for: 'on_hold', status_text: 'x', officer: 'jarvis'}),
+      row('c', {memory_name: 'Anna'}),
+    ]);
+    const [turn, hold, own] = [...page.querySelectorAll('[data-testid="upcoming-job"]')];
+    // Its turn has not come: nothing is wrong. A hold is for somebody to lift.
+    expect(turn.querySelector('.reason')).toBeNull();
+    expect(turn.textContent).toContain('jobs.upcoming.waits.in_line');
+    expect(turn.textContent).toContain('jobs.upcoming.usualTask');
+    expect(turn.textContent).toContain('jobs.upcoming.ofOfficer');
+    expect(hold.querySelector('.reason.waiting')?.textContent).toContain('jobs.upcoming.waits.on_hold');
+    expect(hold.textContent).not.toContain('jobs.upcoming.delayed');
+    expect(own.textContent).toContain('jobs.upcoming.withMemory');
+  });
+
+  it('moves a run without a text of its own', () => {
+    const {component, service} = mount([row('a', {description: null})]);
+    component.edit(component.rows()[0]);
+    component.start.set({start_at: '2027-01-16T09:00', timezone: 'Europe/Berlin'});
+    component.save();
+    expect(service.change).toHaveBeenCalledWith('a', {start_at: '2027-01-16T09:00', timezone: 'Europe/Berlin'});
+  });
+
   // "In three hours", from an agent or `srw run --in`: the server keeps no clock time.
   it('shows and edits one that was planned with a delay', () => {
     const {component, page, service} = mount([row('a', {start_local: null}), row('b')]);

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -32,7 +33,7 @@ func (f *noteFilters) register(command *cobra.Command) {
 	flags.StringArrayVar(&f.statuses, "status", nil, "Only notes with this status: active, resolved, superseded or archived; can be repeated")
 	flags.StringArrayVar(&f.tags, "tag", nil, "Only notes with this tag; repeated, any of them")
 	flags.BoolVar(&f.allTags, "all-tags", false, "With several --tag: only notes that have all of them")
-	flags.StringVar(&f.folder, "folder", "", "Only notes whose path starts with this, e.g. knowledge/recipes/")
+	flags.StringVar(&f.folder, "folder", "", "Only paths that start with this, e.g. knowledge/recipes/")
 	flags.StringArrayVar(&f.properties, "property", nil, "Only notes with this header field: NAME=VALUE, NAME>=VALUE, NAME<=VALUE, or NAME; can be repeated")
 }
 
@@ -123,15 +124,18 @@ func (a *App) knowledgeCommand() *cobra.Command {
 	command := &cobra.Command{
 		Use:     "kb",
 		Aliases: []string{"knowledge"},
-		Short:   "Read, search and change the notes of knowledge bases",
-		Long: "A project keeps its notes in a knowledge base; others can be connected to read\n" +
-			"from. Name one by its name or its id.\n\n" +
-			"The token needs knowledge:read, and knowledge:write to change notes; or\n" +
-			"knowledge:read:ID or knowledge:write:ID for one knowledge base.",
+		Short:   "Work with notes and files in knowledge bases",
+		Long: "Name a knowledge base by its name or id. A project stores notes and other\n" +
+			"files in Git. You can also read notes from a connected knowledge base.\n\n" +
+			"The token needs knowledge:read to read and knowledge:write to make changes.\n" +
+			"For one knowledge base use knowledge:read:ID or knowledge:write:ID.",
 	}
+	command.PersistentFlags().BoolVar(&a.flags.json, "json", false, "Print the result as JSON")
 	command.AddCommand(
+		a.knowledgeFiles(), a.knowledgeDownload(), a.knowledgeUpload(),
 		a.knowledgeList(), a.knowledgeGet(), a.knowledgeSearch(),
-		a.knowledgeCreate(), a.knowledgeEdit(), a.knowledgeRemove(),
+		a.knowledgeCreate(), a.knowledgeEdit(), a.knowledgeMove(), a.knowledgeRemove(), a.knowledgeBatch(),
+		a.knowledgeHistory(), a.knowledgeRestore(), a.knowledgeDeleted(),
 	)
 	return command
 }
@@ -159,14 +163,11 @@ func (a *App) knowledgeList() *cobra.Command {
 						return exit.Usagef("--%s chooses notes; name the knowledge base as well", name)
 					}
 				}
-			}
-			_, client, err := a.connect(true)
-			if err != nil {
-				return err
-			}
-			ctx := command.Context()
-			if len(args) == 0 {
-				bases, err := a.listBases(ctx, client)
+				_, client, err := a.connect(true)
+				if err != nil {
+					return err
+				}
+				bases, err := a.listBases(command.Context(), client)
 				if err != nil {
 					return err
 				}
@@ -176,10 +177,6 @@ func (a *App) knowledgeList() *cobra.Command {
 					kindName = "kb"
 				}
 				return a.printRows(format, kindName, bases, columns, "id", false, table)
-			}
-			base, err := a.resolveBase(ctx, client, args[0])
-			if err != nil {
-				return err
 			}
 			query, err := filters.query()
 			if err != nil {
@@ -192,7 +189,7 @@ func (a *App) knowledgeList() *cobra.Command {
 					query.Set("order", order)
 				}
 			}
-			notes, err := a.listNotes(ctx, client, base, query, limit)
+			notes, err := a.knowledgePages(command.Context(), routes.KnowledgeNotes, args[0], "", query, limit)
 			if err != nil {
 				return err
 			}
@@ -217,43 +214,46 @@ func (a *App) knowledgeGet() *cobra.Command {
 		Example: "  srw kb get Home shopping\n  srw kb get Home shopping -o json",
 		Args:    exactArgs(2, "a knowledge base and a note's id"),
 		RunE: func(command *cobra.Command, args []string) error {
-			format, err := a.format()
-			if err != nil {
-				return err
-			}
-			_, client, err := a.connect(true)
-			if err != nil {
-				return err
-			}
-			base, err := a.resolveBase(command.Context(), client, args[0])
-			if err != nil {
-				return err
-			}
-			note := strings.TrimPrefix(args[1], "note/")
-			path := strings.NewReplacer("{kb_id}", base, "{note_id}", url.PathEscape(note)).Replace(routes.KnowledgeNote.Path)
-			response, err := client.Send(command.Context(), api.Request{
-				Method: routes.KnowledgeNote.Method, Path: path, Query: url.Values{"include": {"links"}}, Known: true,
-			})
-			if err != nil {
-				return err
-			}
-			switch format {
-			case output.Name:
-				fmt.Fprintln(a.Out, "note/"+note)
-				return nil
-			case output.JSON, output.YAML:
-				return output.Document(a.Out, format, response.Body)
-			}
-			var answer struct {
-				Body string `json:"body"`
-			}
-			if err := json.Unmarshal(response.Body, &answer); err != nil {
-				return exit.New(exit.Failed, "%s did not answer a note", path)
-			}
-			_, err = fmt.Fprintln(a.Out, strings.TrimSuffix(answer.Body, "\n"))
-			return err
+			return a.showNote(command.Context(), args[0], args[1], url.Values{"include": {"links"}})
 		},
 	}
+}
+
+func (a *App) showNote(ctx context.Context, kb, note string, query url.Values) error {
+	format, err := a.format()
+	if err != nil {
+		return err
+	}
+	client, request, err := a.knowledgeRequest(ctx, routes.KnowledgeNote, kb, note)
+	if err != nil {
+		return err
+	}
+	request.Query = query
+	response, err := client.Send(ctx, request)
+	if err != nil {
+		return err
+	}
+	var answer struct {
+		Body   string `json:"body"`
+		Commit string `json:"commit"`
+	}
+	if err := json.Unmarshal(response.Body, &answer); err != nil {
+		return exit.New(exit.Failed, "%s did not answer a note", request.Path)
+	}
+	// Older servers ignore the commit and return today's note.
+	if commit := query.Get("commit"); commit != "" && !strings.EqualFold(answer.Commit, commit) {
+		return exit.New(exit.Failed, "the server did not return the note at commit %s", commit).
+			WithHint("check that the server supports note history")
+	}
+	switch format {
+	case output.Name:
+		fmt.Fprintln(a.Out, "note/"+strings.TrimPrefix(note, "note/"))
+		return nil
+	case output.JSON, output.YAML:
+		return output.Document(a.Out, format, response.Body)
+	}
+	_, err = fmt.Fprintln(a.Out, strings.TrimSuffix(answer.Body, "\n"))
+	return err
 }
 
 // knowledgeHit is the part of a search hit the text output shows.
@@ -272,19 +272,23 @@ type knowledgeHit struct {
 
 func (a *App) knowledgeSearch() *cobra.Command {
 	var filters noteFilters
-	var bases []string
+	var bases, kinds []string
 	var mode string
 	var limit int
 	command := &cobra.Command{
 		Use:   "search TEXT",
-		Short: "Search notes by meaning, by words, or line by line",
+		Short: "Search notes and files",
 		Long: "Search by meaning and words, as the agents do. With --mode words only words\n" +
 			"count; --mode exact finds a text and --mode regex a regular expression, both line\n" +
 			"by line and in any upper or lower case. Without --status only active notes are\n" +
-			"searched, and without --kb every knowledge base you can reach.",
+			"searched, and without --kb every knowledge base you can reach.\n" +
+			"Files match paths and link labels. With a picture model, hybrid search also\n" +
+			"finds pictures by what they show. Up to five files appear beside the notes.\n" +
+			"Use --kind file to apply --limit to files and include weaker picture matches.",
 		Example: "  srw kb search 'how do we renew certificates'\n" +
-			"  srw kb search --kb Home --mode exact '- [ ]'\n" +
-			"  srw kb search --tag recipe --mode words soup",
+			"  srw kb search --kb Home --mode exact -- '- [ ]'\n" +
+			"  srw kb search --tag recipe --mode words soup\n" +
+			"  srw kb search --kind file receipts",
 		Args: exactArgs(1, "the text to search for, in quotes when it has spaces"),
 		RunE: func(command *cobra.Command, args []string) error {
 			format, err := a.format()
@@ -305,6 +309,21 @@ func (a *App) knowledgeSearch() *cobra.Command {
 				return err
 			}
 			body["query"], body["mode"], body["limit"] = args[0], mode, limit
+			if len(kinds) > 0 {
+				for _, kind := range kinds {
+					if kind != "note" && kind != "file" {
+						return exit.Usagef("--kind is note or file, not %q", kind)
+					}
+				}
+				info, err := a.serverVersion(command.Context(), client)
+				if err != nil {
+					return err
+				}
+				if info == nil || !slices.Contains(info.KnowledgeAPI, "pictures") {
+					return exit.New(exit.Failed, "this server is too old for --kind")
+				}
+				body["kind"] = kinds
+			}
 			if len(bases) > 0 {
 				ids := make([]string, 0, len(bases))
 				for _, wanted := range bases {
@@ -316,17 +335,25 @@ func (a *App) knowledgeSearch() *cobra.Command {
 				}
 				body["bases"] = ids
 			}
-			response, err := client.Send(command.Context(), api.Request{
+			request := api.Request{
 				Method: routes.KnowledgeSearch.Method, Path: routes.KnowledgeSearch.Path,
 				Body: body, Known: true, Reads: routes.KnowledgeSearch.Reads(),
-			})
+			}
+			response, err := client.Do(command.Context(), request)
 			if err != nil {
+				return err
+			}
+			if len(kinds) > 0 && fieldRefused(response.Status, response.Body, "kind") {
+				return exit.New(exit.Failed, "this server is too old for --kind")
+			}
+			if err := client.StatusError(request, response); err != nil {
 				return err
 			}
 			return a.printHits(format, response.Body)
 		},
 	}
 	filters.register(command)
+	command.Flags().StringArrayVar(&kinds, "kind", nil, "Search note or file, or repeat for both (the default)")
 	command.Flags().StringArrayVar(&bases, "kb", nil, "Search this knowledge base, by name or id; can be repeated")
 	command.Flags().StringVar(&mode, "mode", "hybrid", "hybrid, words, exact or regex")
 	command.Flags().IntVar(&limit, "limit", 20, "At most this many hits, up to 50")
@@ -335,10 +362,22 @@ func (a *App) knowledgeSearch() *cobra.Command {
 
 func (a *App) printHits(format output.Format, raw []byte) error {
 	var answer struct {
-		Hits    []knowledgeHit `json:"hits"`
-		Notice  *string        `json:"notice"`
-		Unknown []string       `json:"unknown_properties"`
-		Total   int            `json:"total"`
+		Hits  []knowledgeHit `json:"hits"`
+		Files []struct {
+			Path  string `json:"path"`
+			Size  *int64 `json:"size"`
+			Links struct {
+				Incoming []struct {
+					ID    string `json:"id"`
+					Label string `json:"label"`
+				} `json:"incoming"`
+			} `json:"links"`
+		} `json:"files"`
+		Notice       *string  `json:"notice"`
+		FilesNotice  *string  `json:"files_notice"`
+		PendingFiles int      `json:"pending_files"`
+		Unknown      []string `json:"unknown_properties"`
+		Total        int      `json:"total"`
 	}
 	if err := json.Unmarshal(raw, &answer); err != nil {
 		return exit.New(exit.Failed, "%s did not answer search hits", routes.KnowledgeSearch.Path)
@@ -346,6 +385,14 @@ func (a *App) printHits(format output.Format, raw []byte) error {
 	// A person and a script both need to know when less was searched.
 	if answer.Notice != nil {
 		fmt.Fprintf(a.Err, "note: %s.\n", *answer.Notice)
+	}
+	if answer.FilesNotice != nil {
+		fmt.Fprintf(a.Err, "note: %s.\n", clean(*answer.FilesNotice))
+	}
+	if answer.PendingFiles == 1 {
+		fmt.Fprintln(a.Err, "1 picture is not ready yet.")
+	} else if answer.PendingFiles > 1 {
+		fmt.Fprintf(a.Err, "%d pictures are not ready yet.\n", answer.PendingFiles)
 	}
 	a.warnUnknownFields(answer.Unknown)
 	switch format {
@@ -355,10 +402,13 @@ func (a *App) printHits(format output.Format, raw []byte) error {
 		for _, hit := range answer.Hits {
 			fmt.Fprintln(a.Out, "note/"+hit.Note.ID)
 		}
+		for _, file := range answer.Files {
+			fmt.Fprintln(a.Out, "file/"+file.Path)
+		}
 		return nil
 	}
-	if len(answer.Hits) == 0 {
-		fmt.Fprintln(a.Err, "No note matches.")
+	if len(answer.Hits) == 0 && len(answer.Files) == 0 {
+		fmt.Fprintln(a.Err, "No matches.")
 		return nil
 	}
 	for _, hit := range answer.Hits {
@@ -372,6 +422,30 @@ func (a *App) printHits(format output.Format, raw []byte) error {
 		}
 		fmt.Fprintf(a.Out, "%s  %s (%s)\n", hit.Note.ID, hit.Note.Title, hit.Note.Type)
 		fmt.Fprintf(a.Out, "    %s\n", strings.Join(strings.Fields(hit.Snippet), " "))
+	}
+	if len(answer.Files) > 0 {
+		fmt.Fprintln(a.Out, "Files:")
+		for _, file := range answer.Files {
+			var notes []string
+			var label string
+			for _, note := range file.Links.Incoming {
+				if label == "" {
+					label = note.Label
+				}
+				notes = append(notes, clean(note.ID))
+			}
+			line := "  " + clean(file.Path)
+			if label != "" {
+				line += " — \"" + clean(label) + "\""
+			}
+			if file.Size != nil {
+				line += fmt.Sprintf(" (%d bytes)", *file.Size)
+			}
+			if len(notes) > 0 {
+				line += ", shown in " + strings.Join(notes, ", ")
+			}
+			fmt.Fprintln(a.Out, line)
+		}
 	}
 	if rest := answer.Total - len(answer.Hits); rest > 0 {
 		fmt.Fprintf(a.Err, "%d more matching lines; raise --limit or narrow the search.\n", rest)
@@ -422,32 +496,100 @@ func (a *App) resolveBase(ctx context.Context, client *api.Client, wanted string
 		WithHint("use the id instead of the name")
 }
 
-// listNotes walks the pages of a list, up to limit notes (0: all of them).
-func (a *App) listNotes(ctx context.Context, client *api.Client, base string, query url.Values, limit int) ([]row, error) {
-	const page = 500
-	path := strings.Replace(routes.KnowledgeNotes.Path, "{kb_id}", base, 1)
-	var notes []row
+func (a *App) requireKnowledgeFiles(ctx context.Context, client *api.Client) error {
+	info, err := a.serverVersion(ctx, client)
+	if err != nil {
+		return err
+	}
+	if info == nil || !slices.Contains(info.KnowledgeAPI, "files") {
+		return exit.New(exit.Failed, "this server does not support knowledge base files").
+			WithHint("use a server that lists files in knowledge_api at /api/version")
+	}
+	return nil
+}
+
+// The client escapes the whole path. A note id must stay one path segment.
+func (a *App) knowledgeRequest(ctx context.Context, route routes.Route, kb, note string) (*api.Client, api.Request, error) {
+	byPath := strings.Contains(route.Path, "{path:path}")
+	if byPath {
+		if err := checkKnowledgePath(note); err != nil {
+			return nil, api.Request{}, err
+		}
+	} else {
+		note = strings.TrimPrefix(note, "note/")
+	}
+	if strings.Contains(route.Path, "{note_id}") && (note == "" || note == "." || note == ".." || strings.Contains(note, "/")) {
+		return nil, api.Request{}, exit.Usagef("give the note's id, not a path")
+	}
+	_, client, err := a.connect(true)
+	if err != nil {
+		return nil, api.Request{}, err
+	}
+	if byPath || route == routes.KnowledgeFiles {
+		if err := a.requireKnowledgeFiles(ctx, client); err != nil {
+			return nil, api.Request{}, err
+		}
+	}
+	base, err := a.resolveBase(ctx, client, kb)
+	if err != nil {
+		return nil, api.Request{}, err
+	}
+	path := strings.NewReplacer("{kb_id}", base, "{note_id}", note, "{path:path}", note).Replace(route.Path)
+	return client, api.Request{Method: route.Method, Path: path, Known: true}, nil
+}
+
+// knowledgePages follows the cursor until the requested number of rows or the last page.
+func (a *App) knowledgePages(ctx context.Context, route routes.Route, kb, note string, query url.Values, limit int) ([]row, error) {
+	if limit < 0 {
+		return nil, exit.Usagef("--limit cannot be negative")
+	}
+	client, request, err := a.knowledgeRequest(ctx, route, kb, note)
+	if err != nil {
+		return nil, err
+	}
+	page := 500
+	switch route {
+	case routes.KnowledgeVersions:
+		page = 50
+	case routes.KnowledgeDeleted:
+		page = 200
+	}
+	request.Query = query
+	var rows []row
 	for {
 		size := page
-		if limit > 0 && limit-len(notes) < page {
-			size = limit - len(notes)
+		if limit > 0 {
+			size = min(page, limit-len(rows))
 		}
 		query.Set("limit", strconv.Itoa(size))
 		var answer struct {
-			Notes   []json.RawMessage `json:"notes"`
-			Cursor  string            `json:"cursor"`
-			Unknown []string          `json:"unknown_properties"`
+			Notes    []json.RawMessage `json:"notes"`
+			Versions []json.RawMessage `json:"versions"`
+			Cursor   string            `json:"cursor"`
+			Unknown  []string          `json:"unknown_properties"`
 		}
-		request := api.Request{Method: routes.KnowledgeNotes.Method, Path: path, Query: query, Known: true}
 		if err := client.JSON(ctx, request, &answer); err != nil {
 			return nil, err
 		}
-		if notes == nil {
+		items := answer.Notes
+		if route == routes.KnowledgeVersions {
+			items = answer.Versions
+		}
+		if items == nil {
+			return nil, exit.New(exit.Failed, "%s did not answer a list", request.Path)
+		}
+		if rows == nil {
 			a.warnUnknownFields(answer.Unknown)
 		}
-		notes = append(notes, decodeRows(answer.Notes)...)
-		if answer.Cursor == "" || len(answer.Notes) == 0 || (limit > 0 && len(notes) >= limit) {
-			return notes, nil
+		rows = append(rows, decodeRows(items)...)
+		if limit > 0 && len(rows) >= limit {
+			return rows[:limit], nil
+		}
+		if answer.Cursor == "" {
+			return rows, nil
+		}
+		if answer.Cursor == query.Get("cursor") {
+			return nil, exit.New(exit.Failed, "%s returned the same cursor twice", request.Path)
 		}
 		query.Set("cursor", answer.Cursor)
 	}

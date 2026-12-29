@@ -13,7 +13,7 @@ reading. For installing, logging in and a first walkthrough, see
 
 ## Global flags
 
-These work with every command.
+On `srw kb download`, `-o` names a destination. Use `--json` for JSON output.
 
 | Flag | Meaning |
 |---|---|
@@ -590,14 +590,47 @@ Examples:
 
 ## srw kb
 
-Read, search and change the notes of knowledge bases.
+Work with notes and files in knowledge bases.
 
 ```text
-A project keeps its notes in a knowledge base; others can be connected to read
-from. Name one by its name or its id.
+Name a knowledge base by its name or id. A project stores notes and other
+files in Git. You can also read notes from a connected knowledge base.
 
-The token needs knowledge:read, and knowledge:write to change notes; or
-knowledge:read:ID or knowledge:write:ID for one knowledge base.
+The token needs knowledge:read to read and knowledge:write to make changes.
+For one knowledge base use knowledge:read:ID or knowledge:write:ID.
+```
+
+| Flag | Meaning |
+|---|---|
+| `--json` | Print the result as JSON |
+
+## srw kb batch
+
+Make several changes in one commit.
+
+```text
+srw kb batch KB -f FILE [flags]
+```
+
+```text
+Give a JSON or YAML file with 1 to 200 entries in a list called operations.
+The server applies them in order. If it refuses the batch, srw names the
+operations that failed and writes nothing. Use --dry-run to check first.
+```
+
+| Flag | Meaning |
+|---|---|
+| `--dry-run` | Check the changes without writing them or using up the key |
+| `-f, --file string` | Read the changes from this JSON or YAML file, or from standard input with - |
+| `--idempotency-key string` | Repeat the same change with this key to recover a lost answer (default: a new key per run) |
+| `--message string` | Commit message for all changes |
+
+Examples:
+
+```text
+  srw kb batch Home -f recipes.yaml --dry-run
+  srw kb batch Home -f recipes.yaml --message 'Sort the recipes'
+  echo '{"operations":[{"op":"create","title":"Soup"}]}' | srw kb batch Home -f -
 ```
 
 ## srw kb create
@@ -619,6 +652,7 @@ says so and creates nothing.
 | `-f, --file string` | Read the text from this file, or from standard input with - |
 | `--folder string` | Folder for the note, e.g. knowledge/recipes |
 | `--id string` | The note's id, instead of one made from the title |
+| `--idempotency-key string` | Repeat the same change with this key to recover a lost answer (default: a new key per run) |
 | `--message string` | Commit message |
 | `--set stringArray` | A header field of your own, NAME=VALUE; NAME= removes it; can be repeated |
 | `--status string` | active, resolved, superseded or archived |
@@ -630,6 +664,53 @@ Examples:
 ```text
   srw kb create Home 'Summer party' --type plan --set due=2027-06-12 -f party.md
   echo '- [ ] Milk' | srw kb create Home Shopping --folder knowledge/lists -f -
+```
+
+## srw kb deleted
+
+List deleted notes you can bring back, newest first.
+
+```text
+srw kb deleted KB [flags]
+```
+
+| Flag | Meaning |
+|---|---|
+| `--limit int` | At most this many notes (default all) |
+| `--no-headers` | Leave the table's header line out |
+| `--no-trunc` | Print ids in full on a terminal as well |
+
+Examples:
+
+```text
+  srw kb deleted Home
+```
+
+## srw kb download
+
+Copy a file from a knowledge base to this machine.
+
+```text
+srw kb download KB PATH [flags]
+```
+
+```text
+Give a path from srw kb files. The file keeps its name in the current folder
+unless you give -o. Use -o - to pipe the bytes to another command.
+With --json, a download to disk prints the destination, version and size.
+```
+
+| Flag | Meaning |
+|---|---|
+| `--commit string` | Read the file at this commit |
+| `--force` | Replace an existing local file |
+| `-o, --output string` | Local file, folder or - for standard output |
+
+Examples:
+
+```text
+  srw kb download Garden knowledge/pictures/bowl.png
+  srw kb download Garden knowledge/soup.md --commit COMMIT -o - | less
 ```
 
 ## srw kb edit
@@ -654,6 +735,7 @@ changed in the meantime stays too.
 | `--append string` | Text for the end of the note, on a line of its own |
 | `--description string` | One sentence that says what is in the note |
 | `-f, --file string` | Replace the whole text with this file, or standard input with - |
+| `--idempotency-key string` | Repeat the same change with this key to recover a lost answer (default: a new key per run) |
 | `--line` | --old and --new are complete lines; an empty --new removes the line |
 | `--message string` | Commit message |
 | `--new string` | What to put in its place |
@@ -676,6 +758,25 @@ Examples:
   srw kb edit Home shopping --status resolved --set due=
 ```
 
+## srw kb files
+
+List notes and other files in Git.
+
+```text
+srw kb files KB [PREFIX] [flags]
+```
+
+| Flag | Meaning |
+|---|---|
+| `--no-headers` | Leave the table's header line out |
+
+Examples:
+
+```text
+  srw kb files Garden
+  srw kb files Garden knowledge/pictures/ --json
+```
+
 ## srw kb get
 
 Print the text of a note.
@@ -696,6 +797,32 @@ Examples:
   srw kb get Home shopping -o json
 ```
 
+## srw kb history
+
+List a note's changes or show its text at one commit.
+
+```text
+srw kb history KB NOTE [COMMIT] [flags]
+```
+
+```text
+List the changes, newest first, even for a deleted note. FROM gives the old
+path for a move and the source commit for a restore. Pass a full commit id
+to read the note as it was then.
+```
+
+| Flag | Meaning |
+|---|---|
+| `--limit int` | At most this many changes (default all) |
+| `--no-headers` | Leave the table's header line out |
+
+Examples:
+
+```text
+  srw kb history Home shopping --limit 5
+  srw kb history Home shopping 8fc251949677d7e3a58f6ef427cb6035bf92fb88
+```
+
 ## srw kb list
 
 List your knowledge bases, or the notes of one.
@@ -707,7 +834,7 @@ srw kb list [KB] [flags]
 | Flag | Meaning |
 |---|---|
 | `--all-tags` | With several --tag: only notes that have all of them |
-| `--folder string` | Only notes whose path starts with this, e.g. knowledge/recipes/ |
+| `--folder string` | Only paths that start with this, e.g. knowledge/recipes/ |
 | `--limit int` | At most this many notes (default all) |
 | `--no-headers` | Leave the table's header line out |
 | `--no-trunc` | Print ids in full on a terminal as well |
@@ -725,17 +852,81 @@ Examples:
   srw kb list Home --type plan --property 'due<=2027-01-31' --sort property.due
 ```
 
-## srw kb rm
+## srw kb mv
 
-Delete a note.
+Move or rename a note or file and update its links.
 
 ```text
-srw kb rm KB NOTE [flags]
+srw kb mv KB NOTE_OR_PATH PATH [flags]
 ```
 
 ```text
-Delete a note. On a terminal srw asks first; elsewhere it needs --yes. The text
-stays in the history of the knowledge base's repository.
+Give a note id or a path starting with knowledge/. End the destination with /
+to keep the file name. You can leave out knowledge/ on the destination.
+With a note id you can also leave out .md. The note keeps its id.
+Links are updated in the same commit unless you give --no-links.
+```
+
+| Flag | Meaning |
+|---|---|
+| `--idempotency-key string` | Repeat the same change with this key to recover a lost answer (default: a new key per run) |
+| `--message string` | Commit message |
+| `--no-links` | Leave all links as they are |
+| `--version string` | Move it only if it still is this version |
+
+Examples:
+
+```text
+  srw kb mv Home shopping lists/
+  srw kb mv Home shopping lists/groceries --message 'Rename the shopping list'
+  srw kb mv Garden knowledge/bowl.png pictures/
+```
+
+## srw kb restore
+
+Bring back a deleted note or an earlier version.
+
+```text
+srw kb restore KB NOTE [COMMIT] [flags]
+```
+
+```text
+Without COMMIT, bring back a deleted note as it was before deletion. With
+COMMIT, use the note as it was at that commit. Find it with `srw kb history`.
+
+To replace a note, give --version with the version you read from
+`srw kb get KB NOTE -o json`, or use --overwrite. With --id you get a new
+note and the original stays as it is.
+```
+
+| Flag | Meaning |
+|---|---|
+| `--id string` | Create a new note with this id beside the original |
+| `--idempotency-key string` | Repeat the same change with this key to recover a lost answer (default: a new key per run) |
+| `--message string` | Commit message |
+| `--overwrite` | Replace whatever text is there |
+| `--path string` | Where to put a deleted or new note, e.g. knowledge/lists/shopping.md |
+| `--version string` | Change it only if it still is this version |
+
+Examples:
+
+```text
+  srw kb restore Home shopping
+  srw kb restore Home shopping COMMIT --version VERSION
+  srw kb restore Home shopping COMMIT --id old-list
+```
+
+## srw kb rm
+
+Delete a note or file.
+
+```text
+srw kb rm KB NOTE_OR_PATH [flags]
+```
+
+```text
+Give a note id or a path starting with knowledge/. On a terminal srw asks
+first. Elsewhere it needs --yes. The contents stay in Git history.
 ```
 
 | Flag | Meaning |
@@ -743,9 +934,15 @@ stays in the history of the knowledge base's repository.
 | `--version string` | Delete it only if it still is this version |
 | `-y, --yes` | Do not ask |
 
+Examples:
+
+```text
+  srw kb rm Garden knowledge/pictures/bowl.png --yes --json
+```
+
 ## srw kb search
 
-Search notes by meaning, by words, or line by line.
+Search notes and files.
 
 ```text
 srw kb search TEXT [flags]
@@ -756,13 +953,17 @@ Search by meaning and words, as the agents do. With --mode words only words
 count; --mode exact finds a text and --mode regex a regular expression, both line
 by line and in any upper or lower case. Without --status only active notes are
 searched, and without --kb every knowledge base you can reach.
+Files match paths and link labels. With a picture model, hybrid search also
+finds pictures by what they show. Up to five files appear beside the notes.
+Use --kind file to apply --limit to files and include weaker picture matches.
 ```
 
 | Flag | Meaning |
 |---|---|
 | `--all-tags` | With several --tag: only notes that have all of them |
-| `--folder string` | Only notes whose path starts with this, e.g. knowledge/recipes/ |
+| `--folder string` | Only paths that start with this, e.g. knowledge/recipes/ |
 | `--kb stringArray` | Search this knowledge base, by name or id; can be repeated |
+| `--kind stringArray` | Search note or file, or repeat for both (the default) |
 | `--limit int` | At most this many hits, up to 50 (default 20) |
 | `--mode string` | hybrid, words, exact or regex (default hybrid) |
 | `--property stringArray` | Only notes with this header field: NAME=VALUE, NAME\>=VALUE, NAME\<=VALUE, or NAME; can be repeated |
@@ -774,8 +975,35 @@ Examples:
 
 ```text
   srw kb search 'how do we renew certificates'
-  srw kb search --kb Home --mode exact '- [ ]'
+  srw kb search --kb Home --mode exact -- '- [ ]'
   srw kb search --tag recipe --mode words soup
+  srw kb search --kind file receipts
+```
+
+## srw kb upload
+
+Store a file or a complete Markdown note.
+
+```text
+srw kb upload KB FILE [PATH] [flags]
+```
+
+```text
+Create knowledge/<file name> or give a full path under knowledge/. End a
+folder with / to keep the file name. To replace a file, give its version
+from srw kb files or use --replace.
+```
+
+| Flag | Meaning |
+|---|---|
+| `--replace` | Replace whatever is there |
+| `--version string` | Replace only this version |
+
+Examples:
+
+```text
+  srw kb upload Garden bowl.png knowledge/pictures/
+  srw kb upload Garden soup.md --version VERSION
 ```
 
 ## srw legion

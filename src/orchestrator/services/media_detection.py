@@ -243,10 +243,17 @@ def still_image(data: bytes) -> tuple[str, int, int] | None:
     return info[:3]
 
 
-def _image_signature(data: bytes) -> bool:
-    return data.startswith(
-        (b"\x89PNG\r\n\x1a\n", b"\xff\xd8\xff", b"GIF87a", b"GIF89a")
-    ) or (data[:4] == b"RIFF" and data[8:12] == b"WEBP")
+def image_signature(data: bytes) -> str | None:
+    """Identify a raster container without expanding its pixels."""
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if data.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if data.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
+    return None
 
 
 def _container_type(data: bytes, named: str | None) -> str | None:
@@ -290,7 +297,7 @@ def detect_media(
 ) -> DetectedMedia:
     """What these bytes are. ``name`` only tells one kind of text from another."""
     named = media_type_for_name(name)
-    if _image_signature(data):
+    if image_signature(data):
         info = _image(data, image_limit)
         if info is None:
             return DetectedMedia(OCTET_STREAM, broken_image=True)

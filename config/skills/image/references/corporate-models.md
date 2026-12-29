@@ -32,7 +32,12 @@ Facts below were read from the providers' documentation in November 2026.
 - **Returned format.** Base64 PNG (`b64_json`); there is no URL to fetch.
 - **Through a ChatGPT/Codex subscription** the same models run on the
   user's plan quota, shared with everyone's chat on the installation. Only a
-  paid plan can make images. Never bulk through it.
+  paid plan can make images. Never bulk through it. The subscription's
+  backend decides the pixels and the model itself: `size` sets only the
+  shape (`generate_image` names it in the prompt; each shape comes at about
+  1–1.6 megapixels, e.g. 2:3 = 1024x1536, 16:9 = 1672x941), `quality` has no
+  effect, and each call draws one image (`generate_image` makes one call per
+  image, at most two). Resize or crop afterwards when exact pixels matter.
 
 ## Gemini image models ("nano banana")
 

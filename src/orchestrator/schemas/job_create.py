@@ -310,7 +310,9 @@ class JobCreate(BaseModel):
             "memory belongs to, reads it and writes it down there. It "
             "attaches the project's memory connector on top of the other "
             "connectors, and stays the same for the life of the job. Omit it "
-            "for nobody in particular. Only a person can name one: a job that an agent starts has none."
+            "for nobody in particular. Only a person can name one: a job that "
+            "an agent starts has none. An agent can plan its own next run "
+            "(`as_me` of POST /api/scheduled-jobs)."
         ),
     )
 

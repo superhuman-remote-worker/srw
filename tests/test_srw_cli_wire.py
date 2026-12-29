@@ -1,5 +1,5 @@
 """The built ``srw`` binary against the real manifest, identity, version, run
-record, legion and planned-job routes.
+record, knowledge, legion and planned-job routes.
 
 The Go client is written against an API without typed responses, so nothing
 but a real request shows when the two drift apart. These cases run the binary
@@ -11,6 +11,7 @@ sees: exit codes, tables and messages, not only ``-o json``.
 
 from __future__ import annotations
 
+import base64
 import json
 import urllib.request
 from uuid import uuid4
@@ -692,7 +693,11 @@ def knowledge(installation, user):
     installation.forge.add_repo(vault)
     for path, text in (
         ("knowledge/shopping.md", SHOPPING),
-        ("knowledge/party.md", "---\ntype: plan\n---\n# Party\n\nMilk.\n"),
+        (
+            "knowledge/party.md",
+            "---\ntype: plan\n---\n# Party\n\nMilk.\n![Receipt](milk.png)\n",
+        ),
+        ("knowledge/milk.png", "photo"),
     ):
         installation.forge.write_outside(vault, path, text)
 
@@ -776,6 +781,25 @@ def test_knowledge_bases_are_listed_read_and_searched(
     assert lines.out == "shopping:8: - [ ] Milk\n"
 
 
+def test_knowledge_search_files(srw, installation, user, knowledge):
+    project, _ = knowledge
+    token = installation.token(user, f"knowledge:read:{project}")
+    found = srw(token, "kb", "search", "receipts", "--kind", "file")
+    assert found.code == 0 and not found.err
+    assert (
+        found.out
+        == 'Files:\n  knowledge/milk.png — "Receipt" (5 bytes), shown in party\n'
+    )
+    mixed = srw(token, "kb", "search", "milk", "--mode", "words")
+    assert mixed.code == 0 and mixed.out.endswith(found.out)
+    names = srw(token, "kb", "search", "milk", "--mode", "words", "-o", "name")
+    assert names.out.splitlines()[-1] == "file/knowledge/milk.png"
+    notes = srw(token, "kb", "search", "milk", "--kind", "note", "-o", "json")
+    answer = json.loads(notes.out)
+    assert answer["files"] == []
+    assert answer["files_notice"] is None and answer["pending_files"] == 0
+
+
 def test_a_token_for_one_knowledge_base_opens_no_other(
     srw, installation, user, knowledge
 ):
@@ -857,6 +881,335 @@ def test_notes_are_created_changed_and_deleted(srw, installation, user, knowledg
     reader = installation.token(user, "knowledge:read")
     refused = srw(reader, "kb", "create", "Home", "x")
     assert refused.code == 3 and "knowledge:write" in refused.err
+
+
+def test_knowledge_picture_round_trip(srw, installation, user, knowledge, tmp_path):
+    project, _ = knowledge
+    token = installation.token(user, f"knowledge:write:{project}")
+    reader = installation.token(user, f"knowledge:read:{project}")
+    picture = tmp_path / "bowl.png"
+    picture.write_bytes(
+        base64.b64decode(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk"
+            "+A8AAQUBAScY42YAAAAASUVORK5CYII="
+        )
+    )
+    old, new = "knowledge/bowl.png", "knowledge/pictures/bowl.png"
+    upload = ("kb", "upload", project, str(picture), "--json")
+    made = srw(token, *upload)
+    assert made.code == 0, made.err
+    stored = json.loads(made.out)
+    assert stored["kind"] == "file" and stored["path"] == old
+    assert stored["size"] == picture.stat().st_size
+    version = stored["version"]
+    duplicate = srw(token, *upload)
+    assert duplicate.code == 0 and json.loads(duplicate.out)["already_applied"]
+    picture.write_bytes(picture.read_bytes() + b"changed")
+    taken = srw(token, *upload)
+    assert taken.code == 5 and json.loads(taken.err)["error"]["status"] == 412
+    picture.write_bytes(picture.read_bytes().removesuffix(b"changed"))
+    again = srw(token, *upload, "--version", version)
+    assert again.code == 0 and json.loads(again.out)["already_applied"]
+    listed = srw(reader, "kb", "files", project, "knowledge/bowl", "-o", "json")
+    assert listed.code == 0, listed.err
+    [entry] = json.loads(listed.out)["items"]
+    assert entry["path"] == old and entry["version"] == version
+
+    copy = tmp_path / "copy.png"
+    download = ("kb", "download", project, old, "-o", str(copy))
+    fetched = srw(reader, *download)
+    assert fetched.code == 0, fetched.err
+    assert copy.read_bytes() == picture.read_bytes()
+    assert srw(reader, *download).code != 0
+
+    linked = srw(token, "kb", "edit", project, "party", "--append", "![Bowl](bowl.png)")
+    assert linked.code == 0, linked.err
+    move = ("kb", "mv", project, old, "pictures/", "--json")
+    assert srw(token, *move, "--version", "0" * 40).code == 5
+    moved = srw(token, *move, "--version", version)
+    assert moved.code == 0, moved.err
+    result = json.loads(moved.out)
+    assert result["path"] == new and result["moved_from"] == old
+    assert [link["id"] for link in result["links_updated"]] == ["party"]
+    assert (
+        "![Bowl](pictures/bowl.png)" in srw(reader, "kb", "get", project, "party").out
+    )
+
+    delete = ("kb", "rm", project, new, "--version", version, "--yes", "--json")
+    assert srw(reader, *delete).code == 3
+    gone = srw(token, *delete)
+    assert gone.code == 0, gone.err
+    deleted = json.loads(gone.out)
+    assert deleted["deleted"] and deleted["previous_version"] == version
+    fetch = ("kb", "download", project, new, "-o", str(copy), "--force")
+    assert srw(reader, *fetch).code == 4
+    copy.write_bytes(b"other")
+    past = srw(reader, *fetch, "--commit", deleted["previous_commit"])
+    assert past.code == 0, past.err
+    assert copy.read_bytes() == picture.read_bytes()
+
+
+def test_knowledge_move_keeps_the_id_and_updates_links(
+    srw, installation, user, knowledge
+):
+    project, _ = knowledge
+    token = installation.token(user, f"knowledge:write:{project}")
+    link = srw(
+        token,
+        "kb",
+        "edit",
+        project,
+        "party",
+        "--append",
+        "[[shopping]] [list](shopping.md)",
+    )
+    assert link.code == 0, link.err
+    before = json.loads(srw(token, "kb", "get", project, "shopping", "-o", "json").out)
+    move = ("kb", "mv", "Home", "note/shopping", "lists/groceries")
+    assert srw(token, *move, "--version", "0" * 40).code == 5
+    moved = srw(token, *move, "--version", before["version"], "--message", "Sort lists")
+    assert moved.code == 0, moved.err
+    assert (
+        moved.out
+        == "note/shopping now at knowledge/lists/groceries.md, links updated in 1 file\n"
+    )
+    assert srw(token, "kb", "get", project, "shopping").out == before["body"]
+    party = srw(token, "kb", "get", project, "party").out
+    assert "[[groceries]] [list](lists/groceries.md)" in party
+    history = srw(token, "kb", "history", project, "shopping", "--limit", "1")
+    assert "moved" in history.out and "knowledge/shopping.md" in history.out
+
+    again = srw(
+        token, "kb", "mv", project, "shopping", "party/", "--no-links", "-o", "json"
+    )
+    assert again.code == 0, again.err
+    note = json.loads(again.out)
+    assert note["id"] == "shopping" and note["path"] == "knowledge/party/groceries.md"
+    assert note["moved_from"] == "knowledge/lists/groceries.md"
+    assert note["links_updated"] == []
+    assert srw(token, "kb", "get", project, "party").out == party
+
+    dotted = srw(token, "kb", "mv", project, "shopping", "test.v2", "-o", "json")
+    assert dotted.code == 0, dotted.err
+    assert json.loads(dotted.out)["path"] == "knowledge/test.v2.md"
+
+
+@pytest.mark.parametrize("batch", [False, True])
+def test_knowledge_append_survives_a_lost_commit_reply(
+    srw, installation, user, knowledge, monkeypatch, batch
+):
+    """Git accepts the change but cannot confirm it until the second request."""
+    project, _ = knowledge
+    token = installation.token(user, f"knowledge:write:{project}")
+    forge = installation.forge
+    commits = forge.get_commits
+    before = len(forge.commit_calls)
+
+    async def miss_first_lookup(*args, **kwargs):
+        if len(forge.commit_calls) > before:
+            monkeypatch.setattr(forge, "get_commits", commits)
+            return None
+        return await commits(*args, **kwargs)
+
+    monkeypatch.setattr(forge, "get_commits", miss_first_lookup)
+    forge.script("lose_answer")
+    if batch:
+        result = srw(
+            token,
+            "kb",
+            "batch",
+            project,
+            "-f",
+            "-",
+            "-o",
+            "json",
+            stdin="operations: [{op: update, id: shopping, append: Flour}]",
+        )
+    else:
+        result = srw(
+            token, "kb", "edit", project, "shopping", "--append", "Flour", "-o", "json"
+        )
+    assert result.code == 0 and not result.err, result.err
+    assert json.loads(result.out)["repeated"] is True
+    assert len(forge.commit_calls) == before + 1
+    shopping = srw(token, "kb", "get", project, "shopping")
+    assert shopping.out.count("Flour") == 1
+
+
+def test_knowledge_batch_checks_then_writes_once(
+    srw, installation, user, knowledge, tmp_path
+):
+    project, _ = knowledge
+    token = installation.token(user, f"knowledge:write:{project}")
+    get = ("kb", "get", project, "shopping", "-o", "json")
+    before = json.loads(srw(token, *get).out)
+    file = write(
+        tmp_path,
+        "party.yaml",
+        f"""operations:
+  - op: update
+    id: shopping
+    append: '- [ ] Flour'
+  - op: update
+    id: shopping
+    folder: knowledge/lists
+    version: "{before["version"]}"
+  - op: create
+    title: Pie
+""",
+    )
+    batch = ("kb", "batch", "Home", "-f", file, "--idempotency-key", "party-list")
+    preview = srw(token, *batch, "--dry-run", "-o", "json")
+    assert preview.code == 0, preview.err
+    plan = json.loads(preview.out)
+    assert plan["dry_run"] and plan["commit"] is None
+    assert json.loads(srw(token, *get).out)["body"] == before["body"]
+    assert srw(token, "kb", "get", project, "pie").code == 4
+
+    saved = srw(token, *batch, "-o", "json")
+    assert saved.code == 0, saved.err
+    result = json.loads(saved.out)
+    assert result["commit"] and not result["dry_run"] and not result["repeated"]
+    first, second, third = result["results"]
+    after = json.loads(srw(token, *get).out)
+    assert first["version"] == second["version"] == after["version"]
+    assert after["path"] == "knowledge/lists/shopping.md"
+    assert after["body"] == before["body"] + "- [ ] Flour\n"
+    assert third["id"] == "pie"
+    again = srw(token, *batch)
+    assert again.code == 0, again.err
+    assert len(again.out.splitlines()) == 3 and "repeated" in again.out
+    assert json.loads(srw(token, *get).out)["body"] == after["body"]
+    for note in ("shopping", "pie"):
+        history = srw(token, "kb", "history", project, note, "--limit", "1")
+        assert result["commit"] in history.out
+
+
+def test_knowledge_batch_refuses_all_and_numbers_the_errors(
+    srw, installation, user, knowledge
+):
+    project, _ = knowledge
+    token = installation.token(user, f"knowledge:write:{project}")
+    batch = ("kb", "batch", project, "-f", "-")
+    text = json.dumps(
+        {
+            "operations": [
+                {"op": "delete", "id": "missing"},
+                {"op": "create", "title": "Pie"},
+                {"op": "delete", "id": "party", "version": "0" * 40},
+            ]
+        }
+    )
+    reader = installation.token(user, f"knowledge:read:{project}")
+    assert srw(reader, *batch, stdin=text).code == 3
+    refused = srw(token, *batch, stdin=text)
+    assert refused.code == 1 and refused.out == "", refused.err
+    first, third = refused.err.splitlines()
+    assert "operation 1" in first and "not_found" in first
+    assert "operation 3" in third and "version_changed" in third
+    details = srw(token, *batch, "-o", "json", stdin=text)
+    assert details.code == 1 and details.out == ""
+    error = json.loads(details.err)["error"]
+    assert error["code"] == "operations_refused"
+    assert [item["index"] for item in error["errors"]] == [0, 2]
+    assert srw(token, "kb", "get", project, "pie").code == 4
+    assert srw(token, "kb", "get", project, "party").code == 0
+
+
+def test_knowledge_history_and_restore(srw, installation, user, knowledge):
+    project, _ = knowledge
+    reader = installation.token(user, f"knowledge:read:{project}")
+    writer = installation.token(user, "knowledge:write")
+    edit = srw(
+        writer,
+        "kb",
+        "edit",
+        project,
+        "shopping",
+        "--append",
+        "- [ ] Soap",
+        "-o",
+        "json",
+    )
+    assert edit.code == 0, edit.err
+    changed = json.loads(edit.out)
+
+    history = srw(reader, "kb", "history", "Home", "note/shopping", "-o", "json")
+    assert history.code == 0, history.err
+    latest, first = json.loads(history.out)["items"]
+    assert latest["change"] == "changed" and latest["commit"] == changed["commit"]
+    assert latest["by"] == {"id": user, "name": "Wire test user"}
+    assert latest["via"] == "api"
+    assert first["change"] == "created" and first["via"] == "git"
+    commit = first["commit"]
+    shown = srw(reader, "kb", "history", project, "shopping")
+    assert shown.code == 0, shown.err
+    _, newest, oldest = shown.out.splitlines()
+    assert "Wire test user" in newest and changed["commit"] in newest
+    assert commit in oldest
+    before = srw(reader, "kb", "history", project, "shopping", commit)
+    assert before.out == "# Shopping\n\n- [ ] Milk\n- [x] Bread\n"
+    missing = srw(reader, "kb", "history", project, "shopping", "0" * 40, "-o", "json")
+    assert missing.code == 4
+    assert json.loads(missing.err)["error"]["code"] == "version_not_found"
+
+    restore = ("kb", "restore", project, "shopping", commit)
+    assert srw(reader, *restore, "--overwrite").code == 3
+    required = srw(writer, *restore)
+    assert required.code == 2 and "--version" in required.err
+    stale = srw(writer, *restore, "--version", first["version"])
+    assert stale.code == 5, stale.err
+    restored = srw(writer, *restore, "--version", changed["version"], "-o", "json")
+    assert restored.code == 0, restored.err
+    result = json.loads(restored.out)
+    assert result["previous_version"] == changed["version"]
+    assert result["version"] == first["version"] and result["body"] == before.out
+    shown = srw(reader, "kb", "history", project, "shopping", "--limit", "1")
+    assert (
+        "restored" in shown.out
+        and result["commit"] in shown.out
+        and commit in shown.out
+    )
+
+
+def test_deleted_note_can_come_back_or_be_copied(srw, installation, user, knowledge):
+    project, _ = knowledge
+    token = installation.token(user, f"knowledge:write:{project}")
+    gone = srw(token, "kb", "rm", "Home", "party", "--yes")
+    assert gone.code == 0, gone.err
+    deleted = srw(token, "kb", "deleted", "Home")
+    assert deleted.code == 0, deleted.err
+    assert "party" in deleted.out and "knowledge/party.md" in deleted.out
+    history = srw(token, "kb", "history", "Home", "party", "-o", "json")
+    assert history.code == 0, history.err
+    deletion, first = json.loads(history.out)["items"]
+    assert deletion["change"] == "deleted" and deletion["version"] is None
+    before = srw(token, "kb", "history", "Home", "party", first["commit"], "-o", "json")
+    assert before.code == 0, before.err
+    old = json.loads(before.out)
+    assert old["index"] is None and old["links"] is None
+
+    copy = srw(
+        token,
+        "kb",
+        "restore",
+        "Home",
+        "party",
+        "--id",
+        "picnic",
+        "--path",
+        "knowledge/plans/picnic.md",
+    )
+    assert copy.code == 0, copy.err
+    assert copy.out == "note/picnic restored (knowledge/plans/picnic.md)\n"
+    assert srw(token, "kb", "get", "Home", "picnic").out == old["body"]
+    assert srw(token, "kb", "get", "Home", "party").code == 4
+    restored = srw(token, "kb", "restore", "Home", "party")
+    assert restored.code == 0, restored.err
+    assert restored.out == "note/party restored (knowledge/party.md)\n"
+    assert srw(token, "kb", "get", "Home", "party").out == old["body"]
+    deleted = srw(token, "kb", "deleted", "Home", "-o", "json")
+    assert deleted.code == 0 and json.loads(deleted.out) == {"items": []}
 
 
 def test_a_job_is_planned_listed_and_cancelled(srw, installation, user):

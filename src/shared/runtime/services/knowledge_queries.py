@@ -41,6 +41,13 @@ NOTE_COLUMNS = """
     ki.embedding_version, ki.embed_attempts, ki.embed_after, ki.embed_error
 """
 
+# Keep possible attachment names for later resolution, but only show them
+# when a note actually answers to that name.
+LINK_TARGET_SQL = """CASE
+    WHEN t.id IS NOT NULL OR l.target_ref IS NULL THEN l.target_id
+    WHEN l.target_key LIKE '%.%' AND lower(right(l.target_ref, 3)) <> '.md' THEN NULL
+    ELSE l.target_ref END"""
+
 #: The longest pattern of a line search.
 PATTERN_MAX = 256
 #: How long PostgreSQL may work on one line search.
@@ -217,21 +224,22 @@ async def read_links(
     links = {note["id"]: NoteLinks() for note in notes}
     row_of = {note["note_id"]: note["id"] for note in notes}
     for row in await db.fetch(
-        """
-        SELECT DISTINCT l.source_note_row AS source, l.target_id, t.title, t.id
+        f"""
+        SELECT DISTINCT l.source_note_row AS source, {LINK_TARGET_SQL} AS target_id, t.title, t.id
         FROM knowledge_links l
         LEFT JOIN knowledge_index t ON t.kb_id = l.kb_id
              AND t.note_id = l.target_id AND t.path IS NOT NULL
         WHERE l.kb_id = $1 AND l.source_note_row = ANY($2::uuid[])
           AND t.id IS DISTINCT FROM l.source_note_row
-        ORDER BY l.target_id
+        ORDER BY target_id
         """,
         kb_id,
         list(links),
     ):
         found = links[row["source"]]
         if row["id"] is None:
-            found.unresolved.append(row["target_id"])
+            if row["target_id"] is not None:
+                found.unresolved.append(row["target_id"])
         else:
             found.outgoing.append((row["target_id"], row["title"]))
     for row in await db.fetch(
@@ -302,6 +310,17 @@ _DISTANCE = (
 )
 
 
+async def fetch_vector_search(db: Any, statement: str, *params: Any) -> list[Any]:
+    async with db.acquire() as conn, conn.transaction(readonly=True):
+        # A filter must not leave the vector index with too few hits, and
+        # each call deserves the plan for its own filters.
+        await conn.execute(
+            "SET LOCAL hnsw.iterative_scan = 'relaxed_order'; "
+            "SET LOCAL plan_cache_mode = 'force_custom_plan'"
+        )
+        return await conn.fetch(statement, *params)
+
+
 async def search_notes(
     db: Any,
     kb_ids: Sequence[uuid.UUID],
@@ -344,9 +363,7 @@ async def search_notes(
         weights.rrf_k,
     ]
     wanted = f"ki.kb_id = ANY($3::uuid[]) AND {note_filter.sql(params)}"
-    usable = (
-        "c.embedding IS NOT NULL AND ($4::text IS NULL OR c.embedding_version = $4)"
-    )
+    usable = "c.embedding IS NOT NULL AND (c.embedding_version = $4) IS TRUE"
     words = "websearch_to_tsquery('english', $1::text)"
     word_rank = f"ts_rank_cd(c.search_doc, {words}) DESC, c.id"
     statement = f"""
@@ -426,14 +443,7 @@ async def search_notes(
     ORDER BY score DESC, mid
     LIMIT $5::int
     """
-    async with db.acquire() as conn, conn.transaction(readonly=True):
-        # A filter must not leave the vector index with too few sections, and
-        # each call deserves the plan for its own filters.
-        await conn.execute(
-            "SET LOCAL hnsw.iterative_scan = 'relaxed_order'; "
-            "SET LOCAL plan_cache_mode = 'force_custom_plan'"
-        )
-        rows = await conn.fetch(statement, *params)
+    rows = await fetch_vector_search(db, statement, *params)
     return [
         SearchHit(row["mid"], float(row["score"]), list(row["arms"]), row["chunk"])
         for row in rows
@@ -514,6 +524,15 @@ def line_search_sql(
     """
 
 
+def search_pattern(pattern: str, regex: bool) -> str:
+    pattern = (pattern or "").strip()
+    if not pattern:
+        raise ValueError("pattern must not be empty")
+    if len(pattern) > PATTERN_MAX:
+        raise ValueError(f"pattern longer than {PATTERN_MAX} characters")
+    return pattern if regex else f"%{escape_like(pattern)}%"
+
+
 async def search_lines(
     db: Any,
     kb_ids: Sequence[uuid.UUID],
@@ -533,14 +552,9 @@ async def search_lines(
     whatever process runs it. Its error for a bad or a slow pattern is the
     caller's to explain.
     """
-    pattern = (pattern or "").strip()
-    if not pattern:
-        raise ValueError("pattern must not be empty")
-    if len(pattern) > PATTERN_MAX:
-        raise ValueError(f"pattern longer than {PATTERN_MAX} characters")
     params: list[Any] = [
         list(kb_ids),
-        pattern if regex else f"%{escape_like(pattern)}%",
+        search_pattern(pattern, regex),
         limit,
         context,
     ]
@@ -566,6 +580,193 @@ async def search_lines(
     return hits, int(rows[0]["all_lines"]), int(rows[0]["all_notes"])
 
 
+# =============================================================================
+# Files
+# =============================================================================
+
+_PICTURE = r"\.(jpe?g|png|gif|webp)$"
+
+# UNION counts a word only once per file, however many labels repeat it.
+# Count frequencies only in the bases the caller can read. Here array_position
+# lets PostgreSQL use the word indexes even just after a large import, when an
+# index scan by kb_id alone would stem every name and label again.
+_FILE_WORDS = rf"""
+    WITH question AS MATERIALIZED (
+        SELECT ix, knowledge_file_terms(word) AS terms
+        FROM unnest($2::text[]) WITH ORDINALITY AS q(word, ix)
+        WHERE cardinality(knowledge_file_terms(word)) > 0
+    ), matches AS (
+        SELECT f.kb_id, f.path COLLATE "C", q.ix
+        FROM question q JOIN knowledge_files f ON knowledge_file_terms(f.words) && q.terms
+        WHERE array_position($1::uuid[], f.kb_id) IS NOT NULL
+        UNION
+        SELECT l.kb_id, l.file_path COLLATE "C", q.ix
+        FROM question q JOIN knowledge_file_links l
+          ON knowledge_file_terms(l.words) && q.terms
+        WHERE l.file_path IS NOT NULL AND array_position($1::uuid[], l.kb_id) IS NOT NULL
+    ), frequencies AS (
+        SELECT kb_id, path, count(*) OVER (PARTITION BY ix) AS frequency
+        FROM matches
+    ), ranked AS (
+        SELECT kb_id, path COLLATE "default", count(*) AS matched,
+               sum(1::float8 / frequency) AS rarity
+        FROM frequencies GROUP BY kb_id, path
+        HAVING count(*) * 2 >= (SELECT count(*) FROM question)
+            OR ($8::boolean AND NOT ($9::boolean AND path ~* '{_PICTURE}'))
+    )
+"""
+
+
+_FILE_FILTER = """
+    f.kb_id = ANY($1::uuid[])
+    AND ($4::text IS NULL OR starts_with(f.path, $4))
+    AND ($5::timestamptz IS NULL OR f.changed_at >= $5)
+    AND ($6::timestamptz IS NULL OR f.changed_at < $6)
+    AND ($7::bigint IS NULL OR f.size IS NULL OR f.size <= $7)
+"""
+
+
+async def find_files(
+    db: Any,
+    kb_ids: Sequence[uuid.UUID],
+    query: str | list[str],
+    wanted: NoteFilter,
+    *,
+    max_bytes: int | None = None,
+    regex: bool = False,
+    files_only: bool = False,
+    pictures_seen: bool = False,
+    limit: int = 5,
+) -> list:
+    """Rank by question words or match one literal or pattern below the root.
+
+    A file needs half of the question's words. If only files are wanted, one is
+    enough, except for pictures when their content is compared too: a label
+    like "picture" would beat the picture that shows what is asked for.
+    """
+    words = isinstance(query, list)
+    params = [
+        list(kb_ids),
+        query if words else search_pattern(query, regex),
+        limit,
+        wanted.path_prefix,
+        wanted.modified_after,
+        wanted.modified_before,
+        max_bytes,
+    ]
+    if words:
+        params += [files_only, pictures_seen]
+        source = "JOIN ranked USING (kb_id, path)"
+        order = "matched DESC, rarity DESC,"
+        condition = ""
+    else:
+        source = order = ""
+        match = "~* ('(?n)' || $2::text)" if regex else "ILIKE $2::text"
+        condition = f"""
+            AND (substr(f.path, strpos(f.path, '/') + 1) {match}
+                OR (f.kb_id, f.path) IN (
+                    SELECT kb_id, file_path FROM knowledge_file_links
+                    WHERE kb_id = ANY($1::uuid[]) AND file_path IS NOT NULL
+                      AND label {match}
+                ))
+        """
+    statement = f"""
+        {_FILE_WORDS if words else ""}
+        SELECT f.kb_id, f.path, f.blob_sha, f.size, f.changed_at
+        FROM knowledge_files f {source}
+        WHERE {_FILE_FILTER}
+          {condition}
+        ORDER BY {order} f.changed_at DESC NULLS LAST, f.kb_id, f.path COLLATE "C"
+        LIMIT $3::int
+    """
+    async with db.acquire() as conn, conn.transaction(readonly=True):
+        await conn.execute(f"SET LOCAL statement_timeout = {LINE_SEARCH_TIMEOUT_MS}")
+        if regex:
+            # Even an empty index must reject a bad expression.
+            await conn.fetchval("SELECT '' ~* ('(?n)' || $1::text)", params[1])
+        return await conn.fetch(statement, *params)
+
+
+# Each stamp has its own vector length. Keep distance out of WHERE, where
+# PostgreSQL may evaluate it before checking the stamp. Materialize only the
+# small result columns so the window counts need not buffer the embeddings.
+_PICTURES = rf"""
+    WITH pictures AS MATERIALIZED (
+        SELECT f.kb_id, f.path, f.blob_sha, f.size, f.changed_at,
+               v.embedding <=> $3::halfvec AS distance,
+               v.embedding IS NULL AND v.final IS NOT TRUE AS pending
+        FROM knowledge_files f
+        LEFT JOIN knowledge_file_vectors v
+          ON v.kb_id = f.kb_id AND v.blob_sha = f.blob_sha
+         AND v.kb_id = ANY($1::uuid[]) AND v.part = 0 AND v.stamp = $2
+        WHERE {_FILE_FILTER}
+          AND f.path ~* '{_PICTURE}'
+    )
+    SELECT *, count(distance) OVER () AS compared,
+           count(*) FILTER (WHERE pending) OVER () AS pending_files
+    FROM pictures
+    ORDER BY distance, kb_id, path COLLATE "C"
+    LIMIT $8
+"""
+
+
+async def find_pictures(
+    db: Any,
+    kb_ids: Sequence[uuid.UUID],
+    stamp: str,
+    vector: list[float] | None,
+    wanted: NoteFilter,
+    limit: int,
+    *,
+    max_bytes: int | None = None,
+) -> list:
+    """With no query vector, only count pictures still waiting for this model."""
+    return await db.fetch(
+        _PICTURES,
+        list(kb_ids),
+        stamp,
+        vector,
+        wanted.path_prefix,
+        wanted.modified_after,
+        wanted.modified_before,
+        max_bytes,
+        limit if vector is not None else 1,
+    )
+
+
+async def read_file_links(db: Any, files: Sequence[tuple[uuid.UUID, str]]) -> dict:
+    """Count distinct notes per file and show up to ten, active notes first."""
+    if not files:
+        return {}
+    rows = await db.fetch(
+        """
+        WITH notes AS (
+            SELECT l.kb_id, l.file_path, n.note_id, n.title, n.status, min(l.label) AS label
+            FROM unnest($1::uuid[], $2::text[]) AS f(kb_id, path)
+            JOIN knowledge_file_links l ON l.kb_id = f.kb_id AND l.file_path = f.path
+            JOIN knowledge_index n ON n.id = l.source_note_row AND n.kb_id = l.kb_id
+            WHERE n.path IS NOT NULL
+            GROUP BY l.kb_id, l.file_path, n.id
+        ), numbered AS (
+            SELECT *, count(*) OVER (PARTITION BY kb_id, file_path) AS total,
+                   row_number() OVER (PARTITION BY kb_id, file_path
+                                      ORDER BY (status = 'active') DESC NULLS LAST, note_id) AS place
+            FROM notes
+        )
+        SELECT * FROM numbered WHERE place <= 10 ORDER BY place
+        """,
+        *zip(*files),
+    )
+    links = {key: {"in": 0, "incoming": []} for key in files}
+    for row in rows:
+        entry = links[row["kb_id"], row["file_path"]]
+        entry["in"] = row["total"]
+        entry["incoming"].append(
+            {"id": row["note_id"], "title": row["title"], "label": row["label"]}
+        )
+    return links
+
+
 __all__ = [
     "CHANGED_SQL",
     "LineHit",
@@ -578,8 +779,11 @@ __all__ = [
     "SearchHit",
     "SearchWeights",
     "escape_like",
+    "find_files",
+    "find_pictures",
     "line_search_sql",
     "list_notes_page",
+    "read_file_links",
     "read_links",
     "read_note",
     "read_sections",

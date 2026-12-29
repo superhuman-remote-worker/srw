@@ -666,6 +666,8 @@ data:
 
   # Orchestrator settings
   AUTO_ASSIGN_ENABLED: {{ .Values.orchestrator.autoAssignEnabled | quote }}
+  KNOWLEDGE_FILE_MAX_MB: {{ .Values.orchestrator.knowledgeFileMaxMb | default 25 | quote }}
+  PEER_MESSAGES_PER_HOUR: {{ .Values.orchestrator.peerMessagesPerHour | quote }}
   # Infrastructure metering gates and bounded Slice 1 collection settings.
   INFRASTRUCTURE_METERING_V2_READS_ENABLED: {{ .Values.infrastructureMetering.v2ReadsEnabled | default false | quote }}
   INFRASTRUCTURE_METERING_SOURCE_AWARE_READS_ENABLED: {{ .Values.infrastructureMetering.sourceAwareReadsEnabled | default false | quote }}

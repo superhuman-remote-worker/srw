@@ -4,6 +4,7 @@ import {
     ConversationState,
     CorrectionEvent,
     EMPTY_CONVERSATION,
+    parsePeerMessage,
     TextEvent,
     ThoughtEvent,
     ToolCallEvent,
@@ -265,11 +266,13 @@ export function reduce(state: ConversationState, action: ReducerAction): Convers
         }
 
         case 'system_message': {
+            const peerMessage = parsePeerMessage(action.content);
             const turn: Turn = {
                 kind: 'system',
                 id: action.id,
                 content: action.content,
                 timestamp: action.timestamp,
+                ...(peerMessage ? {peerMessage} : {}),
             };
             const idx = state.turns.findIndex((existing) => existing.id === action.id);
             return {

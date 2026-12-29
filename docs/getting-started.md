@@ -161,10 +161,12 @@ every value it sets, upgrades and VM workspaces.
 ### Models
 
 Set defaults for **chat** and **auxiliary** to start ordinary sessions and
-jobs. One tool-capable model can handle both. Add **embedding** for vector
-search and memory recall and **rerank** for recall ordering. Experts with
-explicit memory requirements still need the corresponding models.
-[Models](models.md) lists suitable models and a fully self-hosted setup.
+jobs. One tool-capable model can handle both. Add **embedding** (vectors with
+up to 4,096 numbers) for vector search and memory recall and **rerank** for
+recall ordering. Experts with explicit memory requirements still need the
+corresponding models. The models can come from your own OpenAI-compatible server
+or from a provider of your choice. [Models](models.md) lists suitable models and
+a fully self-hosted setup.
 
 With an OpenRouter key, SRW can be ready at the first login: in the form, open
 **Preconfigure model access**, tick **Preconfigure providers or an endpoint**

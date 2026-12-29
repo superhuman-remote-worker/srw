@@ -619,13 +619,15 @@ async def require_project_member(
     project_id: str,
     *,
     min_role: Role = "viewer",
+    include_role: bool = False,
     allow_archived: bool = True,
     allow_deleting: bool = False,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Require caller to be a project member at ``min_role`` or higher.
 
-    Returns ``(user, project)``. Admins bypass the role check. An MCP
-    token with a ``project:<uuid>`` scope must match ``project_id`` or
+    Return (user, project). With include_role the project carries the
+    checked role. Admins count as owners. An MCP token with a
+    ``project:<uuid>`` scope must match ``project_id`` or
     the call is denied. Raises 404 if the project doesn't exist, 403
     otherwise.
 
@@ -653,6 +655,7 @@ async def require_project_member(
             resource_id=project_id,
             detail="Access denied by MCP token scope",
         )
+    role = "owner"
     if not user.get("is_admin"):
         role = await db.get_user_role_in_project(project_id, str(user["id"]))
         if not _role_satisfies(role, min_role):
@@ -668,6 +671,8 @@ async def require_project_member(
         raise HTTPException(status_code=409, detail=PROJECT_DELETING_DETAIL)
     if not allow_archived and project_is_archived(project):
         raise await _archived_conflict(request, db, user, resource_id=project_id)
+    if include_role:
+        project = {**project, "role": role}
     return user, project
 
 

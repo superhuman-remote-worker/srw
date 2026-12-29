@@ -17,30 +17,30 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from shared.runtime.services.knowledge_store import (
-    ANY_VERSION,
-    KbWatermark,
-    StoredNote,
-)
-from shared.runtime.knowledge.chunker import CHUNKER_VERSION
-from shared.runtime.knowledge.gardener import parse_note_md
-
-from orchestrator.services.kb_task_registry import KbDatasourceTaskRegistry
-from orchestrator.services.knowledge_index import KnowledgeIndexDependencies
 from orchestrator.services.kb_reindex import (
     FIRST_SWEEP_DELAY_SECONDS,
     SWEEP_TICK_SECONDS,
     KbRepoRef,
     _combined_advisory,
+    _knowledge_files,
     _malformed_advisory,
     kb_reindex_sweeper_loop,
     kb_sweep_tick,
     knowledge_blob_map,
     note_fields,
     plan_reindex,
-    reindex_pipeline_version,
     reindex_kb,
+    reindex_pipeline_version,
     resolve_kb_repo,
+)
+from orchestrator.services.kb_task_registry import KbDatasourceTaskRegistry
+from orchestrator.services.knowledge_index import KnowledgeIndexDependencies
+from shared.runtime.knowledge.chunker import CHUNKER_VERSION
+from shared.runtime.knowledge.gardener import parse_note_md
+from shared.runtime.services.knowledge_store import (
+    ANY_VERSION,
+    KbWatermark,
+    StoredNote,
 )
 
 EMBEDDING_VERSION = f"qwen3-embedding-8b:4096:{CHUNKER_VERSION}"
@@ -81,6 +81,9 @@ def _make_deps(
     store.store_note_text.return_value = StoredNote(True, "sha", embedded=False)
     store.mark_notes_for_embedding.return_value = 0
     store.has_notes_without_change_date.return_value = False
+    store.has_unread_file_links.return_value = False
+    store.indexed_files.return_value = {}
+    store.excluded_file_names.return_value = set()
     store.has_notes_without_body_line.return_value = False
     store.list_notes_without_change_date.return_value = {}
     store.delete_kb_note.return_value = True
@@ -169,6 +172,48 @@ class TestKnowledgeBlobMap:
         assert reindex_pipeline_version(EMBEDDING_VERSION, "vault") != (
             reindex_pipeline_version(EMBEDDING_VERSION, "docs")
         )
+
+
+def test_file_tree_keeps_only_regular_visible_non_markdown_blobs():
+    tree = [
+        {"type": "blob", "path": path, "sha": "abc", "mode": mode}
+        for path, mode in [
+            ("other/a", "100644"),
+            ("knowledge/.hidden/a", "100644"),
+            ("knowledge/sub/.a", "100644"),
+            ("knowledge/sub/s.md", "100644"),
+            ("knowledge/sub/s.MD", "100644"),
+            ("knowledge/log.md", "100644"),
+            ("knowledge/bad\ud800", "100644"),
+            ("knowledge/bad\0", "100644"),
+            ("knowledge/link", "120000"),
+            ("knowledge/submodule", "160000"),
+            ("knowledge/IMG_2041.jpg", "100644"),
+            ("knowledge/Gru\u0308ße.pdf", "100755"),
+            ("knowledge/überBlick3D⅓.jpg", "100644"),
+        ]
+    ]
+    tree.extend(
+        [
+            {"type": "tree", "path": "knowledge/sub"},
+            {
+                "type": "blob",
+                "path": "knowledge/pics/loginFlow-v2.png",
+                "size": 0,
+                "sha": "def",
+            },
+        ]
+    )
+    assert _knowledge_files(tree, "knowledge") == {
+        "knowledge/IMG_2041.jpg": ("abc", None, "img 2041 jpg"),
+        "knowledge/Gru\u0308ße.pdf": ("abc", None, "grüße pdf"),
+        "knowledge/überBlick3D⅓.jpg": ("abc", None, "überblick3d über blick 3 d jpg"),
+        "knowledge/pics/loginFlow-v2.png": (
+            "def",
+            0,
+            "pics loginflow login flow v2 v 2 png",
+        ),
+    }
 
 
 # =============================================================================
@@ -300,10 +345,11 @@ class TestNoteFields:
         f = note_fields("knowledge/n.md", None, "# N\n\nbody")
         assert f["priority"] is None
 
-    def test_invalid_priority_falls_back_to_normal(self):
+    @pytest.mark.parametrize("value", ["URGENT!!", float("inf")])
+    def test_invalid_priority_falls_back_to_normal(self, value):
         # Present but unparseable (a human typo) -- still a safe default,
         # unlike the absent case above.
-        fm = {"id": "n", "type": "feature", "priority": "URGENT!!"}
+        fm = {"id": "n", "type": "feature", "priority": value}
         f = note_fields("knowledge/n.md", fm, "b")
         assert f["priority"] == 1
 
@@ -377,7 +423,7 @@ class TestIndexSingleNote:
         stored = _stored(store)
         assert stored["blob_sha"] == "deadbeef"
         assert stored["embedding_version"] == EMBEDDING_VERSION
-        assert stored["links"] == ["other"]
+        assert [link.ref for link in stored["links"]] == ["other"]
         assert [c.chunk_ix for c in stored["chunks"]] == [0]
         assert stored["expected"] is ANY_VERSION
 
@@ -824,6 +870,7 @@ class TestReindexKbShortCircuits:
         wm = KbWatermark(
             kb_id=kb,
             indexed_commit="headsha",
+            files_commit="headsha",
             pipeline_version=CURRENT_VERSION,
             headers_read_at=datetime.now(timezone.utc),
         )
@@ -1004,7 +1051,7 @@ class TestReindexKbIncremental:
         assert note_kwargs["path"] == "knowledge/nested/note.md"
         assert note_kwargs["note_id"] == "note"  # basename, never nested path
         assert "External vault insight" in note_kwargs["body"]
-        assert _stored(store)["links"] == ["related-note"]
+        assert [link.ref for link in _stored(store)["links"]] == ["related-note"]
         assert len(note_kwargs["chunks"]) == 1
         wm_kwargs = store.upsert_watermark.await_args[1]
         assert wm_kwargs["indexed_commit"] == "head-sha"
@@ -1191,7 +1238,7 @@ class TestReindexKbIncremental:
     async def test_populates_links_from_body_markdown(self):
         # The reindexer extracts a note's outbound body markdown links and writes
         # them to the link table (the kg-less kb_related backend). Link targets
-        # are the basenames of `[...](slug.md)` links.
+        # keep their paths and extensions for resolution.
         kb = uuid.uuid4()
         wm = KbWatermark(
             kb_id=kb, indexed_commit="old", pipeline_version=CURRENT_VERSION
@@ -1212,7 +1259,10 @@ class TestReindexKbIncremental:
             repo_name="r",
         )
         assert result["status"] == "completed"
-        assert _stored(store)["links"] == ["other-note", "third"]
+        assert [(link.ref, link.markdown) for link in _stored(store)["links"]] == [
+            ("other-note.md", True),
+            ("third.md", True),
+        ]
 
     @pytest.mark.asyncio
     async def test_link_targets_include_wikilinks_and_related_frontmatter(self):
@@ -1245,10 +1295,10 @@ class TestReindexKbIncremental:
         )
         assert result["status"] == "completed"
         targets = _stored(store)["links"]
-        assert sorted(targets) == [
+        assert sorted(link.ref for link in targets) == [
             "body_wikilink",
             "from_frontmatter",
-            "md_link",
+            "md_link.md",
         ]
 
     @pytest.mark.asyncio
@@ -1273,7 +1323,7 @@ class TestReindexKbIncremental:
         assert result["status"] == "completed"
         assert result["deleted"] == 1
         store.delete_kb_note.assert_awaited_once_with(
-            kb, "knowledge/gone.md", expected="x"
+            kb, "knowledge/gone.md", expected="x", defer_links=True
         )
 
     @pytest.mark.asyncio
@@ -1306,7 +1356,7 @@ class TestReindexKbIncremental:
         assert result["upserted"] == 1
         assert _stored(store)["movable_paths"] == [old_path]
         store.delete_kb_note.assert_awaited_once_with(
-            kb, old_path, expected="same-blob"
+            kb, old_path, expected="same-blob", defer_links=True
         )
 
     @pytest.mark.asyncio
@@ -1583,7 +1633,7 @@ class TestReindexKbIncremental:
         ("pipeline", "stored"),
         [
             # Files are read as text differently: every one is read again.
-            (CURRENT_VERSION.replace("parser-v1", "parser-v0"), 2),
+            (CURRENT_VERSION.replace("okf-parser-", "old-parser-"), 2),
             # Another model: the stored text gets other vectors, no file is read.
             (CURRENT_VERSION.replace("qwen3", "old-model"), 0),
         ],
@@ -1837,7 +1887,7 @@ class TestReindexKbFailureHonesty:
         assert result["status"] == "completed"
         assert result["skipped"] == 1
         store.delete_kb_note.assert_awaited_once_with(
-            kb, "knowledge/bad.md", expected="old"
+            kb, "knowledge/bad.md", expected="old", defer_links=True
         )
 
     @pytest.mark.asyncio

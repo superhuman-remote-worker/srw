@@ -11,11 +11,11 @@ sweep for rows already missing (fix 6).
 
 Coverage unit is the (job_id, source_id) pair — ``source_embeddings`` is
 keyed per job — and ``sources.content`` is persisted, so a backfill needs no
-re-fetch. Idempotent: candidates are pairs with zero embedding rows, and the
+re-fetch. Idempotent: candidates are pairs without a row of this model, and the
 insert is the same ON CONFLICT upsert the engine uses, so a re-run reports
 zero candidates.
 
-Dry-run by default (lists coverage per job; needs only the vector DB).
+Dry-run by default. Set EMBEDDING_* for the target model even for a dry run.
 ``--apply`` embeds and needs the EMBEDDING_* env of a real backend — on
 clusters without one (local k3d) use dry-run only. Run from the repo root
 (imports ``src.services.embedding_service`` + the citation chunker), e.g.
@@ -68,15 +68,16 @@ JOIN sources s ON s.id = js.source_id
 WHERE NOT EXISTS (
     SELECT 1 FROM source_embeddings se
     WHERE se.source_id = js.source_id AND se.job_id = js.job_id
+      AND se.embedding_version = $1
 )
 ORDER BY js.job_id, js.source_id
 """
 
 UPSERT_SQL = """
-INSERT INTO source_embeddings (source_id, job_id, chunk_index, chunk_text, embedding)
-VALUES ($1, $2, $3, $4, $5)
+INSERT INTO source_embeddings (source_id, job_id, chunk_index, chunk_text, embedding, embedding_version)
+VALUES ($1, $2, $3, $4, $5, $6)
 ON CONFLICT (source_id, job_id, chunk_index)
-DO UPDATE SET chunk_text = EXCLUDED.chunk_text, embedding = EXCLUDED.embedding
+DO UPDATE SET chunk_text = EXCLUDED.chunk_text, embedding = EXCLUDED.embedding, embedding_version = EXCLUDED.embedding_version
 """
 
 
@@ -108,16 +109,22 @@ async def main() -> int:
 
     conn = await asyncpg.connect(_resolve_dsn())
     try:
-        rows = await conn.fetch(CANDIDATES_SQL)
+        from shared.runtime.knowledge.chunker import embedding_version_for_service
+        from shared.runtime.services.embedding_service import EmbeddingService
+
+        service = EmbeddingService()
+        stamp = embedding_version_for_service(service)
+        rows = await conn.fetch(CANDIDATES_SQL, stamp)
         by_job: dict = {}
         for r in rows:
             by_job.setdefault(str(r["job_id"]), []).append(r)
 
         log.info(
             "Coverage gap: %d (job, source) pairs across %d job(s) have no "
-            "source_embeddings rows",
+            "source_embeddings rows for %s",
             len(rows),
             len(by_job),
+            stamp,
         )
         for job_id, items in sorted(by_job.items()):
             states = {}
@@ -133,9 +140,7 @@ async def main() -> int:
         # Apply mode mirrors CitationEngine._embed_source_content: same
         # chunker, the shared batching seam, the same upsert.
         from agent.citation_engine.chunking import SemanticChunker
-        from shared.runtime.services.embedding_service import EmbeddingService
 
-        service = EmbeddingService()
         chunker = SemanticChunker(embedding_service=None)
 
         try:
@@ -163,13 +168,28 @@ async def main() -> int:
                     continue
                 vectors = await service.embed_batch(chunks)
                 async with conn.transaction():
-                    for idx, (chunk_text, vector) in enumerate(zip(chunks, vectors)):
-                        await conn.execute(UPSERT_SQL, source_id, job_id, idx, chunk_text, vector)
+                    for idx, (chunk_text, vector) in enumerate(
+                        zip(chunks, vectors, strict=True)
+                    ):
+                        await conn.execute(
+                            UPSERT_SQL,
+                            source_id,
+                            job_id,
+                            idx,
+                            chunk_text,
+                            vector,
+                            stamp,
+                        )
                 await _set_state(
                     conn, source_id, {"status": "complete", "chunks": len(chunks)}
                 )
                 done += 1
-                log.info("embedded source %s for job %s (%d chunks)", source_id, str(job_id)[:8], len(chunks))
+                log.info(
+                    "embedded source %s for job %s (%d chunks)",
+                    source_id,
+                    str(job_id)[:8],
+                    len(chunks),
+                )
             except Exception as e:  # noqa: BLE001 — keep sweeping, record typed state
                 failed += 1
                 reason_type = type(e).__name__

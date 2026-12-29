@@ -75,6 +75,16 @@ class ScheduledJobCreate(_Start):
     request: PublicJobCreateBody = Field(
         ..., description="The job, exactly as for POST /api/jobs."
     )
+    as_me: bool = Field(
+        False,
+        description=(
+            "For a running agent: this is its own next run, with its memory, expert, "
+            "settings and connectors, and `request` says only what the run is for. "
+            "The server reads who that is from the caller's credential. For an "
+            "officer it is the officer's next run, which waits for its turn. Refused "
+            "for a caller without a memory; a person names `memory` in `request`."
+        ),
+    )
     idempotency_key: str | None = Field(
         None,
         min_length=1,
@@ -103,8 +113,8 @@ async def plan_job(
 
     The request is checked as if the job started now and refused with the same
     errors. Dual-callable like ``POST /api/jobs``: a session or a running job
-    may plan too, and the job then counts as theirs. A live job, an officer's
-    ticket and a sub-job cannot be planned.
+    may plan too, and the job then counts as theirs. With ``as_me`` it plans its
+    own next run. A live job, an officer's ticket and a sub-job cannot be planned.
 
     ``message`` in the answer says in words when it will run.
     """
@@ -117,6 +127,7 @@ async def plan_job(
         actor=actor,
         origin=origin,
         idempotency_key=body.idempotency_key,
+        as_me=body.as_me,
         dependencies=dependencies.operations(request),
     )
     return scheduled_jobs.present(row)

@@ -21,6 +21,7 @@ from orchestrator.application import (
     controls as controls_composition,
     jobs as jobs_composition,
     preparation as preparation_composition,
+    projects as projects_composition,
     sessions as sessions_composition,
     workflows as workflows_composition,
 )
@@ -84,6 +85,9 @@ def provider_catalog_dependencies(
             probe=llm_endpoint_probe.probe_endpoint_models,
             subscriptions=subscription_discovery,
             page_talks=resources.settings.live_audio_socket_enabled,
+            knowledge_index=projects_composition.knowledge_index_dependencies(
+                resources
+            ),
         ),
         require_admin=functools.partial(access_composition.require_admin, resources),
     )
@@ -108,6 +112,7 @@ def model_catalog_dependencies(
             settings_for_family=loader.bundled_settings_for_family,
             family_detector=family_matcher.detect_family,
             reasoning_capability=loader.reasoning_capability,
+            usage_ledger=resources.usage_ledger,
         ),
         require_admin=functools.partial(access_composition.require_admin, resources),
         require_approved_user=approved_user,

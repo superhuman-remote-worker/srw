@@ -1,4 +1,5 @@
 import {ChangeDetectionStrategy, Component, OnInit, inject, signal} from '@angular/core';
+import {TranslocoPipe} from '@jsverse/transloco';
 import {ActivatedRoute, RouterLink} from '@angular/router';
 import {ReadinessService} from '../../../core/services/readiness.service';
 import {SidebarToggleComponent} from '../../../shell/sidebar-toggle/sidebar-toggle.component';
@@ -32,6 +33,7 @@ function resolveTab(raw: string | null): AdminModelsTab | null {
   changeDetection: ChangeDetectionStrategy.OnPush,
   imports: [
     RouterLink,
+    TranslocoPipe,
     SidebarToggleComponent,
     AppTabNavComponent,
     AppTabNavItemComponent,
@@ -44,21 +46,17 @@ function resolveTab(raw: string | null): AdminModelsTab | null {
       <div class="admin-container">
         <div class="page-header">
           <app-sidebar-toggle />
-          <h1 class="page-title">Models</h1>
+          <h1 class="page-title">{{ 'admin.nav.models' | transloco }}</h1>
         </div>
         <p class="page-desc">
-          <a routerLink="/admin/subscriptions">Connect an AI subscription</a> or add a provider key
-          or endpoint. In Catalog, choose a model with tool calling for both chat and auxiliary.
-          SRW uses the first model you add for each of those roles as the default.
+          <a routerLink="/admin/subscriptions">{{ 'admin.providers.setup.connect' | transloco }}</a>
+          {{ 'admin.providers.setup.rest' | transloco }}
         </p>
         @if (readiness().ready) {
           @if (readiness().optional_capability_fallbacks['embedding'] === 'disabled') {
-            <p class="page-desc" role="status">
-              Semantic search and memory recall are off. Add an embedding model for semantic search.
-              Memory recall needs both embedding and rerank models.
-            </p>
+            <p class="page-desc" role="status">{{ 'admin.providers.setup.noEmbedding' | transloco }}</p>
           } @else if (readiness().optional_capability_fallbacks['rerank'] === 'disabled') {
-            <p class="page-desc" role="status">Memory recall is off. Add a rerank model to enable it.</p>
+            <p class="page-desc" role="status">{{ 'admin.providers.setup.noRerank' | transloco }}</p>
           }
         }
 
@@ -67,9 +65,9 @@ function resolveTab(raw: string | null): AdminModelsTab | null {
           [value]="tab()"
           (valueChange)="onTabChange($event)"
         >
-          <app-tab-nav-item value="providers">Providers</app-tab-nav-item>
-          <app-tab-nav-item value="catalog">Catalog</app-tab-nav-item>
-          <app-tab-nav-item value="defaults">Defaults</app-tab-nav-item>
+          <app-tab-nav-item value="providers">{{ 'admin.providers.title' | transloco }}</app-tab-nav-item>
+          <app-tab-nav-item value="catalog">{{ 'admin.catalog.tab' | transloco }}</app-tab-nav-item>
+          <app-tab-nav-item value="defaults">{{ 'settings.nav.defaults' | transloco }}</app-tab-nav-item>
         </app-tab-nav>
 
         <div class="tab-content">
@@ -121,6 +119,10 @@ function resolveTab(raw: string | null): AdminModelsTab | null {
       gap: 4px;
       margin-bottom: 16px;
       border-bottom: 1px solid var(--border-color);
+    }
+    @media (max-width: 576px) {
+      .admin-page { padding: 16px; }
+      .admin-models-tabs app-tab-nav-item { padding-inline: 12px; }
     }
     .tab-panel {
       display: block;

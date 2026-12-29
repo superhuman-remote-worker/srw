@@ -1771,6 +1771,10 @@ def test_the_officer_indexes_are_registered_with_their_files() -> None:
     runs = NOTX_RECOVERIES[AUTOMATION_JOBS_INDEX.name]
     assert runs.unique is False and runs.required is False
     assert runs.key_definitions == ("automation_id", "created_at")
+    line = NOTX_RECOVERIES["0644_scheduled_jobs_officer_line_idx.notx.sql"]
+    assert (line.unique, line.required) == (False, False)
+    assert line.table_name == "scheduled_jobs"
+    assert line.key_definitions == ("automation_id", "start_at")
 
 
 def test_the_worker_dedupe_and_its_index_name_the_same_statuses() -> None:

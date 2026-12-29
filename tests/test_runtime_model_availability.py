@@ -409,7 +409,7 @@ async def test_readding_both_models_restores_recall_and_reranking(config, worksp
 
     with (
         patch.object(embeddings.EmbeddingService, "verify_dimensions"),
-        patch.object(embeddings.EmbeddingService, "embed", return_value=[0.1]),
+        patch.object(embeddings.EmbeddingService, "embed_query", return_value=[0.1]),
         patch.object(httpx.AsyncClient, "post", side_effect=rank),
     ):
         session = await setup_session(config, workspace, db)

@@ -21,7 +21,6 @@ from __future__ import annotations
 import logging
 import unicodedata
 from dataclasses import dataclass
-from datetime import datetime, timezone
 from collections.abc import Mapping
 from typing import Any, Callable, Literal
 
@@ -30,7 +29,10 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, s
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, field_validator
 
-from orchestrator.database.repositories import officers as officers_store
+from orchestrator.database.repositories import (
+    officers as officers_store,
+    scheduled_jobs as scheduled_jobs_store,
+)
 from orchestrator.security.access import (
     PROJECT_ARCHIVED_DETAIL,
     require_project_member,
@@ -41,7 +43,7 @@ from orchestrator.security.config_redaction import (
     redact_public_config_override,
     restore_hidden_config_values,
 )
-from orchestrator.services import manifest_officers, officer_loop
+from orchestrator.services import manifest_officers, officer_line, officer_loop
 from orchestrator.services.automation_templates import (
     NETWORK_TIER_KEY,
     check_job_shape as _check_job_shape,
@@ -1196,11 +1198,6 @@ async def _fire_automation_now(
 OFFICER_ON_HOLD = (
     "The officer is on hold. Release it (resume its automations) to run it."
 )
-#: A second run asked for while one already waits behind the running job.
-OFFICER_TRIGGER_ALREADY_WAITING = (
-    "A run of this officer's worker is already waiting for the running job "
-    "to end. Try again when it has started."
-)
 
 
 async def _fire_officer_automation_now(
@@ -1213,10 +1210,11 @@ async def _fire_officer_automation_now(
     """Run now on one half of an officer, under the officer's rules.
 
     The worker starts through ``officer_loop.start_officer_worker``. While a
-    worker job is unfinished the request is kept as the one waiting run and
-    None is returned (202); a second one is refused. A wake check runs only
-    when the rule for a due wake check lets it, so a click cannot run a
-    check beside the worker. Returns the created job, or raises the answer.
+    worker job is unfinished, or another run waits already, the request takes
+    its place in the officer's line (``services.officer_line``) and None is
+    returned (202). A wake check runs only when the rule for a due wake check
+    lets it, so a click cannot run a check beside the worker. Returns the
+    created job, or raises the answer.
     """
     async with store.acquire() as conn:
         async with conn.transaction():
@@ -1237,13 +1235,13 @@ async def _fire_officer_automation_now(
                     store, automation_id, row, fire_context, conn=conn
                 )
 
-            # The worker may have finished since a prompt was accepted. The
-            # queued run keeps its place until the scheduler consumes it.
-            state = officers_store.officer_state(row)
-            if state.get(officers_store.STATE_WAITING_TRIGGER):
-                raise HTTPException(
-                    status_code=409, detail=OFFICER_TRIGGER_ALREADY_WAITING
+            asked_by = fire_context.get("automation_fired_by")
+            # What waits already goes first, also when the worker is free by now.
+            if await scheduled_jobs_store.waiting_in_line(conn, automation_id):
+                await officer_line.queue_run(
+                    conn, row, prompt=prompt, asked_by=asked_by
                 )
+                return None
             try:
                 result = await officer_loop.start_officer_worker(
                     store,
@@ -1251,7 +1249,7 @@ async def _fire_officer_automation_now(
                     row,
                     trigger_kind="manual",
                     prompt=prompt,
-                    fired_by=fire_context.get("automation_fired_by"),
+                    fired_by=asked_by,
                 )
             except HTTPException:
                 raise
@@ -1261,14 +1259,8 @@ async def _fire_officer_automation_now(
                     raise HTTPException(status_code=409, detail=reason) from exc
                 raise
             if result.refusal == officer_loop.REFUSED_UNFINISHED:
-                await officers_store.set_waiting_trigger(
-                    conn,
-                    automation_id,
-                    {
-                        "prompt": prompt,
-                        "fired_by": fire_context.get("automation_fired_by"),
-                        "at": datetime.now(timezone.utc).isoformat(),
-                    },
+                await officer_line.queue_run(
+                    conn, row, prompt=prompt, asked_by=asked_by
                 )
                 return None
             if result.refusal == officer_loop.REFUSED_AT_CAP:
@@ -1316,10 +1308,10 @@ async def run_now(
     on its row (last job, last fired, run count).
 
     The two automations of an officer follow the officer's rules: its worker
-    never runs twice side by side (a run asked for while one is unfinished
-    is kept and answered 202 ``{"queued": true}``; a second one is 409), a
-    wake check does not run while the officer is busy, and neither runs
-    while the officer is on hold.
+    never runs twice side by side (runs asked for while one is unfinished
+    wait in line, answered 202 ``{"queued": true}``, and are shown and can be
+    cancelled as ``/api/scheduled-jobs``), a wake check does not run while the
+    officer is busy, and neither runs while the officer is on hold.
     """
     from orchestrator.services.job_provisioning import provision_job_repo
 
@@ -1347,8 +1339,8 @@ async def run_now(
             fire_context=fire_context,
         )
         if job is None:
-            # Kept as the one waiting run: the officer's loop starts it when
-            # the worker job that is running has ended.
+            # In the officer's line: its loop starts it when the worker job
+            # that is running, and what waited before, have ended.
             return JSONResponse(
                 status_code=status.HTTP_202_ACCEPTED,
                 content={"automation_id": automation_id, "queued": True},

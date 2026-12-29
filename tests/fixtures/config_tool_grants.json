@@ -168,6 +168,7 @@
     "read_job_evidence",
     "reject_job_diff",
     "resume_job_with_feedback",
+    "schedule_job",
     "search_audit",
     "send_message_to_job",
     "set_canvas",

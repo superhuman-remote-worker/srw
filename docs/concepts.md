@@ -192,7 +192,9 @@ A job can also be planned for later: it starts once, at the time you set, with
 the settings and rights of that moment. You plan one in the Cockpit with
 **Start later**, with `srw run --at` or `--in`, or through the
 [API](api.md#start-a-job-later). An agent plans one with the tool
-`schedule_job`, if its expert has it. A job that a session planned reports back
+`schedule_job`, if its expert has it. An agent with a memory can also plan its own
+next run that way: it then goes on as itself, with its memory, expert and
+connectors, and never as another agent. A job that a session planned reports back
 to that session when it is done, unless the session said it should not. If SRW
 is down at the set time, the job starts when SRW is back, and its agent is told
 how late it is. For work that repeats, use an
@@ -307,6 +309,17 @@ that on. With a main cloud installed, a project also gets a cloud folder.
 A project can run [project loops](project-loops.md), bounded sequences of
 autonomous jobs against one goal.
 
+### Notes
+
+A note is a Markdown file in the project's knowledge repository. People
+and agents use notes to share decisions, instructions and open questions.
+Project members can read them. In the Cockpit, open **Knowledge** and
+choose **New note**, or open a note, choose **Edit** and save your changes.
+You need the editor or owner role to write. To bring back a deleted note,
+open **Deleted notes**, find it and choose **Restore**.
+
+See [Work with project notes](notes.md) for links, history and undo.
+
 ### Memories
 
 An expert is a role: how somebody works. A memory is an identity: who it is
@@ -362,7 +375,11 @@ job; extra answers wait for the next one. The new job keeps the officer's
 saved task and includes its earlier question and the answer. A hold or daily
 limit keeps answers waiting. Answers queued during a job carry over if the
 job ends before reading them. The Officers tab shows these as a waiting run.
-An outside request for a run keeps its own place and prompt.
+
+An officer does one run at a time. A run asked for while it is busy waits in line
+with its own prompt, and so does a run the officer planned itself for a clock
+time. What has waited longest starts first. The runs in line stand under
+**Upcoming** in **Jobs**, where you can change or cancel them.
 
 An answer by email counts when it comes from the owner's address to the reply
 address of that message. A sender address can be forged, so the officer asks

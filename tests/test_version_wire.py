@@ -47,7 +47,16 @@ def test_server_version_reads_what_the_image_was_built_with():
         "manifest_api_versions": ["srw/v1alpha1"],
         "cockpit_url": "https://cockpit.example.com",
         "job_idempotency_key": True,
-        "knowledge_api": ["read", "write", "changes"],
+        "knowledge_api": [
+            "read",
+            "write",
+            "changes",
+            "history",
+            "move",
+            "batch",
+            "files",
+            "pictures",
+        ],
     }
 
 
@@ -60,7 +69,16 @@ def test_a_process_from_a_checkout_says_so():
         "manifest_api_versions": ["srw/v1alpha1"],
         "cockpit_url": None,
         "job_idempotency_key": True,
-        "knowledge_api": ["read", "write", "changes"],
+        "knowledge_api": [
+            "read",
+            "write",
+            "changes",
+            "history",
+            "move",
+            "batch",
+            "files",
+            "pictures",
+        ],
     }
 
 

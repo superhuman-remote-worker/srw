@@ -6,21 +6,41 @@ that contradict each other.
 
 from __future__ import annotations
 
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from typing import Any, Mapping, Optional
 from uuid import UUID
 
 from fastapi import Request
 
 from orchestrator.schemas.knowledge_bases import (
+    CreateOperation,
+    FileMove,
+    KnowledgeChanges,
     NoteChangeRequest,
     NoteCreate,
+    NoteRestore,
+    Operation,
+    UpdateOperation,
 )
 from orchestrator.security.knowledge_access import KnowledgeApiError
+from orchestrator.services import kb_files
+from orchestrator.services.kb_note_plan import is_note_path
+from orchestrator.services.kb_changes import FeedMemory
+from orchestrator.services.kb_history import commit_id
 from orchestrator.services.kb_note_commands import (
     MAX_NOTE_BYTES,
+    Batch,
     Change,
+    Command,
     Create,
+    Delete,
+    DeleteFile,
     Guard,
+    MoveFile,
+    PutFile,
+    Refusal,
+    Restore,
     TextEdit,
     version_required,
 )
@@ -72,13 +92,17 @@ def guard(if_match: Optional[str], version: Optional[str] = None) -> Guard:
     """The version of ``If-Match``, with or without its quotes, or of the body."""
     header = None
     if if_match is not None:
-        header = if_match.strip().removeprefix("W/").strip('"')
+        header = if_match.strip().removeprefix("W/")
+        quoted, header = header.startswith('"'), header.strip('"')
+        # A quoted star is a version like any other, not "whatever is there".
+        if not header.strip() or (quoted and header == "*"):
+            raise _invalid("If-Match needs a version or *")
     if header and version and header != version:
         raise _invalid("If-Match and version name two versions")
     return Guard(version or header or None)
 
 
-def creation(body: NoteCreate) -> Create:
+def creation(body: NoteCreate | CreateOperation) -> Create:
     if body.path and body.folder:
         raise _invalid("Send either path or folder")
     fields: dict[str, Any] = {
@@ -100,8 +124,14 @@ def creation(body: NoteCreate) -> Create:
     )
 
 
-def change(note_id: str, body: NoteChangeRequest, if_match: Optional[str]) -> Change:
+def change(
+    note_id: str, body: NoteChangeRequest | UpdateOperation, if_match: Optional[str]
+) -> Change:
     asked = body.model_fields_set
+    if body.path is not None and body.folder is not None:
+        raise _invalid("Send either path or folder")
+    if "update_links" in asked and body.path is None and body.folder is None:
+        raise _invalid("update_links needs a move")
     for name in ("title", "type", "status", "tags", "body"):
         if name in asked and getattr(body, name) is None:
             raise _invalid(f"{name} cannot be null; leave it out to keep it")
@@ -129,6 +159,9 @@ def change(note_id: str, body: NoteChangeRequest, if_match: Optional[str]) -> Ch
     return Change(
         note_id=note_id,
         guard=named,
+        path=body.path,
+        folder=body.folder,
+        update_links=body.update_links if "update_links" in asked else None,
         title=_one_line("title", body.title),
         body=body.body,
         edits=tuple(TextEdit(**edit.model_dump()) for edit in body.edits),
@@ -142,11 +175,68 @@ def change(note_id: str, body: NoteChangeRequest, if_match: Optional[str]) -> Ch
     )
 
 
+def restore(
+    note_id: str, body: NoteRestore, if_match: str | None, memory: FeedMemory
+) -> Restore:
+    if body.id == note_id:
+        raise _invalid("A copy needs a different id")
+    named = guard(if_match, body.version)
+    if body.id is not None and named.version is not None:
+        raise _invalid("A copy takes no version")
+    return Restore(
+        note_id,
+        memory,
+        commit_id(body.commit) if body.commit is not None else None,
+        named,
+        body.id,
+        body.path,
+    )
+
+
+def _operation(op: Operation, memory: FeedMemory) -> Command:
+    if op.op == "create":
+        return creation(op)
+    if op.op == "update":
+        return change(op.id, op, None)
+    if op.op == "restore":
+        body = NoteRestore(
+            commit=op.commit, version=op.version, id=op.as_id, path=op.path
+        )
+        return restore(op.id, body, None, memory)
+    named = guard(None, op.version)
+    if op.op == "delete":
+        return Delete(op.id, named)
+    if op.op == "put_file":
+        return PutFile(op.path, op.text, named)
+    if op.op == "move_file":
+        return MoveFile(op.path, op.to, named, op.update_links)
+    return DeleteFile(op.path, named)
+
+
+def batch(body: KnowledgeChanges, memory: FeedMemory) -> Batch:
+    """Keep parameter refusals in order with those that need the branch."""
+    commands: list[Command | Refusal] = []
+    for op in body.operations:
+        try:
+            commands.append(_operation(op, memory))
+        except KnowledgeApiError as error:
+            if op.op == "create":
+                target = Create(op.title, "", path=op.path, folder=op.folder, id=op.id)
+            elif op.op == "update":
+                target = Change(op.id, path=op.path, folder=op.folder)
+            elif op.op == "restore":
+                target = Restore(op.id, memory, id=op.as_id, path=op.path)
+            else:
+                raise
+            commands.append(Refusal(error, target))
+    return Batch(commands, body.dry_run)
+
+
 def digest(
     route: str,
     kb_id: UUID,
     note_id: Optional[str],
-    body: NoteCreate | NoteChangeRequest,
+    body: NoteCreate | NoteChangeRequest | NoteRestore | KnowledgeChanges | FileMove,
     if_match: Optional[str] = None,
 ) -> str:
     """What makes two requests the same: everything but the key. Fields the
@@ -158,19 +248,20 @@ def digest(
     )
 
 
-async def text_of(request: Request) -> str:
-    """The request's bytes as a note's text, no more than one can hold."""
-    received = bytearray()
-    async for part in request.stream():
-        received += part
-        if len(received) > MAX_NOTE_BYTES:
-            raise KnowledgeApiError(
-                413, "note_too_large", f"A note holds at most {MAX_NOTE_BYTES} bytes"
-            )
-    try:
-        return received.decode("utf-8")
-    except UnicodeDecodeError as error:
-        raise _invalid("A note is UTF-8 text", "invalid_text") from error
+@asynccontextmanager
+async def upload(
+    request: Request, path: str, limit: int
+) -> AsyncIterator[str | kb_files.Upload]:
+    note = is_note_path(path)
+    async with kb_files.spool(request, MAX_NOTE_BYTES if note else limit) as sent:
+        if not note:
+            yield sent
+            return
+        try:
+            text = sent.read().decode("utf-8")
+        except UnicodeDecodeError as error:
+            raise _invalid("A note is UTF-8 text", "invalid_text") from error
+        yield text
 
 
-__all__ = ["change", "creation", "digest", "guard", "text_of"]
+__all__ = ["batch", "change", "creation", "digest", "guard", "restore", "upload"]

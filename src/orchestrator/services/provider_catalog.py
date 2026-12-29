@@ -26,6 +26,7 @@ from shared.helm_provenance import (
 from orchestrator.schemas.provider_catalog import (
     DEFAULT_PIN_CAPABILITY_BY_KIND,
     AdminDefaultModelSet,
+    EmbeddingChoice,
     ApiKeySet,
     LlmEndpointCreate,
     LlmEndpointTlsPinSet,
@@ -41,9 +42,11 @@ from shared.hidden_credentials import (
     take_out_hidden_values,
 )
 from orchestrator.security.config_redaction import restore_hidden_config_values
+from orchestrator.services.llm_endpoint_probe import embedding_pin_problem
 from orchestrator.services.readiness import try_auto_pin_required_defaults
 
 if TYPE_CHECKING:
+    from orchestrator.services.knowledge_index import KnowledgeIndexDependencies
     from orchestrator.services.llm_endpoint_probe import ProbeResult
     from orchestrator.services.subscription_discovery import (
         DiscoveryResult,
@@ -54,6 +57,10 @@ if TYPE_CHECKING:
 
 
 class ProviderCatalogStore(Protocol):
+    async def find_model_by_model_id(self, model_id: str) -> dict[str, Any] | None: ...
+    async def set_embedding_dimensions(
+        self, row: dict[str, Any], dimensions: int, *, endpoint: dict[str, Any] | None
+    ) -> None: ...
     async def list_system_api_keys(self) -> list[dict[str, Any]]: ...
     async def get_system_api_key(self, provider: str) -> str | None: ...
     async def upsert_system_api_key(
@@ -115,9 +122,16 @@ class ProviderCatalogStore(Protocol):
         method: str | None,
         path: str | None,
     ) -> dict[str, Any] | None: ...
+    def transaction_scope(self) -> Any: ...
+    async def embedding_defaults(self) -> tuple[str | None, str | None]: ...
     async def get_default_llm_model(self, kind: str) -> str | None: ...
     async def set_default_llm_model(
-        self, kind: str, model: str | None, *, updated_by: str | None = None
+        self,
+        kind: str,
+        model: str | None,
+        *,
+        updated_by: str | None = None,
+        source: str | None = None,
     ) -> None: ...
     async def set_default_voice(
         self,
@@ -355,8 +369,8 @@ def _endpoint_is_subscription_proxy(endpoint: Mapping[str, Any]) -> bool:
 
 def _capability_probe_target(
     rows: list[dict[str, Any]],
-) -> tuple[str, str] | None:
-    """The (capability, upstream model) an endpoint without a model list is
+) -> tuple[str, dict[str, Any]] | None:
+    """The (capability, model row) an endpoint without a model list is
     tested by: its first embedding or rerank row, enabled rows first. ``None``
     when it has neither, so chat endpoints never spend a completion."""
     from orchestrator.services.llm_endpoint_probe import capability_to_probe
@@ -364,7 +378,7 @@ def _capability_probe_target(
     for row in sorted(rows, key=lambda row: not row.get("enabled", True)):
         capability = capability_to_probe(row.get("capabilities"))
         if capability and not _service_adapter(row):
-            return capability, row.get("served_model_id") or row["model_id"]
+            return capability, row
     return None
 
 
@@ -376,6 +390,7 @@ class ProviderCatalogService:
     subscriptions: SubscriptionDiscovery
     #: Whether the voice gateway takes talks from a page.
     page_talks: bool = False
+    knowledge_index: KnowledgeIndexDependencies | None = None
 
     async def _reconcile_manifest(self) -> dict[str, Any] | None:
         return _manifest_value(
@@ -790,12 +805,13 @@ class ProviderCatalogService:
                     probe_endpoint_capability,
                 )
 
-                capability, model = target
+                capability, row = target
                 result = await probe_endpoint_capability(
                     base_url=endpoint["base_url"],
                     api_key=endpoint.get("api_key"),
                     capability=capability,
-                    model=model,
+                    model=row.get("served_model_id") or row["model_id"],
+                    embedding=(row.get("params_json") or {}).get("embedding"),
                     tls_pin=pin,
                 )
         return {
@@ -979,7 +995,10 @@ class ProviderCatalogService:
             **origin,
         )
         if outcome.created:
-            await try_auto_pin_required_defaults(self.store)
+            await try_auto_pin_required_defaults(
+                self.store,
+                usage_ledger=getattr(self.knowledge_index, "usage_ledger", None),
+            )
         return outcome.to_public()
 
     async def list_provider_defaults(self) -> dict[str, str | None]:
@@ -1014,10 +1033,16 @@ class ProviderCatalogService:
             )
             return {"kind": kind, "model": None, "expert": body.expert}
         if body.model:
-            await self._refuse_an_unusable_default(kind, body.model)
+            row = await self._refuse_an_unusable_default(kind, body.model)
+            if kind in ("embedding", "media_embedding") and (
+                await self.store.get_default_llm_model(kind) != body.model
+            ):
+                await self._test_embedding_pin(kind, row)
         await self.store.set_default_llm_model(
             kind, body.model or None, updated_by=str(admin.get("id")), source=SOURCE_UI
         )
+        if kind == "media_embedding" and self.knowledge_index:
+            self.knowledge_index.wake_picture_embedder()
         return {"kind": kind, "model": await self.store.get_default_llm_model(kind)}
 
     async def _refuse_an_unusable_voice(self, kind: str, expert_id: str) -> None:
@@ -1044,7 +1069,9 @@ class ProviderCatalogService:
 
         return await default_voices(self.store, page_talks=self.page_talks)
 
-    async def _refuse_an_unusable_default(self, kind: str, model_id: str) -> None:
+    async def _refuse_an_unusable_default(
+        self, kind: str, model_id: str
+    ) -> dict[str, Any]:
         row = await self.store.find_model_by_model_id(model_id)
         if row is None:
             raise HTTPException(
@@ -1074,6 +1101,127 @@ class ProviderCatalogService:
                     "everyone first"
                 ),
             )
+
+        return row
+
+    async def _test_embedding_pin(self, kind: str, row: dict[str, Any]) -> None:
+        problem = await embedding_pin_problem(
+            self.store,
+            row,
+            kind=kind,
+            usage_ledger=getattr(self.knowledge_index, "usage_ledger", None),
+        )
+        if problem:
+            raise HTTPException(status_code=400, detail=problem)
+
+    async def set_embedding_choice(
+        self, body: EmbeddingChoice, *, admin: dict[str, Any]
+    ) -> dict[str, Any]:
+        old_text, old_pictures = await self.store.embedding_defaults()
+        pictures = None
+        if body.pictures and body.pictures != old_pictures:
+            pictures = await self._refuse_an_unusable_default(
+                "media_embedding", body.pictures
+            )
+        if body.text != old_text:
+            text = await self._refuse_an_unusable_default("embedding", body.text)
+            # The picture test already checks text when both roles change to one row.
+            if not pictures or body.text != body.pictures:
+                await self._test_embedding_pin("embedding", text)
+        if pictures:
+            await self._test_embedding_pin("media_embedding", pictures)
+
+        async with self.store.transaction_scope():
+            for kind, model in (
+                ("embedding", body.text),
+                ("media_embedding", body.pictures),
+            ):
+                await self.store.set_default_llm_model(
+                    kind, model, updated_by=str(admin["id"]), source=SOURCE_UI
+                )
+        if self.knowledge_index:
+            self.knowledge_index.wake_picture_embedder()
+        return await self.embedding_choice()
+
+    async def embedding_choice(
+        self, text: str | None = None, pictures: str | None = None
+    ) -> dict[str, Any]:
+        """Read the pair or preview a proposed choice without calling either model."""
+        from shared.runtime.core.transport_resolution import provider_base_url
+        from shared.url_safety import is_outside
+
+        pictures_waiting = None
+        if text is None:
+            text, pictures = await self.store.embedding_defaults()
+            index = self.knowledge_index
+            if pictures and index and index.vector_db is not None:
+                from orchestrator.services import kb_pictures, knowledge_index
+
+                service = await knowledge_index.build_kb_picture_service(index)
+                if service and service.catalog_model == pictures:
+                    counts = await kb_pictures.counts(index.vector_db, None, service)
+                    pictures_waiting = counts["pending"]
+        outside = None
+        if pictures:
+            row = await self.store.find_model_by_model_id(pictures)
+            if row:
+                if row["provider_kind"] == "endpoint":
+                    endpoint = await self.store.get_system_llm_endpoint(
+                        row["provider_ref"]
+                    )
+                    address = endpoint and endpoint["base_url"]
+                else:
+                    address = provider_base_url(row["provider_ref"])
+                if address:
+                    outside = await is_outside(address)
+
+        notes = None
+        if text:
+            try:
+                notes = await self.embedding_impact(text)
+            except HTTPException as exc:
+                # A missing model or index must not hide the pins an admin can repair.
+                if exc.status_code not in (400, 503):
+                    raise
+        return {
+            "text": text,
+            "pictures": pictures,
+            "mode": "text" if not pictures else "one" if text == pictures else "two",
+            "pictures_outside": outside,
+            "pictures_waiting": pictures_waiting if pictures else 0,
+            "notes": notes,
+        }
+
+    async def embedding_impact(self, model_id: str) -> dict[str, int]:
+        """Count work for a prospective pin without changing it or calling the model."""
+        from orchestrator.services.knowledge_index import build_kb_embedding_service
+        from shared.runtime.knowledge.chunker import embedding_version_for_service
+
+        await self._refuse_an_unusable_default("embedding", model_id)
+        index = self.knowledge_index
+        if index is None or index.vector_db is None:
+            raise HTTPException(
+                status_code=503, detail="The knowledge index is unavailable."
+            )
+        service = await build_kb_embedding_service(
+            dependencies=index, model_id=model_id
+        )
+        if service is None:
+            raise HTTPException(
+                status_code=400,
+                detail="Check the embedding endpoint and its key in Admin → Models.",
+            )
+        counts = await index.vector_db.fetchrow(
+            """
+            SELECT count(*) FILTER (WHERE embedding_version <> $1) AS notes,
+                   count(DISTINCT kb_id) FILTER (WHERE embedding_version <> $1) AS knowledge_bases,
+                   count(*) FILTER (WHERE embedding_version IS NULL) AS waiting
+              FROM knowledge_index
+             WHERE path IS NOT NULL AND blob_sha IS NOT NULL
+            """,
+            embedding_version_for_service(service),
+        )
+        return dict(counts)
 
     async def helm_managed_overview(self) -> dict[str, Any]:
         """Everything Admin → Models needs to badge Helm-managed rows.

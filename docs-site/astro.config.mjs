@@ -79,6 +79,7 @@ export default defineConfig({
 						'local-kubernetes',
 						'k3s-host-preparation',
 						'connector-drivers',
+						'notes',
 						'cloud-folders',
 						'live-talks',
 						'voice-gateway',

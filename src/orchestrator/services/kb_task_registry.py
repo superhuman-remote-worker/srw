@@ -11,7 +11,7 @@ fence against?" — and collapsing them into one would lose the second.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Coroutine
+from collections.abc import Awaitable, Callable, Coroutine
 from typing import Any
 
 
@@ -27,6 +27,33 @@ class KbDatasourceTaskRegistry:
         # only the source being removed. The global set remains the shutdown
         # ownership set.
         self._tasks_by_id: dict[str, set[asyncio.Task]] = {}
+        self._refreshing: dict[str, asyncio.Task] = {}
+        self._again: set[str] = set()
+
+    def refreshing(self, project: str) -> bool:
+        current = self._refreshing.get(project)
+        return current is not None and not current.done()
+
+    def refresh_after_write(
+        self, project: str, run: Callable[[], Awaitable[dict[str, Any]]]
+    ) -> asyncio.Task:
+        """Coalesce file writes, including those arriving after a sweep read HEAD."""
+        if self.refreshing(project):
+            self._again.add(project)
+            return self._refreshing[project]
+
+        async def refresh():
+            while True:
+                self._again.discard(project)
+                result = await run()
+                if result.get("status") == "already-indexing":
+                    await asyncio.sleep(0.25)
+                elif project not in self._again:
+                    return result
+
+        task = self.schedule(project, refresh(), name=f"kb-files-{project[:8]}")
+        self._refreshing[project] = task
+        return task
 
     def schedule(
         self,
@@ -43,6 +70,9 @@ class KbDatasourceTaskRegistry:
 
         def forget_task(done: asyncio.Task) -> None:
             self._tasks.discard(done)
+            if self._refreshing.get(datasource_id) is done:
+                del self._refreshing[datasource_id]
+                self._again.discard(datasource_id)
             current = self._tasks_by_id.get(datasource_id)
             if current is None:
                 return

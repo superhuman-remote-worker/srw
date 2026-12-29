@@ -38,7 +38,6 @@ from orchestrator.services import (
     default_project_knowledge as default_project_knowledge_operations,
     deployment_gates,
     dispatch_credentials,
-    knowledge_bases as knowledge_bases_service,
     knowledge_index as knowledge_index_operations,
     knowledge_operations as knowledge_operations_module,
     knowledge_projection as knowledge_projection_operations,
@@ -74,6 +73,8 @@ def knowledge_index_dependencies(
             resources,
         ),
         wake_embedder=resources.kb_embedder.wake,
+        wake_picture_embedder=resources.kb_picture_embedder.wake,
+        usage_ledger=resources.usage_ledger,
     )
 
 
@@ -234,20 +235,29 @@ def knowledge_projection_dependencies(
     )
 
 
+def _knowledge_operations(
+    resources: ApplicationResources,
+) -> knowledge_operations_module.KnowledgeOperationDependencies:
+    return knowledge_operations_module.KnowledgeOperationDependencies(
+        store=resources.postgres_db,
+        vector_db=resources.vector_db,
+        gitea_client=resources.gitea_client,
+        logger=logger,
+        graph=resources.knowledge_graph if resources.knowledge_graph.enabled else None,
+        turns=resources.kb_write_turns,
+        knowledge_index=knowledge_index_dependencies(resources),
+        file_budget=resources.kb_file_budget,
+        knowledge_file_max_bytes=resources.settings.knowledge_file_max_bytes,
+    )
+
+
 def knowledge_dependencies(
     resources: ApplicationResources,
 ) -> knowledge_routes.KnowledgeDependencies:
     """Compose the project knowledge reads and commands."""
     return knowledge_routes.KnowledgeDependencies(
         store=resources.postgres_db,
-        operations=knowledge_operations_module.KnowledgeOperationDependencies(
-            store=resources.postgres_db,
-            vector_db=resources.vector_db,
-            gitea_client=resources.gitea_client,
-            logger=logger,
-            graph=resources.knowledge_graph,
-            knowledge_index=knowledge_index_dependencies(resources),
-        ),
+        operations=_knowledge_operations(resources),
         require_project_member=access.require_project_member,
         # The KB write lane refuses a call the MCP server makes for a user (G2).
         require_internal_service=access.require_internal_service,
@@ -260,14 +270,7 @@ def knowledge_bases_dependencies(
     """Compose the knowledge base API over the current stores."""
     return knowledge_bases_routes.KnowledgeBasesDependencies(
         store=resources.postgres_db,
-        service=knowledge_bases_service.KnowledgeBaseDependencies(
-            store=resources.postgres_db,
-            vector_db=resources.vector_db,
-            gitea_client=resources.gitea_client,
-            logger=logger,
-            knowledge_index=knowledge_index_dependencies(resources),
-            turns=resources.kb_write_turns,
-        ),
+        service=_knowledge_operations(resources),
         feeds=resources.kb_feeds,
     )
 

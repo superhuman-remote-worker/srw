@@ -83,6 +83,8 @@ class KbMockContext(MagicMock):
     every read unless a test assigns its own list.
     """
 
+    thread_id: str | None = None
+
     @property
     def knowledge_bindings(self) -> List[KnowledgeBinding]:
         explicit = self.__dict__.get("_explicit_knowledge_bindings")

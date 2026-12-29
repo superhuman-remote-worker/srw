@@ -49,6 +49,7 @@ if TYPE_CHECKING:
     )
 
 
+from shared.embedding_recipes import VECTOR_SIZE
 from shared.helm_provenance import provenance_from_breadcrumb
 from shared.thread_conversation import INCLUDED_CORRECTION_SQL
 from shared.thread_rewind import (
@@ -159,6 +160,7 @@ from orchestrator.database.repositories.agent_memories import (
 from orchestrator.database.repositories.personal_memory import (
     PersonalMemoryRepository,
 )
+from orchestrator.database.repositories.peer_messages import read_by_job
 from orchestrator.database.repositories.past_sessions import (
     PastSessionScope,
     PastSessionsRepository,
@@ -15556,6 +15558,9 @@ class PostgresDB:
                         except ValueError:
                             pass
 
+                # Messages of other agents have a table of their own.
+                peers_read = await read_by_job(conn, uuid_val, reply_key_set)
+
                 ctx = row.get("context") or {}
                 if isinstance(ctx, str):
                     ctx = json_module.loads(ctx)
@@ -15638,7 +15643,7 @@ class PostgresDB:
                         moved += 1
 
                 if moved == 0:
-                    return 0
+                    return peers_read
 
                 await conn.execute(
                     "UPDATE jobs "
@@ -15656,7 +15661,7 @@ class PostgresDB:
                     uuid_val,
                     consumed_context_keys,
                 )
-                return moved
+                return moved + peers_read
 
     async def append_verification_round(
         self, job_id: str, record: Dict[str, Any]
@@ -64439,13 +64444,10 @@ class PostgresDB:
                 out.append(c)
         if not out:
             raise ValueError("capabilities must be non-empty")
-        for exclusive in ("live_voice", "image_generation"):
-            if exclusive in out and len(out) > 1:
-                # A live voice model is bound by a phone-line connector only;
-                # an image model by the generate_image tool only.
-                raise ValueError(
-                    f"{exclusive} must be the only capability of a catalog row"
-                )
+        from orchestrator.schemas.model_catalog import exclusive_capability_problem
+
+        if problem := exclusive_capability_problem(out):
+            raise ValueError(problem)
         return out
 
     async def list_models(
@@ -64671,6 +64673,41 @@ class PostgresDB:
             )
         return self._row_to_model(row) if row else None
 
+    async def set_embedding_dimensions(
+        self, row: Dict[str, Any], dimensions: int, *, endpoint: Dict[str, Any] | None
+    ) -> None:
+        """Save a probe only while the model and endpoint still match the request.
+
+        A refusal belongs to this capability alone. Keep the last valid length
+        in the settings until a successful measurement replaces it.
+        """
+        async with self.acquire() as conn:
+            await conn.execute(
+                """
+                UPDATE models m
+                   SET embedding_refused = $4,
+                       params_json = CASE WHEN $4 THEN params_json ELSE
+                           jsonb_set(COALESCE(params_json, '{}'::jsonb), '{embedding}',
+                               COALESCE(params_json->'embedding', '{}'::jsonb)
+                               || jsonb_build_object('dimensions', $3::int)) END,
+                       updated_at = CURRENT_TIMESTAMP
+                 WHERE id = $1 AND updated_at IS NOT DISTINCT FROM $2
+                   AND capabilities && ARRAY['embedding', 'media_embedding']::text[]
+                   AND (provider_kind = 'system' OR EXISTS (
+                       SELECT FROM llm_endpoints e
+                        WHERE e.id::text = m.provider_ref AND e.user_id IS NULL
+                          AND e.base_url = $5 AND e.updated_at IS NOT DISTINCT FROM $6
+                        FOR SHARE
+                   ))
+                """,
+                row["id"],
+                row["updated_at"],
+                dimensions,
+                dimensions > VECTOR_SIZE,
+                endpoint["base_url"] if endpoint else None,
+                endpoint["updated_at"] if endpoint else None,
+            )
+
     async def delete_model(self, model_id: str) -> bool:
         """Hard-delete a catalog row. Callers warn on referenced rows."""
         async with self.acquire() as conn:
@@ -64729,6 +64766,7 @@ class PostgresDB:
                    AND ule.user_id IS NULL
                 WHERE m.model_id = $1
                   AND $2 = ANY(m.capabilities)
+                  AND ($2 <> 'embedding' OR NOT m.embedding_refused)
                   AND m.enabled = TRUE
                 """,
                 model_id,
@@ -64798,6 +64836,7 @@ class PostgresDB:
             rows = await conn.fetch(
                 f"SELECT {self._MODEL_FIELDS} FROM models "
                 "WHERE $1 = ANY(capabilities) AND enabled = TRUE "
+                "AND ($1 <> 'embedding' OR NOT embedding_refused) "
                 f"AND {self._NOT_ONLY_FOR_VOICES} {access_clause}"
                 "ORDER BY display_label ASC, created_at ASC",
                 capability,
@@ -64822,6 +64861,7 @@ class PostgresDB:
                 "SELECT cap, COUNT(*)::INT AS n "
                 "FROM models, unnest(capabilities) AS cap "
                 f"WHERE enabled = TRUE AND {self._NOT_ONLY_FOR_VOICES} "
+                "AND (cap <> 'embedding' OR NOT embedding_refused) "
                 "GROUP BY cap"
             )
         counts: Dict[str, int] = {c: 0 for c in self._CATALOG_CAPABILITIES}
@@ -64890,6 +64930,24 @@ class PostgresDB:
         ``kind`` is one of 'browser', 'citation'.
         """
         row = await self.get_system_setting(self._default_llm_model_key(kind))
+        return self._pinned_model(row)
+
+    async def embedding_defaults(self) -> tuple[str | None, str | None]:
+        """Read both pins in the same PostgreSQL snapshot."""
+        text, pictures = map(
+            self._default_llm_model_key, ("embedding", "media_embedding")
+        )
+        rows = await self.fetch(
+            "SELECT key, value FROM system_settings WHERE key = ANY($1::text[])",
+            [text, pictures],
+        )
+        pins = {
+            row["key"]: self._pinned_model(self._system_setting(row)) for row in rows
+        }
+        return pins.get(text), pins.get(pictures)
+
+    @staticmethod
+    def _pinned_model(row: dict | None) -> str | None:
         if row is None:
             return None
         value = row.get("value")
@@ -65008,6 +65066,7 @@ class PostgresDB:
             "rerank",
             "live_voice",
             "image_generation",
+            "media_embedding",
         }
     )
 
@@ -65017,7 +65076,9 @@ class PostgresDB:
     # (image_generation decision D1, 2026-11-17). Nor does a voice speak that
     # nobody chose. Mirrors
     # ``orchestrator.schemas.model_catalog.PIN_ONLY_CAPABILITIES``.
-    _PIN_ONLY_CAPABILITIES = frozenset({"live_voice", "image_generation"})
+    _PIN_ONLY_CAPABILITIES = frozenset(
+        {"live_voice", "image_generation", "media_embedding"}
+    )
 
     async def resolve_default_for_capability(self, capability: str) -> str | None:
         """Resolve the effective default model ID for a capability.

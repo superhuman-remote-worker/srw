@@ -51,6 +51,10 @@ class JobAdmissionActor:
     #: (``services.scheduled_jobs``): none then stays none, and does not become
     #: the owner's default project.
     project_settled: bool = False
+    #: The memory of the agent that asks, when it plans its own next run
+    #: (``services.own_runs``). The one memory work of an agent may start with;
+    #: read from the agent's row, never from its request.
+    own_memory: str | None = None
 
 
 @dataclass(frozen=True)

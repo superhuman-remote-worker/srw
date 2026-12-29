@@ -517,12 +517,17 @@ class KnowledgeGraphDB:
         add_tags: Optional[List[str]] = None,
         add_links: Optional[List[Dict[str, str]]] = None,
         remove_tags: Optional[List[str]] = None,
+        *,
+        title: Optional[str] = None,
+        note_type: Optional[str] = None,
     ) -> bool:
         """Update an existing note.
 
         Args:
             project_id: Project UUID
             note_id: Note slug
+            title: New title, keeping the note ID
+            note_type: New note type
             content: Replace content entirely
             append: Append to existing content
             status: New status
@@ -551,6 +556,15 @@ class KnowledgeGraphDB:
         now = datetime.now(timezone.utc).isoformat()
         set_clauses = ["n.modified = datetime($now)"]
         params: Dict[str, Any] = {"pid": project_id, "nid": note_id, "now": now}
+
+        if title is not None:
+            set_clauses.append("n.title = $title")
+            params["title"] = title
+        if note_type is not None:
+            if note_type not in NOTE_TYPES:
+                raise ValueError(f"Invalid note type: {note_type}")
+            set_clauses.append("n.type = $type")
+            params["type"] = note_type
 
         if content is not None:
             set_clauses.append("n.content = $content")
@@ -613,6 +627,13 @@ class KnowledgeGraphDB:
 
         logger.debug(f"Updated knowledge note: {note_id}")
         return True
+
+    def delete_note(self, project_id: str, note_id: str) -> None:
+        """Leave shared tags and other projects' notes intact."""
+        self._db.execute_write(
+            "MATCH (n:Note {project_id: $pid, id: $nid}) DETACH DELETE n",
+            {"pid": project_id, "nid": note_id},
+        )
 
     # =========================================================================
     # Graph Queries

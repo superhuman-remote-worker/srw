@@ -468,7 +468,8 @@ async def mint_runtime_actor(
                     """WITH bound AS (
                         INSERT INTO officer_job_grants(job_id, grant_id, lease_token)
                         SELECT id, $2, $5::bigint FROM jobs
-                        WHERE id=$1 AND project_id IS NOT DISTINCT FROM $3 AND user_id=$4
+                        WHERE id=$1 AND project_id IS NOT DISTINCT FROM $3
+                          AND user_id IS NOT DISTINCT FROM $4
                           AND ($5::bigint IS NULL OR EXISTS (
                               SELECT 1 FROM run_queue q WHERE q.unit_id=$1
                                 AND q.unit_kind='worker_batch' AND q.state='leased'
@@ -2431,21 +2432,55 @@ async def settle_officer_runtime_incident_notification(
             return True
 
 
+@dataclass(frozen=True)
+class RuntimeConnectors:
+    store: Any
+    job_connectors: Any
+    thread_connectors: Any
+
+
+async def live_worker_job(db: Any, actor: RuntimeActorContext):
+    """The job of this delivery, only while its grant and lease still hold."""
+    async with db.acquire() as conn:
+        return await conn.fetchrow(
+            """SELECT j.id, j.config_override, j.resolved_config, j.config_name
+               FROM officer_job_grants g JOIN jobs j ON j.id=g.job_id
+               WHERE g.grant_id=$1::uuid AND j.status='processing'
+                 AND j.project_id IS NOT DISTINCT FROM $2::uuid
+                 AND j.user_id IS NOT DISTINCT FROM $3::uuid
+                 AND (g.lease_token IS NULL OR EXISTS (
+                     SELECT 1 FROM run_queue q WHERE q.unit_id=j.id
+                       AND q.unit_kind='worker_batch' AND q.state='leased'
+                       AND q.lease_token=g.lease_token AND q.leased_until>now()))""",
+            actor.grant_id,
+            actor.project_id,
+            actor.user_id,
+        )
+
+
 async def authorize_mail_runtime(db: Any, request: Any) -> RuntimeActorContext:
-    """Authenticate a direct native-mail runtime, never an MCP delegation."""
+    return await authorize_connector_runtime(db, request, action="mail")
+
+
+async def authorize_connector_runtime(
+    db: Any, request: Any, *, action: str
+) -> RuntimeActorContext:
+    """Authenticate a direct runtime, never an MCP delegation."""
     try:
         if request.headers.get("X-MCP-User-Id"):
             raise RuntimeActorCredentialError(
-                "mail_delegation", "Mail requires a direct runtime."
+                f"{action}_delegation", "A direct runtime is required."
             )
         token = _required_request_token(request, RUNTIME_ACTOR_HEADER, "sra")
         actor = await _actor_for_access(db, token)
-        if actor.caller_kind not in {"worker", "human", "officer"}:
+        if actor.caller_kind not in {"worker", "human", "officer"} and not (
+            action == "knowledge" and actor.caller_kind == "conference"
+        ):
             raise RuntimeActorCredentialError(
-                "mail_scope", "Unsupported mail caller", actor=actor
+                f"{action}_scope", "Unsupported runtime caller", actor=actor
             )
         await _current_actor(db, actor)
         return actor
     except RuntimeActorCredentialError as error:
-        await _audit_denial(db, request, error, action="mail", project_id=None)
-        raise _http_denial(error, action="mail") from error
+        await _audit_denial(db, request, error, action=action, project_id=None)
+        raise _http_denial(error, action=action) from error

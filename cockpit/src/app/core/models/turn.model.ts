@@ -181,6 +181,34 @@ export interface SystemTurn {
      * the model was given.
      */
     subagentRecovery?: SubagentRecoveryContinuation;
+    /**
+     * Set when the line is a message of another running agent, or the notice
+     * that one of this agent's messages was not read. `content` is the text the
+     * model was given, with the rules around the message.
+     */
+    peerMessage?: PeerMessage;
+}
+
+export interface PeerMessage {
+    kind: 'message' | 'unread';
+    /** Name, address and what the other agent is doing. */
+    from: string;
+    text: string;
+}
+
+const PEER_MESSAGE_RE =
+    /^\[MESSAGE (FROM ANOTHER AGENT|NOT READ)\]\n(?:From: )?([^\n]+)\n\n<message>\n([\s\S]*)\n<\/message>\n/;
+
+/** The parts of a message between agents, as `shared/peer_messages.py` writes it. */
+export function parsePeerMessage(content: string): PeerMessage | null {
+    const found = PEER_MESSAGE_RE.exec(content);
+    if (!found) return null;
+    const unread = found[1] === 'NOT READ';
+    return {
+        kind: unread ? 'unread' : 'message',
+        from: unread ? found[2].replace(/ did not read your message: .*$/, '') : found[2],
+        text: found[3],
+    };
 }
 
 /**
