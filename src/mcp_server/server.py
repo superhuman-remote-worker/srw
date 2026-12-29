@@ -1559,7 +1559,8 @@ async def search_knowledge(
     Uses dense vector + sparse keyword search when embeddings are
     available, falls back to keyword-only search otherwise. Use this
     to find relevant knowledge from previous jobs. Also finds up to five
-    files by their paths and the labels of links in notes.
+    files by their paths, the labels of links in notes and, when a
+    picture model is configured, what the pictures show.
 
     Args:
         project_id: Project UUID

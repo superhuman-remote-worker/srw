@@ -2716,6 +2716,8 @@
     "failed": "Die Anfrage ist fehlgeschlagen. Bitte versuchen Sie es erneut.",
     "words": "Die Suche nach Bedeutung ist nicht verfügbar. Nur Wörter wurden verglichen.",
     "pending": "Die Suche nach Bedeutung erfasst noch nicht alle Notizen ({{count}} fehlen).",
+    "pendingPicture": "1 Bild ist noch nicht bereit.",
+    "pendingPictures": "{{count}} Bilder sind noch nicht bereit.",
     "noMatch": "Keine Notizen entsprechen diesen Filtern.",
     "empty": "Halten Sie in Notizen Ideen, Entscheidungen und Pläne für alle im Projekt fest.",
     "page": "{{current}} von {{total}} Notizen",

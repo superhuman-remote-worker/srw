@@ -4,7 +4,7 @@ import {RouterLink} from '@angular/router';
 import {TranslocoPipe} from '@jsverse/transloco';
 import {Subscription, catchError, map, of, throwError} from 'rxjs';
 import {Base, FileHit, NOTE_TYPES, NoteCard, STATUSES} from '../../core/models/knowledge.model';
-import {Filters, KnowledgeService} from '../../core/services/knowledge.service';
+import {Filters, KnowledgeService, SearchResult} from '../../core/services/knowledge.service';
 import {stripMarkdown} from '../../core/util/strip-markdown';
 import {AppButtonComponent} from '../../ui/button';
 import {AppIconComponent} from '../../ui/icon';
@@ -110,6 +110,12 @@ import {KnowledgeFileResultsComponent} from './knowledge-file-results.component'
         @if (notice() || pending()) {
           <p class="quiet">{{ (notice() ? 'knowledge.words' : 'knowledge.pending') | transloco:{count: pending()} }}</p>
         }
+        @if (filesNotice()) {
+          <p class="quiet">{{ filesNotice() }}</p>
+        }
+        @if (pendingFiles()) {
+          <p class="quiet">{{ (pendingFiles() === 1 ? 'knowledge.pendingPicture' : 'knowledge.pendingPictures') | transloco:{count: pendingFiles()} }}</p>
+        }
         @if (error()) {
           <div class="row error">{{ 'knowledge.failed' | transloco }}
             <app-button variant="secondary" (clicked)="load(!!cursor())">{{ 'knowledge.retry' | transloco }}</app-button>
@@ -128,8 +134,9 @@ import {KnowledgeFileResultsComponent} from './knowledge-file-results.component'
       @if (files().length) {
         <section class="files stack">
           <div class="row">
-            <h3 aria-live="polite">{{ (filesOnly() ? 'knowledge.results' : 'knowledge.files') | transloco }} ({{ files().length }})</h3>
-            @if (files().length >= 5 && expansion() !== 'done') {
+            @let canExpand = files().length >= 5 && expansion() !== 'done';
+            <h3 aria-live="polite">{{ (filesOnly() ? 'knowledge.results' : 'knowledge.files') | transloco }}@if (!canExpand) { ({{ files().length }})}</h3>
+            @if (canExpand) {
               <app-button class="end" size="sm" variant="secondary" [disabled]="expansion() === 'busy'"
                 (clicked)="showAll()">
                 {{ (expansion() === 'busy' ? 'knowledge.searching' : 'knowledge.showAll') | transloco }}
@@ -196,6 +203,8 @@ export class KnowledgeListComponent implements OnChanges {
   readonly shifted = signal(false);
   readonly notice = signal(false);
   readonly pending = signal(0);
+  readonly filesNotice = signal<string | null>(null);
+  readonly pendingFiles = signal(0);
   readonly busy = signal(false);
   readonly error = signal(false);
   filters: Filters = {};
@@ -238,11 +247,17 @@ export class KnowledgeListComponent implements OnChanges {
     this.load();
   }
 
+  private setFiles(result?: SearchResult) {
+    this.files.set(result?.files ?? []);
+    this.filesNotice.set(result?.files_notice ?? null);
+    this.pendingFiles.set(result?.pending_files ?? 0);
+  }
+
   showAll() {
     this.expansion.set('busy');
     this.moreFiles = this.api.search(this.base().id, this.searchTerm, this.filters, {kind: ['file']}).subscribe({
       next: result => {
-        this.files.set(result.files ?? []);
+        this.setFiles(result);
         this.expansion.set('done');
       },
       error: () => this.expansion.set('error'),
@@ -252,7 +267,7 @@ export class KnowledgeListComponent implements OnChanges {
   load(more = false) {
     this.request?.unsubscribe();
     this.moreFiles?.unsubscribe();
-    this.files.set([]);
+    this.setFiles();
     this.expansion.set('idle');
     this.error.set(false);
     this.busy.set(true);
@@ -280,7 +295,7 @@ export class KnowledgeListComponent implements OnChanges {
       return;
     }
     const request = query ? this.api.search(base, query, this.filters).pipe(map(result => {
-      this.files.set(result.files ?? []);
+      this.setFiles(result);
       this.notice.set(!!result.notice);
       this.pending.set(result.pending);
       const notes = result.hits.map(({note, section, snippet}) => ({...note, section, preview: snippet}));

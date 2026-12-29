@@ -86,6 +86,7 @@ class Embeddings:
     """Meaning as a handful of topics: a stand-in for the embedding server."""
 
     model, expected_dimensions = "model-a", 4096
+    catalog_model, profile_fingerprint, recipe = model, None, "none"
     topics = ("party guests neighbours celebration", "milk bread shopping food")
 
     def __init__(self):
@@ -148,6 +149,9 @@ class People:
             "scopes": list(scopes),
         }
         return token
+
+    async def resolve_default_for_capability(self, capability):
+        return None
 
     async def get_auth_token_by_hash(self, digest):
         return self.tokens.get(digest)

@@ -795,7 +795,9 @@ def test_knowledge_search_files(srw, installation, user, knowledge):
     names = srw(token, "kb", "search", "milk", "--mode", "words", "-o", "name")
     assert names.out.splitlines()[-1] == "file/knowledge/milk.png"
     notes = srw(token, "kb", "search", "milk", "--kind", "note", "-o", "json")
-    assert json.loads(notes.out)["files"] == []
+    answer = json.loads(notes.out)
+    assert answer["files"] == []
+    assert answer["files_notice"] is None and answer["pending_files"] == 0
 
 
 def test_a_token_for_one_knowledge_base_opens_no_other(

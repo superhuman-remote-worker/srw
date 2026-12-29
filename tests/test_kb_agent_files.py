@@ -237,6 +237,17 @@ def test_search_overlaps_notes_refreshes_and_shows_three_files(run):
     }
 
 
+def test_only_visual_matches_are_uncertain(run):
+    ctx, fake = run
+    hits = [result(ctx, i) for i in range(5)]
+    hits[1]["picture_only"] = True
+    fake.return_value = httpx.Response(200, json={"files": hits})
+    lines = tools(ctx)["kb_search"].invoke({"query": "bowl"}).splitlines()
+    assert lines[-2].startswith("may show it — knowledge/pics/IMG_2042.jpg")
+    assert sum("may show it" in line for line in lines) == 1
+    assert sum("knowledge/pics" in line for line in lines) == 3
+
+
 def test_search_without_notes_and_filtered_or_unavailable_search(run):
     ctx, fake = run
     ctx.knowledge_store.search_chunks.return_value = []

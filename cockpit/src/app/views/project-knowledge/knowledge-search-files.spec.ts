@@ -127,8 +127,12 @@ describe('Knowledge files', () => {
     component.filters = {status: 'active'};
     const req = run(' tea ');
     expect(req.request.body.kind).toBeUndefined();
-    req.flush({hits: [{note, snippet: 'brew tea'}], files: pictures.slice(0, 5)});
+    const notice = 'Pictures were searched by name only, because the picture model did not answer';
+    req.flush({hits: [{note, snippet: 'brew tea'}], files: pictures.slice(0, 5), files_notice: notice, pending_files: 3});
     render();
+    expect(host.querySelector('.files h3')?.textContent?.trim()).toBe('Files');
+    expect(host.textContent).toContain(notice);
+    expect(host.textContent).toContain('3 pictures are not ready yet');
     const more = () => {
       host.querySelector<HTMLButtonElement>('.files button')!.click();
       return http.expectOne(search);
@@ -140,8 +144,11 @@ describe('Knowledge files', () => {
     render();
     expect(host.textContent).toContain(en.knowledge.failed);
     expect(host.querySelectorAll('.tile')).toHaveLength(5);
-    more().flush({hits: [], files: pictures});
+    more().flush({hits: [], files: pictures, pending_files: 1});
     render();
+    expect(host.querySelector('.files h3')?.textContent).toContain('Files (7)');
+    expect(host.textContent).not.toContain(notice);
+    expect(host.textContent).toContain('1 picture is not ready yet');
     expect(host.querySelector('.card')?.textContent).toContain('brew tea');
     expect(host.querySelectorAll('.tile')).toHaveLength(7);
     expect(host.querySelector('.files button')).toBeNull();
@@ -152,6 +159,7 @@ describe('Knowledge files', () => {
     run('lemon').flush({hits: []});
     render();
     expect(late.cancelled).toBe(true);
+    expect(host.textContent).not.toContain("not ready yet");
     expect(host.querySelector('.files')).toBeNull();
   });
 
@@ -209,6 +217,7 @@ describe('Knowledge files', () => {
     const late = open(pdf.path);
     open('knowledge/old.png').flush({files: [photo]});
     expect(late.cancelled).toBe(true);
+    expect(host.textContent).not.toContain("not ready yet");
     render();
     expect(host.textContent).toContain('There is no file at knowledge/old.png');
     expect(host.querySelector('img, button')).toBeNull();

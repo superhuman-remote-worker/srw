@@ -1551,13 +1551,21 @@ Files do not contribute to either count.
 
 The `files` list holds up to five results alongside the notes. With
 `"kind": "note"` it is empty. With `"kind": "file"`, `limit` applies to files,
-`hits` is empty and SRW skips embedding the question.
+`hits` is empty and only the picture model can receive the question.
 
 * In `words` and `hybrid` modes, SRW looks for words in paths and link labels.
   It recognises English and German word forms and ignores stop words in
-  either language. A file must match at least half the remaining words.
+  either language. A name or label match needs at least half the remaining words.
   In a files-only search, one word is enough. More matching words rank
   first, then rarer words, then newer files.
+* In `hybrid` mode, a configured picture model also finds JPEG, PNG, GIF
+  and WebP files by what they show. Only pictures indexed with the current
+  model and settings qualify. Ordinary searches apply the model's minimum
+  cosine similarity (`min_score`) to this part. A files-only search includes
+  the nearest pictures even below that score.
+* SRW combines the two rankings by adding `1 / (60 + rank)` for each list
+  where a file appears. Ranks start at 1. Two paths to the same picture
+  count separately.
 * In `exact` and `regex` modes, SRW compares the text or pattern with each
   label and the path below `knowledge/`, ignoring case.
 * Files count as active. A type, tag or header filter excludes them.
@@ -1571,9 +1579,18 @@ of them, active notes first, each with `id`, `title` and `label` (or `null`).
 Use `GET /api/knowledge/bases/{kb_id}/files/{path}` to read the current file.
 Search and links reflect the last index update.
 
-`mode` in the answer is the one that ran. When the search by meaning is not
-available it is `words`, and `notice` says why. `pending` counts the notes that
-cannot be found by meaning yet.
+`mode`, `notice` and `pending` describe the note search. When meaning is
+unavailable, `mode` is `words` and `notice` says why. `pending` counts the
+notes that cannot be found by meaning yet.
+
+The answer always includes `files_notice` and `pending_files`.
+`files_notice` is normally `null`. It explains when the picture model
+did not answer and only names and labels were searched, or when the model
+has no minimum score. Both models have five seconds together to embed the
+question. When they are the same model, SRW asks once.
+`pending_files` counts matching picture paths in the selected bases and
+filters still waiting for a vector, excluding permanent failures. Without
+a picture model the notice is `null` and the count is zero.
 
 ### Write notes
 

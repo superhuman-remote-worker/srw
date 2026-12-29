@@ -13,6 +13,7 @@ import asyncio
 import base64
 import binascii
 import json
+import logging
 import mimetypes
 import re
 import uuid
@@ -21,6 +22,7 @@ from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from time import perf_counter
 from typing import Any
 
 import asyncpg
@@ -51,6 +53,7 @@ from shared.runtime.services.knowledge_queries import (
     PropertyFilter,
     SearchWeights,
     find_files,
+    find_pictures,
     list_notes_page,
     read_file_links,
     read_links,
@@ -60,6 +63,8 @@ from shared.runtime.services.knowledge_queries import (
     unknown_properties,
 )
 from shared.runtime.services.knowledge_store import KnowledgeStore, json_object
+
+logger = logging.getLogger(__name__)
 
 #: How long a search waits for the embedding of its query before it goes on
 #: with the words alone.
@@ -408,21 +413,58 @@ async def get_note(
 # =============================================================================
 
 
-class _TimedEmbeddings:
-    """The embedding service with a limit on how long a query may wait for it.
+@dataclass
+class _QueryEmbedding:
+    """Let KnowledgeStore handle a failed request just as it does for agents."""
 
-    A person or an application waits for this search. The provider client waits
-    minutes for a stuck server; the store turns the timeout into a search by
-    words.
-    """
-
-    def __init__(self, service: Any):
-        self._service = service
+    service: Any
+    result: list[float] | Exception | None = None
 
     async def embed_query(self, text: str) -> list[float]:
-        return await asyncio.wait_for(
-            self._service.embed_query(text), QUERY_EMBEDDING_TIMEOUT_SECONDS
-        )
+        if isinstance(self.result, Exception):
+            raise self.result
+        assert self.result is not None
+        return self.result
+
+
+async def search_embeddings(
+    dependencies: KnowledgeBaseDependencies,
+    query: str,
+    *,
+    notes: bool,
+    files: bool,
+    hybrid: bool,
+    timeout: float,
+) -> tuple[_QueryEmbedding | None, _QueryEmbedding | None]:
+    """Start both requests together. A shared model still has two storage lengths."""
+    text = await embedding_service(dependencies) if notes and hybrid else None
+    pictures = None
+    if files:
+        try:
+            pictures = await kb_index.build_kb_picture_service(
+                dependencies.knowledge_index
+            )
+        except Exception as exc:
+            dependencies.logger.warning("No picture embedding service: %s", exc)
+    note = _QueryEmbedding(text) if text else None
+    picture = _QueryEmbedding(pictures) if pictures else None
+    if not hybrid:
+        return note, picture
+    deadline = asyncio.get_running_loop().time() + timeout
+
+    async def embed(target: _QueryEmbedding) -> None:
+        try:
+            async with asyncio.timeout_at(deadline):
+                target.result = await target.service.embed_query(query)
+        except Exception as exc:
+            target.result = exc
+
+    if note and picture and pictures.same_model(text):
+        await embed(picture)
+        note.result = picture.result
+    else:
+        await asyncio.gather(*(embed(target) for target in (note, picture) if target))
+    return note, picture
 
 
 def _excerpt(content: str, query: str) -> str:
@@ -450,6 +492,7 @@ async def search(
     body: KnowledgeSearch,
     *,
     dependencies: KnowledgeBaseDependencies,
+    agent: bool = False,
 ) -> dict[str, Any]:
     """Search ``bases``: by meaning and words, by words, or line by line.
 
@@ -457,23 +500,50 @@ async def search(
     same notes in the same order. Without ``status`` only active notes count,
     as for the agents.
     """
-    answer = await _search_notes(bases, body, dependencies=dependencies)
-    answer["files"] = await search_files(bases, body, dependencies=dependencies)
-    return answer
+    query = body.query.strip()
+    if not query:
+        raise _invalid("query must not be empty")
+    filters = body if body.status else body.model_copy(update={"status": ["active"]})
+    wanted = note_filter(filters)
+    ids = _file_ids(bases, body)
+    only = "note" not in body.kind
+    note, picture = await search_embeddings(
+        dependencies,
+        query,
+        notes=bool(bases) and not only and not agent,
+        files=bool(ids),
+        hybrid=body.mode == "hybrid",
+        timeout=QUERY_EMBEDDING_TIMEOUT_SECONDS,
+    )
+    answer = {}
+    if not agent:
+        answer = await _search_notes(
+            bases, body, wanted, note, dependencies=dependencies
+        )
+    files = await search_file_index(
+        dependencies.vector_db,
+        ids,
+        body.query,
+        mode=body.mode,
+        wanted=wanted,
+        files_only=only,
+        limit=body.limit if only else 5,
+        picture=picture,
+        agent=agent,
+    )
+    return {**answer, **files.answer()}
 
 
 async def _search_notes(
     bases: Sequence[KnowledgeBase],
     body: KnowledgeSearch,
+    wanted: NoteFilter,
+    embedding: _QueryEmbedding | None,
     *,
     dependencies: KnowledgeBaseDependencies,
 ) -> dict[str, Any]:
     query = body.query.strip()
-    if not query:
-        raise _invalid("query must not be empty")
     by_id = {kb.id: kb for kb in bases}
-    filters = body if body.status else body.model_copy(update={"status": ["active"]})
-    wanted = note_filter(filters)
     answer: dict[str, Any] = {"mode": body.mode, "notice": None, "hits": []}
     if not by_id:
         return {**answer, "pending": 0, "unknown_properties": []}
@@ -487,10 +557,8 @@ async def _search_notes(
     if body.mode in _LINE_MODES:
         return {**answer, **await _search_lines(by_id, body, wanted, dependencies)}
 
-    service = await embedding_service(dependencies) if body.mode == "hybrid" else None
-    store = KnowledgeStore(
-        db=db, embedding_service=_TimedEmbeddings(service) if service else None
-    )
+    service = embedding.service if embedding else None
+    store = KnowledgeStore(db=db, embedding_service=embedding)
     found = await store.find_notes(
         kb_ids,
         query,
@@ -554,33 +622,39 @@ def _file_media_type(path: str) -> str:
     return mimetypes.guess_type(path)[0] or "application/octet-stream"
 
 
-async def search_files(
-    bases: Sequence[KnowledgeBase],
-    body: KnowledgeSearch,
-    *,
-    dependencies: KnowledgeBaseDependencies,
-) -> list[dict]:
-    """Search the files of the bases the caller has already been allowed to read."""
-    ids = [kb.id for kb in bases if kb.connector is None]
+class _FileResults(list[dict]):
+    notice: str | None = None
+    pending: int = 0
+
+    def answer(self) -> dict:
+        return {
+            "files": self,
+            "files_notice": self.notice,
+            "pending_files": self.pending,
+        }
+
+
+def _file_ids(bases: Sequence[KnowledgeBase], body: KnowledgeSearch) -> list[uuid.UUID]:
     if (
-        not ids
-        or "file" not in body.kind
+        "file" not in body.kind
         or body.type
         or body.tag
         or body.properties
         or (body.status and "active" not in body.status)
     ):
         return []
-    only = "note" not in body.kind
-    return await search_file_index(
-        dependencies.vector_db,
-        ids,
-        body.query,
-        mode=body.mode,
-        wanted=note_filter(body),
-        files_only=only,
-        limit=body.limit if only else 5,
-    )
+    return [kb.id for kb in bases if kb.connector is None]
+
+
+async def search_files(
+    bases: Sequence[KnowledgeBase],
+    body: KnowledgeSearch,
+    *,
+    dependencies: KnowledgeBaseDependencies,
+) -> list[dict]:
+    """Agents already search notes themselves, with their own model."""
+    result = await search(bases, body, dependencies=dependencies, agent=True)
+    return result["files"]
 
 
 async def search_file_index(
@@ -592,23 +666,77 @@ async def search_file_index(
     wanted: NoteFilter = NoteFilter(),
     files_only: bool = False,
     limit: int = 5,
-) -> list[dict]:
+    picture: _QueryEmbedding | None = None,
+    agent: bool = False,
+) -> _FileResults:
     """The project route and the knowledge base API read the same index."""
+    if not ids:
+        return _FileResults()
     pattern = mode in _LINE_MODES
-    with _pattern_errors():
-        matches = await find_files(
-            db,
-            ids,
-            query if pattern else sorted(set(file_words(query).split())),
-            wanted,
-            regex=mode == "regex",
-            files_only=files_only,
-            limit=limit,
-        )
-    return await _merge_files(db, [matches], limit)
+    # Fuse before the final cut: second place in both lists can beat either first.
+    depth = 50 if picture and mode == "hybrid" else limit
+    try:
+        with _pattern_errors():
+            matches = await find_files(
+                db,
+                ids,
+                query if pattern else sorted(set(file_words(query).split())),
+                wanted,
+                regex=mode == "regex",
+                files_only=files_only,
+                limit=depth,
+            )
+    except asyncpg.UndefinedTableError:
+        return _FileResults()
+
+    nearby = []
+    notice = None
+    pending = 0
+    if picture:
+        model = picture.service
+        vector = None
+        if mode == "hybrid":
+            if isinstance(picture.result, Exception):
+                notice = "Pictures were searched by name only, because the picture model did not answer"
+            else:
+                vector = model.short_query(picture.result)
+                if model.min_score is None:
+                    notice = "Closest pictures; this model has no lowest score"
+        start = perf_counter()
+        try:
+            rows = await find_pictures(
+                db, ids, kb_index.picture_stamp(model), vector, wanted, depth
+            )
+        except asyncpg.UndefinedTableError:
+            # During an upgrade the name index may predate the vector table.
+            rows = []
+        if rows:
+            pending = rows[0]["pending_files"]
+        if mode == "hybrid":
+            logger.debug(
+                "Picture search compared %d vectors in %.1f ms",
+                rows[0]["compared"] if rows else 0,
+                (perf_counter() - start) * 1000,
+            )
+            nearby = [
+                row
+                for row in rows
+                if row["distance"] is not None
+                and (
+                    files_only
+                    or model.min_score is None
+                    or 1 - row["distance"] >= model.min_score
+                )
+            ]
+    files = await _merge_files(db, [matches, nearby], limit, agent=agent)
+    files.notice = notice
+    files.pending = pending
+    return files
 
 
-async def _merge_files(db: Any, parts: Sequence[list], limit: int) -> list[dict]:
+async def _merge_files(
+    db: Any, parts: Sequence[list], limit: int, *, agent: bool = False
+) -> _FileResults:
     """Fuse the ranked lists by place, keeping paths in different bases apart."""
     results = {}
     scores = defaultdict(float)
@@ -617,9 +745,10 @@ async def _merge_files(db: Any, parts: Sequence[list], limit: int) -> list[dict]
             key = row["kb_id"], row["path"]
             results[key] = row
             scores[key] += 1 / (SearchWeights.rrf_k + rank)
+    named = {(row["kb_id"], row["path"]) for row in parts[0]} if agent else set()
     keys = sorted(scores, key=scores.__getitem__, reverse=True)[:limit]
     links = await read_file_links(db, keys)
-    files = []
+    files = _FileResults()
     for key in keys:
         row = results[key]
         files.append(
@@ -635,6 +764,8 @@ async def _merge_files(db: Any, parts: Sequence[list], limit: int) -> list[dict]
                 "links": links[key],
             }
         )
+        if agent and key not in named:
+            files[-1]["picture_only"] = True
     return files
 
 
@@ -943,6 +1074,7 @@ __all__ = [
     "refresh",
     "repository",
     "search",
+    "search_embeddings",
     "search_file_index",
     "search_files",
     "storage_unavailable",

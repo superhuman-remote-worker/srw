@@ -12,8 +12,10 @@ export interface Filters {
   tag?: string;
 }
 
-interface SearchResult {
+export interface SearchResult {
   files?: FileHit[];
+  files_notice?: string | null;
+  pending_files?: number;
   hits: {note: NoteCard; snippet: string; section: string | null}[];
   notice: string | null;
   pending: number;

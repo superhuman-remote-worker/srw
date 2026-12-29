@@ -2716,6 +2716,8 @@
     "failed": "Could not complete the request. Please try again.",
     "words": "Search by meaning is unavailable. Only words were compared.",
     "pending": "Search by meaning still misses {{count}} notes.",
+    "pendingPicture": "1 picture is not ready yet.",
+    "pendingPictures": "{{count}} pictures are not ready yet.",
     "noMatch": "No notes match these filters.",
     "empty": "Use notes to share ideas, decisions and plans with everyone in this project.",
     "page": "{{current}} of {{total}} notes",

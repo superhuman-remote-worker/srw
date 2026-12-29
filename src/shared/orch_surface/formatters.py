@@ -3282,6 +3282,14 @@ def format_knowledge_search(data: dict[str, Any]) -> str:
         lines.append(data["notice"])
     if data.get("pending"):
         lines.append(f"Notes pending embedding: {data['pending']}")
+    if data.get("files_notice"):
+        lines.append(data["files_notice"])
+    if count := data.get("pending_files"):
+        lines.append(
+            "1 picture is not ready yet."
+            if count == 1
+            else f"{count} pictures are not ready yet."
+        )
     for i, hit in enumerate(hits, 1):
         note = hit["note"]
         lines.append(

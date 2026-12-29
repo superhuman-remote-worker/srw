@@ -345,7 +345,7 @@ srw kb list Home --tag family --sort title              # the notes of one
 srw kb list Home --property 'due<=2027-01-31' --sort property.due
 srw kb get Home shopping                                # a note's text
 srw kb search 'how do we renew certificates'            # by meaning and words
-srw kb search --kind file receipts --kb Home --limit 10 # file names and link labels
+srw kb search --kind file receipts --kb Home --limit 10 # files including similar pictures
 srw kb search --kind note receipts -o name              # note IDs only
 srw kb search --mode exact --kb Home -- '- [ ]'         # every open item, with its line
 
@@ -370,6 +370,10 @@ srw kb restore Home shopping                            # undo the deletion
 `srw kb search` shows up to five matching files after the notes. Each path
 comes with its size and, when available, a label and the IDs of notes that
 show it. Use `--kind file` to search files alone and apply `--limit` to them.
+If a picture model is configured, this includes the closest pictures even
+when the match is weak. Use `--mode words` for names and link labels alone.
+Picture search notices and the number of pictures still waiting for the
+model go to standard error.
 Use `--kind note` for notes alone. Giving both flags searches both.
 With `-o name`, `file/knowledge/…` lines follow the `note/ID` lines.
 Older servers can still search notes if you leave out `--kind`.
