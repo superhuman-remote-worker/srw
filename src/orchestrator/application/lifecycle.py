@@ -857,6 +857,7 @@ async def stop_application(
     10. provider mints still running (C5,
         ``connector_minted_credentials.settle_background_mints``), waited for
         a bounded time so what a provider minted is recorded for its revoke.
+    11. queued usage writes finish before the audit store closes.
 
     Work that provisions or awaits other work is stopped before the leaf work
     it may be waiting on. A drain that fails is logged and the next one still
@@ -921,6 +922,9 @@ async def stop_application(
             ),
         ),
     )
+    # Let queued usage writes finish before either database pool closes.
+    if resources.usage_ledger is not None:
+        drains += (("usage writes", resources.usage_ledger.drain),)
     for label, drain in drains:
         try:
             await drain()

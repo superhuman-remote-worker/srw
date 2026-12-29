@@ -439,6 +439,7 @@ async def probe_picture_model(
     from shared.runtime.services.embedding_service import (
         EmbeddingInvalidVectorError,
         single_vector,
+        usable_vector,
     )
 
     url = base_url.rstrip("/") + "/embeddings"
@@ -513,14 +514,16 @@ async def probe_picture_model(
                     "The model returned vectors of different lengths for the four examples.",
                     shown,
                 )
-            norm = math.hypot(*vector)
-            if not norm:
+            if not usable_vector(vector):
                 return ProbeResult(
                     False,
                     status,
-                    "The model returned only zeros. It did not read the example.",
+                    "The model returned only zeros. It did not read the example."
+                    if not any(vector)
+                    else "The model returned a vector that cannot be searched in half precision.",
                     shown,
                 )
+            norm = math.hypot(*vector)
             vectors.append([n / norm for n in vector])
 
     red, blue, red_text, blue_text = vectors

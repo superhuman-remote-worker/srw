@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import sys
 import time
 from contextlib import suppress
@@ -31,6 +32,7 @@ from orchestrator.services.media_detection import SVG, detect_media, image_signa
 
 logger = logging.getLogger(__name__)
 _DAMAGED = "The file is damaged"
+_MEMORY_ERROR = "This picture needs too much memory"
 _SERVER_ERROR = "The picture model had trouble reading this picture"
 _TIMEOUT = 20
 
@@ -41,6 +43,10 @@ class BadPicture(Exception):
 
 class Busy(Exception):
     """Give the claim back without spending a try."""
+
+
+class DecoderOutOfMemory(Exception):
+    """The child could not allocate its grant."""
 
 
 class ForgeUnavailable(Exception):
@@ -81,10 +87,16 @@ async def shrink(data: bytes, budget: FileBudget) -> bytes:
             stderr=asyncio.subprocess.DEVNULL,
         )
         async with asyncio.timeout(_TIMEOUT):
-            for start in range(0, len(data), MB):
-                proc.stdin.write(memoryview(data)[start : start + MB])
-                await proc.stdin.drain()
-            pixels, cost = map(int, (await proc.stdout.readline()).split())
+            # An allocation failure while reading can close the pipe early.
+            # Check the exit status even if the input did not all fit.
+            with suppress(ConnectionError):
+                for start in range(0, len(data), MB):
+                    proc.stdin.write(memoryview(data)[start : start + MB])
+                    await proc.stdin.drain()
+            header = await proc.stdout.readline()
+            if not header and await proc.wait() == os.EX_TEMPFAIL:
+                raise DecoderOutOfMemory
+            pixels, cost = map(int, header.split())
             extra = cost - 32 * MB
             if extra < 0 or held + extra + len(data) > budget.capacity:
                 raise BadPicture(f"Too many pixels ({pixels / 1_000_000:g} million)")
@@ -92,6 +104,8 @@ async def shrink(data: bytes, budget: FileBudget) -> bytes:
                 raise Busy
             held += extra
             jpeg, _ = await proc.communicate(b"+")
+            if proc.returncode == os.EX_TEMPFAIL:
+                raise DecoderOutOfMemory
             if proc.returncode or not jpeg:
                 raise BadPicture(_DAMAGED)
             return jpeg
@@ -167,13 +181,14 @@ class KbPictureEmbedder(EmbedderBell):
             error = "The model does not accept pictures. Test it in Admin → Models."
         elif status and 500 <= status < 600:
             error = _SERVER_ERROR
-            if row["embed_error"] != error:
-                attempts = 1
-            if (
-                attempts >= 3
-                and await queue.worked(db, row["stamp"])
-                and not await queue.other_failures(db, row, error)
-            ):
+            # Only a peer success between failures distinguishes a bad
+            # picture from a continued outage, including across replicas.
+            attempts = 0
+            if row["embed_error"] == error and row["embed_result_at"] is not None:
+                attempts = row["embed_attempts"]
+                if await queue.worked(db, row["stamp"], since=row["embed_result_at"]):
+                    attempts += 1
+            if attempts >= 3:
                 await queue.finish(db, row, error=error, attempts=attempts)
                 return
         elif status in (401, 403, 404):
@@ -234,7 +249,20 @@ class KbPictureEmbedder(EmbedderBell):
                 try:
                     jpeg = await prepare(row, index, budget)
                 except Busy:
-                    return POLL_SECONDS
+                    await queue.release(db, [row], delay=POLL_SECONDS)
+                except DecoderOutOfMemory:
+                    attempts = (
+                        row["embed_attempts"] + 1
+                        if row["embed_error"] == _MEMORY_ERROR
+                        else 1
+                    )
+                    await queue.finish(
+                        db,
+                        row,
+                        error=_MEMORY_ERROR,
+                        attempts=attempts,
+                        delay=retry_delay(attempts) if attempts < 3 else None,
+                    )
                 except ForgeUnavailable:
                     await queue.finish(
                         db,
@@ -246,13 +274,22 @@ class KbPictureEmbedder(EmbedderBell):
                 except BadPicture as exc:
                     await queue.finish(db, row, error=str(exc))
                 else:
-                    if not await selected():
-                        return 0
                     if not await queue.current(db, row):
+                        return 0
+                    # The endpoint and its settings can change under the same ID.
+                    current = await knowledge_index.build_kb_picture_service(index)
+                    if (
+                        current is None
+                        or not service.same_model(current)
+                        or current.base_url != service.base_url
+                        or current.api_key != service.api_key
+                        or current.tls_pin != service.tls_pin
+                        or current.min_score != service.min_score
+                    ):
                         return 0
                     try:
                         vector = await asyncio.wait_for(
-                            service.embed_picture(
+                            current.embed_picture(
                                 jpeg, "image/jpeg", project_id=str(row["kb_id"])
                             ),
                             REQUEST_TIMEOUT_SECONDS,

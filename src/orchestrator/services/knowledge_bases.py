@@ -38,7 +38,11 @@ from orchestrator.services.kb_files import (
 )
 from orchestrator.services import kb_pictures, knowledge_index as kb_index
 from orchestrator.services.kb_forge import KbForgeConfigurationError, kb_client_for_repo
-from orchestrator.services.kb_reindex import knowledge_blob_map, resolve_kb_repo
+from orchestrator.services.kb_reindex import (
+    indexable_file,
+    knowledge_blob_map,
+    resolve_kb_repo,
+)
 from shared.commit_turns import CommitTurns
 from shared.runtime.knowledge.chunker import embedding_version_for_service
 from shared.runtime.knowledge.note_header import as_list
@@ -1062,8 +1066,10 @@ async def list_files(
             file["pending"] = reason is None and (
                 row is None or row["blob_sha"] != version
             )
-        elif state := kb_pictures.file_state(
-            path, version, pictures, service is not None
+        elif indexable_file(entry) and (
+            state := kb_pictures.file_state(
+                path, version, pictures, service is not None
+            )
         ):
             file["index"] = state
         files.append(file)

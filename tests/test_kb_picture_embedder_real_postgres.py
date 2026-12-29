@@ -10,10 +10,13 @@ import pytest_asyncio
 from PIL import Image
 
 from orchestrator.services import kb_picture_embedder as worker
-from orchestrator.services import kb_pictures, knowledge_index
+from orchestrator.services import kb_pictures, knowledge_bases, knowledge_index
 from orchestrator.services.kb_files import FileBudget, MB
+from orchestrator.services.llm_endpoint_probe import probe_picture_model
 from orchestrator.services.usage_ledger import UsageLedger, UsageRates
-from tests._forge_fake import blob_id
+from shared.runtime.services.embedding_service import usable_vector
+from tests import test_media_embedding as catalog
+from tests._forge_fake import Symlink, blob_id
 from tests._kb_api import (  # noqa: F401
     BASE,
     CONNECTED,
@@ -25,6 +28,7 @@ from tests._kb_api import (  # noqa: F401
     stage,
 )
 from tests._picture_model import PictureModel
+from tests.test_officer_loop_real_postgres import db, pg  # noqa: F401
 
 PHOTO = "knowledge/photo.png"
 
@@ -91,6 +95,209 @@ async def desk(api):
         await push({PHOTO: picture()})
         yield api
         assert api.budget.available == api.budget.capacity
+
+
+@pytest.mark.asyncio
+async def test_endpoint_edit_during_read_releases_the_batch(desk, db, monkeypatch):  # noqa: F811
+    await catalog.seed(db, catalog.settings(desk.server, [catalog.MEDIA], pin=True))
+    desk.server.calls.clear()
+    desk.index = replace(
+        desk.index,
+        store=db,
+        inject_system_kb_embedding_profile=catalog.index(
+            db, monkeypatch
+        ).inject_system_kb_embedding_profile,
+    )
+    await desk.push({"knowledge/b.png": picture("blue")})
+    row = await db.find_model_by_model_id("embeddinggemma-2-colours")
+    read = desk.forge.read_blob
+    with PictureModel() as replacement:
+
+        async def change(*args, **kwargs):
+            blob = await read(*args, **kwargs)
+            await db.update_system_llm_endpoint(
+                str(row["provider_ref"]), base_url=replacement.base_url
+            )
+            return blob
+
+        with patch.object(desk.forge, "read_blob", change):
+            await desk.step()
+        assert not desk.server.calls and not replacement.calls
+        assert all(r["embed_after"] is None for r in await desk.rows())
+        await desk.step()
+        assert len(replacement.calls) == 2 and not desk.server.calls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("settings", [{"api": "messages"}, {"min_score": 0.65}])
+async def test_settings_change_under_the_same_id(desk, settings):
+    read = desk.forge.read_blob
+
+    async def change(*args, **kwargs):
+        blob = await read(*args, **kwargs)
+        desk.people.find_model_by_model_id.return_value = {
+            "params_json": {"embedding": settings}
+        }
+        return blob
+
+    with patch.object(desk.forge, "read_blob", change):
+        await desk.step()
+    assert not desk.server.calls
+    await desk.step()
+    [call] = desk.server.calls
+    assert call["form"] == settings.get("api", "content")
+
+
+@pytest.mark.asyncio
+async def test_excluded_blobs_never_say_pending(desk):
+    excluded = {
+        "knowledge/.skip/hidden.png": picture(),
+        "knowledge/alias.jpg": Symlink("photo.png"),
+        "knowledge/" + "x" * 1000 + ".png": picture(),
+    }
+    await desk.push(excluded)
+    await desk.step()
+    for pin, expected in (("palette", "ready"), (None, "off")):
+        desk.pin = pin
+        files = await desk.files()
+        assert files[PHOTO]["embedding"] == expected
+        assert all(files[path] is None for path in excluded)
+
+
+@pytest.mark.asyncio
+async def test_busy_large_picture_leaves_room_for_the_next(desk):
+    large = "knowledge/new.png"
+    await desk.push({large: picture("lime", (4000, 3000))})
+    await desk.pool.execute(
+        "UPDATE knowledge_files SET changed_at=now()+interval '1 hour' WHERE path=$1",
+        large,
+    )
+    assert desk.budget.try_acquire(176 * MB)
+    reads = desk.forge.reads
+    try:
+        await desk.step()
+        await desk.step()
+        assert desk.forge.reads == reads + 2
+        assert (await desk.files())[PHOTO]["embedding"] == "ready"
+        [busy] = [r for r in await desk.rows() if r["embedding"] is None]
+        assert (
+            not busy["embed_attempts"]
+            and busy["embed_after"]
+            and not busy["embed_error"]
+        )
+    finally:
+        desk.budget.release(176 * MB)
+    await desk.retry()
+    await desk.step()
+    assert (await desk.files())[large]["embedding"] == "ready"
+
+
+@pytest.mark.asyncio
+async def test_valid_large_png(desk):
+    await desk.push({PHOTO: picture("lime", (5000, 4000))})
+    await desk.step()
+    assert (await desk.files())[PHOTO]["embedding"] == "ready"
+
+
+@pytest.mark.asyncio
+async def test_memory_error_before_the_child_finishes_reading(monkeypatch):
+    create = asyncio.create_subprocess_exec
+
+    async def early_exit(*args, **kwargs):
+        return await create(
+            args[0], "-c", "import os; os._exit(os.EX_TEMPFAIL)", **kwargs
+        )
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", early_exit)
+    budget = FileBudget()
+    with pytest.raises(worker.DecoderOutOfMemory):
+        await worker.shrink(picture() + bytes(2 * MB), budget)
+    assert budget.available == budget.capacity
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "method,error",
+    [
+        ("open", "MemoryError"),
+        ("Image.load", "MemoryError"),
+        ("Image.load", "OSError('out of memory when reading image file')"),
+    ],
+)
+async def test_child_memory_error_retries_then_explains(
+    desk, monkeypatch, method, error
+):
+    create = asyncio.create_subprocess_exec
+
+    async def limited(*args, **kwargs):
+        # Fail in the real child, either opening the header or loading pixels.
+        script = f"""
+import runpy
+from PIL import Image
+def fail(*args, **kwargs):
+    raise {error}
+Image.{method} = fail
+runpy.run_module('kb_picture_decode', run_name='__main__')
+"""
+        return await create(args[0], "-sB", "-c", script, *args[-4:], **kwargs)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", limited)
+    for attempt in (1, 2, 3):
+        await desk.retry()
+        await desk.step()
+        [row] = await desk.rows()
+        assert row["final"] == (attempt == 3)
+        assert row["embed_attempts"] == attempt
+        assert row["embed_error"] == "This picture needs too much memory"
+        assert (row["embed_after"] is None) == row["final"]
+    assert not desk.server.calls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("factor", [100_000, 1e-10])
+async def test_probe_rejects_vectors_unusable_in_half_precision(desk, factor):
+    normal = desk.server._embed
+
+    def scaled(*args):
+        status, body = normal(*args)
+        entry = body["data"][0]
+        entry["embedding"] = [v * factor for v in entry["embedding"]]
+        return status, body
+
+    desk.server._embed = scaled
+    result = await probe_picture_model(
+        base_url=desk.server.base_url,
+        api_key=None,
+        tls_pin=None,
+        model="palette",
+        recipe=None,
+    )
+    assert not result.ok
+
+
+@pytest.mark.asyncio
+async def test_half_precision_boundary_matches_storage(api):
+    for n in (0, 2**-25, -(2**-25), 2**-24, -(2**-24), 65504):
+        stored = await api.pool.fetchval("SELECT $1::halfvec", [0.0, n])
+        assert usable_vector([0.0, n]) == any(stored.to_list())
+    for n in (65505, -65505, float("inf"), float("nan")):
+        assert not usable_vector([1.0, n])
+
+
+@pytest.mark.asyncio
+async def test_underflow_is_not_searchable(desk, monkeypatch):
+    normal = desk.server._embed
+
+    def tiny(*args):
+        status, body = normal(*args)
+        body["data"][0]["embedding"] = [1e-10] * 48
+        return status, body
+
+    monkeypatch.setattr(desk.server, "_embed", tiny)
+    await desk.step()
+    [row] = await desk.rows()
+    assert row["embedding"] is None and not row["final"] and row["embed_after"]
+    assert (await desk.get(BASE))["index"]["files"]["ready"] == 0
 
 
 @pytest.mark.asyncio
@@ -309,10 +516,12 @@ async def test_budget_and_forge_give_claims_back_untried(desk):
     await desk.step()
     assert reads == desk.forge.reads
     budget.release(40 * MB)
+    await desk.retry()
     await desk.step()
     budget.release(budget.capacity - 40 * MB)
     assert desk.forge.reads == reads + 1
     desk.forge.down = True
+    await desk.retry()
     await desk.step()
     [row] = await desk.rows()
     assert row["embed_attempts"] == 0 and not row["final"] and not desk.server.calls
@@ -410,9 +619,9 @@ async def test_failure_pauses_and_releases_the_rest(desk, failure, monkeypatch):
     await desk.step()
     await desk.step()
     rows = await desk.rows()
-    [bad] = [row for row in rows if row["embed_attempts"]]
+    [bad] = [row for row in rows if row["embed_error"]]
     assert (
-        bad["embed_attempts"] == 1
+        bad["embed_attempts"] == (0 if failure == 500 else 1)
         and not bad["final"]
         and "secret" not in bad["embed_error"]
     )
@@ -445,23 +654,49 @@ async def test_backoff_stops_at_fifteen_minutes_and_resets_with_a_new_model(desk
 
 
 @pytest.mark.asyncio
-async def test_500_only_final_when_peers_work(desk):
-    desk.server.failure = 500
-    for _ in range(3):
-        await desk.step()
-        await desk.retry()
-    assert not (await desk.rows())[0]["final"]
-    desk.server.failure = None
+async def test_outage_after_old_success_can_recover(desk):
     await desk.step()
     await desk.push({"knowledge/b.jpg": picture("blue")})
     desk.server.failure = 500
-    for n in range(1, 4):
+    for _ in range(5):
         await desk.step()
-        [bad] = [r for r in await desk.rows() if r["embed_error"]]
-        assert bad["embed_attempts"] == n and bad["final"] == (n == 3)
         await desk.retry()
+    desk.server.failure = None
     await desk.step()
-    assert len(desk.server.calls) == 7
+    assert (await desk.files())["knowledge/b.jpg"]["embedding"] == "ready"
+
+
+@pytest.mark.asyncio
+async def test_two_bad_pictures_with_successful_peers(desk):
+    await desk.step()
+    await desk.push(
+        {
+            "knowledge/a.png": picture("blue", (33, 20)),
+            "knowledge/b.png": picture("lime", (34, 20)),
+        }
+    )
+    normal = desk.server._embed
+
+    def selective(*args):
+        response = normal(*args)
+        if desk.server.calls[-1]["size"][0] in (33, 34):
+            return 500, {"error": "bad picture"}
+        return response
+
+    desk.server._embed = selective
+    for cycle in range(4):
+        await desk.retry()
+        await desk.step()
+        desk.worker.resume_at = 0
+        await desk.step()
+        bad = [r for r in await desk.rows() if r["embed_error"]]
+        assert len(bad) == 2 and all(r["final"] == (cycle == 3) for r in bad)
+        if cycle < 3:
+            await desk.push(
+                {f"knowledge/peer{cycle}.png": picture("purple", (80 + cycle, 20))}
+            )
+            await worker.KbPictureEmbedder().round(desk.index, desk.budget)
+    assert (await desk.get(BASE))["index"]["files"]["ready"] == 4
 
 
 @pytest.mark.asyncio
@@ -488,15 +723,42 @@ async def test_valid_shaped_answers_are_the_admin_probes_job(desk, failure):
     assert (await desk.files())[PHOTO]["embedding"] == "ready"
 
 
-@pytest.mark.asyncio
-async def test_usage_once_for_picture_query_refusal_and_no_tokens(desk, monkeypatch):
+@pytest_asyncio.fixture
+async def metered(desk):
     async with desk.pool.acquire() as conn, conn.transaction():
-        await conn.execute(
-            (VECTOR_MIGRATIONS.parent / "audit/0002_usage_events.sql").read_text()
-        )
+        if not await conn.fetchval("SELECT to_regclass('usage_events')"):
+            await conn.execute(
+                (VECTOR_MIGRATIONS.parent / "audit/0002_usage_events.sql").read_text()
+            )
+        await conn.execute("TRUNCATE usage_events")
     desk.index = replace(
         desk.index, usage_ledger=UsageLedger(desk.pool, UsageRates(None))
     )
+    return desk.index.usage_ledger
+
+
+@pytest.mark.asyncio
+async def test_usage_lock_does_not_hold_a_timed_out_search(desk, metered, monkeypatch):
+    cfg = desk.app.state.knowledge_bases_dependencies_factory()
+    desk.app.state.knowledge_bases_dependencies_factory = lambda: replace(
+        cfg, service=replace(cfg.service, knowledge_index=desk.index)
+    )
+    monkeypatch.setattr(knowledge_bases, "QUERY_EMBEDDING_TIMEOUT_SECONDS", 0.3)
+    desk.server.failure, desk.server.delay = "slow", 4
+    async with desk.pool.acquire() as conn, conn.transaction():
+        await conn.execute("LOCK usage_events IN ACCESS EXCLUSIVE MODE")
+        query = asyncio.create_task(desk.search(query="party"))
+        done, _ = await asyncio.wait([query], timeout=2)
+    answer = await query
+    assert done and answer["hits"] and answer["files_notice"]
+    await metered.drain()
+    assert await desk.pool.fetchval("SELECT count(*) FROM usage_events") == 1
+
+
+@pytest.mark.asyncio
+async def test_usage_once_for_picture_query_refusal_and_no_tokens(
+    desk, metered, monkeypatch
+):
     await desk.step()
     service = await knowledge_index.build_kb_picture_service(desk.index)
     assert len(await service.embed_query("red")) == 4096
@@ -523,8 +785,9 @@ async def test_usage_once_for_picture_query_refusal_and_no_tokens(desk, monkeypa
     monkeypatch.setattr(desk.server, "_embed", charged_refusal)
     await desk.push({"knowledge/charged.jpg": picture("yellow")})
     await desk.step()
+    await metered.drain()
     rows = await desk.pool.fetch(
-        "SELECT *, details->>'via' AS via FROM usage_events ORDER BY id"
+        "SELECT *, details->>'via' AS via FROM usage_events ORDER BY ts"
     )
     assert len(rows) == len(desk.server.calls) == 6
     assert [r["unit"] for r in rows] == [

@@ -288,6 +288,18 @@ def knowledge_blob_map(
     return result
 
 
+def indexable_file(entry: dict) -> bool:
+    """Whether a Git entry under the knowledge root belongs in the file index."""
+    path = entry.get("path") or ""
+    return (
+        entry.get("type") == "blob"
+        and str(entry.get("mode")) not in ("120000", "160000")
+        and not path.lower().endswith(".md")
+        and not any(part.startswith(".") for part in path.split("/"))
+        and _indexable_path(path)
+    )
+
+
 def _knowledge_files(
     tree: list[dict], root_path: str
 ) -> dict[str, tuple[str, int | None, str]]:
@@ -295,14 +307,7 @@ def _knowledge_files(
     files = {}
     for entry in tree:
         path = entry.get("path") or ""
-        if (
-            entry.get("type") != "blob"
-            or str(entry.get("mode")) in ("120000", "160000")
-            or not path.startswith(prefix)
-            or path.lower().endswith(".md")
-            or any(part.startswith(".") for part in path.split("/"))
-            or not _indexable_path(path)
-        ):
+        if not path.startswith(prefix) or not indexable_file(entry):
             continue
         files[path] = (
             entry["sha"],

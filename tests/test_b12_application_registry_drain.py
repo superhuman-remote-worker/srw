@@ -433,6 +433,30 @@ class _RegistryTasks:
 
 
 @pytest.mark.asyncio
+async def test_shutdown_waits_for_usage_before_closing_stores(monkeypatch, caplog):
+    from orchestrator.services.usage_ledger import record_picture_usage
+
+    recorder = _Recorder()
+
+    async def insert(events):
+        await asyncio.sleep(0)
+        recorder.events.append("usage write")
+        raise RuntimeError("audit unavailable")
+
+    async def inside(world):
+        ledger = world.resources.usage_ledger
+        monkeypatch.setattr(ledger, "record_events", insert)
+        with monkeypatch.context() as real:
+            real.setattr(asyncio, "create_task", _REAL_CREATE_TASK)
+            await record_picture_usage(ledger, "palette", None, True)
+        assert "usage write" not in recorder.events
+
+    await _run_lifespan(monkeypatch, recorder, inside=inside)
+    assert recorder.events.index("usage write") < recorder.events.index(_FIRST_CLOSE)
+    assert "Could not record usage for palette" in caplog.text
+
+
+@pytest.mark.asyncio
 async def test_shutdown_cancels_every_registry_task_before_any_client_closes(
     monkeypatch,
 ):

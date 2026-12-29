@@ -145,6 +145,14 @@ class EmbeddingInvalidVectorError(RuntimeError):
     """
 
 
+def usable_vector(vector: list[float]) -> bool:
+    """Cosine distance needs a nonzero vector after rounding to binary16."""
+    # Halfway to the smallest subnormal (2**-24) rounds to even, i.e. zero.
+    return all(-65504 <= n <= 65504 for n in vector) and any(
+        abs(n) > 2**-25 for n in vector
+    )
+
+
 def single_vector(response: object) -> list[float]:
     """Each picture or conversation must return exactly one vector."""
     import math
@@ -400,9 +408,7 @@ class EmbeddingService:
             if self.record_usage:
                 await self.record_usage(result, not isinstance(item, str), project_id)
         vector = single_vector(result)
-        # A zero vector has no cosine distance. Some servers return it for
-        # a partial upload. Half precision cannot store magnitudes over 65504.
-        if not any(vector) or max(map(abs, vector)) > 65504:
+        if not usable_vector(vector):
             raise EmbeddingInvalidVectorError("This vector cannot be searched.")
         self._check_dimensions(vector)
         return vector

@@ -21,6 +21,7 @@ CREATE TABLE public.knowledge_file_vectors (
     embedding halfvec,
     embed_attempts INTEGER NOT NULL DEFAULT 0,
     embed_after TIMESTAMPTZ,
+    embed_result_at TIMESTAMPTZ,
     embed_error TEXT,
     final BOOLEAN NOT NULL DEFAULT FALSE,
     PRIMARY KEY (kb_id, blob_sha, part, stamp),
