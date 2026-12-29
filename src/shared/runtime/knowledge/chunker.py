@@ -275,6 +275,7 @@ def embedding_version_for_service(
         fingerprint,
     )
     # Query-only instructions leave every stored vector usable.
-    if getattr(embedding_service, "recipe", None) == "gemma":
-        stamp += ":gemma-v1"
+    recipe = getattr(embedding_service, "recipe", None)
+    if recipe in ("gemma", "qwen3-vl"):
+        stamp += f":{recipe}-v1"
     return stamp

@@ -369,8 +369,8 @@ def _endpoint_is_subscription_proxy(endpoint: Mapping[str, Any]) -> bool:
 
 def _capability_probe_target(
     rows: list[dict[str, Any]],
-) -> tuple[str, str] | None:
-    """The (capability, upstream model) an endpoint without a model list is
+) -> tuple[str, dict[str, Any]] | None:
+    """The (capability, model row) an endpoint without a model list is
     tested by: its first embedding or rerank row, enabled rows first. ``None``
     when it has neither, so chat endpoints never spend a completion."""
     from orchestrator.services.llm_endpoint_probe import capability_to_probe
@@ -378,7 +378,7 @@ def _capability_probe_target(
     for row in sorted(rows, key=lambda row: not row.get("enabled", True)):
         capability = capability_to_probe(row.get("capabilities"))
         if capability and not _service_adapter(row):
-            return capability, row.get("served_model_id") or row["model_id"]
+            return capability, row
     return None
 
 
@@ -805,12 +805,13 @@ class ProviderCatalogService:
                     probe_endpoint_capability,
                 )
 
-                capability, model = target
+                capability, row = target
                 result = await probe_endpoint_capability(
                     base_url=endpoint["base_url"],
                     api_key=endpoint.get("api_key"),
                     capability=capability,
-                    model=model,
+                    model=row.get("served_model_id") or row["model_id"],
+                    embedding=(row.get("params_json") or {}).get("embedding"),
                     tls_pin=pin,
                 )
         return {

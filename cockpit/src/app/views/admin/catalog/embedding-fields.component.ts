@@ -8,7 +8,7 @@ import {AppSelectComponent} from '../../../ui/select';
 export interface EmbeddingSettings {
   dimensions?: number;
   recipe?: string;
-  api?: 'content';
+  api?: 'content' | 'messages';
   min_score?: number | null;
 }
 
@@ -31,14 +31,17 @@ export interface EmbeddingSettings {
         <option value="none">{{ key + 'none' | transloco }}</option>
         <option value="gemma">{{ key + 'gemma' | transloco }}</option>
         <option value="qwen3">{{ key + 'qwen' | transloco }}</option>
+        <option value="qwen3-vl">{{ key + 'qwenVl' | transloco }}</option>
+      </app-select>
+    </app-form-field>
+    <app-form-field [label]="key + 'form' | transloco" [forId]="prefix() + '-api'">
+      <app-select [inputId]="prefix() + '-api'" [value]="settings().api ?? 'content'"
+        [disabled]="disabled()" (changed)="change('api', $event)">
+        <option value="content">{{ key + 'content' | transloco }}</option>
+        <option value="messages">{{ key + 'messages' | transloco }}</option>
       </app-select>
     </app-form-field>
     @if (pictures()) {
-      <app-form-field [label]="key + 'form' | transloco" [forId]="prefix() + '-api'">
-        <app-select [inputId]="prefix() + '-api'" value="content" [disabled]="true">
-          <option value="content">{{ key + 'content' | transloco }}</option>
-        </app-select>
-      </app-form-field>
       <app-form-field [label]="key + 'score' | transloco" [forId]="prefix() + '-score'"
         [hint]="key + 'scoreHint' | transloco">
         <app-input type="number" [inputId]="prefix() + '-score'" min="0" max="1" step="any"
@@ -67,9 +70,10 @@ export class EmbeddingFieldsComponent {
   readonly pictures = input(false);
   readonly disabled = input(false);
 
-  change(field: 'dimensions' | 'recipe' | 'min_score', value: string | null): void {
+  change(field: keyof EmbeddingSettings, value: string | null): void {
     const next = {...this.settings()};
     if (value === '') delete next[field];
+    else if (field === 'api') next.api = value === 'messages' ? 'messages' : 'content';
     else if (field === 'recipe') next.recipe = value!;
     else if (field === 'min_score' && value === null) next.min_score = null;
     else next[field] = Number(value);

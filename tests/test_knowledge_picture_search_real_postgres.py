@@ -32,14 +32,17 @@ NO_SCORE = "Closest pictures; this model has no lowest score"
 
 
 @pytest.fixture
-def model(monkeypatch):
+def model(monkeypatch, request):
     with PictureModel() as server:
         pictures = EmbeddingService(
             model="colours",
             base_url=server.base_url,
             api_key="fixture",
             expected_dimensions=48,
-            picture_settings={"min_score": 0.8},
+            picture_settings={
+                "min_score": 0.8,
+                "api": getattr(request, "param", "content"),
+            },
         )
         monkeypatch.setattr(
             knowledge_index,
@@ -233,6 +236,7 @@ async def test_threshold_ranks_and_agent_marker(api, model):
         assert result["files_notice"] == NO_SCORE and paths(result)[-1] == "last.jpg"
 
 
+@pytest.mark.parametrize("model", ["content", "messages"], indirect=True)
 async def test_shared_short_query_and_project_route(api, model):
     server, pictures = model
     api.forge.write_outside(REPO, "knowledge/9.jpg", square("green"))
@@ -243,10 +247,14 @@ async def test_shared_short_query_and_project_route(api, model):
         base_url=server.base_url,
         api_key="test",
         expected_dimensions=48,
+        api=pictures.api,
     )
     server.calls.clear()
     found = await api.search(query="  green  ")
     assert len(server.calls) == 1 and server.calls[0]["text"].endswith("green")
+    assert server.calls[0]["form"] == (
+        "messages" if pictures.api == "messages" else "text"
+    )
     assert paths(found) == ["9.jpg"] and found["mode"] == "hybrid"
     found = await knowledge_operations.search_knowledge(
         str(HOME), KnowledgeSearchRequest(query="green"), dependencies=api.service()
@@ -370,8 +378,9 @@ async def test_mixed_lengths_and_plans(api, model):
     async with api.pool.acquire() as db, db.transaction():
         await db.execute(
             """
-            INSERT INTO knowledge_files(kb_id, path, words, blob_sha)
-            SELECT $1, 'knowledge/' || i || '.jpg', 'jpg', i::text FROM generate_series(1, 1500) i
+            INSERT INTO knowledge_files(kb_id, path, words, blob_sha, target_key)
+            SELECT $1, 'knowledge/' || i || '.jpg', 'jpg', i::text, i || '.jpg'
+            FROM generate_series(1, 1500) i
         """,
             HOME,
         )
@@ -457,8 +466,9 @@ async def test_large_picture_base(api, model, caplog):
     await api.pool.execute("DELETE FROM knowledge_files")
     await api.pool.execute(
         """
-        INSERT INTO knowledge_files(kb_id, path, words, blob_sha)
-        SELECT $1, 'knowledge/' || i || '.jpg', 'jpg', md5(i::text) FROM generate_series(1, 20000) i
+        INSERT INTO knowledge_files(kb_id, path, words, blob_sha, target_key)
+        SELECT $1, 'knowledge/' || i || '.jpg', 'jpg', md5(i::text), i || '.jpg'
+        FROM generate_series(1, 20000) i
     """,
         HOME,
     )

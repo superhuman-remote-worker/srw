@@ -1867,10 +1867,12 @@
         "none": "Keine",
         "gemma": "Gemma / Gemini",
         "qwen": "Qwen3",
-        "form": "Anfrageformat für Bilder",
-        "content": "content",
+        "qwenVl": "Qwen3-VL",
+        "form": "Anfrageformat",
+        "content": "content (llama.cpp, OpenRouter)",
+        "messages": "messages (vLLM)",
         "score": "Niedrigster Wert",
-        "scoreHint": "Bilder unter diesem Wert (0 bis 1) ausblenden. Lassen Sie das Feld für den Modellstandard leer.",
+        "scoreHint": "Schwächere Bildtreffer bei der Suche mit Notizen ausblenden. Geben Sie 0 bis 1 ein oder lassen Sie das Feld für den Modellstandard leer.",
         "all": "Alle Werte anzeigen"
       },
       "discover": {

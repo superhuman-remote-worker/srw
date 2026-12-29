@@ -639,7 +639,11 @@ def _set_embedding_facts(
             or os.getenv("EMBEDDING_DIMENSIONS")
             or 4096
         )
-        if facts.get("recipe"):
+        # Carry the conversation wrapper with the recipe in the existing
+        # dispatch field. An empty recipe still means infer it by model name.
+        if facts.get("api") == "messages":
+            env_keys[f"{prefix}_RECIPE"] = "messages:" + facts.get("recipe", "")
+        elif facts.get("recipe"):
             env_keys[f"{prefix}_RECIPE"] = facts["recipe"]
 
 
@@ -1213,8 +1217,8 @@ async def inject_system_kb_embedding_profile(
         fallback = EmbeddingService()
         if not fallback.api_key:
             return None
-        if os.getenv("EMBEDDING_RECIPE"):
-            env_keys["KB_EMBEDDING_RECIPE"] = fallback.recipe
+        if recipe := os.getenv("EMBEDDING_RECIPE"):
+            env_keys["KB_EMBEDDING_RECIPE"] = recipe
         # No KB_EMBEDDING_TLS_PINNED_CERT: this profile has no endpoint row,
         # so no pin (the wipe on entry removed any earlier one).
         env_keys.update(

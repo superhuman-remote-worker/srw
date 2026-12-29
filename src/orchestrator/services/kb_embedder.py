@@ -53,8 +53,10 @@ def retry_delay(attempts: int) -> float:
 async def _embed_note(store: Any, service: Any, stamp: str, note: dict) -> bool:
     """Embed what one note still lacks. False if the claim or chunks changed."""
     chunks = await store.list_chunks_to_embed(note["id"], stamp)
-    for start in range(0, len(chunks), DEFAULT_MAX_EMBED_BATCH):
-        part = chunks[start : start + DEFAULT_MAX_EMBED_BATCH]
+    # A slow server may never finish a full batch before the deadline.
+    batch_size = max(1, DEFAULT_MAX_EMBED_BATCH >> (note["embed_attempts"] - 1))
+    for start in range(0, len(chunks), batch_size):
+        part = chunks[start : start + batch_size]
         vectors = await asyncio.wait_for(
             service.embed_batch(
                 [

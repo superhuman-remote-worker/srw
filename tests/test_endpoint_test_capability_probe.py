@@ -179,6 +179,31 @@ async def test_tei_embedding_endpoint_without_model_list_tests_ok(serve, store):
 
 
 @pytest.mark.asyncio
+async def test_endpoint_without_model_list_uses_the_rows_messages_format(serve, store):
+    store.list_models.return_value = [
+        model_row(params_json={"embedding": {"api": "messages", "recipe": "qwen3-vl"}})
+    ]
+    server = serve({("POST", "/v1/embeddings"): EMBEDDINGS_OK})
+    assert (await post_test(store)).json()["ok"]
+    body = json.loads(server.requests[-1].content)
+    assert body["messages"] == [
+        {"role": "system", "content": "Represent the user's input."},
+        {"role": "user", "content": [{"type": "text", "text": "ping"}]},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_text_row_does_not_measure_a_merged_or_extra_reply(serve, store):
+    store.get_model = AsyncMock(
+        return_value=model_row(params_json={"embedding": {"api": "messages"}})
+    )
+    reply = httpx.Response(200, json={"data": EMBEDDINGS_OK.json()["data"] * 2})
+    serve({("POST", "/v1/embeddings"): reply})
+    assert not (await post_row_test(store)).json()["ok"]
+    store.set_embedding_dimensions.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_rerank_endpoint_is_probed_with_the_rerank_clients_shape(serve, store):
     store.list_models.return_value = [
         model_row(model_id="bge-reranker-v2-m3", capabilities=["rerank"])

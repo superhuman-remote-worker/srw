@@ -4667,8 +4667,15 @@ llm:
     # row can claim multiple capabilities via `capabilities: [...]` (see
     # below). Use capabilities: [embedding, media_embedding] for one model
     # for notes and pictures, or capability: media_embedding for pictures
-    # alone. Example settings for a picture model:
+    # alone. Only an explicit defaults.media_embedding enables picture search.
+    # The request format applies to pictures, questions and stored text.
+    # Use content (default) for llama.cpp and OpenRouter. For EmbeddingGemma 2
+    # on llama.cpp, these are the defaults after measuring the length.
     # params: {embedding: {api: content, dimensions: 768, recipe: gemma, min_score: 0.66}}
+    # Use messages for Qwen3-VL-Embedding-2B on vLLM.
+    # params: {embedding: {api: messages, recipe: qwen3-vl, min_score: 0.36}}
+    # Omit min_score for the model default, or use null to keep all scores.
+    # Files-only searches by meaning ignore this cutoff.
     # An embedding model returns up to 4,096 numbers. If the model
     # may be offline during installation, set its length on the row, e.g.
     # `params: {embedding: {dimensions: 768}}`. A rerank row needs the
@@ -4817,6 +4824,7 @@ llm:
     #   chat, browser, citation        -> chat
     #   auxiliary                      -> auxiliary
     #   embedding / rerank / vision / whisper / tts -> the same-named capability
+    #   media_embedding               -> media_embedding (Picture search)
     #   search, search_fallback        -> search
     #   fetch                          -> fetch
     #   live_voice, live_voice_fallback -> live_voice (the primary voice, and the
@@ -4874,7 +4882,7 @@ llm:
     # alone). Refused, logged and recorded under `refused` in the
     # `helm.reconcile` row — never a failed upgrade: an invalid value (the
     # whole entry is skipped, so a typo never adds the model open to
-    # everyone), `restricted` on an embedding- or rerank-only row, and
+    # everyone), `restricted` on a row only for embedding, picture search or rerank, and
     # `restricted` on a row a system default names (a restricted model can't
     # be a default; the rest of the entry still applies).
     #
