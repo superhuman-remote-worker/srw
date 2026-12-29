@@ -633,7 +633,10 @@ class TestAnOfficerMadeThisWayWorks:
         rows = await _rows(db, home)
         async with db.acquire() as conn:
             await conn.execute(
-                "UPDATE automations SET next_run_at = now() - interval '1 second' "
+                # Not before the quarter hour that has begun: with "*/15" the next
+                # slot would then be due as well, and two schedulers would fire twice.
+                "UPDATE automations SET next_run_at = GREATEST("
+                "now() - interval '1 second', date_bin('15 minutes', now(), '2000-01-01')) "
                 "WHERE id = $1",
                 rows["wake"]["id"],
             )
