@@ -51,7 +51,7 @@ def retry_delay(attempts: int) -> float:
 
 
 async def _embed_note(store: Any, service: Any, stamp: str, note: dict) -> bool:
-    """Embed what one note still lacks. False when its text has changed."""
+    """Embed what one note still lacks. False if the claim or chunks changed."""
     chunks = await store.list_chunks_to_embed(note["id"], stamp)
     for start in range(0, len(chunks), DEFAULT_MAX_EMBED_BATCH):
         part = chunks[start : start + DEFAULT_MAX_EMBED_BATCH]
@@ -72,13 +72,16 @@ async def _embed_note(store: Any, service: Any, stamp: str, note: dict) -> bool:
         )
         stored = await store.store_chunk_vectors(
             note["id"],
-            note["blob_sha"],
+            note["embed_after"],
             stamp,
-            [(chunk["id"], vector) for chunk, vector in zip(part, vectors)],
+            [
+                (chunk["id"], vector)
+                for chunk, vector in zip(part, vectors, strict=True)
+            ],
         )
         if not stored:
             return False
-    return await store.finish_note_embedding(note["id"], note["blob_sha"], stamp)
+    return await store.finish_note_embedding(note["id"], note["embed_after"], stamp)
 
 
 async def embed_due_notes(
@@ -93,7 +96,8 @@ async def embed_due_notes(
     failures = 0
     for position, note in enumerate(notes):
         try:
-            await _embed_note(store, service, stamp, note)
+            if not await _embed_note(store, service, stamp, note):
+                await store.release_notes_to_embed([note])
             failures = 0
         except Exception as exc:
             failures += 1
@@ -110,12 +114,10 @@ async def embed_due_notes(
                 reason[:300],
             )
             await store.defer_note_embedding(
-                note["id"], note["blob_sha"], delay, reason[:500]
+                note["id"], note["embed_after"], delay, reason[:500]
             )
             if failures >= _FAILURES_IN_A_ROW:
-                await store.release_notes_to_embed(
-                    [n["id"] for n in notes[position + 1 :]]
-                )
+                await store.release_notes_to_embed(notes[position + 1 :])
                 return len(notes), True
     return len(notes), False
 

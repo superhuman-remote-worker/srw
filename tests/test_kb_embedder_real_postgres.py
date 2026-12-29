@@ -726,3 +726,223 @@ async def test_admin_impact_uses_the_proposed_profiles_stamp_without_pinning(des
         }
         store.set_default_llm_model.assert_not_called()
         store.resolve_default_for_capability.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_expired_worker_cannot_replace_the_new_workers_vectors(desk, monkeypatch):
+    from shared.runtime.knowledge.chunker import embedding_version_for_service
+
+    desk.forge.write_outside(REPO, PATH, note("The garden"))
+    await desk.sweep()
+    new = Embeddings("short")
+    new.expected_dimensions = 768
+    new.vector = lambda _: [0.0, 1.0] + [0.0] * 4094
+    started, resume = asyncio.Event(), asyncio.Event()
+
+    async def pause():
+        started.set()
+        await resume.wait()
+
+    desk.embeddings.during = pause
+    old = asyncio.create_task(desk.embed())
+    await asyncio.wait_for(started.wait(), 5)
+    await desk.sweep(embeddings=new)
+    await desk.pool.execute("UPDATE knowledge_index SET embed_after = NOW()")
+    finish = desk.store.finish_note_embedding
+
+    async def finish_new(*args, **kwargs):
+        # The old request returns after the new worker has written the chunks.
+        if not resume.is_set():
+            resume.set()
+            await asyncio.wait_for(old, 5)
+        return await finish(*args, **kwargs)
+
+    monkeypatch.setattr(desk.store, "finish_note_embedding", finish_new)
+    assert await desk.embed(new) == (1, False)
+    stamp = embedding_version_for_service(new)
+    row = await desk.pool.fetchrow(
+        "SELECT n.embedding_version, c.embedding_version, subvector(n.embedding,1,2)::text "
+        "FROM knowledge_index n JOIN knowledge_chunks c ON c.note_row=n.id"
+    )
+    assert tuple(row) == (stamp, stamp, "[0,1]")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("full", [True, False])
+async def test_same_text_rebuilt_while_embedding_is_still_due(desk, full):
+    text = note("Water the ferns")
+    desk.forge.write_outside(REPO, PATH, text)
+    await desk.sweep()
+
+    async def rebuild():
+        if full:
+            await desk.sweep(force_full=True)
+        else:
+            await index_single_note(
+                store=desk.store,
+                kb_id=desk.kb,
+                path=PATH,
+                text=text,
+                blob_sha=blob_id(text),
+                embedding_stamp="model-a:4096:c1",
+            )
+
+    desk.embeddings.during = rebuild
+    await desk.embed()
+    assert (await desk.row())["embedding_version"] is None
+    assert await desk.embed() == (1, False)
+    assert all(chunk["has"] for chunk in await desk.chunks())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("damage", ["embedding = NULL", "embedding_version = 'old'"])
+async def test_unfinished_section_prevents_completion(desk, monkeypatch, damage):
+    desk.forge.write_outside(
+        REPO, PATH, note("Water the ferns. " * 120, "Repot the basil. " * 120)
+    )
+    await desk.sweep()
+    finish = desk.store.finish_note_embedding
+
+    async def lose_section(*args, **kwargs):
+        await desk.pool.execute(
+            f"UPDATE knowledge_chunks SET {damage} WHERE chunk_ix = 0"
+        )
+        return await finish(*args, **kwargs)
+
+    monkeypatch.setattr(desk.store, "finish_note_embedding", lose_section)
+    await desk.embed()
+    assert (await desk.row())["embedding_version"] is None
+    assert await desk.store.has_notes_to_embed()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("multi", [False, True])
+async def test_note_hybrid_search_filters_before_ranking(desk, multi):
+    for i, vector in enumerate(([1.0, 0.0], [0.0, 1.0])):
+        model = Embeddings(f"model-{i}")
+        model.vector = lambda _, v=vector: v + [0.0] * 4094
+        text = f"fruit {i}"
+        await index_single_note(
+            store=desk.store,
+            kb_id=desk.kb,
+            path=f"knowledge/n{i}.md",
+            text=text,
+            blob_sha=blob_id(text),
+            embedding_stamp=None,
+        )
+        await desk.embed(model)
+    model.embed_query = AsyncMock(return_value=[1.0] + [0.0] * 4095)
+    store = KnowledgeStore(db=desk.pool, embedding_service=model)
+    scope = [desk.kb, uuid.uuid4()] if multi else [desk.kb]
+    hits = await store.hybrid_search(
+        project_ids=scope,
+        query="garden",
+        match_count=1,
+        dense_weight=1,
+        sparse_weight=0,
+        recency_weight=0,
+    )
+    assert [r.note_id for r in hits] == ["n1"]
+    chunks = await store.search_chunks(scope, "garden", tags=["absent"])
+    assert [r.note_id for r in chunks if "dense" in r.matched_arms] == ["n1"]
+
+
+@pytest.mark.asyncio
+async def test_curator_does_not_send_neighbours_from_another_model(desk):
+    from types import SimpleNamespace
+    from agent.services.knowledge.ingestion import (
+        KnowledgeVerdictService,
+        gate_candidate,
+    )
+    from shared.runtime.services.auxiliary import KnowledgeVerdict
+
+    desk.forge.write_outside(REPO, PATH, note("The bridge budget"))
+    await desk.sweep()
+    await desk.embed()
+    service = Embeddings("new")
+    service.embed = AsyncMock(return_value=service.vector(desk.embeddings.texts[0]))
+    store = KnowledgeStore(db=desk.pool, embedding_service=service)
+    aux = SimpleNamespace(
+        chain=AsyncMock(return_value=KnowledgeVerdict(action="ADD", reason="unrelated"))
+    )
+    await gate_candidate(
+        KnowledgeVerdictService(aux, None),
+        store,
+        desk.kb,
+        content="Picking apples",
+        prompt="Judge",
+    )
+    aux.chain.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_incomplete_batch_stores_no_sections(desk):
+    from types import SimpleNamespace
+    from shared.runtime.services.embedding_service import EmbeddingService
+
+    desk.forge.write_outside(
+        REPO, PATH, note("Water the ferns. " * 120, "Repot the basil. " * 120)
+    )
+    await desk.sweep()
+    assert len(await desk.chunks()) > 1
+    service = EmbeddingService(
+        model="short", api_key="fixture", expected_dimensions=768
+    )
+    service._client.embeddings.create = AsyncMock(
+        return_value=SimpleNamespace(
+            data=[SimpleNamespace(index=0, embedding=[0.1] * 768)]
+        )
+    )
+    await desk.embed(service)
+    assert not any(c["has"] for c in await desk.chunks())
+    assert (await desk.row())["embed_error"]
+
+
+@pytest.mark.asyncio
+async def test_old_workers_failure_cannot_defer_or_release_another_claim(desk):
+    for i in range(3):
+        desk.forge.write_outside(REPO, f"knowledge/n{i}.md", note(f"text {i}"))
+    await desk.sweep()
+    newer = []
+
+    async def fail(texts):
+        if not newer:
+            await desk.pool.execute("UPDATE knowledge_index SET embed_after=NOW()")
+            newer.extend(
+                await desk.store.claim_notes_to_embed(limit=3, claim_seconds=60)
+            )
+        raise RuntimeError("offline")
+
+    desk.embeddings.embed_batch = fail
+    assert await desk.embed() == (3, True)
+    assert len(newer) == 3
+    for claim in newer:
+        row = await desk.row(claim["path"])
+        assert (row["waits"], row["embed_attempts"], row["embed_error"]) == (
+            True,
+            2,
+            None,
+        )
+
+
+@pytest.mark.asyncio
+async def test_legacy_note_can_only_be_found_with_its_own_model(desk):
+    model = desk.embeddings
+    model.embed = model.embed_query
+    store = KnowledgeStore(db=desk.pool, embedding_service=model)
+
+    async def dense():
+        return [
+            r.note_id
+            for r in await store.hybrid_search(
+                project_id=desk.kb, query="garden", sparse_weight=0, recency_weight=0
+            )
+        ]
+
+    for name in ("first", "replacement"):
+        model.model = name
+        assert await dense() == []
+        await store.upsert_note(
+            "fern", desk.kb, "The garden", "plan", "Water the ferns"
+        )
+        assert await dense() == ["fern"]

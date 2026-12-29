@@ -330,3 +330,89 @@ async def test_backfill_replaces_an_old_stamp_once(
     calls = service.calls
     assert await BACKFILL["main"]() == 0
     assert service.calls == calls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["web", "document"])
+async def test_cached_source_reembeds_archived_text(vector_db, service, kind, tmp_path):
+    context = _context(vector_db)
+    service.open.set()
+    if kind == "web":
+        source_id = await _register(context)
+    else:
+        path = tmp_path / "records.txt"
+        path.write_text(f"First records {uuid.uuid4()}")
+        source_id = await context.get_or_register_doc_source(str(path))
+        path.write_text("New document")
+    await context.source_embeddings.settle(5)
+    await vector_db.execute(
+        "UPDATE source_embeddings SET embedding_version=NULL WHERE source_id=$1",
+        source_id,
+    )
+    service.expected_dimensions = 768
+    if kind == "web":
+        assert await context.get_or_register_web_source("https://a.example/") == (
+            source_id,
+            None,
+        )
+    else:
+        assert await context.get_or_register_doc_source(str(path)) == source_id
+    await context.source_embeddings.settle(5)
+    hits = await context.get_citation_engine().search_library(
+        "records", mode="semantic"
+    )
+    assert [r.source_id for r in hits.results] == [source_id]
+    assert service.calls == 2
+
+
+@pytest.mark.asyncio
+async def test_registration_during_embedding_keeps_latest_model(
+    vector_db, service, monkeypatch
+):
+    context = _context(vector_db)
+    engine = context.get_citation_engine()
+    text = f"Document {uuid.uuid4()}"
+    source_id = (await engine.add_custom_source("A", text)).id
+    async with asyncio.timeout(5):
+        while not service.calls:
+            await asyncio.sleep(0.01)
+    new = _EmbeddingService()
+    new.expected_dimensions = 768
+    new.open.set()
+    monkeypatch.setattr(
+        "shared.runtime.services.embedding_service.get_embedding_service", lambda: new
+    )
+    assert (await engine.add_custom_source("A", text)).id == source_id
+    service.open.set()
+    assert await context.source_embeddings.settle(5) == 0
+    hits = await engine.search_library("document", mode="semantic")
+    assert [r.source_id for r in hits.results] == [source_id]
+    assert new.calls == 1
+
+
+@pytest.mark.asyncio
+async def test_incomplete_citation_batch_is_retried(vector_db, monkeypatch):
+    from shared.runtime.services.embedding_service import EmbeddingService
+
+    service = EmbeddingService(
+        model="short", api_key="fixture", expected_dimensions=768
+    )
+    create = service._client.embeddings.create = AsyncMock(
+        return_value=SimpleNamespace(
+            data=[SimpleNamespace(index=0, embedding=[0.1] * 768)]
+        )
+    )
+    monkeypatch.setattr(
+        "shared.runtime.services.embedding_service.get_embedding_service",
+        lambda: service,
+    )
+    context = _context(vector_db)
+    engine = context.get_citation_engine()
+    engine._chunker = MagicMock(chunk=lambda text: [text, "second chunk"])
+    text = f"Document {uuid.uuid4()}"
+    for _ in range(2):
+        source_id = (await engine.add_custom_source("A", text)).id
+        await context.source_embeddings.settle(5)
+        assert await _rows(vector_db, context) == 0
+        assert (await _state(vector_db, source_id))["status"] == "failed"
+    assert create.await_count == 2

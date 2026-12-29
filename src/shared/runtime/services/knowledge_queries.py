@@ -310,6 +310,17 @@ _DISTANCE = (
 )
 
 
+async def fetch_vector_search(db: Any, statement: str, *params: Any) -> list[Any]:
+    async with db.acquire() as conn, conn.transaction(readonly=True):
+        # A filter must not leave the vector index with too few hits, and
+        # each call deserves the plan for its own filters.
+        await conn.execute(
+            "SET LOCAL hnsw.iterative_scan = 'relaxed_order'; "
+            "SET LOCAL plan_cache_mode = 'force_custom_plan'"
+        )
+        return await conn.fetch(statement, *params)
+
+
 async def search_notes(
     db: Any,
     kb_ids: Sequence[uuid.UUID],
@@ -352,9 +363,7 @@ async def search_notes(
         weights.rrf_k,
     ]
     wanted = f"ki.kb_id = ANY($3::uuid[]) AND {note_filter.sql(params)}"
-    usable = (
-        "c.embedding IS NOT NULL AND ($4::text IS NULL OR c.embedding_version = $4)"
-    )
+    usable = "c.embedding IS NOT NULL AND (c.embedding_version = $4) IS TRUE"
     words = "websearch_to_tsquery('english', $1::text)"
     word_rank = f"ts_rank_cd(c.search_doc, {words}) DESC, c.id"
     statement = f"""
@@ -434,14 +443,7 @@ async def search_notes(
     ORDER BY score DESC, mid
     LIMIT $5::int
     """
-    async with db.acquire() as conn, conn.transaction(readonly=True):
-        # A filter must not leave the vector index with too few sections, and
-        # each call deserves the plan for its own filters.
-        await conn.execute(
-            "SET LOCAL hnsw.iterative_scan = 'relaxed_order'; "
-            "SET LOCAL plan_cache_mode = 'force_custom_plan'"
-        )
-        rows = await conn.fetch(statement, *params)
+    rows = await fetch_vector_search(db, statement, *params)
     return [
         SearchHit(row["mid"], float(row["score"]), list(row["arms"]), row["chunk"])
         for row in rows

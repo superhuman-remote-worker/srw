@@ -441,8 +441,8 @@ async def measure_embedding_row(
         capability="embedding",
         model=row.get("served_model_id") or row["model_id"],
     )
-    if result.ok and result.dimensions is not None:
-        await store.set_embedding_dimensions(row, result.dimensions)
+    if result.dimensions is not None:
+        await store.set_embedding_dimensions(row, result.dimensions, endpoint=endpoint)
     return result
 
 

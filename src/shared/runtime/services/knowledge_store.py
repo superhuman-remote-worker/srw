@@ -47,6 +47,7 @@ from datetime import datetime, timedelta
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple, Union
 
 from shared.backlog_tags import strip_machine_tags
+from shared.runtime.knowledge.chunker import embedding_version_for_service
 from shared.runtime.knowledge.note_header import as_list
 from shared.runtime.knowledge.note_links import Link, Named, Names, body_links
 from shared.runtime.services.knowledge_queries import (
@@ -57,6 +58,7 @@ from shared.runtime.services.knowledge_queries import (
     SearchHit,
     SearchWeights,
     escape_like,
+    fetch_vector_search,
     search_lines,
     search_notes,
 )
@@ -595,7 +597,7 @@ class KnowledgeStore:
     ) -> uuid.UUID:
         """Upsert a note into the search index (write-through from Neo4j).
 
-        Generates embedding only if content has changed (checked via content_hash).
+        Reuse a legacy note's vector only for the same content and model.
 
         Args:
             note_id: Note slug from Neo4j
@@ -647,14 +649,17 @@ class KnowledgeStore:
         keywords_list = keywords or []
         retrieval_list = retrieval_messages or []
 
-        # Check if content changed (skip re-embedding for metadata-only updates)
+        # Only the chunk worker can finish a note backed by a file.
+        stamp = embedding_version_for_service(self.embedding_service)
         existing_hash = await self.db.fetchval(
             """
             SELECT content_hash FROM knowledge_index
             WHERE project_id = $1 AND note_id = $2
+              AND (path IS NOT NULL OR embedding_version = $3)
             """,
             project_id,
             note_id,
+            stamp,
         )
 
         if existing_hash == new_hash:
@@ -703,7 +708,6 @@ class KnowledgeStore:
             logger.debug(f"Updated knowledge index (metadata only): {note_id}")
             return row_id
 
-        # Content changed — generate new embedding
         # Embed content + retrieval messages together for better recall
         embed_text = content
         if retrieval_list:
@@ -755,13 +759,13 @@ class KnowledgeStore:
                 note_id, project_id, title, note_type, status, confidence,
                 tags, keywords, job_id, phase, content, retrieval_messages,
                 embedding, search_doc, created_at, modified_at, indexed_at,
-                content_hash, priority, ready_at
+                content_hash, priority, ready_at, embedding_version
             ) VALUES (
                 $1, $2, $3, $4, $5, $6,
                 $7, $8, $9, $10, $11, $12,
                 $13, to_tsvector('english', $14), $15, $16, NOW(),
                 $17, COALESCE($18, 1),
-                CASE WHEN $19::boolean THEN COALESCE($20, NOW()) ELSE NULL END
+                CASE WHEN $19::boolean THEN COALESCE($20, NOW()) ELSE NULL END, $21
             )
             ON CONFLICT (project_id, note_id) DO UPDATE SET
                 title = EXCLUDED.title,
@@ -779,6 +783,8 @@ class KnowledgeStore:
                 content = EXCLUDED.content,
                 retrieval_messages = EXCLUDED.retrieval_messages,
                 embedding = EXCLUDED.embedding,
+                embedding_version = CASE WHEN knowledge_index.path IS NULL
+                                         THEN EXCLUDED.embedding_version END,
                 search_doc = EXCLUDED.search_doc,
                 modified_at = EXCLUDED.modified_at,
                 indexed_at = NOW(),
@@ -811,9 +817,10 @@ class KnowledgeStore:
             priority,
             ready,
             ready_at,
+            stamp,
         )
 
-        logger.debug(f"Upserted knowledge index: {note_id} (content changed)")
+        logger.debug(f"Upserted knowledge index: {note_id} (new embedding)")
         return row_id
 
     async def delete_pathless_note(self, project_id: uuid.UUID, note_id: str) -> bool:
@@ -2127,7 +2134,7 @@ class KnowledgeStore:
               FROM due
              WHERE ki.id = due.id
             RETURNING ki.id, ki.kb_id, ki.path, ki.blob_sha, ki.title,
-                      ki.note_type, ki.tags, ki.embed_attempts
+                      ki.note_type, ki.tags, ki.embed_attempts, ki.embed_after
             """,
             limit,
             float(claim_seconds),
@@ -2150,72 +2157,84 @@ class KnowledgeStore:
     async def store_chunk_vectors(
         self,
         note_row: uuid.UUID,
-        blob_sha: str,
+        claim_until: datetime,
         embedding_version: str,
         vectors: List[Tuple[uuid.UUID, List[float]]],
     ) -> bool:
-        """Store vectors made from the text of ``blob_sha``.
-
-        False, and nothing stored, when the note has another text by now.
-        """
+        """Lock the claim before writing. Even a same-text rebuild clears it."""
         async with self.db.acquire() as conn, conn.transaction():
-            if not await self._holds(conn, note_row, blob_sha):
+            if not await conn.fetchval(
+                "SELECT 1 FROM knowledge_index WHERE id = $1 AND embed_after = $2 "
+                "AND embed_after > clock_timestamp() FOR UPDATE",
+                note_row,
+                claim_until,
+            ):
                 return False
             await conn.executemany(
                 "UPDATE knowledge_chunks SET embedding = $2, embedding_version = $3 "
-                "WHERE id = $1",
+                "WHERE id = $1 AND note_row = $4",
                 [
-                    (chunk, self._prepare_embedding(vector), embedding_version)
+                    (
+                        chunk,
+                        self._prepare_embedding(vector),
+                        embedding_version,
+                        note_row,
+                    )
                     for chunk, vector in vectors
                 ],
             )
         return True
 
     async def finish_note_embedding(
-        self, note_row: uuid.UUID, blob_sha: str, embedding_version: str
+        self, note_row: uuid.UUID, claim_until: datetime, embedding_version: str
     ) -> bool:
-        """Say that every chunk of this text has its vector."""
+        """Publish the centroid only when all current sections are ready."""
         async with self.db.acquire() as conn, conn.transaction():
-            if not await self._holds(conn, note_row, blob_sha):
-                return False
-            await conn.execute(
-                "UPDATE knowledge_index SET embedding_version = $2, "
-                "embed_attempts = NULL, embed_after = NULL, embed_error = NULL "
-                "WHERE id = $1",
+            finished = await conn.fetchval(
+                """
+                UPDATE knowledge_index SET embedding_version = $3,
+                       embed_attempts = NULL, embed_after = NULL, embed_error = NULL
+                 WHERE id = $1 AND embed_after = $2 AND embed_after > clock_timestamp()
+                   AND NOT EXISTS (
+                       SELECT FROM knowledge_chunks WHERE note_row = $1
+                         AND (embedding IS NULL OR embedding_version IS DISTINCT FROM $3)
+                   )
+                RETURNING id
+                """,
                 note_row,
+                claim_until,
                 embedding_version,
             )
+            if not finished:
+                return False
             await self._store_centroid(conn, note_row)
         return True
 
-    @staticmethod
-    async def _holds(conn: Any, note_row: uuid.UUID, blob_sha: str) -> bool:
-        return blob_sha == await conn.fetchval(
-            "SELECT blob_sha FROM knowledge_index WHERE id = $1 FOR UPDATE", note_row
-        )
-
     async def defer_note_embedding(
-        self, note_row: uuid.UUID, blob_sha: str, seconds: float, reason: str
+        self, note_row: uuid.UUID, claim_until: datetime, seconds: float, reason: str
     ) -> None:
         """Try this text again later, and keep why it failed."""
         await self.db.execute(
             "UPDATE knowledge_index SET embed_error = $4, "
             "embed_after = NOW() + make_interval(secs => $3) "
-            "WHERE id = $1 AND blob_sha = $2",
+            "WHERE id = $1 AND embed_after = $2 AND embed_after > clock_timestamp()",
             note_row,
-            blob_sha,
+            claim_until,
             float(seconds),
             reason,
         )
 
-    async def release_notes_to_embed(self, note_rows: List[uuid.UUID]) -> None:
-        """Give claimed notes back untried."""
-        if note_rows:
+    async def release_notes_to_embed(self, notes: List[Dict[str, Any]]) -> None:
+        """Give back only claims still held by this worker."""
+        if notes:
             await self.db.execute(
                 "UPDATE knowledge_index SET embed_after = NULL, "
                 "embed_attempts = GREATEST(COALESCE(embed_attempts, 0) - 1, 0) "
-                "WHERE id = ANY($1::uuid[])",
-                note_rows,
+                "FROM unnest($1::uuid[], $2::timestamptz[]) AS claim(note_row, deadline) "
+                "WHERE id = claim.note_row AND embed_after = claim.deadline "
+                "AND embed_after > clock_timestamp()",
+                [n["id"] for n in notes],
+                [n["embed_after"] for n in notes],
             )
 
     async def mark_notes_for_embedding(
@@ -3237,26 +3256,46 @@ class KnowledgeStore:
 
         query_embedding = await self.embedding_service.embed_query(query)
 
-        if len(effective_ids) > 1:
-            func_name = "knowledge_multi_project_hybrid_search"
-            scope_val = effective_ids
-        else:
-            func_name = "knowledge_hybrid_search"
-            scope_val = effective_ids[0]
-
-        rows = await self.db.fetch(
-            f"""
-            SELECT * FROM {func_name}(
-                $1, $2, $3, $4, $5, $6, $7
+        # The old single- and multi-project functions rank before a caller
+        # can filter by stamp. Only the dense vote depends on the model.
+        rows = await fetch_vector_search(
+            self.db,
+            """
+            WITH active AS NOT MATERIALIZED (
+                SELECT * FROM knowledge_index
+                 WHERE project_id = ANY($3::uuid[]) AND status = 'active'
+            ), votes AS (
+                (SELECT id, $5::float8 AS weight,
+                        row_number() OVER (ORDER BY
+                            subvector(embedding, 1, 4000)::halfvec(4000) <=>
+                            subvector($2::vector, 1, 4000)::halfvec(4000)) AS pos
+                   FROM active
+                  WHERE embedding IS NOT NULL AND embedding_version = $8 AND $5 > 0
+                  ORDER BY pos LIMIT $4::int * 2)
+                UNION ALL
+                (SELECT id, $6::float8,
+                        row_number() OVER (ORDER BY ts_rank_cd(search_doc, websearch_to_tsquery('english', $1)) DESC) AS pos
+                   FROM active
+                  WHERE search_doc @@ websearch_to_tsquery('english', $1) AND $6 > 0
+                  ORDER BY pos LIMIT $4 * 2)
+                UNION ALL
+                (SELECT id, $7::float8, row_number() OVER (ORDER BY modified_at DESC) AS pos
+                   FROM active WHERE $7 > 0
+                  ORDER BY pos LIMIT $4)
+            ), ranked AS (
+                SELECT id, sum(weight / (50 + pos)) AS score FROM votes GROUP BY id
             )
+            SELECT ki.* FROM ranked JOIN knowledge_index ki USING (id)
+             ORDER BY score DESC LIMIT $4
             """,
             query,
             query_embedding,
-            scope_val,
+            effective_ids,
             match_count,
             dense_weight,
             sparse_weight,
             recency_weight,
+            embedding_version_for_service(self.embedding_service),
         )
 
         return [KnowledgeRecord.from_row(dict(row)) for row in rows]
@@ -3286,6 +3325,7 @@ class KnowledgeStore:
             WHERE project_id = $2
               AND embedding IS NOT NULL
               AND status = 'active'
+              AND embedding_version = $5
               AND 1 - (embedding <=> $1) >= $3
             ORDER BY similarity DESC
             LIMIT $4
@@ -3294,6 +3334,7 @@ class KnowledgeStore:
             project_id,
             min_similarity,
             k,
+            embedding_version_for_service(self.embedding_service),
         )
         records: List[KnowledgeRecord] = []
         for row in rows:
@@ -3417,7 +3458,7 @@ class KnowledgeStore:
         One engine for the agents and the REST API; how it ranks stands in
         :func:`shared.runtime.services.knowledge_queries.search_notes`.
         ``embedding_version`` keeps vectors of another model out of the
-        comparison; None compares all of them.
+        comparison. By default it comes from the service that embeds the query.
 
         With ``words_only``, or without an embedding of the query (no service,
         or it failed: ``by_words``), the words decide alone. The query then also
@@ -3440,6 +3481,10 @@ class KnowledgeStore:
                 logger.warning("KB embeddings unavailable; using lexical fallback")
             else:
                 try:
+                    if embedding_version is None:
+                        embedding_version = embedding_version_for_service(
+                            self.embedding_service
+                        )
                     query_embedding = self._prepare_embedding(
                         await self.embedding_service.embed_query(query)
                     )

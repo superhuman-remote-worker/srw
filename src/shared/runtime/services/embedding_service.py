@@ -124,9 +124,9 @@ class EmbeddingDimensionError(RuntimeError):
 
 
 class EmbeddingInvalidVectorError(RuntimeError):
-    """Provider returned a vector containing non-finite values (NaN/Inf).
+    """The provider returned an invalid batch or non-finite values (NaN/Inf).
 
-    pgvector rejects these at INSERT, and the generic per-caller swallow used
+    pgvector rejects non-finite values at INSERT, and the generic per-caller swallow used
     to collapse them into the same "skipping" state as an oversized batch —
     preventing targeted recovery. Typed so callers can count/report them
     separately (knowledge-base/knowledge/issues/
@@ -363,8 +363,15 @@ class EmbeddingService:
                 input=[self._text_prefix + text for text in texts],
                 model=self.model,
             )
-            sorted_data = sorted(response.data, key=lambda x: x.index)
-            return [item.embedding for item in sorted_data]
+            data = sorted(response.data, key=lambda x: x.index)
+            if len(data) != len(texts) or any(
+                item.index != i for i, item in enumerate(data)
+            ):
+                raise EmbeddingInvalidVectorError(
+                    f"Expected one vector per input for {len(texts)} texts. "
+                    f"The model returned {len(data)} vectors with missing or invalid indexes."
+                )
+            return [item.embedding for item in data]
 
         return await invoke_with_retry(
             _attempt,
@@ -376,7 +383,11 @@ class EmbeddingService:
                 # malformed input) re-fail identically — retrying them is pure
                 # backend load. The shared classifier defaults unknown 4xx to
                 # "transient", so pin them here per the never_retry doctrine.
-                never_retry=(UnprocessableEntityError, BadRequestError),
+                never_retry=(
+                    UnprocessableEntityError,
+                    BadRequestError,
+                    EmbeddingInvalidVectorError,
+                ),
             ),
             description=f"embedding batch ({len(texts)} inputs, {self.model})",
         )
@@ -401,7 +412,7 @@ class EmbeddingService:
         Raises:
             EmbeddingDimensionError: provider dimensionality doesn't match
                 the model (latched — subsequent calls fail without I/O).
-            EmbeddingInvalidVectorError: provider returned NaN/Inf values.
+            EmbeddingInvalidVectorError: missing, duplicate or non-finite vectors.
         """
         self._fail_fast_if_degraded()
         if not texts:

@@ -912,7 +912,9 @@ class ToolContext:
         """
         source_key = self._normalize_anchor_key(file_path)
         if source_key in self._source_registry:
-            return self._source_registry[source_key]
+            source_id = self._source_registry[source_key]
+            self.get_citation_engine().ensure_source_embedding(source_id)
+            return source_id
 
         if cloud_metadata is None:
             cloud_metadata = self.get_cloud_anchor(source_key)
@@ -965,6 +967,7 @@ class ToolContext:
         """
         if url in self._source_registry:
             source_id = self._source_registry[url]
+            self.get_citation_engine().ensure_source_embedding(source_id)
             fetch_error = self._inaccessible_sources.get(url)
             return source_id, fetch_error
 

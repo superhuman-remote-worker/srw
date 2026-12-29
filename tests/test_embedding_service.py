@@ -846,3 +846,22 @@ def test_only_storage_changes_the_embedding_stamp(mock_openai_client):
     )
     assert stamp("gemma") != stamp(None)
     assert stamp("none", 768) != stamp(None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("indices", [[0], [0, 0], [0, 2], [0, 1, 2]])
+async def test_batch_requires_one_result_for_each_input(mock_openai_client, indices):
+    from shared.runtime.services.embedding_service import (
+        EmbeddingService,
+        EmbeddingInvalidVectorError,
+    )
+
+    client, _ = mock_openai_client
+    client.embeddings.create = AsyncMock(
+        return_value=MagicMock(
+            data=[MagicMock(index=i, embedding=[1.0]) for i in indices]
+        )
+    )
+    with pytest.raises(EmbeddingInvalidVectorError):
+        await EmbeddingService(expected_dimensions=1).embed_batch(["one", "two"])
+    assert client.embeddings.create.await_count == 1

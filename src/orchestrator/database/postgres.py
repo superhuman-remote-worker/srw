@@ -49,6 +49,7 @@ if TYPE_CHECKING:
     )
 
 
+from shared.embedding_recipes import VECTOR_SIZE
 from shared.helm_provenance import provenance_from_breadcrumb
 from shared.thread_conversation import INCLUDED_CORRECTION_SQL
 from shared.thread_rewind import (
@@ -64676,28 +64677,38 @@ class PostgresDB:
         return self._row_to_model(row) if row else None
 
     async def set_embedding_dimensions(
-        self, row: Dict[str, Any], dimensions: int
+        self, row: Dict[str, Any], dimensions: int, *, endpoint: Dict[str, Any] | None
     ) -> None:
-        """Keep concurrent settings edits and ignore probes of a replaced model."""
+        """Save a probe only while the model and endpoint still match the request.
+
+        A refusal belongs to this capability alone. Keep the last valid length
+        in the settings until a successful measurement replaces it.
+        """
         async with self.acquire() as conn:
             await conn.execute(
                 """
-                UPDATE models
-                   SET params_json = jsonb_set(COALESCE(params_json, '{}'::jsonb),
-                           '{embedding}', COALESCE(params_json->'embedding', '{}'::jsonb)
-                               || jsonb_build_object('dimensions', $6::int)),
+                UPDATE models m
+                   SET embedding_refused = $4,
+                       params_json = CASE WHEN $4 THEN params_json ELSE
+                           jsonb_set(COALESCE(params_json, '{}'::jsonb), '{embedding}',
+                               COALESCE(params_json->'embedding', '{}'::jsonb)
+                               || jsonb_build_object('dimensions', $3::int)) END,
                        updated_at = CURRENT_TIMESTAMP
-                 WHERE id = $1 AND model_id = $2 AND provider_kind = $3 AND provider_ref = $4
-                   AND served_model_id IS NOT DISTINCT FROM $5
+                 WHERE id = $1 AND updated_at IS NOT DISTINCT FROM $2
                    AND 'embedding' = ANY(capabilities)
-                   AND params_json #> '{embedding,dimensions}' IS DISTINCT FROM to_jsonb($6::int)
+                   AND (provider_kind = 'system' OR EXISTS (
+                       SELECT FROM llm_endpoints e
+                        WHERE e.id::text = m.provider_ref AND e.user_id IS NULL
+                          AND e.base_url = $5 AND e.updated_at IS NOT DISTINCT FROM $6
+                        FOR SHARE
+                   ))
                 """,
                 row["id"],
-                row["model_id"],
-                row["provider_kind"],
-                row["provider_ref"],
-                row.get("served_model_id"),
+                row["updated_at"],
                 dimensions,
+                dimensions > VECTOR_SIZE,
+                endpoint["base_url"] if endpoint else None,
+                endpoint["updated_at"] if endpoint else None,
             )
 
     async def delete_model(self, model_id: str) -> bool:
@@ -64758,6 +64769,7 @@ class PostgresDB:
                    AND ule.user_id IS NULL
                 WHERE m.model_id = $1
                   AND $2 = ANY(m.capabilities)
+                  AND ($2 <> 'embedding' OR NOT m.embedding_refused)
                   AND m.enabled = TRUE
                 """,
                 model_id,
@@ -64827,6 +64839,7 @@ class PostgresDB:
             rows = await conn.fetch(
                 f"SELECT {self._MODEL_FIELDS} FROM models "
                 "WHERE $1 = ANY(capabilities) AND enabled = TRUE "
+                "AND ($1 <> 'embedding' OR NOT embedding_refused) "
                 f"AND {self._NOT_ONLY_FOR_VOICES} {access_clause}"
                 "ORDER BY display_label ASC, created_at ASC",
                 capability,
@@ -64851,6 +64864,7 @@ class PostgresDB:
                 "SELECT cap, COUNT(*)::INT AS n "
                 "FROM models, unnest(capabilities) AS cap "
                 f"WHERE enabled = TRUE AND {self._NOT_ONLY_FOR_VOICES} "
+                "AND (cap <> 'embedding' OR NOT embedding_refused) "
                 "GROUP BY cap"
             )
         counts: Dict[str, int] = {c: 0 for c in self._CATALOG_CAPABILITIES}
