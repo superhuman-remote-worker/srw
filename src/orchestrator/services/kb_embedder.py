@@ -120,17 +120,35 @@ async def embed_due_notes(
     return len(notes), False
 
 
-class KbEmbedder:
+class EmbedderBell:
     """The worker of one application, and the bell a write rings for it."""
 
     def __init__(self) -> None:
         self._bell: Optional[asyncio.Event] = None
 
     def wake(self) -> None:
-        """A note was stored. Does nothing while no loop runs here."""
+        """New work is available. Does nothing while no loop runs here."""
         if self._bell is not None:
             self._bell.set()
 
+    async def _rest(
+        self, shutdown: asyncio.Event, seconds: float, *, wakeable: bool
+    ) -> None:
+        assert self._bell is not None
+        waits = [asyncio.ensure_future(shutdown.wait())]
+        if wakeable:
+            waits.append(asyncio.ensure_future(self._bell.wait()))
+        try:
+            await asyncio.wait(
+                waits, timeout=seconds, return_when=asyncio.FIRST_COMPLETED
+            )
+        finally:
+            for wait in waits:
+                wait.cancel()
+            await asyncio.gather(*waits, return_exceptions=True)
+
+
+class KbEmbedder(EmbedderBell):
     async def run(
         self,
         store: Any,
@@ -170,21 +188,5 @@ class KbEmbedder:
             self._bell = None
         logger.info("KB embedder stopped")
 
-    async def _rest(
-        self, shutdown: asyncio.Event, seconds: float, *, wakeable: bool
-    ) -> None:
-        assert self._bell is not None
-        waits = [asyncio.ensure_future(shutdown.wait())]
-        if wakeable:
-            waits.append(asyncio.ensure_future(self._bell.wait()))
-        try:
-            await asyncio.wait(
-                waits, timeout=seconds, return_when=asyncio.FIRST_COMPLETED
-            )
-        finally:
-            for wait in waits:
-                wait.cancel()
-            await asyncio.gather(*waits, return_exceptions=True)
 
-
-__all__ = ["KbEmbedder", "embed_due_notes", "retry_delay"]
+__all__ = ["EmbedderBell", "KbEmbedder", "embed_due_notes", "retry_delay"]

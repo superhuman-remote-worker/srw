@@ -48,6 +48,8 @@ async def project(api, monkeypatch):
         kb_feeds=FeedMemory(),
         kb_datasource_tasks=api.index.tasks,
         kb_embedder=SimpleNamespace(wake=lambda: None),
+        kb_picture_embedder=SimpleNamespace(wake=lambda: None),
+        usage_ledger=None,
     )
     api.app.include_router(knowledge.router)
     api.app.state.knowledge_dependencies_factory = (

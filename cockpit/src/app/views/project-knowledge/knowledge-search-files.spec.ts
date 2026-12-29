@@ -87,6 +87,32 @@ describe('Knowledge files', () => {
     return {component, run, render, host: fixture.nativeElement as HTMLElement};
   }
 
+  it('loads picture errors on demand and shows where pictures go', () => {
+    const {component, host, render} = list();
+    const base = {...component.base(), index: {skipped: [], files: {
+      pending: 12, failed: 2, outside: true, model: 'Palette',
+    }}};
+    const selected = signal<typeof base | {index: {skipped: never[]; files: null}}>(base);
+    Object.assign(component, {base: selected});
+    render();
+    expect(host.textContent).toContain('Pictures of this knowledge base are sent to Palette, outside your network.');
+    expect(host.textContent).toContain('12 pictures are waiting to be searchable, 2 cannot be searched');
+    http.expectNone(() => true);
+    const fold = host.querySelector('details')!;
+    fold.open = true;
+    fold.dispatchEvent(new Event('toggle'));
+    http.expectOne(environment.apiUrl + '/knowledge/bases/garden/files').flush({files: [
+      {...photo, index: {embedding: 'failed', error: 'The file is damaged'}}, pdf,
+    ]});
+    render();
+    expect(fold.textContent).toContain('The file is damaged');
+    expect(fold.textContent).not.toContain(pdf.path);
+    selected.set({...base, index: {files: null, skipped: []}});
+    render();
+    expect(host.textContent).toContain('Pictures in this knowledge base are not searched.');
+    expect(host.textContent).not.toContain('Palette');
+  });
+
   it('finds files without notes, ignores note rows, and clears stale matches for older answers and errors', () => {
     const {component, run, render, host} = list(0);
     component.ngOnChanges();
@@ -196,11 +222,13 @@ describe('Knowledge files', () => {
 
   it('opens the exact path, shows the supplied note links and total, and handles a missing or deleted file', () => {
     const {open, render, host} = detail();
-    open(photo.path).flush({files: [pdf, photo]});
+    open(photo.path).flush({files: [pdf, {...photo, index: {embedding: 'failed', error: 'Too many pixels'}}]});
     http.expectOne(base + '/files/knowledge/Tea%20%232.png').flush(png());
     render();
     expect(host.querySelector('img')?.alt).toBe('Green tea');
     expect(host.textContent).toContain(photo.path);
+    expect(host.textContent).toContain('Cannot be searched');
+    expect(host.textContent).toContain('Too many pixels');
     expect(host.textContent).toContain('27 Dec 2026');
     expect(host.textContent).toContain('2 of 200 notes');
     expect([...host.querySelectorAll('.links a')].map(a => a.getAttribute('href'))).toEqual([

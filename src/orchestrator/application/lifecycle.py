@@ -320,11 +320,6 @@ async def open_stores(resources: ApplicationResources) -> tuple[bool, Any]:
             "ensure_elevenlabs_tts_endpoint failed at startup", exc_info=True
         )
 
-    # Pin a default for each required capability that has catalog rows but no
-    # pin (bare-metal init.py rows, installs upgraded with rows never pinned).
-    # Best-effort: logs and leaves the pin to the admin on failure.
-    await readiness_service.try_auto_pin_required_defaults(resources.postgres_db)
-
     # Usage-metering ledger (Slice 4). Writes go to the auditdb usage_events
     # table (None → no-op when the audit tier is absent); rates resolve against
     # the app-DB usage_rates table created by the migration above. Built here so
@@ -341,6 +336,14 @@ async def open_stores(resources: ApplicationResources) -> tuple[bool, Any]:
         canonical_usage_rates,
     )
     bind_officer_wake_metering(resources)
+
+    # Pin a default for each required capability that has catalog rows but no
+    # pin (bare-metal init.py rows, installs upgraded with rows never pinned).
+    # A model that also reads pictures gets four metered test requests.
+    await readiness_service.try_auto_pin_required_defaults(
+        resources.postgres_db, usage_ledger=resources.usage_ledger
+    )
+
     # Rollup over the ledger (Phase 6 / D-1): aggregates the auditdb usage_events
     # firehose into the app-DB usage_daily mirror (+ rollup_state watermark) and
     # serves /api/usage from it for closed days, raw for the open tail. Same

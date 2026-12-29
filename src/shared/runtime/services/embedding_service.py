@@ -22,6 +22,7 @@ import hashlib
 import json
 import logging
 import os
+from contextlib import suppress
 from typing import List, Mapping, Optional
 from urllib.parse import urlsplit
 
@@ -281,6 +282,8 @@ class EmbeddingService:
 
         self.model = wire_model_id(self.model, self.base_url)
 
+        self.record_usage = None
+        self.display_label = self.catalog_model
         self.recipe = recipe or recipe_for_model(self.model)
         self.min_score = (picture_settings or {}).get(
             "min_score", min_score_for_model(self.model)
@@ -362,17 +365,41 @@ class EmbeddingService:
 
     async def embed_query(self, text: str) -> List[float]:
         """Embed a question for retrieval."""
+        if self.record_usage:
+            vector = await self._picture_request(self._query_prefix + text, None)
+            return self._padded(vector)
         return await self._embed_one(self._query_prefix + text)
 
-    async def embed_picture(self, data: bytes, media_type: str) -> list[float]:
+    async def embed_picture(
+        self, data: bytes, media_type: str, *, project_id: str | None = None
+    ) -> list[float]:
         """One request. The worker owns retries and stores the original length."""
-        self._fail_fast_if_degraded()
-        result = await self._client.with_options(max_retries=0).post(
-            "/embeddings",
-            body={"model": self.model, "input": picture_content(data, media_type)},
-            cast_to=object,
+        return await self._picture_request(
+            picture_content(data, media_type), project_id
         )
+
+    async def _picture_request(self, item, project_id):
+        self._fail_fast_if_degraded()
+        result = None
+        try:
+            result = await self._client.with_options(max_retries=0).post(
+                "/embeddings",
+                body={"model": self.model, "input": item},
+                cast_to=object,
+            )
+        except openai.APIStatusError as exc:
+            # A refusal can still report billable tokens.
+            with suppress(ValueError):
+                result = exc.response.json()
+            raise
+        finally:
+            if self.record_usage:
+                await self.record_usage(result, not isinstance(item, str), project_id)
         vector = single_vector(result)
+        # A zero vector has no cosine distance. Some servers return it for
+        # a partial upload. Half precision cannot store magnitudes over 65504.
+        if not any(vector) or max(map(abs, vector)) > 65504:
+            raise EmbeddingInvalidVectorError("This vector cannot be searched.")
         self._check_dimensions(vector)
         return vector
 
