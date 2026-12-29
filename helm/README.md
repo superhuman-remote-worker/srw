@@ -2142,6 +2142,11 @@ environment and selected Secret items were fixed when they were created.
 
 The chart `fail`s at render time on each of these rather than shipping a pod that crash-loops.
 
+The gateway's NetworkPolicy admits the ingress controller from the namespace `traefik`. K3s runs
+its bundled Traefik in `kube-system`, so set
+`sshGateway.networkPolicy.edgeNamespaceSelector.matchLabels` to
+`kubernetes.io/metadata.name: kube-system` there.
+
 ### Doors
 
 `/api/ssh/attach` (the WSS transport) rides the existing API ingress at Traefik
@@ -2694,12 +2699,30 @@ After the upgrade:
 The [release notes](../docs/release-notes/v0.7.0.md#before-the-upgrade) hold the whole
 list. The points that cannot be undone, or that stop something until you act:
 
-- **Back up the databases.** 0.6.1 does not start on a database that 0.7.0 has migrated.
+- **Back up the databases.** 0.6.1 does not start on a database that 0.7.0 has migrated: see
+  [Going back to 0.6.1](#going-back-to-061).
 - **Pass your values file with `-f`.** `--reuse-values` keeps the image versions of 0.6.1.
 - **Unused uploads are deleted** when the new orchestrator starts. Set
   `orchestrator.uploadRetentionDays: 0` in the same upgrade to keep them.
 - **Email connectors.** A mail server's certificate is now checked, and jobs, automations
   and officers only write drafts until you choose their **Mail delivery**.
+
+#### Going back to 0.6.1
+
+`helm rollback` alone reports success, but the 0.6.1 orchestrator then stops at every start with
+`applied but missing on disk: […]`. This order works for the bundled databases, with a
+`pg_dump -Fc` of each made before the upgrade:
+
+1. Run `helm rollback` to the revision of 0.6.1.
+2. Scale the orchestrator, the MCP server and the stateless executors to 0, and delete the
+   agent Pods (`srw-agent-j-…` and `persistent-…`).
+3. Drop and create the databases `srw`, `srw_vector` and `srw_audit` with their owner, and
+   restore the dumps with `pg_restore`.
+4. Scale the Deployments back up.
+
+Everything that happened after the dump is lost. Uploads are files on a volume, not rows in a
+database: those that 0.7.0 deleted stay deleted. A Session whose workspace kept running during
+the restore may not answer for some minutes, until the executor that held it lets go of it.
 
 ### The volumes of ended Jobs are saved before they are deleted (0.7.0)
 
