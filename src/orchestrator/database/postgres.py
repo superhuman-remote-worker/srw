@@ -51766,6 +51766,7 @@ class PostgresDB:
     ) -> bool:
         """Validate G2, immediate G1 and cleanup under owner→queue→ledger locks."""
         from shared.session_retirement import (
+            active_claim_authority,
             retained_startup_attention_retirement_authority,
             stateless_retirement_authority,
             stateless_settled_retirement_authority,
@@ -51792,7 +51793,6 @@ class PostgresDB:
             != f"k8s-pvc:{retained['namespace']}:{retained['pvc_uid']}"
             or workspace.get("_snapshot_restore_required", False) is not False
             or workspace.get("_canvas_workspace_generation") is not None
-            or metadata.get("_stateless_active_claim") is not None
             or metadata.get("_stateless_claim_losses") is not None
             or metadata.get("_stateless_claim_loss_hold") is not None
         ):
@@ -51816,7 +51816,19 @@ class PostgresDB:
                 != retained
             ):
                 return False
+            if "_stateless_active_claim" in metadata:
+                # As for a first start: a message written before Ready is
+                # claimed and given back, and the record of a claim that was
+                # served outlives it. On an unleased queue none still runs.
+                try:
+                    active = active_claim_authority(metadata)
+                except RuntimeError:
+                    return False
+                if active is None or active[0] > queue["lease_token"]:
+                    return False
             marker = None
+        elif "_stateless_active_claim" in metadata:
+            return False
         else:
             try:
                 marker = stateless_retirement_authority(

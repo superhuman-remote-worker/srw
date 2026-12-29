@@ -509,6 +509,75 @@ async def test_a_resumed_start_that_was_too_slow_can_be_ended(
     assert case.cluster.objects["pvc"].metadata.uid == case.pvc_uid
 
 
+def waits_with(case, reason):
+    state = case.cluster.objects["pod"].status.container_statuses[0].state
+    state.waiting = SimpleNamespace(reason=reason, message=None)
+
+
+def network_check_failed(case, exit_code):
+    """The first container of the Pod stopped it; nothing else ran."""
+    pod = case.cluster.objects["pod"]
+    waits_with(case, "PodInitializing")
+    pod.spec.restart_policy = "Never"
+    pod.spec.init_containers = [
+        SimpleNamespace(name="canary-wait", restart_policy=None)
+    ]
+    pod.status.phase = "Failed"
+    pod.status.conditions.append(pod_condition("Initialized", status="False"))
+    pod.status.init_container_statuses = [
+        SimpleNamespace(
+            name="canary-wait",
+            restart_count=0,
+            container_id="containerd://canary-wait",
+            state=SimpleNamespace(
+                waiting=None,
+                running=None,
+                terminated=SimpleNamespace(
+                    exit_code=exit_code, reason="Error", message="", started_at=None
+                ),
+            ),
+        )
+    ]
+
+
+NEVER_READY = {
+    "invalid_image": partial(waits_with, reason="InvalidImageName"),
+    "invalid_configuration": partial(waits_with, reason="CreateContainerConfigError"),
+    "network_policy_unenforced": partial(network_check_failed, exit_code=1),
+    "network_gate_unreachable": partial(network_check_failed, exit_code=3),
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reason", NEVER_READY)
+async def test_a_resumed_start_that_can_never_get_ready_can_be_ended(
+    database, actor, monkeypatch, startup_tracking, reason
+):
+    case = await second_life(database, actor, monkeypatch)
+    assert await end_resume.end(case, database) == {"status": "ended"}
+    create = case.cluster.create_namespaced_pod
+
+    def never_ready(**kwargs):
+        pod = create(**kwargs)
+        NEVER_READY[reason](case)
+        return pod
+
+    monkeypatch.setattr(case.cluster, "create_namespaced_pod", never_ready)
+    use_the_real_wait(case, monkeypatch)
+    assert await initial.resume_case(database, case, actor)
+    await ensure_once(case, database)
+    creation = await last_creation(database, case)
+    assert (creation["startup_state"], creation["startup_reason_code"]) == (
+        "attention",
+        reason,
+    )
+
+    assert await end_resume.end(case, database) == {"status": "ended"}
+
+    assert "pod" not in case.cluster.objects
+    assert case.cluster.objects["pvc"].metadata.uid == case.pvc_uid
+
+
 def ready_on_wait(case, provisioner):
     wait_for_ready = type(provisioner)._wait_for_ready.__get__(provisioner)
 

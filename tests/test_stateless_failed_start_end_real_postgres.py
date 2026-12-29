@@ -1280,11 +1280,12 @@ async def test_retained_attention_begin_refuses_changed_current_authority_withou
     )
     assert captured
     if changed_authority == "active_claimant":
+        # A claim newer than the queue's last one, which has ended.
         await database.execute(
             "UPDATE threads SET metadata=metadata || jsonb_build_object("
             "'_stateless_active_claim',jsonb_build_object("
-            "'lease_token',2,'pod','active-worker-pod','pod_uid',$2::text)) "
-            "WHERE id=$1::uuid",
+            "'lease_token',(SELECT lease_token+1 FROM run_queue WHERE unit_id=$1::uuid),"
+            "'pod','active-worker-pod','pod_uid',$2::text)) WHERE id=$1::uuid",
             case.thread_id,
             str(attention["pod_uid"]),
         )

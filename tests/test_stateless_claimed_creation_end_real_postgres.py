@@ -30,6 +30,7 @@ from orchestrator.services.stateless_input_admission import (
     admit_stateless_input,
 )
 from orchestrator.services.stateless_queue_state import park_retry_refusal
+from orchestrator.services.thread_retirement import end_thread_flow
 from orchestrator.services.workspace_lifecycle import WorkspaceOwner
 from shared.run_queue import (
     UNIT_KIND_SESSION_TURN,
@@ -40,6 +41,7 @@ from shared.run_queue import (
 )
 from tests import test_stateless_failed_start_end_real_postgres as failed_start
 from tests import test_stateless_refused_creation_end_real_postgres as refused_pod
+from tests import test_stateless_resume_followed_in_background_real_postgres as followed
 from tests import test_stateless_workspace_continuation_real_postgres as continuation
 from tests import test_stateless_workspace_upgrade_real_postgres as upgrade
 
@@ -47,6 +49,7 @@ actor = continuation.actor
 database = continuation.database
 postgres_url = continuation.postgres_url
 metadata = continuation.metadata
+startup_tracking = followed.startup_tracking
 end = upgrade.end
 claim_now = upgrade.claim_now
 queue_row = upgrade.queue_row
@@ -517,3 +520,74 @@ async def test_a_claim_that_comes_before_the_end_begins_stops_it(
     state = await retirement_state(database, case)
     assert (state["status"], state["queue"]["state"]) == ("created", "leased")
     assert "pod" in state["objects"] and state["receipts"] == []
+
+
+async def resumed_and_written_to_at_once(database, actor, monkeypatch):
+    """The message comes before the new Pod; its claim waits for the workspace
+    and gives up. Then the start misses its deadline."""
+    monkeypatch.setenv("CONTAINER_STARTUP_STAGE_AUTHORITY_ENABLED", "true")
+    case = await followed.second_life(database, actor, monkeypatch)
+    assert await followed.end_resume.end(case, database) == {"status": "ended"}
+    case.cluster.full = True
+    followed.use_the_real_wait(case, monkeypatch)
+    assert await failed_start.resume_case(database, case, actor)
+    await write(database, case)
+    claimant = upgrade.upgrade_claimant(database, monkeypatch)
+    await failed_attaches(database, claimant, case, 1)
+    await followed.ensure_once(case, database)
+    await followed.deadline_missed(case, database, "readiness_deadline")
+    assert await active_claim(database, case)
+    return case
+
+
+@pytest.mark.asyncio
+async def test_a_resumed_session_written_to_at_once_can_be_ended(
+    database, actor, monkeypatch, startup_tracking
+):
+    case = await resumed_and_written_to_at_once(database, actor, monkeypatch)
+
+    assert await followed.end_resume.end(case, database) == {"status": "ended"}
+
+    assert "pod" not in case.cluster.objects
+    assert case.cluster.objects["pvc"].metadata.uid == case.pvc_uid
+    assert await active_claim(database, case) is None
+    # The message stays in the chat, for the next Resume.
+    assert (
+        await database.fetchval(
+            "SELECT count(*) FROM thread_messages "
+            "WHERE thread_id=$1::uuid AND role='human'",
+            case.thread_id,
+        )
+        == 1
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("doubt", ["still_leased", "newer_than_the_queue", "malformed"])
+async def test_a_claim_that_may_still_run_keeps_a_resumed_session(
+    database, actor, monkeypatch, startup_tracking, doubt
+):
+    case = await resumed_and_written_to_at_once(database, actor, monkeypatch)
+    if doubt == "still_leased":
+        assert await claim_now(database, case.thread_id) is not None
+    else:
+        await followed.changed_by_hand(
+            database,
+            "UPDATE threads SET metadata=jsonb_set(metadata, "
+            "'{_stateless_active_claim,lease_token}', $2::jsonb) WHERE id=$1::uuid",
+            case.thread_id,
+            "1000" if doubt == "newer_than_the_queue" else '"x"',
+        )
+
+    with pytest.raises(HTTPException) as refused:
+        await end_thread_flow(
+            case.thread_id,
+            await database.get_thread(case.thread_id),
+            permanent=False,
+            force=True,
+            dependencies=case.dependencies,
+        )
+
+    assert refused.value.status_code in {409, 503}
+    assert (await database.get_thread(case.thread_id))["status"] == "created"
+    assert "pod" in case.cluster.objects
