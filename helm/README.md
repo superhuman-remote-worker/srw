@@ -1577,12 +1577,12 @@ orchestrator:
 
 | Value | What people get |
 |---|---|
-| `"off"` (shipped) | A message sent during a turn waits until the turn ends, as before 0.6.2 |
+| `"off"` (shipped) | A message sent during a turn waits until the turn ends, as before 0.7.0 |
 | `"queue"` | **Queue**: follow-ups wait as editable text and start one after the other once the Session is idle. Until one starts, it can be edited or removed |
 | `"steer"` | Queue, and **Steer**: text that the agent reads during the running turn, after its current tool calls |
 
 - **On an upgrade, set `"queue"` first**, and `"steer"` once every executor
-  Pod runs the new release (0.6.2 or later). An older executor cannot take a
+  Pod runs the new release (0.7.0 or later). An older executor cannot take a
   steer, and can leave a Session's queue paused until someone chooses
   **Resume queue**.
 - **Setting it back to `"off"` loses nothing.** No new follow-ups are
@@ -2689,7 +2689,19 @@ After the upgrade:
 - **Idle release is off.** See
   [Idle release for container workspaces](#idle-release-for-container-workspaces-preview).
 
-### The volumes of ended Jobs are saved before they are deleted (0.6.2)
+### Before you upgrade to 0.7.0
+
+The [release notes](../docs/release-notes/v0.7.0.md#before-the-upgrade) hold the whole
+list. The points that cannot be undone, or that stop something until you act:
+
+- **Back up the databases.** 0.6.1 does not start on a database that 0.7.0 has migrated.
+- **Pass your values file with `-f`.** `--reuse-values` keeps the image versions of 0.6.1.
+- **Unused uploads are deleted** when the new orchestrator starts. Set
+  `orchestrator.uploadRetentionDays: 0` in the same upgrade to keep them.
+- **Email connectors.** A mail server's certificate is now checked, and jobs, automations
+  and officers only write drafts until you choose their **Mail delivery**.
+
+### The volumes of ended Jobs are saved before they are deleted (0.7.0)
 
 The volume of an ended Job (`workspace.pvcEnabled`) is now deleted only after its
 files are in the snapshot store.
@@ -2709,7 +2721,7 @@ After the upgrade:
   is gone for good seven days later. Files on a volume that an earlier version left
   behind were kept without a limit; with the defaults they are gone about 97 days after
   the upgrade. To keep them for ever, set `s3.snapshotRetentionDays: "0"` before the
-  period ends. If an admin saved a number under **Admin → Users → How long saved
+  period ends, but not before the upgrade: 0.6.1 and earlier delete the files with it. If an admin saved a number under **Admin → Users → How long saved
   workspaces are kept** in the Cockpit, only that number counts: set it to 0 there.
 - **Resume of a Job that failed or was cancelled earlier starts from Git after the
   save,** and does not put the saved files back. Take what you need out of the store
@@ -2747,8 +2759,9 @@ they are, and changing values later has no effect on them:
 
 An officer's Pod from chart 0.1.0 or older ends its Session when the upgrade
 replaces it. SRW then stands the officer down, keeps its state and tells its
-owner. Commission each officer again after the upgrade; it continues with the
-state it had. Later releases replace an officer's Pod without this step.
+owner. From 0.7.0 on, such an officer can no longer be commissioned again: set up a
+named officer on the project's **Officers** tab. It does not take over the old
+officer's state.
 
 ### Migration 0185 pinned-runtime cutover
 
