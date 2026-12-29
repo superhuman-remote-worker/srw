@@ -6,6 +6,7 @@ import problemFixture from '../../core/models/fixtures/job-result-problem.json';
 import readyFixture from '../../core/models/fixtures/job-result.json';
 import type {Job} from '../../core/models/api.model';
 import type {JobResult} from '../../core/models/job-result.model';
+import {formatBytes} from '../../core/util/format-bytes';
 import {
   DeskItem,
   ResultPhase,
@@ -14,7 +15,6 @@ import {
   cssWidth,
   deskItems,
   downloadName,
-  formatBytes,
   headline,
   headlineParts,
   isLongCapture,

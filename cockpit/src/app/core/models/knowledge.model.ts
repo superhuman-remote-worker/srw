@@ -90,6 +90,19 @@ export interface FileEntry {
   path: string;
   version?: string;
   kind: 'note' | 'file';
+  size?: number | null;
+  media_type?: string;
+  modified_at?: string | null;
+  links?: {in: number; incoming: (Link & {label: string | null})[]};
   note_id?: string | null;
   error?: string | null;
+}
+
+export interface FileHit extends FileEntry {
+  kind: 'file';
+  kb_id: string;
+  score: number;
+  media_type: string;
+  modified_at: string | null;
+  size: number | null;
 }
