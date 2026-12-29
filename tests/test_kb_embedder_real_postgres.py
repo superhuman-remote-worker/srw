@@ -656,7 +656,10 @@ async def test_admin_impact_uses_the_proposed_profiles_stamp_without_pinning(des
     from fastapi import HTTPException
     from orchestrator.routers import provider_catalog
     from orchestrator.services import dispatch_credentials as dc
-    from orchestrator.services.knowledge_index import build_kb_embedding_service
+    from orchestrator.services.knowledge_index import (
+        build_kb_embedding_service,
+        picture_stamp,
+    )
     from orchestrator.services.provider_catalog import ProviderCatalogService
     from shared.runtime.core.model_registry import _catalog_row_to_meta
     from tests._mounted_router import mount_router
@@ -730,6 +733,46 @@ async def test_admin_impact_uses_the_proposed_profiles_stamp_without_pinning(des
         store.embedding_defaults.assert_awaited_once()
         store.set_default_llm_model.assert_not_called()
         store.resolve_default_for_capability.assert_not_awaited()
+
+        # The same bytes at two paths are two pictures to the administrator.
+        desk.forge.push(
+            REPO,
+            {
+                "knowledge/a.png": b"same",
+                "knowledge/b.JPG": b"same",
+                "knowledge/final.gif": b"bad",
+                "knowledge/logo.svg": b"unsupported",
+            },
+        )
+        await desk.sweep()
+        second.forge.write_outside(REPO, "knowledge/other.webp", "new")
+        await second.sweep()
+        index.store = store
+        row["capabilities"].append("media_embedding")
+        store.embedding_defaults.return_value = ("candidate", "candidate")
+        store.resolve_default_for_capability.return_value = "candidate"
+        stamp = picture_stamp(candidate)
+        await desk.pool.execute(
+            """INSERT INTO knowledge_file_vectors(kb_id, blob_sha, stamp, final)
+               VALUES ($1, $2, $3, true), ($1, $4, 'old', true)""",
+            desk.kb,
+            blob_id(b"bad"),
+            stamp,
+            blob_id(b"same"),
+        )
+        with patch("shared.url_safety.is_outside", return_value=True):
+            assert (await client.get(choice)).json()["pictures_waiting"] == 3
+            await desk.pool.execute(
+                """INSERT INTO knowledge_file_vectors(kb_id, blob_sha, stamp, dimensions, embedding)
+                   VALUES ($1, $2, $3, 768, $4)""",
+                desk.kb,
+                blob_id(b"same"),
+                stamp,
+                [0.2] * 768,
+            )
+            assert (await client.get(choice)).json()["pictures_waiting"] == 1
+        store.embedding_defaults.return_value = ("candidate", None)
+        assert (await client.get(choice)).json()["pictures_waiting"] == 0
 
 
 @pytest.mark.asyncio

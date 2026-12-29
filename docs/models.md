@@ -223,8 +223,9 @@ We have not tested these two server setups with SRW.
    colour more closely.
 5. On **Defaults**, choose one of the three options above and select the
    model or models. Review the destination and the estimate of how many
-   notes need new vectors. Select **Save search settings**. This repeats
-   the test. SRW refuses a picture model that rejects the examples or
+   notes need new vectors. Select **Save search settings**. SRW tests only
+   newly chosen roles and shows how many notes and pictures still need vectors.
+   SRW refuses a picture model that rejects the examples or
    fails the comparison. If the server is offline, you can still save the
    choice and test it again when it comes online.
 

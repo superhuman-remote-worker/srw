@@ -3,6 +3,7 @@ import {TranslocoPipe, TranslocoService} from '@jsverse/transloco';
 import {CatalogModel} from '../../../core/models/api.model';
 import {catalogErrorDetail} from '../../../core/services/admin-models.service';
 import {AdminProvidersService, EmbeddingChoice} from '../../../core/services/admin-providers.service';
+import {pollWhileVisible} from '../../../core/util/poll-while-visible';
 import {AppButtonComponent} from '../../../ui/button';
 import {AppFormFieldComponent} from '../../../ui/form-field';
 import {HelmManagedBadgeComponent} from '../../../ui/helm-managed-badge/helm-managed-badge.component';
@@ -85,6 +86,11 @@ type Mode = EmbeddingChoice['mode'];
             <p class="notice">{{ key + (state.pictures_outside ? 'outside' : 'unknown') | transloco: {host: host()} }}</p>
           }
         }
+        @if (!changed() && waiting(); as counts) {
+          <p>{{ key + (counts.notes + counts.pictures === 1 ? 'waitingOne' : 'waiting') | transloco: {
+            items: waitingItems(counts.notes, counts.pictures)
+          } }}</p>
+        }
         @if (error()) { <p class="error" role="alert">{{ error() }}</p> }
       </div>
       <div class="actions">
@@ -152,6 +158,12 @@ export class DefaultEmbeddingComponent {
     return this.separate() === this.text() ? '' : this.separate();
   });
   readonly changed = computed(() => this.text() !== this.saved()?.text || this.pictures() !== this.saved()?.pictures);
+  readonly waiting = computed(() => {
+    const state = this.saved();
+    const notes = (state?.notes?.notes ?? 0) + (state?.notes?.waiting ?? 0);
+    const pictures = state?.pictures_waiting ?? 0;
+    return notes || pictures ? {notes, pictures} : null;
+  });
   readonly host = computed(() => {
     const row = this.pictureRows().find(m => m.model_id === this.pictures());
     if (!row) return this.pictures();
@@ -164,6 +176,11 @@ export class DefaultEmbeddingComponent {
     this.admin.embeddingChoice().subscribe({
       next: state => this.apply(state),
       error: () => this.error.set(this.i18n.translate(this.key + 'failed')),
+    });
+    effect(onCleanup => {
+      if (this.changed() || !this.waiting()) return;
+      const poll = pollWhileVisible(() => this.admin.embeddingChoice()).subscribe(state => this.apply(state));
+      onCleanup(() => poll.unsubscribe());
     });
     effect(onCleanup => {
       const current = this.saved();
@@ -197,6 +214,15 @@ export class DefaultEmbeddingComponent {
 
   number(value: number): string {
     return value.toLocaleString(this.i18n.getActiveLang());
+  }
+
+  waitingItems(notes: number, pictures: number): string {
+    const items = [];
+    if (notes) items.push(this.i18n.translate(this.key + (notes === 1 ? 'oneNote' : 'noteCount'),
+      {count: this.number(notes)}));
+    if (pictures) items.push(this.i18n.translate(this.key + (pictures === 1 ? 'onePicture' : 'pictureCount'),
+      {count: this.number(pictures)}));
+    return new Intl.ListFormat(this.i18n.getActiveLang()).format(items);
   }
 
   private apply(state: EmbeddingChoice): void {

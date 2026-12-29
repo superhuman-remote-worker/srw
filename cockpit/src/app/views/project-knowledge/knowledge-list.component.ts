@@ -1,10 +1,11 @@
 import {KeyValuePipe} from '@angular/common';
-import {ChangeDetectionStrategy, Component, computed, DestroyRef, inject, input, OnChanges, output, signal} from '@angular/core';
+import {ChangeDetectionStrategy, Component, computed, DestroyRef, effect, inject, input, linkedSignal, OnChanges, output, signal} from '@angular/core';
 import {RouterLink} from '@angular/router';
 import {TranslocoPipe} from '@jsverse/transloco';
 import {Subscription, catchError, map, of, throwError} from 'rxjs';
 import {Base, FileEntry, FileHit, NOTE_TYPES, NoteCard, STATUSES} from '../../core/models/knowledge.model';
 import {Filters, KnowledgeService, SearchResult} from '../../core/services/knowledge.service';
+import {pollWhileVisible} from '../../core/util/poll-while-visible';
 import {stripMarkdown} from '../../core/util/strip-markdown';
 import {AppButtonComponent} from '../../ui/button';
 import {AppIconComponent} from '../../ui/icon';
@@ -91,7 +92,10 @@ import {KnowledgeFileResultsComponent} from './knowledge-file-results.component'
           </app-select>
         </div>
       }
-      @let pictures = base().index.files;
+      @if (!searching && index().pending) {
+        <p class="quiet">{{ (index().pending === 1 ? 'knowledge.pendingOne' : 'knowledge.pending') | transloco:{count: index().pending} }}</p>
+      }
+      @let pictures = index().files;
       @if (pictures === null) {
         <p class="quiet">{{ 'knowledge.connectedPictures' | transloco }}</p>
       } @else if (pictures) {
@@ -111,7 +115,7 @@ import {KnowledgeFileResultsComponent} from './knowledge-file-results.component'
           <p class="quiet">{{ waiting }}</p>
         }
       }
-      @let skipped = base().index.skipped;
+      @let skipped = index().skipped;
       @if (skipped.length) {
         <details class="quiet">
           <summary>{{ (skipped.length === 1 ? 'knowledge.skippedOne' : 'knowledge.skipped') | transloco:{count: skipped.length} }}</summary>
@@ -215,6 +219,7 @@ export class KnowledgeListComponent implements OnChanges {
   private reasonsOpen = false;
   readonly reasons = signal<FileEntry[] | null>([]);
   readonly base = input.required<Base>();
+  readonly index = linkedSignal(() => this.base().index);
   readonly create = output<void>();
   readonly deleted = output<void>();
   readonly types = NOTE_TYPES;
@@ -249,7 +254,7 @@ export class KnowledgeListComponent implements OnChanges {
 
   /** An ordinary search leaves out pictures that fit only roughly. */
   get canLookCloser() {
-    const index = this.base().index.files;
+    const index = this.index().files;
     const {type, tag, status} = this.filters;
     return this.searching && !this.busy() && !this.error() && this.expansion() !== 'done'
       && this.files().length < 5 && index?.embedding === 'on' && !!index.pictures
@@ -265,6 +270,17 @@ export class KnowledgeListComponent implements OnChanges {
   }
 
   constructor() {
+    // Updating the base input would reload the list and discard the current search.
+    effect(onCleanup => {
+      const index = this.index();
+      if (!index?.pending && !index?.files?.pending) return;
+      const id = this.base().id;
+      const poll = pollWhileVisible(() => this.api.base(id)).subscribe(base => {
+        this.index.set(base.index);
+        this.showReasons(this.reasonsOpen && !!base.index.files?.failed);
+      });
+      onCleanup(() => poll.unsubscribe());
+    });
     inject(DestroyRef).onDestroy(() => {
       this.request?.unsubscribe();
       this.moreFiles?.unsubscribe();
@@ -275,8 +291,9 @@ export class KnowledgeListComponent implements OnChanges {
   showReasons(open: boolean) {
     this.reasonsOpen = open;
     this.reasonRequest?.unsubscribe();
-    this.reasons.set([]);
-    if (open) {
+    if (!open) {
+      this.reasons.set([]);
+    } else {
       this.reasonRequest = this.api.files(this.base().id).subscribe({
         next: files => this.reasons.set(files.filter(f => f.index?.embedding === 'failed')),
         error: () => this.reasons.set(null),
@@ -338,7 +355,7 @@ export class KnowledgeListComponent implements OnChanges {
     const query = more ? '' : this.query.trim();
     if (query !== this.searchTerm) this.hitSort.set('relevance');
     this.searchTerm = query;
-    if (!query && this.base().notes === 0 && this.base().index.files !== null) {
+    if (!query && this.base().notes === 0 && this.index().files !== null) {
       this.request = this.api.files(base, 'links').pipe(
         catchError(err => [404, 422].includes(err.status) ? of([]) : throwError(() => err)),
       ).subscribe({

@@ -1313,8 +1313,9 @@ Admins can read both defaults with `GET /api/admin/providers/embedding`.
 To preview the effect of a change, append `?text=notes-model&pictures=photo-model`
 or just `?text=notes-model` for text only. A preview makes no model requests.
 
-`PUT /api/admin/providers/embedding` tests the selected models and saves both
-defaults in one transaction. Both fields are required.
+`PUT /api/admin/providers/embedding` tests only newly selected roles and saves
+both defaults in one transaction. Keeping the text model and clearing pictures
+makes no model requests. Both fields are required.
 
 ```json
 {"text": "notes-model", "pictures": "photo-model"}
@@ -1329,15 +1330,21 @@ It must have both roles. GET and PUT return the same shape.
   "pictures": "photo-model",
   "mode": "two",
   "pictures_outside": true,
+  "pictures_waiting": 120,
   "notes": {"notes": 2140, "knowledge_bases": 12, "waiting": 5}
 }
 ```
 
 The mode is `text`, `two` or `one`. An unset pin is `null`. The destination
 flag is `null` if no picture model is selected or its address cannot be
-resolved. The counts cover notes that need new vectors, their knowledge bases,
-and notes already waiting for vectors. The counts are `null` when the text
-model or index is unavailable. For counts alone, use
+resolved. For a saved choice, `pictures_waiting` counts picture files still
+waiting for a vector across all bases. It is zero when picture search is off
+and `null` for a picture preview or an unavailable index or model.
+
+Add `notes.notes` (outdated vectors) and `notes.waiting` (missing vectors) to
+get the total remaining notes. `notes.knowledge_bases` counts bases with
+outdated vectors. The `notes` object is `null` when the text model or index
+is unavailable. For note counts alone, use
 `GET /api/admin/providers/embedding/impact?model_id=notes-model`.
 
 The individual endpoints `PUT /api/admin/providers/defaults/embedding` and

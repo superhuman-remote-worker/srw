@@ -52,17 +52,18 @@ async def file_rows(db, kb_id, stamp):
     return {(r["path"], r["blob_sha"]): r for r in rows}
 
 
-async def summary(db, kb_id, service):
+async def counts(db, kb_id, service):
+    """Count picture paths for one base or, in Admin, across all bases."""
     from orchestrator.services.knowledge_index import picture_stamp
 
     try:
-        counts = await db.fetchrow(
+        row = await db.fetchrow(
             r"""WITH files AS (
                SELECT f.path ~* $3 AS supported, f.path ~* '\.(heic|svg)$' AS unsupported,
                       v.embedding IS NOT NULL AS ready, coalesce(v.final, false) AS failed
                  FROM knowledge_files f LEFT JOIN knowledge_file_vectors v
                    ON v.kb_id=f.kb_id AND v.blob_sha=f.blob_sha AND v.part=0 AND v.stamp=$2
-                WHERE f.kb_id=$1
+                WHERE ($1::uuid IS NULL OR f.kb_id=$1)
            )
            SELECT count(*) AS total,
                   count(*) FILTER (WHERE supported OR unsupported) AS pictures,
@@ -76,10 +77,13 @@ async def summary(db, kb_id, service):
         )
     except asyncpg.UndefinedTableError:
         # During an upgrade Git and the notes are still available.
-        counts = dict(total=0, pictures=0, ready=0, pending=0, failed=0)
+        return dict(total=0, pictures=0, ready=0, pending=0, failed=0)
+    return {**row, "pending": row["pending"] if service else 0}
+
+
+async def summary(db, kb_id, service):
     return {
-        **counts,
-        "pending": counts["pending"] if service else 0,
+        **await counts(db, kb_id, service),
         "embedding": "on" if service else "off",
         "model": service.display_label if service else None,
         "outside": await is_outside(service.base_url) if service else None,

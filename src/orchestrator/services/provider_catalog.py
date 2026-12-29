@@ -1034,14 +1034,10 @@ class ProviderCatalogService:
             return {"kind": kind, "model": None, "expert": body.expert}
         if body.model:
             row = await self._refuse_an_unusable_default(kind, body.model)
-            if kind in ("embedding", "media_embedding"):
-                problem = await embedding_pin_problem(
-                    self.store,
-                    row,
-                    usage_ledger=getattr(self.knowledge_index, "usage_ledger", None),
-                )
-                if problem:
-                    raise HTTPException(status_code=400, detail=problem)
+            if kind in ("embedding", "media_embedding") and (
+                await self.store.get_default_llm_model(kind) != body.model
+            ):
+                await self._test_embedding_pin(kind, row)
         await self.store.set_default_llm_model(
             kind, body.model or None, updated_by=str(admin.get("id")), source=SOURCE_UI
         )
@@ -1108,26 +1104,33 @@ class ProviderCatalogService:
 
         return row
 
+    async def _test_embedding_pin(self, kind: str, row: dict[str, Any]) -> None:
+        problem = await embedding_pin_problem(
+            self.store,
+            row,
+            kind=kind,
+            usage_ledger=getattr(self.knowledge_index, "usage_ledger", None),
+        )
+        if problem:
+            raise HTTPException(status_code=400, detail=problem)
+
     async def set_embedding_choice(
         self, body: EmbeddingChoice, *, admin: dict[str, Any]
     ) -> dict[str, Any]:
-        text = await self._refuse_an_unusable_default("embedding", body.text)
-        rows = [text]
-        if body.pictures:
+        old_text, old_pictures = await self.store.embedding_defaults()
+        pictures = None
+        if body.pictures and body.pictures != old_pictures:
             pictures = await self._refuse_an_unusable_default(
                 "media_embedding", body.pictures
             )
-            if body.text != body.pictures:
-                rows.append(pictures)
-        for row in rows:
-            if problem := await embedding_pin_problem(
-                self.store,
-                row,
-                usage_ledger=getattr(self.knowledge_index, "usage_ledger", None),
-            ):
-                raise HTTPException(status_code=400, detail=problem)
+        if body.text != old_text:
+            text = await self._refuse_an_unusable_default("embedding", body.text)
+            # The picture test already checks text when both roles change to one row.
+            if not pictures or body.text != body.pictures:
+                await self._test_embedding_pin("embedding", text)
+        if pictures:
+            await self._test_embedding_pin("media_embedding", pictures)
 
-        state = await self.embedding_choice(body.text, body.pictures)
         async with self.store.transaction_scope():
             for kind, model in (
                 ("embedding", body.text),
@@ -1138,7 +1141,7 @@ class ProviderCatalogService:
                 )
         if self.knowledge_index:
             self.knowledge_index.wake_picture_embedder()
-        return state
+        return await self.embedding_choice()
 
     async def embedding_choice(
         self, text: str | None = None, pictures: str | None = None
@@ -1147,8 +1150,17 @@ class ProviderCatalogService:
         from shared.runtime.core.transport_resolution import provider_base_url
         from shared.url_safety import is_outside
 
+        pictures_waiting = None
         if text is None:
             text, pictures = await self.store.embedding_defaults()
+            index = self.knowledge_index
+            if pictures and index and index.vector_db is not None:
+                from orchestrator.services import kb_pictures, knowledge_index
+
+                service = await knowledge_index.build_kb_picture_service(index)
+                if service and service.catalog_model == pictures:
+                    counts = await kb_pictures.counts(index.vector_db, None, service)
+                    pictures_waiting = counts["pending"]
         outside = None
         if pictures:
             row = await self.store.find_model_by_model_id(pictures)
@@ -1176,6 +1188,7 @@ class ProviderCatalogService:
             "pictures": pictures,
             "mode": "text" if not pictures else "one" if text == pictures else "two",
             "pictures_outside": outside,
+            "pictures_waiting": pictures_waiting if pictures else 0,
             "notes": notes,
         }
 

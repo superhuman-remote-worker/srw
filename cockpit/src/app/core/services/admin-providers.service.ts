@@ -108,6 +108,7 @@ export interface EmbeddingChoice {
   pictures: string | null;
   mode: 'text' | 'two' | 'one';
   pictures_outside: boolean | null;
+  pictures_waiting?: number | null;
   notes: {notes: number; knowledge_bases: number; waiting: number} | null;
 }
 

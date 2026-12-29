@@ -68,6 +68,7 @@ describe('Knowledge files', () => {
   afterEach(() => {
     http.verify();
     TestBed.resetTestingModule();
+    vi.useRealTimers();
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
     vi.clearAllMocks();
@@ -113,6 +114,67 @@ describe('Knowledge files', () => {
     expect(host.textContent).not.toContain('Palette');
   });
 
+  it('refreshes open reasons and counts without repeating a search or losing Show all', () => {
+    vi.useFakeTimers();
+    const {component, run, render, host} = list();
+    const summary = (pending: number, failed: number) => ({
+      ...component.base(), index: {skipped: [], files: {pending, failed}},
+    });
+    Object.assign(component, {base: signal(summary(3, 1))});
+    render();
+    const fold = host.querySelector('details')!;
+    fold.open = true;
+    vi.advanceTimersByTime(0);
+    const reason = (error: string) => http.expectOne(base + '/files').flush({files: [
+      {...photo, index: {embedding: 'failed', error}},
+    ]});
+    reason('Damaged');
+    run('tea').flush({hits: [], files: pictures.slice(0, 5), pending_files: 0});
+    component.showAll();
+    http.expectOne(search).flush({hits: [], files: pictures, pending_files: 0});
+    component.query = 'not submitted';
+    render();
+    const tick = () => vi.advanceTimersByTime(30_000);
+    const visible = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden');
+    tick();
+    http.expectNone(base);
+    visible.mockReturnValue('visible');
+    tick();
+    http.expectOne(base).flush(summary(2, 1));
+    render();
+    reason('Too large');
+    render();
+    expect(fold.open).toBe(true);
+    expect(fold.textContent).toContain('2 pictures');
+    expect(fold.textContent).toContain('Too large');
+    tick();
+    http.expectOne(base).flush(summary(0, 0));
+    render();
+    expect(host.querySelector('details')).toBeNull();
+    expect(host.textContent).not.toContain('waiting');
+    expect(host.querySelectorAll('.tile')).toHaveLength(7);
+    expect(component.query).toBe('not submitted');
+    tick();
+    http.expectNone(() => true);
+  });
+
+  it('keeps refreshing when only notes wait and recovers from a failed read', () => {
+    vi.useFakeTimers();
+    const {component, render, host} = list();
+    const current = component.base();
+    Object.assign(component, {base: signal({...current, index: {skipped: [], pending: 2}})});
+    render();
+    expect(host.textContent).toContain('still misses 2 notes');
+    vi.advanceTimersByTime(30_000);
+    http.expectOne(base).flush(null, {status: 503, statusText: 'Busy'});
+    vi.advanceTimersByTime(30_000);
+    http.expectOne(base).flush({...current, index: {skipped: [], pending: 0}});
+    render();
+    expect(host.textContent).not.toContain('still misses');
+    vi.advanceTimersByTime(30_000);
+    http.expectNone(() => true);
+  });
+
   it('finds files without notes, ignores note rows, and clears stale matches for older answers and errors', () => {
     const {component, run, render, host} = list(0);
     component.ngOnChanges();
@@ -154,7 +216,9 @@ describe('Knowledge files', () => {
     run('tea').flush({hits: [], files: []});
     render();
     expect(button()).toBeUndefined();
-    Object.assign(component, {base: signal({...component.base(), index: {skipped: [], files: {pictures: 7, embedding: 'on'}}})});
+    component.index.set({skipped: [], files: {
+      total: 7, pictures: 7, ready: 7, failed: 0, pending: 0, embedding: 'on', model: 'Palette', outside: false,
+    }});
     component.filters = {type: 'plan'};
     run('tea').flush({hits: [], files: []});
     render();

@@ -301,7 +301,8 @@ async def test_auto_pin_on_a_dual_model_enables_only_text(
     edited = await admin.update_catalog_model(
         row["id"], CatalogModelUpdate(capabilities=["embedding", MEDIA])
     )
-    assert ledger.record_events.await_count == len(model.calls) == 4
+    assert [call["form"] for call in model.calls] == ["text"]
+    ledger.record_events.assert_not_awaited()
     assert edited["params_json"]["embedding"] == {
         "api": "content",
         "min_score": 0.4,
@@ -446,6 +447,52 @@ async def test_service_one_request_and_no_retries(model, failure, error):
 
 
 @pytest.mark.asyncio
+async def test_clear_pictures_when_the_shared_model_stops_reading_them(
+    db, model, monkeypatch
+):
+    await seed(db, settings(model, ["embedding", MEDIA]))
+    admin = ProviderCatalogService(db, None, None, None)
+    name = "embeddinggemma-2-colours"
+    both = EmbeddingChoice(text=name, pictures=name)
+    await admin.set_embedding_choice(both, admin=ADMIN)
+    model.failure = "refuses"
+    model.calls.clear()
+    await admin.set_embedding_choice(
+        EmbeddingChoice(text=name, pictures=None), admin=ADMIN
+    )
+    assert not model.calls
+    assert await db.embedding_defaults() == (name, None)
+    text = await kb.build_kb_embedding_service(dependencies=index(db, monkeypatch))
+    assert len(await text.embed_query("red")) == 4096
+    with pytest.raises(HTTPException, match="does not accept pictures"):
+        await admin.set_embedding_choice(both, admin=ADMIN)
+    assert [c["form"] for c in model.calls] == ["text", "content"]
+    assert await db.embedding_defaults() == (name, None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["paired", "single", "seed"])
+async def test_shared_row_chosen_only_for_text(db, model, route):
+    config = settings(model, ["embedding", MEDIA])
+    name = "embeddinggemma-2-colours"
+    model.failure = "refuses"
+    if route == "seed":
+        config["defaults"] = {"embedding": name}
+    await seed(db, config)
+    admin = ProviderCatalogService(db, None, None, None)
+    if route == "paired":
+        await admin.set_embedding_choice(
+            EmbeddingChoice(text=name, pictures=None), admin=ADMIN
+        )
+    if route == "single":
+        await admin.set_provider_default(
+            "embedding", AdminDefaultModelSet(model=name), admin=ADMIN
+        )
+    assert await db.embedding_defaults() == (name, None)
+    assert [call["form"] for call in model.calls] == ["text"]
+
+
+@pytest.mark.asyncio
 async def test_one_request_for_both_pins_and_one_query(db, model, monkeypatch):
     await seed(db, settings(model, ["embedding", MEDIA]))
     row = await db.find_model_by_model_id("embeddinggemma-2-colours")
@@ -477,6 +524,7 @@ async def test_one_request_for_both_pins_and_one_query(db, model, monkeypatch):
             **both,
             "mode": "one",
             "pictures_outside": False,
+            "pictures_waiting": None,
             "notes": None,
         }
         assert (await client.get(url)).json() == result
@@ -496,22 +544,14 @@ async def test_one_request_for_both_pins_and_one_query(db, model, monkeypatch):
         assert len(model.calls) == 6
         assert deps_index.usage_ledger.record_events.await_count == 2
         model.failure = "ignores"
-        assert (
-            await client.put(
-                url, json={"text": "notes", "pictures": "embeddinggemma-2-colours"}
-            )
-        ).status_code == 400
-        assert await db.embedding_defaults() == (
-            "embeddinggemma-2-colours",
-            "embeddinggemma-2-colours",
-        )
-        model.failure = None
+        model.calls.clear()
         changed = (
             await client.put(
                 url, json={"text": "notes", "pictures": "embeddinggemma-2-colours"}
             )
         ).json()
         assert changed["mode"] == "two"
+        assert [(c["form"], c["model"]) for c in model.calls] == [("text", "notes")]
         assert not pictures.same_model(
             await kb.build_kb_embedding_service(dependencies=deps_index)
         )
