@@ -20,8 +20,9 @@ var leaseShape = regexp.MustCompile(`\Ascl_[0-9A-Za-z]{49}\z`)
 var controlShape = regexp.MustCompile(`\A[A-Za-z0-9_-]{32,}\z`)
 
 // Greeting timing (README, implementation choices). The greeting waits for session.started
-// and a settle delay after accept; the start wait bounds that gate when the
-// sideband missed session.started. One re-prompt follows a silent voice.
+// and, for a model that needs it (greetingDelayFor), a settle delay after accept;
+// the start wait bounds that gate when the sideband missed session.started. One
+// re-prompt follows a silent voice.
 const (
 	defaultGreetingDelay     = 1500 * time.Millisecond
 	defaultGreetingRetry     = 2500 * time.Millisecond
@@ -57,6 +58,19 @@ type connectorConfig struct {
 	IdleNudgeMax   *int   `json:"idle_nudge_max"`
 	IdleHangup     *int   `json:"idle_hangup_s"`
 }
+
+// greetingDelayFor is the settle delay of a line that sets none. gpt-live-1 and
+// its dated snapshots need it: they stay silent until they are told to speak, and
+// take a greeting that comes too early as context. gpt-live-1.2 begins by itself,
+// so a greeting that comes later makes it begin again. A voice of SRW's gateway
+// speaks the greeting as soon as it gets it.
+func greetingDelayFor(model string) time.Duration {
+	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(model))+"-", "gpt-live-1-") {
+		return defaultGreetingDelay
+	}
+	return 0
+}
+
 type requestFile struct {
 	ProtocolVersion string `json:"protocol_version"`
 	Plane           string `json:"plane"`
@@ -82,6 +96,8 @@ type config struct {
 	// Zero values greet as soon as a sideband is attached, with no re-prompt.
 	// parseConfig always sets the defaults above.
 	greetingDelay, greetingRetry, greetingStartWait time.Duration
+	// The line sets no delay of its own: greetingDelayFor decides per call.
+	greetingDelayByModel bool
 	// Zero turns the quiet-line nudge off (the test default).
 	idleNudge    time.Duration
 	idleNudgeMax int
@@ -166,7 +182,7 @@ func parseConfig(r requestFile, identity string) (*config, error) {
 	if !l.valid() {
 		return nil, errors.New("invalid connector limits: duration 60..14400, fallback 1..120")
 	}
-	delay, retry := defaultGreetingDelay, defaultGreetingRetry
+	delay, retry := time.Duration(0), defaultGreetingRetry
 	if v := r.Connector.Config.GreetingDelay; v != nil {
 		if *v < 0 || *v > 10000 {
 			return nil, errors.New("greeting_delay_ms must be 0..10000")
@@ -199,7 +215,7 @@ func parseConfig(r requestFile, identity string) (*config, error) {
 		}
 		hangup = time.Duration(*v) * time.Second
 	}
-	return &config{connectorID: r.Connector.ID, exchangeURL: strings.TrimRight(r.Exchange.URL, "/"), identity: identity, controlToken: r.Control.Token, port: strconv.Itoa(r.Service.Port), transferTarget: r.Connector.Config.TransferTarget, limits: l, greetingDelay: delay, greetingRetry: retry, greetingStartWait: defaultGreetingStartWait, idleNudge: idle, idleNudgeMax: idleMax, idleHangup: hangup}, nil
+	return &config{connectorID: r.Connector.ID, exchangeURL: strings.TrimRight(r.Exchange.URL, "/"), identity: identity, controlToken: r.Control.Token, port: strconv.Itoa(r.Service.Port), transferTarget: r.Connector.Config.TransferTarget, limits: l, greetingDelay: delay, greetingDelayByModel: r.Connector.Config.GreetingDelay == nil, greetingRetry: retry, greetingStartWait: defaultGreetingStartWait, idleNudge: idle, idleNudgeMax: idleMax, idleHangup: hangup}, nil
 }
 func (l limits) valid() bool {
 	return l.MaxDuration >= 60 && l.MaxDuration <= 14400 && l.Fallback >= 1 && l.Fallback <= 120

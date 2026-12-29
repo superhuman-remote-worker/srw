@@ -18,7 +18,7 @@ type greetingLog struct {
 func newGreetingFixture(t *testing.T) (*fixture, *greetingLog) {
 	t.Helper()
 	f := newFixture(t)
-	f.d.cfg.greetingDelay = defaultGreetingDelay
+	f.d.cfg.greetingDelayByModel = true
 	f.d.cfg.greetingRetry = defaultGreetingRetry
 	f.d.cfg.greetingStartWait = defaultGreetingStartWait
 	l := &greetingLog{}
@@ -57,12 +57,16 @@ func (l *greetingLog) wait(t *testing.T, name, session string) map[string]any {
 // greeting acknowledgement fixture.handoff waits for.
 func (f *fixture) begin(id string) *session {
 	f.t.Helper()
-	status, out := f.request("POST", "/v1/sessions", f.d.cfg.controlToken, testHandoff(id))
+	return f.beginWith(testHandoff(id))
+}
+func (f *fixture) beginWith(h handoff) *session {
+	f.t.Helper()
+	status, out := f.request("POST", "/v1/sessions", f.d.cfg.controlToken, h)
 	if status != 200 {
 		f.t.Fatalf("handoff %d %v", status, out)
 	}
 	f.d.mu.Lock()
-	s := f.d.sessions[id]
+	s := f.d.sessions[h.SessionID]
 	f.d.mu.Unlock()
 	f.waitAttached(s, 1)
 	return s
@@ -123,13 +127,13 @@ var startedEvent = map[string]any{"type": "session.started", "event_id": "starte
 
 func TestGreetingDefaults(t *testing.T) {
 	cfg, err := parseConfig(validRequest(), "sdi_"+strings.Repeat("A", 49))
-	if err != nil || cfg.greetingDelay != 1500*time.Millisecond || cfg.greetingRetry != 2500*time.Millisecond || cfg.greetingStartWait != 4*time.Second {
+	if err != nil || !cfg.greetingDelayByModel || cfg.greetingRetry != 2500*time.Millisecond || cfg.greetingStartWait != 4*time.Second {
 		t.Fatal(cfg, err)
 	}
 	r := validRequest()
 	delay, retry := 0, 0
 	r.Connector.Config.GreetingDelay, r.Connector.Config.GreetingRetry = &delay, &retry
-	if cfg, err = parseConfig(r, "sdi_"+strings.Repeat("A", 49)); err != nil || cfg.greetingDelay != 0 || cfg.greetingRetry != 0 {
+	if cfg, err = parseConfig(r, "sdi_"+strings.Repeat("A", 49)); err != nil || cfg.greetingDelayByModel || cfg.greetingDelay != 0 || cfg.greetingRetry != 0 {
 		t.Fatal(cfg, err)
 	}
 	for _, bad := range [][2]int{{-1, 2500}, {10001, 2500}, {1500, -1}, {1500, 30001}} {
@@ -139,6 +143,70 @@ func TestGreetingDefaults(t *testing.T) {
 		if _, err := parseConfig(r, "sdi_"+strings.Repeat("A", 49)); err == nil {
 			t.Fatal("accepted greeting timing", bad)
 		}
+	}
+}
+
+func TestGreetingDelayFollowsTheModel(t *testing.T) {
+	for model, want := range map[string]time.Duration{
+		"gpt-live-1":            1500 * time.Millisecond,
+		"gpt-live-1-2026-10-15": 1500 * time.Millisecond,
+		" GPT-Live-1 ":          1500 * time.Millisecond,
+		"gpt-live-1.1":          0,
+		"gpt-live-1.2":          0,
+		"gpt-live-1.2-mini":     0,
+		"gpt-live-10":           0,
+		"cascade-gpu":           0, // a voice of SRW's gateway
+	} {
+		if got := greetingDelayFor(model); got != want {
+			t.Errorf("%q waits %v, not %v", model, got, want)
+		}
+	}
+}
+
+// gpt-live-1.2 begins by itself: a greeting that comes later makes it begin again.
+func TestGreetingGoesOutAtTheStartForALaterModel(t *testing.T) {
+	greetsAt := func(t *testing.T, h handoff, prepare func(*fixture)) any {
+		t.Helper()
+		f, l := newGreetingFixture(t)
+		prepare(f)
+		f.beginWith(h)
+		// Not before the engine has started: that one would be context only.
+		waitTimer(t, f.clock, defaultGreetingStartWait, "greet")
+		if len(l.all("greeting_sent", "s")) != 0 {
+			t.Fatal("greeted before session.started")
+		}
+		f.emit(startedEvent)
+		eventually(t, func() bool {
+			return len(l.all("greeting_sent", "s")) == 1 || f.clock.waits(defaultGreetingDelay, "greet")
+		})
+		if len(l.all("greeting_sent", "s")) == 0 {
+			return "waits"
+		}
+		return l.all("greeting_sent", "s")[0]["after_accept_ms"]
+	}
+	later, first := testHandoff("s"), testHandoff("s")
+	later.Model = "gpt-live-1.2"
+	if at := greetsAt(t, later, func(*fixture) {}); at != int64(0) {
+		t.Fatal("gpt-live-1.2:", at)
+	}
+	if at := greetsAt(t, first, func(*fixture) {}); at != "waits" {
+		t.Fatal("gpt-live-1:", at)
+	}
+	// The voice that speaks counts, also when it is the backup.
+	switched := first
+	switched.Backup = &backupVoice{Model: "gpt-live-1.2", Accept: acceptance{Instructions: "Speak slowly."}}
+	refuse := func(f *fixture) {
+		f.refusals = map[string]engineError{"gpt-live-1": {Status: 404, Code: "model_not_found"}}
+	}
+	if at := greetsAt(t, switched, refuse); at != int64(0) {
+		t.Fatal("the backup:", at)
+	}
+	if at := greetsAt(t, switched, func(*fixture) {}); at != "waits" {
+		t.Fatal("a backup that does not speak:", at)
+	}
+	set := func(f *fixture) { f.d.cfg.greetingDelayByModel, f.d.cfg.greetingDelay = false, defaultGreetingDelay }
+	if at := greetsAt(t, later, set); at != "waits" {
+		t.Fatal("the line's own setting does not count:", at)
 	}
 }
 

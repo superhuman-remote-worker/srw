@@ -420,15 +420,24 @@ func (s *session) markStarted() {
 	}
 }
 
+// speaker reports, under s.mu, the model of the voice that took the call.
+func (s *session) speaker() string {
+	if s.switched != nil && s.h.Backup != nil {
+		return s.h.Backup.Model
+	}
+	return s.h.Model
+}
+
 // greet sends the greeting append once the engine's audio timeline runs:
 // after session.started (live or replayed; a transcript also counts) and the
-// settle delay after accept, or after the start wait if session.started was
-// missed. GPT-Live takes an earlier append as context only and stays silent
-// until the caller speaks. If no assistant speech follows within the retry
-// window, one re-prompt goes out on the same sideband. A greeting sent before
-// (by this process, or listed in sent_event_ids at adoption) is never sent
-// again, and a sideband change during the window cancels the re-prompt,
-// because speech in the gap may have gone unseen (duplicate greeting, I6).
+// settle delay after accept (greetingDelayFor), or after the start wait if
+// session.started was missed. GPT-Live takes an append before its start as
+// context only and stays silent until the caller speaks. If no assistant speech
+// follows within the retry window, one re-prompt goes out on the same sideband.
+// A greeting sent before (by this process, or listed in sent_event_ids at
+// adoption) is never sent again, and a sideband change during the window cancels
+// the re-prompt, because speech in the gap may have gone unseen (duplicate
+// greeting, I6).
 func (s *session) greet() {
 	greetID, retryID := "srw_greeting_"+s.h.SessionID, s.greetingRetryID()
 	cfg := s.d.cfg
@@ -449,7 +458,11 @@ func (s *session) greet() {
 		}
 		now, w, started, mark := s.d.clock.Now(), s.ws, s.started, s.assistantSpeech
 		accepted := *s.view.AcceptedAt
-		id, due := greetID, accepted.Add(cfg.greetingDelay)
+		delay := cfg.greetingDelay
+		if cfg.greetingDelayByModel {
+			delay = greetingDelayFor(s.speaker())
+		}
+		id, due := greetID, accepted.Add(delay)
 		if greetedOn == nil && !started {
 			if limit := accepted.Add(cfg.greetingStartWait); limit.After(due) {
 				due = limit

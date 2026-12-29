@@ -37,17 +37,21 @@ ordinary TCP and verified TLS. Clipping fixtures were generated directly from
 - An omitted voice defaults to `marin`, as in the Python client. A voice of one's
   own is `{"id": …}`. An empty greeting
   or fallback suppresses that recorder append; the driver invents no call text.
-- GPT-Live does not speak first. An instructions append that arrives before the
-  call's audio is running is taken as context, and the voice waits for the
-  caller. So the greeting append (`srw_greeting_{session}`) waits for both
-  `session.started` (live or replayed) and a settle delay after accept:
-  `greeting_delay_ms`, default 1500. A transcript of either side also counts as
-  started. The sideband replays only 3 seconds, so if the driver never sees
-  `session.started`, the greeting goes out 4 seconds after accept anyway.
+- An instructions append that arrives before the call's audio is running is taken
+  as context, and the voice waits for the caller. So the greeting append
+  (`srw_greeting_{session}`) waits for `session.started` (live or replayed; a
+  transcript of either side counts too) and for a settle delay after accept,
+  `greeting_delay_ms`. The sideband replays only 3 seconds, so if the driver never
+  sees `session.started`, the greeting goes out 4 seconds after accept anyway.
   If no assistant transcript arrives within `greeting_retry_ms` (default 2500;
   0 turns the retry off), the driver re-sends the same text once, as
   `srw_greeting_retry_{session}`, on the same sideband. Both settings are
   optional `connector.config` keys (delay 0..10000, retry 0..30000).
+- Without `greeting_delay_ms` the model that speaks decides (the backup's, when it
+  took the call): 1500 for `gpt-live-1` and its dated snapshots, which stay silent
+  until they are told to speak, and 0 for every other. `gpt-live-1.2` begins by
+  itself: with 1500 the greeting made it begin again in 4 of 4 calls, with 0 in
+  none of 5 (27 December 2026). `gpt-live-1.1` was not tried by phone.
 - The greeting goes out at most once per session, and so does the retry. A
   reconnect or adoption never greets again: adoption restores
   `sent_event_ids`. If the sideband changes during the retry window, the retry
