@@ -1168,6 +1168,7 @@ async def inject_system_kb_embedding_profile(
     env_keys: dict[str, Any],
     *,
     model_id: str | None = None,
+    capability: str = "embedding",
     dependencies: DispatchCredentialDependencies,
 ) -> str | None:
     """Inject the stable, system-owned embedding profile for knowledge bases.
@@ -1187,7 +1188,9 @@ async def inject_system_kb_embedding_profile(
         del env_keys[key]
 
     if model_id is None:
-        model_id = await dependencies.store.resolve_default_for_capability("embedding")
+        model_id = await dependencies.store.resolve_default_for_capability(capability)
+    if not model_id and capability == "media_embedding":
+        return None
     if not model_id:
         # Dev/compose compatibility: the central indexer historically used the
         # orchestrator's EMBEDDING_* environment when no catalog pin existed.
@@ -1236,14 +1239,17 @@ async def inject_system_kb_embedding_profile(
         model_id=model_id,
         user_id=None,
         resolved_keys=system_keys,
-        capability="embedding",
+        capability=capability,
         dependencies=dependencies,
     )
 
     try:
-        meta = await dependencies.resolve_model(model_id, capability="embedding")
+        meta = await dependencies.resolve_model(model_id, capability=capability)
     except UnknownModelError:
         meta = None
+    if capability == "media_embedding" and meta is None:
+        env_keys.pop("KB_EMBEDDING_API_KEY", None)
+        return None
     env_keys["KB_EMBEDDING_PROVIDER"] = (
         meta.provider if meta is not None and meta.provider else "local"
     )

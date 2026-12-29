@@ -823,11 +823,7 @@ class ModelCatalogService:
         return _jsonable_access(access)
 
     async def delete_catalog_model(self, catalog_id: str) -> dict[str, Any]:
-        """Hard-delete a catalog row. Returns a warning when the row's model_id
-        is currently referenced by a ``default_llm_models`` pointer (the pin
-        becomes a dangling reference; the resolver's first-enabled-alphabetical
-        fallback handles it gracefully).
-        """
+        """Delete a row and warn about defaults that still name it."""
         existing = await self.store.get_model(catalog_id)
         if existing is None:
             raise HTTPException(status_code=404, detail="Catalog row not found")
@@ -843,8 +839,8 @@ class ModelCatalogService:
         if not deleted:
             raise HTTPException(status_code=404, detail="Catalog row not found")
         pins = (
-            f"Default-model pin(s) referenced this row: {referencing_kinds}. "
-            "Resolver falls back to first-enabled-alphabetical until repinned."
+            f"Choose a new default for {', '.join(referencing_kinds)}. "
+            "These defaults still point to the deleted model."
             if referencing_kinds
             else None
         )
@@ -897,7 +893,9 @@ class ModelCatalogService:
             if not may_probe:
                 return endpoint_tls.blocked_test_response(endpoint, tls or {})
 
-        if capability == "embedding":
+        if capability == "embedding" or "media_embedding" in (
+            row.get("capabilities") or ()
+        ):
             result = await measure_embedding_row(self.store, row, endpoint=endpoint)
         elif endpoint is not None:
             pin = endpoint_tls.probe_pin(endpoint)

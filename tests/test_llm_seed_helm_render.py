@@ -139,6 +139,20 @@ def test_system_models_render_capability_arrays(tmp_path: Path) -> None:
     assert "capability" not in model
 
 
+def test_one_embedding_model_for_notes_and_pictures(tmp_path: Path):
+    row = {
+        "provider": "fixture",
+        "id": "both",
+        "capabilities": ["embedding", "media_embedding"],
+        "params": {"embedding": {"api": "content", "min_score": None}},
+    }
+    pins = {"embedding": "both", "media_embedding": "both"}
+    result = _render_seed_payload(tmp_path, {"systemModels": [row], "defaults": pins})
+    assert result["defaults"] == pins
+    assert result["systemModels"][0]["capabilities"] == row["capabilities"]
+    assert result["systemModels"][0]["params"] == row["params"]
+
+
 def test_defaults_render_as_kind_to_model_map(tmp_path: Path) -> None:
     payload = _render_seed_payload(
         tmp_path,

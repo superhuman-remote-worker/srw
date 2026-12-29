@@ -1756,6 +1756,27 @@
         "removeKey": "Bestehenden API-Key beim Speichern entfernen"
       },
       "defaults": {
+        "embedding": {
+          "title": "Suche in Notizen und Bildern",
+          "text": "Nur Text",
+          "textHint": "Suchen Sie in Notizen, ohne Bilder an ein Modell zu senden.",
+          "two": "Ein Modell für Text, eins für Bilder",
+          "twoHint": "Behalten Sie Ihr Textmodell und wählen Sie ein zweites Modell für die Bildersuche.",
+          "one": "Ein Modell für alles",
+          "oneHint": "Ein kleines Modell für alles findet Notizen weniger gut als ein großes Textmodell.",
+          "notes": "Textmodell",
+          "pictures": "Bildmodell",
+          "shared": "Modell für Text und Bilder",
+          "choose": "Modell auswählen",
+          "add": "Fügen Sie unter Admin → Modelle ein Modell für die Bildersuche hinzu.",
+          "impact": "{{notes}} Notizen in {{bases}} Wissensdatenbanken erhalten neue Vektoren. Bis dahin finden Sie sie über die enthaltenen Wörter.",
+          "unknownCount": "Die Anzahl der Notizen, die neue Vektoren benötigen, ist nicht verfügbar.",
+          "outside": "Jedes Bild wird an {{host}} außerhalb Ihres Netzwerks gesendet.",
+          "unknown": "Jedes Bild wird an {{host}} gesendet. Der Netzwerkstandort ist unbekannt.",
+          "save": "Sucheinstellungen speichern",
+          "saved": "Sucheinstellungen gespeichert.",
+          "failed": "Die Sucheinstellungen konnten nicht geladen werden. Laden Sie die Seite erneut."
+        },
         "title": "Standardmodelle",
         "desc": "Welches Modell verwendet wird, wenn ein Job oder Tool keines vorgibt. Jeder Typ trifft andere Workloads.",
         "unset": "— nicht gesetzt —",
@@ -1835,6 +1856,23 @@
       }
     },
     "catalog": {
+      "tab": "Katalog",
+      "embedding": {
+        "onlyWithText": "Bildersuche lässt sich nur mit embedding kombinieren.",
+        "role": "Bildersuche",
+        "dimensions": "Vektorlänge",
+        "dimensionsHint": "Testen Sie das Modell, um die Länge zu messen, oder geben Sie 1 bis 4.096 ein.",
+        "recipe": "Textanweisungen",
+        "auto": "Modellstandard",
+        "none": "Keine",
+        "gemma": "Gemma / Gemini",
+        "qwen": "Qwen3",
+        "form": "Anfrageformat für Bilder",
+        "content": "content",
+        "score": "Niedrigster Wert",
+        "scoreHint": "Bilder unter diesem Wert (0 bis 1) ausblenden. Lassen Sie das Feld für den Modellstandard leer.",
+        "all": "Alle Werte anzeigen"
+      },
       "discover": {
         "speaks": "spricht",
         "hears": "erkennt Sprache",
@@ -1895,7 +1933,7 @@
         "servedModelId": "Gesendete Modell-ID",
         "servedModelIdHint": "Der Name, der an den Anbieter geht, wenn er von der Modell-ID abweicht. Die Modell-ID muss dann dieser Name plus ein Suffix sein, z. B. claude-opus-5-5-api.",
         "servedModelIdEmpty": "Leer lassen, um die Modell-ID zu senden",
-        "capabilities": "Capabilities",
+        "capabilities": "Funktionen",
         "capabilitiesHint": "Search, Fetch, Live Voice und Bildgenerierung bringen Adapter-Einstellungen mit: Fügen Sie ein solches Modell als neue Zeile hinzu.",
         "capabilitiesLocked": "Ein Search-, Fetch-, Live-Voice- oder Bildmodell behält seine Capabilities: Fügen Sie das Modell neu hinzu, um sie zu ändern.",
         "family": "Familie",

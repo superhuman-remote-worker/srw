@@ -28,6 +28,7 @@ Standard library only.
 
 from __future__ import annotations
 
+import asyncio
 import ipaddress
 import re
 import socket
@@ -119,6 +120,19 @@ def address_refusal(
     if not address.is_global:
         return "is not a public address"
     return None
+
+
+async def is_outside(address: str) -> bool | None:
+    """Whether the server has a public address. ``None`` when its name leads nowhere from here."""
+    host = urlsplit(address).hostname or ""
+    try:
+        found = await asyncio.wait_for(
+            asyncio.get_running_loop().getaddrinfo(host, None), 2.0
+        )
+        places = {ipaddress.ip_address(info[4][0].partition("%")[0]) for info in found}
+    except (OSError, ValueError, TimeoutError):
+        return None
+    return any(public_address_refusal(place) is None for place in places)
 
 
 def public_address_refusal(address: _Address) -> str | None:

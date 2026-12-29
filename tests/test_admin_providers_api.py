@@ -47,6 +47,8 @@ ADMIN_ROUTES = {
     ("POST", "/api/admin/providers/endpoints/{endpoint_id}/test"),
     ("GET", "/api/admin/providers/codex/availability"),
     ("GET", "/api/admin/providers/defaults"),
+    ("GET", "/api/admin/providers/embedding"),
+    ("PUT", "/api/admin/providers/embedding"),
     ("GET", "/api/admin/providers/embedding/impact"),
     ("PUT", "/api/admin/providers/defaults/{kind}"),
     ("GET", "/api/admin/helm-managed"),

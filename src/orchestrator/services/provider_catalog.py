@@ -26,6 +26,7 @@ from shared.helm_provenance import (
 from orchestrator.schemas.provider_catalog import (
     DEFAULT_PIN_CAPABILITY_BY_KIND,
     AdminDefaultModelSet,
+    EmbeddingChoice,
     ApiKeySet,
     LlmEndpointCreate,
     LlmEndpointTlsPinSet,
@@ -121,9 +122,16 @@ class ProviderCatalogStore(Protocol):
         method: str | None,
         path: str | None,
     ) -> dict[str, Any] | None: ...
+    def transaction_scope(self) -> Any: ...
+    async def embedding_defaults(self) -> tuple[str | None, str | None]: ...
     async def get_default_llm_model(self, kind: str) -> str | None: ...
     async def set_default_llm_model(
-        self, kind: str, model: str | None, *, updated_by: str | None = None
+        self,
+        kind: str,
+        model: str | None,
+        *,
+        updated_by: str | None = None,
+        source: str | None = None,
     ) -> None: ...
     async def set_default_voice(
         self,
@@ -1022,7 +1030,7 @@ class ProviderCatalogService:
             return {"kind": kind, "model": None, "expert": body.expert}
         if body.model:
             row = await self._refuse_an_unusable_default(kind, body.model)
-            if kind == "embedding":
+            if kind in ("embedding", "media_embedding"):
                 problem = await embedding_pin_problem(self.store, row)
                 if problem:
                     raise HTTPException(status_code=400, detail=problem)
@@ -1089,6 +1097,71 @@ class ProviderCatalogService:
             )
 
         return row
+
+    async def set_embedding_choice(
+        self, body: EmbeddingChoice, *, admin: dict[str, Any]
+    ) -> dict[str, Any]:
+        text = await self._refuse_an_unusable_default("embedding", body.text)
+        rows = [text]
+        if body.pictures:
+            pictures = await self._refuse_an_unusable_default(
+                "media_embedding", body.pictures
+            )
+            if body.text != body.pictures:
+                rows.append(pictures)
+        for row in rows:
+            if problem := await embedding_pin_problem(self.store, row):
+                raise HTTPException(status_code=400, detail=problem)
+
+        state = await self.embedding_choice(body.text, body.pictures)
+        async with self.store.transaction_scope():
+            for kind, model in (
+                ("embedding", body.text),
+                ("media_embedding", body.pictures),
+            ):
+                await self.store.set_default_llm_model(
+                    kind, model, updated_by=str(admin["id"]), source=SOURCE_UI
+                )
+        return state
+
+    async def embedding_choice(
+        self, text: str | None = None, pictures: str | None = None
+    ) -> dict[str, Any]:
+        """Read the pair or preview a proposed choice without calling either model."""
+        from shared.runtime.core.transport_resolution import provider_base_url
+        from shared.url_safety import is_outside
+
+        if text is None:
+            text, pictures = await self.store.embedding_defaults()
+        outside = None
+        if pictures:
+            row = await self.store.find_model_by_model_id(pictures)
+            if row:
+                if row["provider_kind"] == "endpoint":
+                    endpoint = await self.store.get_system_llm_endpoint(
+                        row["provider_ref"]
+                    )
+                    address = endpoint and endpoint["base_url"]
+                else:
+                    address = provider_base_url(row["provider_ref"])
+                if address:
+                    outside = await is_outside(address)
+
+        notes = None
+        if text:
+            try:
+                notes = await self.embedding_impact(text)
+            except HTTPException as exc:
+                # A missing model or index must not hide the pins an admin can repair.
+                if exc.status_code not in (400, 503):
+                    raise
+        return {
+            "text": text,
+            "pictures": pictures,
+            "mode": "text" if not pictures else "one" if text == pictures else "two",
+            "pictures_outside": outside,
+            "notes": notes,
+        }
 
     async def embedding_impact(self, model_id: str) -> dict[str, int]:
         """Count work for a prospective pin without changing it or calling the model."""

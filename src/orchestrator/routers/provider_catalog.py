@@ -10,6 +10,7 @@ from fastapi import APIRouter, Depends, Request
 
 from orchestrator.schemas.provider_catalog import (
     AdminDefaultModelSet,
+    EmbeddingChoice,
     ApiKeySet,
     LlmEndpointCreate,
     LlmEndpointTlsPinSet,
@@ -283,6 +284,35 @@ async def admin_import_provider_endpoint_models(
     return await dependencies.service.import_provider_endpoint_models(
         endpoint_id=endpoint_id, body=body
     )
+
+
+@router.get("/api/admin/providers/embedding")
+async def admin_embedding_choice(
+    request: Request,
+    text: str | None = None,
+    pictures: str | None = None,
+    *,
+    dependencies: ProviderCatalogDependencies = Depends(
+        get_provider_catalog_dependencies
+    ),
+) -> dict[str, Any]:
+    """The two pins, or a preview for the proposed text and picture models."""
+    await dependencies.require_admin(request)
+    return await dependencies.service.embedding_choice(text, pictures)
+
+
+@router.put("/api/admin/providers/embedding")
+async def admin_set_embedding_choice(
+    request: Request,
+    body: EmbeddingChoice,
+    *,
+    dependencies: ProviderCatalogDependencies = Depends(
+        get_provider_catalog_dependencies
+    ),
+) -> dict[str, Any]:
+    """Test the models and set both pins together."""
+    admin = await dependencies.require_admin(request)
+    return await dependencies.service.set_embedding_choice(body, admin=admin)
 
 
 @router.get("/api/admin/providers/embedding/impact")

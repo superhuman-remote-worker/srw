@@ -719,10 +719,14 @@ async def test_admin_impact_uses_the_proposed_profiles_stamp_without_pinning(des
         await second.embed()
         second.forge.write_outside(REPO, "knowledge/c.md", note("Waiting"))
         await second.sweep()
-        assert (await client.get(url)).json() == {
-            "notes": 3,
-            "knowledge_bases": 2,
-            "waiting": 1,
-        }
+        counts = {"notes": 3, "knowledge_bases": 2, "waiting": 1}
+        assert (await client.get(url)).json() == counts
+        store.embedding_defaults = AsyncMock(return_value=("candidate", None))
+        choice = "/api/admin/providers/embedding"
+        assert (await client.get(choice)).json()["notes"] == counts
+        assert (await client.get(choice, params={"text": "candidate"})).json()[
+            "notes"
+        ] == counts
+        store.embedding_defaults.assert_awaited_once()
         store.set_default_llm_model.assert_not_called()
         store.resolve_default_for_capability.assert_not_awaited()

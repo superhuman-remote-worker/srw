@@ -81,6 +81,7 @@ class TestCatalogConstants:
             "rerank",
             "live_voice",
             "image_generation",
+            "media_embedding",
         )
 
     def test_provider_kinds_locked(self):
@@ -543,6 +544,7 @@ class TestReadinessAccessors:
             "rerank": 0,
             "live_voice": 0,
             "image_generation": 0,
+            "media_embedding": 0,
         }
 
     @pytest.mark.asyncio

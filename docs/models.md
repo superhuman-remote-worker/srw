@@ -19,7 +19,7 @@ The shortest way to satisfy all four is one [OpenRouter](https://openrouter.ai)
 API key. The local development overlay ships with that setup. You only paste the
 key.
 
-## The four required roles
+## The four required roles and optional picture search
 
 | Role | What SRW uses it for | What the model must do |
 | --- | --- | --- |
@@ -27,6 +27,7 @@ key.
 | `auxiliary` | Background work on its own budget: extracting memories, curating knowledge, naming sessions, and summarizing a conversation that has grown too long. If a separate auxiliary model is unreachable, SRW falls back to the main model. | Any chat model. The same row can serve `chat` and `auxiliary`. |
 | `embedding` | Vectors for memory recall, knowledge-base search and citations. | Return vectors with 1 to 4,096 numbers (see below). |
 | `rerank` | Reorders recalled memories by relevance before they reach the model. | Serve a Cohere-shaped `POST <base_url>/rerank` that takes `{model, query, documents}` and returns `results[].index` and `results[].relevance_score`. |
+| `media_embedding` (optional) | [Picture search](#search-in-pictures) in knowledge bases. | Read a picture and a question into the same vector space. May share a row with `embedding` only. |
 
 Rerank is required for the same reason embedding is. The memory pipeline always
 runs the reranker, and a reranker that cannot reach its endpoint fails every
@@ -84,7 +85,7 @@ with zeros. This preserves cosine similarity and uses the same storage space.
 A small model generally finds relevant notes less well than a large one.
 
 In **Admin → Models**, use **Test** on the model row. Testing it or setting it
-as the default sends one short text to the provider and saves the vector
+as the default sends a short text (or the picture test below) and saves the vector
 length. SRW refuses more than 4,096 numbers. If the server is offline, you can
 still set the default. SRW keeps the saved length or assumes 4,096 if the row
 has none. Test again when the server is ready. A Helm seed can give the length
@@ -110,6 +111,57 @@ belong to (`knowledge_bases`) and notes already queued (`waiting`).
 Register a citation source again to update its vectors for that job. Older
 citation vectors without a stamp are searchable only with models that return
 4,096 numbers before padding.
+
+## Search in pictures
+
+In **Admin → Models → Catalog**, add **Picture search** to a model that
+can compare text with pictures. Choose how to use it under **Defaults →
+Search in notes and pictures**. The choice applies to every knowledge base.
+
+- **Text only** keeps pictures off. This is the starting setting, even with
+  a picture model in the catalog.
+- **One model for text, one for pictures** lets you keep the existing note
+  vectors. Pick a different model for pictures.
+- **One model for everything** uses a single row with both `embedding` and
+  `media_embedding`. Each question needs one embedding. A small shared model
+  can find notes less well than a large text model.
+
+Check the destination before saving. Picture indexing sends every picture
+to that server, including when it is outside your network. A text model
+change can require new vectors for notes. The form estimates how many.
+
+**Test** sends a red and a blue square, then asks about each colour. The
+model must return four vectors of the same length, distinguish the pictures
+and match both questions to the right picture. Saving the choice runs the
+same check. SRW refuses a model that fails the comparison or rejects pictures.
+An offline server can be chosen. Test it when it comes online.
+
+For Helm, set `capability: media_embedding` or
+`capabilities: [embedding, media_embedding]`, then name the model in
+`llm.seed.defaults.media_embedding`. Only an explicit choice enables the role.
+The optional `params.embedding` settings correspond to `params_json.embedding`
+in the catalog. Alongside `dimensions` and `recipe`, they accept two fields.
+
+- `api` defaults to `content`, the only supported picture format. SRW sends one
+  picture per `POST <base_url>/embeddings` request, without a text prefix.
+  vLLM's own `messages` format is not supported yet.
+- `min_score` sets the lowest score to keep, from 0 to 1. Set it to `null`
+  to keep every score. Omitting it uses 0.66 for EmbeddingGemma-2, 0.36 for
+  Qwen3-VL-Embedding-2B and no cutoff for other models.
+
+A picture request looks like this, with the base64 data shortened.
+
+```json
+{
+  "model": "library-search",
+  "input": [{"content": [
+    {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,…"}}
+  ]}]
+}
+```
+
+This release provides the choice and model test. The worker that indexes
+knowledge-base pictures and the search that uses those vectors come later.
 
 ## One OpenRouter key
 
@@ -353,7 +405,7 @@ while the model is open to everyone, so switching back restores it.
 - **Not a deployment default.** A restricted model cannot be a default on the
   **Defaults** tab, and a model that is a default cannot be restricted until
   you choose another default.
-- **Embedding and rerank** are never restricted: every job needs them.
+- **Embedding, picture search and rerank** are exempt from both limits.
 - **Removing someone** takes effect when their job next starts or resumes,
   their session next connects, or their next voice request. Work that is
   already running continues.
