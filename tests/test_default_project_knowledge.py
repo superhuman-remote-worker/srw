@@ -647,6 +647,13 @@ class TestBackfill:
         assert provision == [] and sum(counts.values()) == 0
 
 
+async def _until(condition) -> None:
+    """Wait for it, however slow the machine is."""
+    async with asyncio.timeout(10):
+        while not condition():
+            await asyncio.sleep(0.005)
+
+
 class TestBackfillLoop:
     @pytest.mark.asyncio
     async def test_one_pass_then_it_parks_until_stop(self, monkeypatch):
@@ -683,7 +690,8 @@ class TestBackfillLoop:
                 stop, dependencies=deps, retry_seconds=0.01
             )
         )
-        await asyncio.sleep(0.2)
+        await _until(lambda: passes.await_count)
+        await asyncio.sleep(0.05)
         assert attempts == 3 and passes.await_count == 1
         deps.logger.warning.assert_called_once()  # waiting is said once
         stop.set()
@@ -700,7 +708,8 @@ class TestBackfillLoop:
                 stop, dependencies=deps, retry_seconds=0.01
             )
         )
-        await asyncio.sleep(0.1)
+        await _until(lambda: passes.await_count == 2)
+        await asyncio.sleep(0.05)
         assert passes.await_count == 2
         deps.logger.exception.assert_called_once()
         stop.set()

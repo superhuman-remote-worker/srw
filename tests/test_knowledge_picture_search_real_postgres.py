@@ -357,7 +357,7 @@ async def test_shared_short_query_and_project_route(api, model):
 async def test_deadline_and_independent_fallback(api, model, monkeypatch):
     _, pictures = model
     assert service.QUERY_EMBEDDING_TIMEOUT_SECONDS == 5
-    monkeypatch.setattr(service, "QUERY_EMBEDDING_TIMEOUT_SECONDS", 0.2)
+    monkeypatch.setattr(service, "QUERY_EMBEDDING_TIMEOUT_SECONDS", 1)
     started = asyncio.Event()
     cancelled = set()
 
@@ -381,7 +381,8 @@ async def test_deadline_and_independent_fallback(api, model, monkeypatch):
     api.embeddings.embed_query = lambda text: stalled("note")
     start = time.monotonic()
     found = await api.search(query="photo")
-    assert time.monotonic() - start < 0.36
+    # Both wait at the same time; one after the other takes two seconds.
+    assert time.monotonic() - start < 1.9
     assert cancelled == {"note", "picture"}
     assert found["mode"] == "words" and found["files_notice"] == UNAVAILABLE
 

@@ -485,7 +485,8 @@ def test_repeated_links_among_many_equal_filenames():
         move("[[soup]]  " * 100_000, {SOUP: NEW}, extra=extra)
         == "[[Pea soup]]  " * 100_000
     )
-    assert time.process_time() - start < 1
+    # 0.3 s here, 1.8 s on a slow CI runner; a scan of all names per link takes far longer.
+    assert time.process_time() - start < 5
 
 
 @pytest.mark.parametrize("root", ["wiki", "guide/recipes", ""])
