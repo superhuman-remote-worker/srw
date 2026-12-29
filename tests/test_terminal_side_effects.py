@@ -158,7 +158,12 @@ class _FakeDB:
 
     def acquire(self):
         conn = AsyncMock()
-        conn.execute = AsyncMock(side_effect=lambda sql, *a: self.executed.append(sql))
+
+        def execute(sql, *_args):
+            self.executed.append(sql)
+            return "UPDATE 1"
+
+        conn.execute = AsyncMock(side_effect=execute)
         # An approval writes its end inside a transaction.
         transaction = AsyncMock()
         transaction.__aexit__.return_value = False

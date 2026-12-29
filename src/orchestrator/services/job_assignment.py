@@ -38,7 +38,9 @@ class JobAssignmentStore(Protocol):
         self, job_id: str, agent_id: str, **kwargs: Any
     ) -> Any: ...
 
-    async def shed_workspace_context(self, job_id: str, context_key: str) -> Any: ...
+    async def shed_workspace_context(
+        self, job_id: str, context_key: str, *, expected_status: str | None = None
+    ) -> Any: ...
 
     async def queue_job_for_resume(self, job_id: str, **kwargs: Any) -> Any: ...
 
@@ -114,6 +116,9 @@ class JobAssignmentOperations:
                     detail=f"Job cannot be assigned (status: {job['status']})",
                 )
 
+            # Every write below expects it. The cluster is asked in between, and
+            # the job may be cancelled in that time.
+            read_as = str(job["status"])
             await dependencies.guard_completion_control(job_id, source="manual_assign")
             waits = await job_waits_for_its_old_vm(store, {**job, "id": job_id})
             if waits is not None:
@@ -145,6 +150,11 @@ class JobAssignmentOperations:
                         "retryable": workspace_action == "wait",
                         "failure": workspace_reason,
                     },
+                )
+
+            if str(job["status"]) != read_as:
+                raise HTTPException(
+                    status_code=409, detail="Job changed while it was being assigned"
                 )
 
             workspace_decision = resolve_workspace_runtime(
@@ -181,7 +191,7 @@ class JobAssignmentOperations:
                         queued = await store.prepare_pinned_job_for_workspace_resume(
                             job_id,
                             WORKSPACE_CONTEXT_KEYS[missing_workspace],
-                            expected_status=str(job["status"]),
+                            expected_status=read_as,
                             completion_control_claim_id=str(control_claim.claim_id),
                             lift_operator_pause_hold=operator_pause_lift,
                         )
@@ -198,7 +208,9 @@ class JobAssignmentOperations:
                         )
                 else:
                     await store.shed_workspace_context(
-                        job_id, WORKSPACE_CONTEXT_KEYS[missing_workspace]
+                        job_id,
+                        WORKSPACE_CONTEXT_KEYS[missing_workspace],
+                        expected_status=read_as,
                     )
                 if (
                     job["status"] != "created"
@@ -206,6 +218,7 @@ class JobAssignmentOperations:
                 ):
                     queued = await store.queue_job_for_resume(
                         job_id,
+                        expected_status=read_as,
                         lift_operator_pause_hold=operator_pause_lift,
                         **dependencies.completion_resume_guard_kwargs(),
                     )

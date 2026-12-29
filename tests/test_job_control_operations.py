@@ -585,6 +585,35 @@ async def test_concurrent_resume_of_the_same_hold_is_idempotent(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("read_as", ["paused", "cancelled"])
+@pytest.mark.parametrize("status_now", ["cancelled", "failed"])
+async def test_a_resume_does_not_join_one_whose_job_has_ended_since(
+    tmp_path: Path, read_as, status_now
+) -> None:
+    """The earlier Resume lifted the hold. "Queued" is no longer true then."""
+    store = MagicMock()
+    store.queue_job_for_resume = AsyncMock(return_value=False)
+    store.get_job = AsyncMock(
+        return_value={
+            **_operator_paused_job(),
+            "status": status_now,
+            "context": {"last_operator_pause_hold": {"hold_id": "hold-1"}},
+        }
+    )
+    store.ended_job_vm_cleanup_open = AsyncMock(return_value=False)
+    operations = _operations(tmp_path, store=store, completion_commands_enabled=True)
+
+    with pytest.raises(HTTPException) as raised:
+        await operations.resume_job_internal(
+            JOB_ID,
+            user={"id": "user-a"},
+            job={**_operator_paused_job(), "status": read_as},
+        )
+    assert raised.value.status_code == 409
+    assert raised.value.detail == job_controls_service.JOB_STATE_CONFLICT_DETAIL
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("pending", "said"),
     [
@@ -1040,6 +1069,7 @@ async def _approve_plain(
     }
     if store is None:
         connection = AsyncMock()
+        connection.execute.return_value = "UPDATE 1"
 
         @asynccontextmanager
         async def transaction():
@@ -1140,7 +1170,11 @@ def _approval_authority(execute: AsyncMock, *, commands: bool) -> dict:
             return {"id": JOB_ID}
         return await execute(sql, *args)
 
-    connection = MagicMock(execute=run, fetchrow=run)
+    async def run_and_count(sql: str, *args):  # as asyncpg answers an execute
+        await run(sql, *args)
+        return "UPDATE 1"
+
+    connection = MagicMock(execute=run_and_count, fetchrow=run)
 
     @asynccontextmanager
     async def acquire():

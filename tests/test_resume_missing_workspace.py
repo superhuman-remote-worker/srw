@@ -184,7 +184,7 @@ class TestResumeJobOnAgentRefusesWorkspacelessJob:
         # Sheds the parked context so the dispatcher re-provisions rather than
         # re-parking — otherwise the dispatcher's own resume path would bounce
         # this job every tick without ever rebuilding the workspace.
-        shed.assert_awaited_once_with(job["id"], "vm")
+        shed.assert_awaited_once_with(job["id"], "vm", expected_status="processing")
 
     @pytest.mark.asyncio
     async def test_still_refuses_when_the_shed_fails(self):
@@ -286,7 +286,9 @@ class TestResumeJobOnAgentRefusesWorkspacelessJob:
         if commands:
             shed.assert_not_awaited()
         else:
-            shed.assert_awaited_once_with(job["id"], "workspace_container")
+            shed.assert_awaited_once_with(
+                job["id"], "workspace_container", expected_status="processing"
+            )
         success.assert_awaited_once_with(
             om.app.state.resources.postgres_db,
             job_id=job["id"],

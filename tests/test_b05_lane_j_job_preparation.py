@@ -4203,7 +4203,9 @@ class TestAssignRouteBehaviour:
             store_overrides={"shed_workspace_context": shed},
         )
         assert result["status"] == "queued"
-        shed.assert_awaited_once_with("JID", "workspace_container")
+        shed.assert_awaited_once_with(
+            "JID", "workspace_container", expected_status="created"
+        )
 
     @pytest.mark.asyncio
     async def test_a_paused_job_is_requeued_for_resume_when_control_is_off(self):

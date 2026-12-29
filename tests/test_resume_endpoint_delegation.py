@@ -659,6 +659,7 @@ class TestResumeJobOnAgentInjection:
                 "config exceeds your capability grants: shell_tools: "
                 "tools.shell requires the shell_tools grant"
             ),
+            expected_status="processing",
         )
 
     @pytest.mark.asyncio

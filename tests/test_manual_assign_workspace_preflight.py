@@ -254,7 +254,7 @@ class TestManualAssignWorkspacePreflight:
         assert result["status"] == "queued"
         assert "not reserved" in result["message"]
         main.app.state.resources.postgres_db.shed_workspace_context.assert_awaited_once_with(
-            JOB_ID, "workspace_container"
+            JOB_ID, "workspace_container", expected_status="created"
         )
         main.app.state.resources.postgres_db.queue_job_for_resume.assert_not_awaited()
         main.app.state.resources.postgres_db.get_agent.assert_not_awaited()
@@ -273,7 +273,7 @@ class TestManualAssignWorkspacePreflight:
 
         assert result["status"] == "queued"
         main.app.state.resources.postgres_db.queue_job_for_resume.assert_awaited_once_with(
-            JOB_ID, lift_operator_pause_hold=""
+            JOB_ID, expected_status="failed", lift_operator_pause_hold=""
         )
         main.app.state.resources.postgres_db.get_agent.assert_not_awaited()
         job_dispatcher_module.trigger_dispatch.assert_called_once_with(dependencies=ANY)
@@ -658,10 +658,10 @@ class TestManualAssignmentThroughTheWake:
         else:
             boundary.claim.assert_not_awaited()
             db.shed_workspace_context.assert_awaited_once_with(
-                JOB_ID, "workspace_container"
+                JOB_ID, "workspace_container", expected_status="failed"
             )
             db.queue_job_for_resume.assert_awaited_once_with(
-                JOB_ID, lift_operator_pause_hold=""
+                JOB_ID, expected_status="failed", lift_operator_pause_hold=""
             )
             db.prepare_pinned_job_for_workspace_resume.assert_not_awaited()
         job_dispatcher_module.trigger_dispatch.assert_called_once_with(dependencies=ANY)
@@ -729,10 +729,10 @@ async def test_manual_assignment_and_the_resume_dispatch_arm_the_same_notice(
         db.shed_workspace_context.assert_not_awaited()
     else:
         db.shed_workspace_context.assert_awaited_once_with(
-            JOB_ID, "workspace_container"
+            JOB_ID, "workspace_container", expected_status=job["status"]
         )
         db.queue_job_for_resume.assert_awaited_once_with(
-            JOB_ID, lift_operator_pause_hold=""
+            JOB_ID, expected_status=job["status"], lift_operator_pause_hold=""
         )
     job_dispatcher_module.trigger_dispatch.assert_called_once_with(dependencies=ANY)
     success.assert_awaited_once_with(

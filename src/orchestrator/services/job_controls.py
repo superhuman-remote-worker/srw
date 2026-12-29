@@ -2039,9 +2039,11 @@ class JobControlOperations:
                         await self._refuse_during_stateless_cleanup(
                             refreshed, refreshed_context
                         )
-                    if operator_pause_lift_already_consumed(
+                    status_now = (refreshed or {}).get("status")
+                    lifted = operator_pause_lift_already_consumed(
                         refreshed, operator_pause_lift, feedback=feedback
-                    ):
+                    )
+                    if lifted and status_now in ("paused", "processing"):
                         # A concurrent explicit resume (a double-click) lifted
                         # this exact hold first, carrying the same feedback.
                         # The job IS resumed; answer as the winner did.
@@ -2057,6 +2059,12 @@ class JobControlOperations:
                             "concurrent resume; job queued for auto-dispatch",
                             "job_id": job_id,
                         }
+                    if lifted or (status_now == "cancelled" and read_as != "cancelled"):
+                        # The other resume brought it back, but it was cancelled
+                        # or ended since; or it was cancelled without one.
+                        raise await self._resume_refused(
+                            job_id, dict(JOB_STATE_CONFLICT_DETAIL)
+                        )
                     raise await self._resume_refused(job_id, lost)
                 if reset_held_restore:
                     # A dispatcher pass that finds the job queued before this
@@ -2966,7 +2974,7 @@ class JobControlOperations:
                     if not wake_queue.queued:
                         raise HTTPException(
                             status_code=409,
-                            detail="Job changed while approval was re-enqueuing it",
+                            detail=dict(JOB_STATE_CONFLICT_DETAIL),
                         )
                     control_claim_finished = control_claim is not None
                     self.dependencies.trigger_dispatch()
@@ -3042,7 +3050,7 @@ class JobControlOperations:
                     if not queued:
                         raise HTTPException(
                             status_code=409,
-                            detail="Job changed while approval was re-enqueuing it",
+                            detail=dict(JOB_STATE_CONFLICT_DETAIL),
                         )
                     control_claim_finished = control_claim is not None
                 elif control_claim is not None:
@@ -3060,7 +3068,7 @@ class JobControlOperations:
                     if not queued:
                         raise HTTPException(
                             status_code=409,
-                            detail="Job changed while approval was re-enqueuing it",
+                            detail=dict(JOB_STATE_CONFLICT_DETAIL),
                         )
                     control_claim_finished = True
                     self.dependencies.trigger_dispatch()
@@ -3073,8 +3081,7 @@ class JobControlOperations:
                     )
                     if not resumed:
                         raise HTTPException(
-                            status_code=409,
-                            detail="Job changed while approval was resuming it",
+                            status_code=409, detail=dict(JOB_STATE_CONFLICT_DETAIL)
                         )
                     if local_frozen.exists():
                         local_frozen.unlink()
@@ -3306,7 +3313,7 @@ class JobControlOperations:
                         if updated is None:
                             raise HTTPException(
                                 status_code=409,
-                                detail="Job changed while approval was being committed",
+                                detail=dict(JOB_STATE_CONFLICT_DETAIL),
                             )
                         await self._end_its_sleep_on_conn(conn, job)
                 approval_committed = True
@@ -3346,13 +3353,20 @@ class JobControlOperations:
                 control_claim_finished = True
             elif not approval_committed:
                 async with self._final_review_transaction(job_id, None) as conn:
-                    await conn.execute(
+                    updated = await conn.execute(
                         "UPDATE jobs SET status = 'completed', freeze_data = NULL, "
                         f"context={_TERMINAL_VM_APPROVAL_CONTEXT_SQL}, "
                         "completed_at = CURRENT_TIMESTAMP, "
-                        "updated_at = CURRENT_TIMESTAMP WHERE id = $1::uuid",
+                        "updated_at = CURRENT_TIMESTAMP "
+                        "WHERE id = $1::uuid AND status::text = $2::text",
                         job_id,
+                        str(job["status"]),
                     )
+                    if updated != "UPDATE 1":
+                        # A person cancelled it while this approval ran.
+                        raise HTTPException(
+                            status_code=409, detail=dict(JOB_STATE_CONFLICT_DETAIL)
+                        )
                     await self._end_its_sleep_on_conn(conn, job)
 
             # 5. Write job_completion.json and remove job_frozen.json. Only now:

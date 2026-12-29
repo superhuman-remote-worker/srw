@@ -41,7 +41,10 @@ from orchestrator.services import (
     unit_claim_bundle,
 )
 from orchestrator.services.job_completion_commands import accept_completion_command
-from orchestrator.services.job_controls import JOB_STATE_CONFLICT_DETAIL
+from orchestrator.services.job_controls import (
+    JOB_STATE_CONFLICT_DETAIL,
+    JobControlOperations,
+)
 from shared.worker_queue import claim_worker_batch, release_worker_batch
 from tests import test_job_end_during_wake_real_postgres as end_cases
 from tests import test_silent_job_workspace_is_kept_real_postgres as silent
@@ -554,7 +557,9 @@ async def test_a_job_with_an_open_clean_up_is_cancelled_and_deleted(
 @pytest.mark.asyncio
 @silent.LANES
 @pytest.mark.parametrize("commands_on", [False, True])
-@pytest.mark.parametrize("meanwhile", ["cancelled", "queued", "starting", "resumed"])
+@pytest.mark.parametrize(
+    "meanwhile", ["cancelled", "queued", "starting", "resumed", "queued_and_cancelled"]
+)
 async def test_what_a_person_does_while_a_resume_cleans_up_stays(
     db, monkeypatch, tmp_path, lane, commands_on, meanwhile
 ):
@@ -583,10 +588,12 @@ async def test_what_a_person_does_while_a_resume_cleans_up_stays(
                 await silent.dispatcher_pass(db, w, monkeypatch)
         elif meanwhile == "resumed":
             await silent.dispatched(db, w, monkeypatch)
+        elif meanwhile == "queued_and_cancelled":
+            assert await end_cases.cancel(db, w, controls) == {"status": "cancelled"}
         return outcome
 
     w.provisioner.reconcile_workspace_cleanup_intent = then_a_person_acts
-    if meanwhile == "cancelled":
+    if meanwhile in ("cancelled", "queued_and_cancelled"):
         with pytest.raises(HTTPException) as refused:
             await resume(db, tmp_path, w, job=held)
         assert refused.value.status_code == 409
@@ -601,7 +608,34 @@ async def test_what_a_person_does_while_a_resume_cleans_up_stays(
         "queued": ("paused", 1),
         "starting": ("paused", 2),
         "resumed": ("processing", 2),
+        "queued_and_cancelled": ("cancelled", 1),
     }[meanwhile]
+
+
+@pytest.mark.asyncio
+@silent.LANES
+async def test_a_cancel_while_another_volume_is_looked_for_is_named(
+    db, monkeypatch, tmp_path, lane
+):
+    """No clean-up is pending there, so the answer must not say so."""
+    w = await held_job(db, monkeypatch, lane=lane)
+    w.provisioner._workspace_cleanup_reconciliation_enabled = False
+    silent.ended(w.pod)
+    controls = await end_cases.end_controls(db, w, commands_on=False)
+    look = JobControlOperations._refuse_beside_another_volume
+
+    async def then_cancelled(self, *args):
+        await look(self, *args)
+        assert await end_cases.cancel(db, w, controls) == {"status": "cancelled"}
+
+    monkeypatch.setattr(
+        JobControlOperations, "_refuse_beside_another_volume", then_cancelled
+    )
+    with pytest.raises(HTTPException) as refused:
+        await silent.resume(db, tmp_path, w, commands_on=False)
+    assert refused.value.status_code == 409
+    assert refused.value.detail == JOB_STATE_CONFLICT_DETAIL
+    assert (await current_job(db, w.job_id))["status"] == "cancelled"
 
 
 def on_another_replica(db, w, monkeypatch):

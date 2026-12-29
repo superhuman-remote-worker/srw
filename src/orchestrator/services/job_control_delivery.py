@@ -752,6 +752,7 @@ async def _refuse_unavailable_model_resume(
             str(job["id"]),
             status="failed",
             error_message=unavailable.message(where=WHERE_JOB),
+            expected_status="processing",
         )
     else:
         await _refuse_resume(
@@ -766,7 +767,11 @@ async def _refuse_unavailable_model_resume(
 async def resume_job_on_agent(
     job: dict[str, Any], agent: dict[str, Any], *, dependencies: JobDeliveryDependencies
 ) -> bool:
-    """Resume a paused job on an agent. Returns True on success."""
+    """Resume a claimed job on an agent. Returns True on success.
+
+    The caller's claim has set it to ``processing``. A refusal expects that
+    status, so that a person's Cancel in between stays a Cancel.
+    """
 
     job_id = str(job["id"])
     agent_id = str(agent["id"])
@@ -849,7 +854,9 @@ async def resume_job_on_agent(
         if not dependencies.completion_commands_enabled():
             try:
                 await dependencies.store.shed_workspace_context(
-                    job_id, dependencies.workspace_context_keys[missing_workspace]
+                    job_id,
+                    dependencies.workspace_context_keys[missing_workspace],
+                    expected_status="processing",
                 )
             except Exception:
                 dependencies.logger.warning(
@@ -883,6 +890,7 @@ async def resume_job_on_agent(
                     job_id,
                     status="failed",
                     error_message="connector_unavailable",
+                    expected_status="processing",
                 )
             else:
                 await _refuse_resume(
@@ -1067,7 +1075,10 @@ async def resume_job_on_agent(
                 )
                 if not dependencies.completion_commands_enabled():
                     await dependencies.store.update_job_status(
-                        job_id=job_id, status="failed", error_message=msg
+                        job_id=job_id,
+                        status="failed",
+                        error_message=msg,
+                        expected_status="processing",
                     )
                 else:
                     await _refuse_resume(
@@ -1089,7 +1100,10 @@ async def resume_job_on_agent(
                 )
                 if not dependencies.completion_commands_enabled():
                     await dependencies.store.update_job_status(
-                        job_id=job_id, status="failed", error_message=str(exc)
+                        job_id=job_id,
+                        status="failed",
+                        error_message=str(exc),
+                        expected_status="processing",
                     )
                 else:
                     await _refuse_resume(
@@ -1265,6 +1279,7 @@ async def resume_job_on_agent(
                         error_message=dependencies.grant_violations_detail(
                             gd.violations
                         ),
+                        expected_status="processing",
                     )
                 else:
                     await _refuse_resume(
