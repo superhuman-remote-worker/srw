@@ -450,6 +450,7 @@ async def test_tei_fallback_probes_the_capability_through_the_same_pin(
             "api_key": API_KEY,
             "capability": "embedding",
             "model": "qwen3-embedding-8b",
+            "embedding": None,
             "tls_pin": pin_of(tls_certs.leaf),
         }
     ]
