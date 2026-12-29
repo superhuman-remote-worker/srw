@@ -489,11 +489,13 @@ async def controls_without_ssh(db, monkeypatch, w):
 
 @pytest.mark.asyncio
 @silent.LANES
+@pytest.mark.parametrize("cluster_answers", [True, False])
 async def test_a_delete_after_the_cancel_does_not_wait_ten_minutes(
-    db, monkeypatch, tmp_path, lane
+    db, monkeypatch, tmp_path, lane, cluster_answers
 ):
     """The lifecycle loop leaves the workspace of a cancelled Job alone for ten
-    minutes. Delete finishes it itself, as soon as no process runs on it."""
+    minutes. Delete finishes it itself, as soon as no process runs on it. Until
+    then it says so, if the cluster shows it."""
     w = await held_job(db, monkeypatch, lane=lane)
     ends = await resume_leaves_the_clean_up_open(
         db, monkeypatch, tmp_path, w, "a_process_runs"
@@ -501,10 +503,16 @@ async def test_a_delete_after_the_cancel_does_not_wait_ten_minutes(
     controls, no_ssh = await controls_without_ssh(db, monkeypatch, w)
     await end_cases.cancel(db, w, controls)
 
-    with pytest.raises(HTTPException) as refused:
+    with monkeypatch.context() as asked, pytest.raises(HTTPException) as refused:
+        if not cluster_answers:
+            no = AsyncMock(return_value=False)
+            asked.setattr(w.provisioner, "workspace_still_runs", no, raising=False)
         await end_cases.delete(db, w, controls)
     assert refused.value.status_code == 503
-    assert refused.value.detail == "Workspace authority retirement is incomplete"
+    if cluster_answers:
+        assert refused.value.detail["code"] == "job_workspace_still_running"
+    else:
+        assert refused.value.detail == "Workspace authority retirement is incomplete"
 
     ends()
     assert (await pass_of_the_lifecycle_loop(db, w))["settled_at"] is None

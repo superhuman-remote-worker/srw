@@ -61,9 +61,9 @@ def record(**changes):
     }
 
 
-async def asked(answer, workspace=None):
+async def asked(answer, workspace=None, *, ask=None, available=True):
     provisioner = ContainerProvisioner()
-    provisioner._k8s_available = True
+    provisioner._k8s_available = available
     provisioner._namespace = "workspaces"
     read = (
         Mock(side_effect=answer)
@@ -71,6 +71,8 @@ async def asked(answer, workspace=None):
         else Mock(return_value=answer)
     )
     provisioner._core_api = SimpleNamespace(read_namespaced_pod=read)
+    if ask is not None:
+        return await ask(provisioner), read
     over = await provisioner.workspace_has_ended(
         OWNER, record() if workspace is None else workspace
     )

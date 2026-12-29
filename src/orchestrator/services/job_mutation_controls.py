@@ -28,7 +28,10 @@ from orchestrator.database.postgres import (
     JobVMAuditNotReady,
 )
 from orchestrator.security.access import user_may_delete_job
-from orchestrator.services.container_provisioner import WorkspaceRuntimeAuthorityError
+from orchestrator.services.container_provisioner import (
+    WorkspaceRuntimeAuthorityError,
+    WorkspaceStillRuns,
+)
 from orchestrator.services.manifest_runtime_ownership import (
     require_srw_runtime,
     uses_srw_runtime,
@@ -106,6 +109,11 @@ _RELEASING_WORKSPACE_DELETE_CONSTRAINT = (
 _RELEASING_WORKSPACE_DELETE_MESSAGE = (
     "The job's workspace is still being released. "
     "Try deleting the job again in a minute."
+)
+_RUNNING_WORKSPACE_DELETE_MESSAGE = (
+    "A process in the job's workspace has not ended yet. Try deleting the job again "
+    "in a few minutes. If it stays like this for more than half an hour, an "
+    "administrator has to check the workspace."
 )
 _CHANGED_VOLUME_DELETE_MESSAGE = (
     "This job cannot be deleted yet: {why}. An administrator has to correct or "
@@ -207,6 +215,14 @@ def _workspace_not_released(job_id: str, exc: Exception) -> HTTPException:
             detail={
                 "code": "vm_stop_unproven",
                 "message": _VM_STOP_UNPROVEN_MESSAGE.format(wait=wait),
+            },
+        )
+    if isinstance(exc, WorkspaceStillRuns):
+        return HTTPException(
+            status_code=503,
+            detail={
+                "code": "job_workspace_still_running",
+                "message": _RUNNING_WORKSPACE_DELETE_MESSAGE,
             },
         )
     return HTTPException(status_code=503, detail=_incomplete_retirement_detail(exc))

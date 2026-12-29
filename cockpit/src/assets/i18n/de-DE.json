@@ -6992,6 +6992,7 @@
       "vm_check_failed": "Es ließ sich nicht prüfen, ob die VM des Jobs und ihre Festplatte weg sind. Der Job wurde nicht gelöscht. Versuchen Sie es in ein paar Minuten noch einmal.",
       "job_workspace_kept": "Dieser Job hält seinen Arbeitsbereich noch. Brechen Sie den Job zuerst ab; gelöscht werden kann er, sobald sein Arbeitsbereich freigegeben ist, etwa eine Minute später.",
       "job_workspace_releasing": "Der Arbeitsbereich des Jobs wird noch freigegeben. Versuchen Sie das Löschen in einer Minute noch einmal.",
+      "job_workspace_still_running": "Im Arbeitsbereich des Jobs ist ein Prozess noch nicht beendet. Versuchen Sie in ein paar Minuten noch einmal, den Job zu löschen. Bleibt es länger als eine halbe Stunde so, muss eine Administratorin oder ein Administrator den Arbeitsbereich prüfen.",
       "job_git_needs_admin": "Von diesem Job wurde nichts gelöscht: SRW kann sein Git-Repository nicht löschen. Ein Administrator muss das zuerst beheben; das Log des Servers nennt den Grund. Löschen Sie den Job danach noch einmal.",
       "job_git_unreachable": "Git ist gerade nicht erreichbar, deshalb wurde von diesem Job nichts gelöscht. Versuchen Sie es gleich noch einmal.",
       "job_running": "Der Job wurde nicht gelöscht: Ein Agent arbeitet noch daran. Brechen Sie den Job zuerst ab und löschen Sie ihn dann.",

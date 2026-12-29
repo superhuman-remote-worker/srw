@@ -279,6 +279,10 @@ class WorkspaceSSHAuthenticationError(RuntimeError):
     """A K8s-ready workspace rejected the configured SSH identity."""
 
 
+class WorkspaceStillRuns(RuntimeError):
+    """A workspace could not be released, and a container of its Pod still runs."""
+
+
 class WorkspaceRuntimeAuthorityError(RuntimeError):
     """A deterministic Pod name no longer identifies the authorized runtime."""
 
@@ -16163,6 +16167,36 @@ class ContainerProvisioner:
         if phase in ("Running", "Pending"):
             return "exact_live"
         return "unknown"
+
+    async def workspace_still_runs(
+        self, owner: "WorkspaceOwner", *, runtime_incarnation: str
+    ) -> bool:
+        """Whether the cluster shows a container of this exact Pod at work, a
+        sidecar or a Pod that is being deleted too. Only for what a person is
+        told: no answer of the cluster is a False here as well.
+        """
+        if not self._k8s_available:
+            return False
+        try:
+            pod = await self._bounded_kubernetes_call(
+                self._core_api.read_namespaced_pod,
+                name=owner.pod_name,
+                namespace=self._namespace,
+                _request_timeout=(3, 5),
+            )
+        except Exception:
+            return False
+        if str(getattr(pod.metadata, "uid", None) or "") != runtime_incarnation:
+            return False
+        return any(
+            getattr(getattr(container, "state", None), "running", None) is not None
+            for field in (
+                "container_statuses",
+                "init_container_statuses",
+                "ephemeral_container_statuses",
+            )
+            for container in getattr(pod.status, field, None) or ()
+        )
 
     async def workspace_has_ended(
         self, owner: "WorkspaceOwner", record: Mapping[str, Any]

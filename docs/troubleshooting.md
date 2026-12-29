@@ -1340,7 +1340,8 @@ workspace of its last run is still being cleaned up
 **Cause.** SRW saves the Job's files and deletes its workspace pod before the
 Job can start again with a new one. That takes a minute or a few, longer for a
 large home folder. When the orchestrator restarted in between, its background
-clean-up takes over about ten minutes later.
+clean-up takes over about ten minutes later. A Delete that answers with
+`job_workspace_still_running` waits for the same pod.
 
 **Fix.** Press **Resume** again. If the answer stays the same for more than
 half an hour, look at the pod: `kubectl -n srw get pod -l srw/job-id=JOB_ID -o wide`.

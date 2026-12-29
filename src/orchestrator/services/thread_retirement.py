@@ -41,6 +41,7 @@ from orchestrator.services.container_provisioner import (
     WORKSPACE_RUNTIME_INCARNATION_KEY,
     WorkspaceCleanupOutcome,
     WorkspaceRuntimeAuthorityError,
+    WorkspaceStillRuns,
 )
 from orchestrator.services.managed_repository_authority import (
     revoke_and_delete_managed_repository,
@@ -5011,7 +5012,17 @@ async def _release_job_container(
                     return actions
                 released = outcome == RELEASED
             if not released:
-                raise RuntimeError("Kubernetes workspace exact teardown is incomplete")
+                incomplete = "Kubernetes workspace exact teardown is incomplete"
+                # Only a Delete tells it to somebody.
+                if (
+                    by_person
+                    and runtime is not None
+                    and await container_provisioner.workspace_still_runs(
+                        owner, runtime_incarnation=str(runtime)
+                    )
+                ):
+                    raise WorkspaceStillRuns(incomplete)
+                raise RuntimeError(incomplete)
             actions.append("k8s workspace released")
     return actions
 

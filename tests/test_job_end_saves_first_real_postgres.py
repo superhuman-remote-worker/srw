@@ -96,6 +96,9 @@ class Containers:
     async def classify_workspace_teardown_identity(self, *_args):
         return "retry_pending"
 
+    async def workspace_still_runs(self, *_args, **_kwargs):
+        return False
+
     async def release_workspace(
         self, owner, *, capture_snapshot=True, history_only=False, **_kwargs
     ):
