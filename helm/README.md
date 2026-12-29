@@ -1546,9 +1546,11 @@ and
 When a Job completes, fails or is cancelled, SRW saves its home folder to the
 snapshot store and deletes its workspace. If the snapshot fails twice, or the
 store does not take a small test object, or the workspace does not answer, the
-workspace is **kept**, with idle release on or off. The Job's status does not
-change and its end does not wait. This is about a Job without a volume. Of a Job
-on a volume only the volume is kept, for as long as it takes: see
+workspace is **kept**, with idle release on or off. So it is when the
+orchestrator restarts during a Cancel, or during the save at any other end. The
+Job's status does not change and its end does not wait. This is about a Job
+without a volume. Of a Job on a volume only the volume is kept, for as long as
+it takes: see
 [The volume of an ended Job stays](../docs/troubleshooting.md#the-volume-of-an-ended-job-stays).
 
 SRW tries again after 5 and 30 minutes, 2 and 8 hours, and then once a day,

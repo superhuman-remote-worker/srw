@@ -1334,7 +1334,7 @@ says how often it tries again and for how long. `reason_code` in
 | `reason_code` | Means |
 |---|---|
 | `snapshot_store_unavailable` | The snapshot store did not answer, or refused a small test object. |
-| `snapshot_failed` | Reading the files or storing them failed, for example because the home folder is larger than `s3.snapshotMaxSizeGb` or the store is full. `context.snapshot` in `GET /api/jobs/{id}` has the error. |
+| `snapshot_failed` | Reading the files or storing them failed, for example because the home folder is larger than `s3.snapshotMaxSizeGb` or the store is full. `context.snapshot` in `GET /api/jobs/{id}` has the error: `error`, or `last_capture_error` if there is an older archive. After a restart during the save there may be no error, or an old one. SRW tries again by itself. |
 | `workspace_unreachable` | The workspace pod does not answer. If it stays like that, see [below](#a-pod-that-runs-but-does-not-answer). |
 | `volume_being_deleted` | Somebody deleted the volume of the Job before its files were saved. They are lost. |
 
@@ -1374,6 +1374,10 @@ volume:
 `Terminating` means that the cluster does not let go of it, usually because
 something still uses it. Its files are saved then, unless somebody deleted the
 volume by hand.
+
+When the orchestrator restarted during a Cancel, or while it saved the files at
+any other end, a Job without a volume shows
+[Files not saved](#a-finished-job-shows-files-not-saved) until they are saved.
 
 A Job can fail while its workspace starts, and its pod runs on. SRW deletes that
 pod like any other, unless the Job may have worked in it: its files are not

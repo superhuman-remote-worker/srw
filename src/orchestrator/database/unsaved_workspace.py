@@ -2,10 +2,11 @@
 
 A job's end takes a last snapshot of its container workspace and then deletes
 it. When no snapshot could be taken (the capture failed twice, the snapshot
-store does not answer, the workspace cannot be reached), the workspace is the
-only copy of files that were never pushed. SRW then keeps it, tries to save it
-again with growing waits, and deletes it only once it is saved, once
-:func:`unsaved_workspace_keep_days` have passed, or with the job.
+store does not answer, the workspace cannot be reached, a restart cut the job's
+end off), the workspace is the only copy of files that were never pushed. SRW
+then keeps it, tries to save it again with growing waits, and deletes it only
+once it is saved, once :func:`unsaved_workspace_keep_days` have passed, or with
+the job.
 
 Two things say so, written together under the job's row lock:
 
@@ -129,6 +130,13 @@ def _may_be_claimed_since(context: Any, moment: datetime | None) -> bool:
         return True
 
 
+def _archive_is_from_after(snapshot: Mapping[str, Any], moment: datetime) -> bool:
+    try:
+        return datetime.fromisoformat(snapshot["created_at"]) >= moment
+    except (KeyError, TypeError, ValueError):
+        return snapshot.get("status") == "available"
+
+
 class UnsavedWorkspaces:
     """The writes of the record and of the hold it stands for."""
 
@@ -163,6 +171,54 @@ class UnsavedWorkspaces:
                 str(runtime_incarnation),
             )
         return was_ready is not False
+
+    async def save_was_cut_off(self, job_id: str, runtime_incarnation: str) -> bool:
+        """Whether a restart cut off the end of a finished job before its files
+        were saved.
+
+        A save that is cut off leaves the snapshot record at ``capturing``. A
+        Cancel stops the agent and the child jobs first, so it can also be cut
+        off before its save: then no archive is newer than the job's end. No
+        other end is looked at for that.
+
+        False for a kept workspace, which has its own tries and its own time,
+        and for one that is being restored: the archive of its sleep has all of
+        the files, and the Pod only a part of them. Whether the Pod is being
+        deleted already is the caller's to see at the Pod: ``attempts`` of the
+        cleanup does not say it, the lifecycle tick raises that before it asks.
+        """
+
+        async with self._store.acquire() as conn:
+            end = await conn.fetchrow(
+                # ``next_attempt_at`` of a job's cleanup is the job's end.
+                "SELECT job.status::text AS status, job.context -> 'snapshot' "
+                "AS snapshot, intent.next_attempt_at AS ended_at, "
+                "intent.lifecycle_fingerprint ->> 'runtime_status' "
+                "IN ('ready', 'retiring_process_zero') AS was_ready "
+                "FROM managed_repository_workspace_cleanup_intents AS intent "
+                "JOIN jobs AS job ON job.id = intent.owner_id "
+                f"WHERE intent.owner_id = $1 AND {_JOB_END_INTENT} "
+                "AND intent.runtime_incarnation = $2::uuid "
+                "AND job.context #>> '{workspace_container,_runtime_incarnation}' "
+                "= intent.runtime_incarnation::text "
+                "AND job.context #> '{workspace_container,_snapshot_restore_required}' "
+                "IS DISTINCT FROM 'true'::jsonb "
+                "AND job.context -> $3::text ->> 'runtime_incarnation' "
+                "IS DISTINCT FROM intent.runtime_incarnation::text",
+                UUID(str(job_id)),
+                str(runtime_incarnation),
+                UNSAVED_WORKSPACE_KEY,
+            )
+        if end is None:
+            return False
+        snapshot = _decoded(end["snapshot"])
+        if snapshot.get("status") == "capturing":
+            return True
+        return (
+            end["status"] == "cancelled"
+            and end["was_ready"] is True
+            and not _archive_is_from_after(snapshot, end["ended_at"])
+        )
 
     async def keep(
         self,

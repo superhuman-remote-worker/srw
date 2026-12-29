@@ -30,7 +30,10 @@ from orchestrator.services.job_assignment import (
 from orchestrator.services.job_controls import JobControlOperations
 from orchestrator.services.job_end_cleanup import refuse_during_workspace_cleanup
 from orchestrator.services.job_workspace_wake import job_workspace_needs_wake
-from orchestrator.services.unsaved_workspace import KEPT_ACTION
+from orchestrator.services.unsaved_workspace import (
+    KEPT_ACTION,
+    retry_unsaved_workspaces,
+)
 from tests.test_container_idle_wait_real_postgres import (
     job_row,
     write_past_the_guards,
@@ -220,6 +223,15 @@ async def test_an_end_nobody_works_on_is_finished_by_the_clean_up(
     await job_ended_an_hour_ago(db, w)
     await sweep(w)
 
+    if end == "cancelled":
+        # Nobody saved the files, so they are saved first. Resume says so, and
+        # makes that due now.
+        assert is_there(w)
+        with pytest.raises(HTTPException) as refused:
+            await resume(ops, db, w)
+        assert refused.value.detail["code"] == "workspace_files_not_saved"
+        assert await retry_unsaved_workspaces(w.provisioner, db) == 1
+        assert (await context_of(db, w))["snapshot"]["status"] == "available"
     assert "pod" not in w.cluster.resources
     assert (await resume(ops, db, w))["status"] == "queued"
     await is_queued_with_a_free_way(db, w)

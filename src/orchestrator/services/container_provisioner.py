@@ -11172,8 +11172,9 @@ class ContainerProvisioner:
         ``respect_end_snapshot_hold`` is the background clean-up's: it leaves a
         finished job's intent to the request that ended the job while that
         request holds it for its snapshot read, and an ending Session's to
-        its End until that has its snapshot or the Pod has stopped. The
-        request itself, and every other explicit owner, reconciles without it.
+        its End until that has its snapshot or the Pod has stopped. It also
+        keeps the workspace of a job whose save was cut off. The request
+        itself, and every other explicit owner, reconciles without it.
         """
 
         if self._db is None or not self._k8s_available:
@@ -11274,6 +11275,49 @@ class ContainerProvisioner:
             runtime,
             generation,
             owner.kind,
+        )
+        return True
+
+    async def _cut_off_job_end_is_kept(
+        self, owner: WorkspaceOwner, runtime: str
+    ) -> bool:
+        """Whether the clean-up leaves the Pod of a finished job, because a
+        restart cut the job's end off before its files were saved.
+
+        The workspace is then kept like one whose save failed: it is tried
+        again and deleted once it is saved or its time has passed
+        (:mod:`orchestrator.services.unsaved_workspace`). A Pod that has
+        stopped, or whose deletion somebody has asked for, has nothing to read.
+        What cannot be read leaves the Pod for a later pass.
+        """
+
+        if owner.kind != "job" or not self.snapshot_store_configured:
+            return False
+        workspaces = UnsavedWorkspaces(self._db)
+        try:
+            if not await workspaces.save_was_cut_off(owner.id, runtime):
+                return False
+            pod = await self.read_workspace_pod(owner)
+            if (
+                pod is None
+                or pod.runtime_incarnation != runtime
+                or pod.stopped
+                or pod.terminating
+                or not await workspaces.keep(owner.id, runtime, SNAPSHOT_FAILED)
+            ):
+                return False
+        except Exception:
+            logger.warning(
+                "Workspace cleanup of job %s waits for a later pass: whether its "
+                "files were saved could not be read",
+                owner.id,
+                exc_info=True,
+            )
+            return True
+        logger.warning(
+            "The end of job %s was cut off before its files were saved; its "
+            "workspace is kept and saved later",
+            owner.id,
         )
         return True
 
@@ -11400,8 +11444,9 @@ class ContainerProvisioner:
             )
         if str(intent.get("target_disposition") or "") == "ambiguous":
             return _WORKSPACE_CLEANUP_RETRYABLE
-        if respect_end_snapshot_hold and await self._end_snapshot_hold_blocks(
-            owner, intent
+        if respect_end_snapshot_hold and (
+            await self._end_snapshot_hold_blocks(owner, intent)
+            or await self._cut_off_job_end_is_kept(owner, expected_runtime_incarnation)
         ):
             return _WORKSPACE_CLEANUP_RETRYABLE
 

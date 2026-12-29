@@ -28,8 +28,10 @@ when its teardown returns. The clean-up's list leaves a held intent out, and
 its guarded reconcile reads the predicate again under the mutation guard. A
 workspace whose files could not be saved stays held for days
 (:mod:`orchestrator.database.unsaved_workspace`); no request puts that hold
-back. The predicate is never TRUE for a Session's intent, an IDE intent or an intent the
-trigger did not admit.
+back. A clean-up that takes over from a request that was cut off during its read,
+or from a Cancel that was cut off before it, keeps the workspace in the same way
+instead of deleting it. The predicate is never TRUE for a Session's intent, an
+IDE intent or an intent the trigger did not admit.
 
 The bounds, each with its minimum and why:
 
