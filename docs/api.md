@@ -1304,6 +1304,44 @@ On `409 Conflict`, fetch the connector again and reconcile the edits before
 retrying. The separate `policy_revision` tracks availability and sharing.
 The linked connector manifest mirrors the selection as `spec.toolSelection`.
 
+## Search models for knowledge bases
+
+Admins can read both defaults with `GET /api/admin/providers/embedding`.
+To preview the effect of a change, append `?text=notes-model&pictures=photo-model`
+or just `?text=notes-model` for text only. A preview makes no model requests.
+
+`PUT /api/admin/providers/embedding` tests the selected models and saves both
+defaults in one transaction. Both fields are required.
+
+```json
+{"text": "notes-model", "pictures": "photo-model"}
+```
+
+Use `"pictures": null` for text only. For one model, send the same ID twice.
+It must have both roles. GET and PUT return the same shape.
+
+```json
+{
+  "text": "notes-model",
+  "pictures": "photo-model",
+  "mode": "two",
+  "pictures_outside": true,
+  "notes": {"notes": 2140, "knowledge_bases": 12, "waiting": 5}
+}
+```
+
+The mode is `text`, `two` or `one`. An unset pin is `null`. The destination
+flag is `null` if no picture model is selected or its address cannot be
+resolved. The counts cover notes that need new vectors, their knowledge bases,
+and notes already waiting for vectors. The counts are `null` when the text
+model or index is unavailable. For counts alone, use
+`GET /api/admin/providers/embedding/impact?model_id=notes-model`.
+
+The individual endpoints `PUT /api/admin/providers/defaults/embedding` and
+`PUT /api/admin/providers/defaults/media_embedding` still accept
+`{"model": "model-id"}` or an empty model string to clear the pin.
+See [Search in pictures](models.md#search-in-pictures) for the model test.
+
 ## Knowledge bases
 
 A project keeps Markdown notes, pictures and other files in a Git repository.

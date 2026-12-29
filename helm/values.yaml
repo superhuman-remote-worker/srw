@@ -4665,7 +4665,11 @@ llm:
     # an embedding model and a reranker) by listing the same
     # `apiKeyRef` once and adding one model row per physical model — a single
     # row can claim multiple capabilities via `capabilities: [...]` (see
-    # below). An embedding model returns up to 4,096 numbers. If the model
+    # below). Use capabilities: [embedding, media_embedding] for one model
+    # for notes and pictures, or capability: media_embedding for pictures
+    # alone. Example settings for a picture model:
+    # params: {embedding: {api: content, dimensions: 768, recipe: gemma, min_score: 0.66}}
+    # An embedding model returns up to 4,096 numbers. If the model
     # may be offline during installation, set its length on the row, e.g.
     # `params: {embedding: {dimensions: 768}}`. A rerank row needs the
     # Cohere-shaped `POST <baseUrl>/rerank` route. Seed OpenRouter as a
@@ -4829,6 +4833,7 @@ llm:
     #   chat: "openrouter/anthropic/claude-sonnet-5.5"
     #   auxiliary: "openrouter/anthropic/claude-sonnet-5.5"
     #   embedding: "openrouter/qwen/qwen3-embedding-8b"
+    #   media_embedding: "picture-model"  # optional, no automatic choice
     #   rerank: "openrouter/qwen/qwen3-reranker-8b"
     #   vision: "claude-opus-5-5"       # optional; by default unset uses chat
     defaults: {}

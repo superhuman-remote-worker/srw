@@ -64443,13 +64443,10 @@ class PostgresDB:
                 out.append(c)
         if not out:
             raise ValueError("capabilities must be non-empty")
-        for exclusive in ("live_voice", "image_generation"):
-            if exclusive in out and len(out) > 1:
-                # A live voice model is bound by a phone-line connector only;
-                # an image model by the generate_image tool only.
-                raise ValueError(
-                    f"{exclusive} must be the only capability of a catalog row"
-                )
+        from orchestrator.schemas.model_catalog import exclusive_capability_problem
+
+        if problem := exclusive_capability_problem(out):
+            raise ValueError(problem)
         return out
 
     async def list_models(
@@ -64689,7 +64686,7 @@ class PostgresDB:
                        updated_at = CURRENT_TIMESTAMP
                  WHERE id = $1 AND model_id = $2 AND provider_kind = $3 AND provider_ref = $4
                    AND served_model_id IS NOT DISTINCT FROM $5
-                   AND 'embedding' = ANY(capabilities)
+                   AND capabilities && ARRAY['embedding', 'media_embedding']::text[]
                    AND params_json #> '{embedding,dimensions}' IS DISTINCT FROM to_jsonb($6::int)
                 """,
                 row["id"],
@@ -64919,6 +64916,24 @@ class PostgresDB:
         ``kind`` is one of 'browser', 'citation'.
         """
         row = await self.get_system_setting(self._default_llm_model_key(kind))
+        return self._pinned_model(row)
+
+    async def embedding_defaults(self) -> tuple[str | None, str | None]:
+        """Read both pins in the same PostgreSQL snapshot."""
+        text, pictures = map(
+            self._default_llm_model_key, ("embedding", "media_embedding")
+        )
+        rows = await self.fetch(
+            "SELECT key, value FROM system_settings WHERE key = ANY($1::text[])",
+            [text, pictures],
+        )
+        pins = {
+            row["key"]: self._pinned_model(self._system_setting(row)) for row in rows
+        }
+        return pins.get(text), pins.get(pictures)
+
+    @staticmethod
+    def _pinned_model(row: dict | None) -> str | None:
         if row is None:
             return None
         value = row.get("value")
@@ -65037,6 +65052,7 @@ class PostgresDB:
             "rerank",
             "live_voice",
             "image_generation",
+            "media_embedding",
         }
     )
 
@@ -65046,7 +65062,9 @@ class PostgresDB:
     # (image_generation decision D1, 2026-11-17). Nor does a voice speak that
     # nobody chose. Mirrors
     # ``orchestrator.schemas.model_catalog.PIN_ONLY_CAPABILITIES``.
-    _PIN_ONLY_CAPABILITIES = frozenset({"live_voice", "image_generation"})
+    _PIN_ONLY_CAPABILITIES = frozenset(
+        {"live_voice", "image_generation", "media_embedding"}
+    )
 
     async def resolve_default_for_capability(self, capability: str) -> str | None:
         """Resolve the effective default model ID for a capability.

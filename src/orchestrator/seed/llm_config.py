@@ -262,6 +262,7 @@ _CAPABILITY_ENUM = (
     "rerank",
     "live_voice",
     "image_generation",
+    "media_embedding",
 )
 
 # Default-model pins the payload's ``defaults`` map may set — one
@@ -832,6 +833,7 @@ async def _apply_model_row(
     entry is reconciled, in which case a differing row is rewritten to the
     declared fields and stamped ``source='helm'``.
     """
+    from orchestrator.schemas.model_catalog import exclusive_capability_problem
     from orchestrator.services.openrouter_pricing import (
         ROW_PRICES_KEY,
         row_prices_problem,
@@ -851,7 +853,9 @@ async def _apply_model_row(
         report.models_skipped.append((report_key, model_id))
         return
     params = fields.get("params_json") or {}
-    problem = row_prices_problem(params.get(ROW_PRICES_KEY))
+    problem = exclusive_capability_problem(
+        fields["capabilities"]
+    ) or row_prices_problem(params.get(ROW_PRICES_KEY))
     if problem is None and params.get(REQUEST_FIELDS_KEY) is not None:
         problem = request_fields_row_problem(
             {
@@ -1140,10 +1144,10 @@ async def _seed_defaults(
                 capability,
             )
             continue
-        if kind == "embedding" and holder is not None:
+        if kind in ("embedding", "media_embedding") and holder is not None:
             problem = await embedding_pin_problem(db, holder)
             if problem:
-                logger.error("Skipping default embedding model %s. %s", model, problem)
+                logger.error("Skipping default %s model %s. %s", kind, model, problem)
                 report.defaults_refused.append((kind, model, problem))
                 continue
         await db.set_default_llm_model(

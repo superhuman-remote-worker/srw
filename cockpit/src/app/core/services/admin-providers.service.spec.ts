@@ -44,6 +44,16 @@ describe('AdminProvidersService', () => {
     expect(http.get).toHaveBeenLastCalledWith(expect.stringMatching(/\/admin\/providers\/defaults\/live-voices$/));
   });
 
+  it('previews without a write, then sends both search defaults in one PUT', () => {
+    const {service, http} = createService();
+    const url = expect.stringContaining('/admin/providers/embedding');
+    service.embeddingChoice('n', 'p').subscribe();
+    expect(http.get).toHaveBeenCalledWith(url, {params: {text: 'n', pictures: 'p'}});
+    expect(http.put).not.toHaveBeenCalled();
+    service.saveEmbeddingChoice('n', null).subscribe();
+    expect(http.put).toHaveBeenCalledExactlyOnceWith(url, {text: 'n', pictures: null});
+  });
+
   describe('system api keys', () => {
     it('loads keys from /admin/providers/keys', () => {
       const http = {

@@ -93,7 +93,15 @@ async def compute_readiness(db: Any) -> dict[str, Any]:
             ref = str(model["provider_ref"])
             caps = set(model.get("capabilities") or [])
             if endpoint_service_adapter([model]) or (
-                caps and caps <= {"search", "fetch", "live_voice", "image_generation"}
+                caps
+                and caps
+                <= {
+                    "search",
+                    "fetch",
+                    "live_voice",
+                    "image_generation",
+                    "media_embedding",
+                }
             ):
                 research_only.add(ref)
             else:

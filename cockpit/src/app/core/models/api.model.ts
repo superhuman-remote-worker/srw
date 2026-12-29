@@ -915,7 +915,8 @@ export type LlmModelCapability =
   | 'fetch'
   | 'rerank'
   | 'live_voice'
-  | 'image_generation';
+  | 'image_generation'
+  | 'media_embedding';
 
 /**
  * A user-registered OpenAI-compatible LLM endpoint. Models attached to this
@@ -1108,14 +1109,15 @@ export type CatalogCapability =
   | 'fetch'
   | 'rerank'
   | 'live_voice'
-  | 'image_generation';
+  | 'image_generation'
+  | 'media_embedding';
 
 /** Provider anchor for a catalog row. */
 export type CatalogProviderKind = 'system' | 'endpoint';
 
 export const CATALOG_CAPABILITIES: CatalogCapability[] = [
   'chat', 'auxiliary', 'embedding', 'vision', 'whisper', 'tts', 'search', 'fetch',
-  'rerank', 'live_voice', 'image_generation',
+  'rerank', 'live_voice', 'image_generation', 'media_embedding',
 ];
 
 /**

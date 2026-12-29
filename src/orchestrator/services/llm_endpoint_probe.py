@@ -9,7 +9,7 @@ per model so the UI can prefill the per-row capability <select>.
 
 A server with no model list (TEI) answers that probe 404. Endpoint Test
 then tries the declared capability. Testing an embedding row always makes
-one embedding request to measure its vector length.
+embedding requests to measure its vector length.
 
 Both probes take the endpoint's pinned certificate (``tls_pin``): the client
 then trusts exactly that certificate, checked in the handshake before any
@@ -31,7 +31,7 @@ import math
 import re
 import httpx
 
-from shared.embedding_recipes import VECTOR_SIZE
+from shared.embedding_recipes import PREFIXES, VECTOR_SIZE, recipe_for_model
 from shared.hidden_credentials import hide_transport_credentials
 from shared.runtime.core.model_registry import family_of
 from shared.runtime.core.transport_resolution import provider_base_url, wire_model_id
@@ -406,10 +406,132 @@ async def probe_endpoint_capability(
     return ProbeResult(True, status, None, shown_url)
 
 
+def _picture_test_inputs(prefix: str):
+    from io import BytesIO
+
+    from PIL import Image
+    from shared.runtime.services.embedding_service import picture_content
+
+    for colour in ("red", "blue"):
+        buf = BytesIO()
+        Image.new("RGB", (64, 64), colour).save(buf, "JPEG")
+        yield "pictures", picture_content(buf.getvalue(), "image/jpeg")
+    for colour in ("red", "blue"):
+        yield "text", f"{prefix}a {colour} square"
+
+
+async def probe_picture_model(
+    *,
+    base_url: str,
+    api_key: str | None,
+    tls_pin: TlsPin | None,
+    model: str,
+    recipe: str | None,
+    timeout: float = 10.0,
+) -> ProbeResult:
+    """Check that the server reads pictures and embeds questions in the same space."""
+    from shared.runtime.services.embedding_service import (
+        EmbeddingInvalidVectorError,
+        single_vector,
+    )
+
+    url = base_url.rstrip("/") + "/embeddings"
+    shown = hide_transport_credentials(url)
+    model = wire_model_id(model, base_url)
+    prefix = PREFIXES[recipe or recipe_for_model(model)][0]
+    vectors = []
+    headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+    async with httpx.AsyncClient(
+        timeout=timeout,
+        headers=headers,
+        **httpx_client_kwargs(tls_pin, asynchronous=True),
+    ) as client:
+        for what, item in _picture_test_inputs(prefix):
+            try:
+                response = await client.post(url, json={"model": model, "input": item})
+            except httpx.TimeoutException:
+                return ProbeResult(
+                    False, None, "The server did not answer in time.", shown
+                )
+            except httpx.HTTPError as exc:
+                return ProbeResult(
+                    False, None, f"The server did not answer: {exc}", shown
+                )
+            status = response.status_code
+            if not response.is_success:
+                reason = (
+                    f"The server does not accept {what}"
+                    if status in (400, 415, 422)
+                    else "The server could not complete the test"
+                )
+                return ProbeResult(
+                    False,
+                    status,
+                    f"{reason}: HTTP {status} {response.text[:300]}",
+                    shown,
+                )
+            try:
+                vector = single_vector(response.json())
+            except ValueError:
+                return ProbeResult(
+                    False, status, "The server did not return JSON.", shown
+                )
+            except EmbeddingInvalidVectorError as exc:
+                return ProbeResult(False, status, str(exc), shown)
+            size = len(vector)
+            if size > VECTOR_SIZE:
+                return ProbeResult(
+                    False,
+                    status,
+                    f"The model returned {size} numbers. SRW supports at most {VECTOR_SIZE}.",
+                    shown,
+                    dimensions=size,
+                )
+            if vectors and len(vectors[0]) != size:
+                return ProbeResult(
+                    False,
+                    status,
+                    "The model returned vectors of different lengths for the four examples.",
+                    shown,
+                )
+            norm = math.hypot(*vector)
+            if not norm:
+                return ProbeResult(
+                    False,
+                    status,
+                    "The model returned only zeros. It did not read the example.",
+                    shown,
+                )
+            vectors.append([n / norm for n in vector])
+
+    red, blue, red_text, blue_text = vectors
+
+    def cosine(a, b):
+        return sum(x * y for x, y in zip(a, b, strict=True))
+
+    if cosine(red, blue) >= 0.999:
+        return ProbeResult(
+            False,
+            status,
+            "This model answers with the same vector for different pictures, so it does not read them.",
+            shown,
+        )
+    if cosine(red_text, red) <= cosine(red_text, blue) or cosine(
+        blue_text, blue
+    ) <= cosine(blue_text, red):
+        return ProbeResult(
+            False,
+            status,
+            "The model could not match the words to the red and blue pictures.",
+            shown,
+        )
+    return ProbeResult(True, status, None, shown, dimensions=size)
+
+
 async def measure_embedding_row(
     store: Any, row: dict[str, Any], *, endpoint: dict[str, Any] | None = None
 ) -> ProbeResult:
-    """One real request. Only a measured length can replace the stored one."""
+    """Only a successful test can replace the stored length."""
     from orchestrator.services import endpoint_tls
 
     pin = None
@@ -434,21 +556,37 @@ async def measure_embedding_row(
                 False, None, f"No embedding URL or key for '{provider}'.", ""
             )
 
-    result = await probe_endpoint_capability(
-        base_url=base_url,
-        api_key=key,
-        tls_pin=pin,
-        capability="embedding",
-        model=row.get("served_model_id") or row["model_id"],
-    )
+    model = row.get("served_model_id") or row["model_id"]
+    if "media_embedding" in row.get("capabilities", []):
+        facts = (row.get("params_json") or {}).get("embedding", {})
+        result = await probe_picture_model(
+            base_url=base_url,
+            api_key=key,
+            tls_pin=pin,
+            model=model,
+            recipe=facts.get("recipe"),
+        )
+    else:
+        result = await probe_endpoint_capability(
+            base_url=base_url,
+            api_key=key,
+            tls_pin=pin,
+            capability="embedding",
+            model=model,
+        )
     if result.ok and result.dimensions is not None:
         await store.set_embedding_dimensions(row, result.dimensions)
     return result
 
 
 async def embedding_pin_problem(store: Any, row: dict[str, Any]) -> str | None:
-    """An unavailable server may come up later. A known oversize model cannot work."""
+    """Allow a temporary outage. Refuse an incompatible model."""
     result = await measure_embedding_row(store, row)
+    if not result.ok and "media_embedding" in row.get("capabilities", []):
+        if result.status in (400, 415, 422) or (
+            result.status and 200 <= result.status < 300
+        ):
+            return result.error
     if result.dimensions is not None and result.dimensions > VECTOR_SIZE:
         return result.error
     return None

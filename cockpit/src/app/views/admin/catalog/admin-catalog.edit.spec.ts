@@ -151,7 +151,31 @@ describe('AdminCatalogComponent — edit a row', () => {
     // Only the capabilities an edit may change are checkboxes.
     const boxes = Array.from(el.querySelectorAll('[data-testid="edit-caps"] app-checkbox'));
     expect(boxes.map((b) => (b as unknown as {ariaLabel: string}).ariaLabel))
-      .toEqual(['chat', 'auxiliary', 'embedding', 'vision', 'whisper', 'tts', 'rerank']);
+      .toEqual(['chat', 'auxiliary', 'embedding', 'vision', 'whisper', 'tts', 'rerank', 'admin.catalog.embedding.role']);
+  });
+
+  it('pairs picture search only with embedding and saves the measured length and unrelated settings', () => {
+    const component = setup().componentInstance;
+    component.toggleFormCapability('media_embedding', true);
+    expect(component.formCapabilities()).toEqual(['media_embedding']);
+    component.toggleFormCapability('embedding', true);
+    expect(component.formCapabilities()).toEqual(['embedding', 'media_embedding']);
+    expect(toggledCapabilities(component.formCapabilities(), 'vision', true)).toEqual(['embedding', 'vision']);
+    component.formProviderKey.set('system:openai');
+    component.formModelId.set('squares');
+    component.formEmbedding.set({recipe: 'gemma', min_score: 0});
+    component.submit();
+    expect(models.createModel).toHaveBeenCalledWith(expect.objectContaining({
+      params_json: {embedding: {api: 'content', recipe: 'gemma', min_score: 0}},
+    }));
+    component.openEdit(row({capabilities: ['media_embedding'], params_json: {
+      pricing_id: 'p', embedding: {api: 'content', dimensions: 48, min_score: 0.4},
+    }}));
+    component.editEmbedding.update(s => ({...s, min_score: null}));
+    component.saveEdit();
+    expect(models.updateModel).toHaveBeenCalledWith('row-1', {params_json: {
+      pricing_id: 'p', embedding: {api: 'content', dimensions: 48, min_score: null},
+    }});
   });
 
   it('shows a search row its capabilities as badges and offers no served model id', () => {

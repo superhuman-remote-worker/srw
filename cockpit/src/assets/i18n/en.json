@@ -1756,6 +1756,27 @@
         "removeKey": "Remove existing API key on save"
       },
       "defaults": {
+        "embedding": {
+          "title": "Search in notes and pictures",
+          "text": "Text only",
+          "textHint": "Search notes without sending pictures to a model.",
+          "two": "One model for text, one for pictures",
+          "twoHint": "Keep your text model and choose a second model to find pictures.",
+          "one": "One model for everything",
+          "oneHint": "One small model for everything finds notes less well than a large text model.",
+          "notes": "Text model",
+          "pictures": "Picture model",
+          "shared": "Model for text and pictures",
+          "choose": "Choose a model",
+          "add": "Add a picture search model in Admin → Models.",
+          "impact": "{{notes}} notes in {{bases}} knowledge bases get new vectors. Until then they are found by their words.",
+          "unknownCount": "The number of notes that need new vectors is unavailable.",
+          "outside": "Every picture is sent to {{host}}, outside your network.",
+          "unknown": "Every picture is sent to {{host}}. Its network location is unknown.",
+          "save": "Save search settings",
+          "saved": "Search settings saved.",
+          "failed": "Could not load the search settings. Reload the page to try again."
+        },
         "title": "Default Models",
         "desc": "Which model to use when a job or tool doesn't specify one. Each kind applies to a different workload.",
         "unset": "— not set —",
@@ -1835,6 +1856,23 @@
       }
     },
     "catalog": {
+      "tab": "Catalog",
+      "embedding": {
+        "onlyWithText": "Picture search can only be combined with embedding.",
+        "role": "Picture search",
+        "dimensions": "Vector length",
+        "dimensionsHint": "Test the model to measure the length, or enter 1 to 4,096.",
+        "recipe": "Text instructions",
+        "auto": "Model default",
+        "none": "None",
+        "gemma": "Gemma / Gemini",
+        "qwen": "Qwen3",
+        "form": "Picture request format",
+        "content": "content",
+        "score": "Lowest score",
+        "scoreHint": "Hide pictures below this score (0 to 1). Leave blank to use the model default.",
+        "all": "Show all scores"
+      },
       "discover": {
         "speaks": "speaks",
         "hears": "recognises speech",

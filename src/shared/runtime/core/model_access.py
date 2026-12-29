@@ -30,7 +30,7 @@ MODEL_DENIED_KEY = "model_denied"
 #: Capabilities outside both settings (decision 4): every user may use any
 #: enabled embedding or rerank row, and a row whose only capabilities are these
 #: cannot be restricted.
-EXEMPT_CAPABILITIES = frozenset({"embedding", "rerank"})
+EXEMPT_CAPABILITIES = frozenset({"embedding", "media_embedding", "rerank"})
 
 #: The helper capabilities a user can pick, which ``model_selection`` covers
 #: since 0583 (decision 5). Embedding and rerank are exempt.

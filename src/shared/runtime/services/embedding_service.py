@@ -17,6 +17,7 @@ a model served by OpenRouter; "openrouter" is for an environment without one.
 """
 
 import asyncio
+import base64
 import hashlib
 import json
 import logging
@@ -27,7 +28,12 @@ from urllib.parse import urlsplit
 import openai
 from openai import AsyncOpenAI
 
-from shared.embedding_recipes import PREFIXES, VECTOR_SIZE, recipe_for_model
+from shared.embedding_recipes import (
+    PREFIXES,
+    VECTOR_SIZE,
+    min_score_for_model,
+    recipe_for_model,
+)
 from shared.tls_pinning import TlsPin, pinned_sdk_http_client
 
 logger = logging.getLogger(__name__)
@@ -134,6 +140,30 @@ class EmbeddingInvalidVectorError(RuntimeError):
     """
 
 
+def picture_content(data: bytes, media_type: str) -> list[dict]:
+    url = f"data:{media_type};base64,{base64.b64encode(data).decode('ascii')}"
+    return [{"content": [{"type": "image_url", "image_url": {"url": url}}]}]
+
+
+def single_vector(response: object) -> list[float]:
+    """The picture request and the four test requests each expect one vector."""
+    import math
+
+    data = response.get("data") if isinstance(response, dict) else None
+    if not isinstance(data, list) or len(data) != 1 or not isinstance(data[0], dict):
+        raise EmbeddingInvalidVectorError("The server must return exactly one vector.")
+    vector = data[0].get("embedding")
+    if (
+        not isinstance(vector, list)
+        or not vector
+        or not all(type(n) in (float, int) and math.isfinite(n) for n in vector)
+    ):
+        raise EmbeddingInvalidVectorError(
+            "The server returned an empty vector or invalid numbers."
+        )
+    return vector
+
+
 class EmbeddingService:
     """Service for generating text embeddings via configurable provider.
 
@@ -163,6 +193,7 @@ class EmbeddingService:
         served_model: Optional[str] = None,
         tls_pin: Optional[TlsPin] = None,
         recipe: Optional[str] = None,
+        picture_settings: Mapping | None = None,
     ):
         """Initialize the Embedding Service.
 
@@ -251,6 +282,9 @@ class EmbeddingService:
         self.model = wire_model_id(self.model, self.base_url)
 
         self.recipe = recipe or recipe_for_model(self.model)
+        self.min_score = (picture_settings or {}).get(
+            "min_score", min_score_for_model(self.model)
+        )
         self._query_prefix, self._text_prefix = PREFIXES[self.recipe]
         self.expected_dimensions = (
             expected_dimensions
@@ -302,11 +336,14 @@ class EmbeddingService:
         )
 
     def _padded(self, vector: List[float]) -> List[float]:
-        """Check the model's own length before padding for vector(4096)."""
+        self._check_dimensions(vector)
+        if len(vector) < VECTOR_SIZE:
+            return vector + [0.0] * (VECTOR_SIZE - len(vector))
+        return vector
+
+    def _check_dimensions(self, vector: list[float]) -> None:
         if len(vector) == self.expected_dimensions and 0 < len(vector) <= VECTOR_SIZE:
-            if len(vector) < VECTOR_SIZE:
-                return vector + [0.0] * (VECTOR_SIZE - len(vector))
-            return vector
+            return
         self.degraded_reason = (
             f"Provider '{self.provider}' model '{self.model}' returned "
             f"{len(vector)}-dim vectors. Expected {self.expected_dimensions} "
@@ -326,6 +363,38 @@ class EmbeddingService:
     async def embed_query(self, text: str) -> List[float]:
         """Embed a question for retrieval."""
         return await self._embed_one(self._query_prefix + text)
+
+    async def embed_picture(self, data: bytes, media_type: str) -> list[float]:
+        """One request. The worker owns retries and stores the original length."""
+        self._fail_fast_if_degraded()
+        result = await self._client.with_options(max_retries=0).post(
+            "/embeddings",
+            body={"model": self.model, "input": picture_content(data, media_type)},
+            cast_to=object,
+        )
+        vector = single_vector(result)
+        self._check_dimensions(vector)
+        return vector
+
+    def same_model(self, other: "EmbeddingService") -> bool:
+        """Can the two searches share one embed_query result?"""
+        return (
+            self.catalog_model,
+            self.model,
+            self.profile_fingerprint,
+            self.expected_dimensions,
+            self.recipe,
+        ) == (
+            other.catalog_model,
+            other.model,
+            other.profile_fingerprint,
+            other.expected_dimensions,
+            other.recipe,
+        )
+
+    def short_query(self, query: list[float]) -> list[float]:
+        """Remove storage padding from this model's embed_query result."""
+        return query[: self.expected_dimensions]
 
     async def _embed_one(self, text: str) -> List[float]:
         self._fail_fast_if_degraded()
