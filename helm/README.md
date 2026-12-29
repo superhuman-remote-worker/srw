@@ -2726,8 +2726,18 @@ list. The points that cannot be undone, or that stop something until you act:
 1. Run `helm rollback` to the revision of 0.6.1.
 2. Scale the orchestrator, the MCP server and the stateless executors to 0, and delete the
    agent Pods (`srw-agent-j-…` and `persistent-…`).
-3. Drop and create the databases `srw`, `srw_vector` and `srw_audit` with their owner, and
-   restore the dumps with `pg_restore`.
+3. Drop and create the databases `srw`, `srw_vector` and `srw_audit`, and restore the dumps. Do
+   this as `postgres`: the role `srw` may drop its database but not create it again. For the first
+   one:
+
+   ```bash
+   db() { kubectl -n <namespace> exec -i srw-postgres-0 -c postgres -- "$@"; }
+   db psql -U postgres -c 'DROP DATABASE srw WITH (FORCE)' -c 'CREATE DATABASE srw OWNER srw'
+   db pg_restore -U postgres -d srw --exit-on-error < srw.dump
+   ```
+
+   `srw_vector` is in the container `pgvector` of `srw-pgvector-0`, `srw_audit` in the container
+   `auditdb` of `srw-auditdb-0`. The owner of all three is `srw`, or the user you set.
 4. Scale the Deployments back up.
 
 Everything that happened after the dump is lost. Uploads are files on a volume, not rows in a
