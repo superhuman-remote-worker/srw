@@ -52,6 +52,7 @@ from shared.runtime.services.forge import parse_owner_repo
 from shared.runtime.services.knowledge_store import (
     ANY_VERSION,
     WEDGE_STREAK_THRESHOLD,
+    FileNames,
 )
 
 logger = logging.getLogger(__name__)
@@ -255,6 +256,13 @@ def _text_pipeline(pipeline_version: str) -> List[str]:
     return pipeline_version.rsplit(":", 2)[1:]
 
 
+def _indexable_path(path: str) -> bool:
+    # The B-tree tuple has 2,704 bytes for its header, UUID and text.
+    return (
+        len(path) <= 1000 and storable_text(path) == path and len(path.encode()) <= 2676
+    )
+
+
 def knowledge_blob_map(
     tree: List[Dict[str, str]], root_path: Optional[str] = "knowledge"
 ) -> Dict[str, str]:
@@ -274,7 +282,7 @@ def knowledge_blob_map(
         path = str(entry.get("path", ""))
         if prefix and not path.startswith(prefix):
             continue
-        if not path.endswith(".md") or storable_text(path) != path:
+        if not path.endswith(".md") or not _indexable_path(path):
             continue
         if posixpath.basename(path) in _RESERVED_BASENAMES:
             continue
@@ -316,7 +324,7 @@ def _knowledge_files(
             or not path.startswith(prefix)
             or path.lower().endswith(".md")
             or any(part.startswith(".") for part in path.split("/"))
-            or storable_text(path) != path
+            or not _indexable_path(path)
         ):
             continue
         files[path] = (
@@ -1430,7 +1438,7 @@ async def _read_indexed_headers(
 
 async def _date_changes(
     *, snapshot: Any, store: Any, kb_id: uuid.UUID, changed: Set[str], files: set[str]
-) -> dict[str, datetime]:
+) -> dict[str, datetime | None]:
     """Note down when each file last changed, for the notes that lack it.
 
     A file that is another one than the index held (``changed``) gets the time
@@ -1506,9 +1514,11 @@ async def _reindex_snapshot(
 
     current_map = knowledge_blob_map(tree, root_path)
     previous_files = {}
+    excluded = set()
     if lists_files:
         try:
             previous_files = await store.indexed_files(kb_id)
+            excluded = await store.excluded_file_names(kb_id)
         except Exception as exc:
             logger.warning(
                 "kb_reindex[%s]: could not read indexed files: %r", kb_id, exc
@@ -1516,9 +1526,9 @@ async def _reindex_snapshot(
     # Share one lookup across note transactions. Until the tree is published,
     # only a file from the previous sweep can be a target.
     file_names = await asyncio.to_thread(
-        Names,
-        [*current_map, *previous_files] if previous_files else (),
-        (),
+        FileNames,
+        previous_files,
+        [*current_map, *excluded],
         root=root_path,
     )
 
@@ -1554,8 +1564,24 @@ async def _reindex_snapshot(
             logger.warning("kb_reindex[%s]: dates not stored: %r", kb_id, exc)
         if lists_files:
             try:
+                # The move planner sees every blob, including symlinks,
+                # hidden paths and notes which could not be indexed.
+                prefix = root_path + "/" if root_path else ""
+                other = {
+                    path
+                    for entry in tree
+                    if entry.get("type") == "blob"
+                    and (path := entry.get("path") or "").startswith(prefix)
+                    and path not in files
+                    and storable_text(path) == path
+                }
                 await store.replace_files(
-                    kb_id, head, files, dates, root_path=root_path
+                    kb_id,
+                    head,
+                    files,
+                    dates,
+                    root_path=root_path,
+                    other=other,
                 )
             except Exception as exc:
                 logger.warning("kb_reindex[%s]: files not stored: %r", kb_id, exc)

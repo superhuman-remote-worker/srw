@@ -83,6 +83,7 @@ def _make_deps(
     store.has_notes_without_change_date.return_value = False
     store.has_unread_file_links.return_value = False
     store.indexed_files.return_value = {}
+    store.excluded_file_names.return_value = set()
     store.has_notes_without_body_line.return_value = False
     store.list_notes_without_change_date.return_value = {}
     store.delete_kb_note.return_value = True

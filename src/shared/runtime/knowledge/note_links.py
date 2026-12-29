@@ -465,6 +465,28 @@ def _values(header: str, structure: list | None = None) -> Iterator[_Value]:
         yield from visit(value, related)
 
 
+def property_links(properties: Mapping[str, object]) -> Iterator[Link]:
+    """Read the decoded header values retained in the note index."""
+
+    def visit(value: object, related: bool) -> Iterator[Link]:
+        if isinstance(value, str):
+            yield from body_links(value, related=related)
+        elif isinstance(value, list):
+            # Unquoted [[name]] reaches the JSON header as a nested list.
+            match value:
+                case [[str(name)]] if "[" not in name and "]" not in name:
+                    yield from body_links(f"[[{name}]]", related=related)
+                    return
+            for item in value:
+                yield from visit(item, related)
+        elif isinstance(value, dict):
+            for item in value.values():
+                yield from visit(item, False)
+
+    for name, value in properties.items():
+        yield from visit(value, name == "related")
+
+
 def link_targets(text: str) -> list[Link]:
     parts = split_note(text)
     result = []

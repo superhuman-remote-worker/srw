@@ -2,6 +2,7 @@
 
 import asyncio
 import threading
+from contextlib import asynccontextmanager
 from datetime import datetime
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -27,13 +28,13 @@ NOTE = "knowledge/menu.md"
 PHOTO = "knowledge/photo.png"
 
 
-async def links(api):
+async def links(api, path=NOTE):
     rows = await api.pool.fetch(
         """SELECT target_ref, target_markdown, label, file_path
            FROM knowledge_file_links l JOIN knowledge_index n ON n.id = l.source_note_row
            WHERE l.kb_id = $1 AND n.path = $2""",
         HOME,
-        NOTE,
+        path,
     )
     return [tuple(r) for r in rows]
 
@@ -139,7 +140,7 @@ async def test_commit_dates_unchanged_rows_and_forced_rebuild(api):
 
     api.forge.push(REPO, {PHOTO: "soup", NOTE: "![Soup](photo.png)"})
     date = datetime.fromisoformat(api.forge.repos[REPO].commits[-1].date)
-    with patch.object(api.forge, "get_commits", return_value=[]):
+    with patch.object(api.forge, "get_commits", return_value=None):
         assert (await api.sweep())["errors"] == 0
         assert (await photo())["changed_at"] is None
         assert (await api.sweep())["status"] == "up-to-date"
@@ -330,6 +331,7 @@ async def test_deletion_also_takes_skips_and_link_marks(api, route):
     await api.ask("PUT", f"{BASE}/files/{NOTE}", content=b"![[photo.png]]")
     tables = (
         "knowledge_files",
+        "knowledge_file_exclusions",
         "knowledge_file_links",
         "knowledge_file_link_notes",
         "knowledge_skipped_files",
@@ -346,3 +348,225 @@ async def test_deletion_also_takes_skips_and_link_marks(api, route):
         await api.pool.execute("DELETE FROM kb_index_watermark WHERE kb_id = $1", HOME)
     for table in tables:
         assert not await api.pool.fetchval(f"SELECT count(*) FROM {table}")
+
+
+async def write_note(api, path, body):
+    await index_single_note(
+        store=api.store,
+        kb_id=HOME,
+        path=path,
+        text=body,
+        blob_sha=blob_id(body),
+        embedding_stamp=None,
+    )
+
+
+async def test_old_move_changes_which_links_are_inside(api):
+    moved = "knowledge/sub/menu.md"
+    body = "---\nid: menu\n---\n![Photo](../photo.png)"
+    api.forge.push(REPO, {NOTE: body})
+    await api.sweep()
+    assert not await links(api)
+    head = api.forge.push(REPO, {NOTE: None, moved: body})
+    # An older writer moves the row and its mark still has the same blob.
+    await api.pool.execute(
+        "UPDATE knowledge_index SET path=$1 WHERE path=$2", moved, NOTE
+    )
+    await api.pool.execute("UPDATE kb_index_watermark SET indexed_commit=$1", head)
+    with patch.object(api.forge, "get_file_content") as git:
+        await api.sweep()
+        assert (await api.sweep())["status"] == "up-to-date"
+        git.assert_not_called()
+    assert await links(api, moved) == [("../photo.png", True, "Photo", PHOTO)]
+
+
+async def test_backfill_includes_header_properties(api):
+    body = """---
+cover: "![Portrait](photo.png)"
+poster: [[photo.png|Poster]]
+album:
+  pages: ["![[photo.png|Cover]]"]
+related: [photo.png]
+---
+Hello"""
+    api.forge.push(REPO, {NOTE: body})
+    await api.sweep()
+    fresh = await links(api)
+    assert len(fresh) == 4
+    await api.pool.execute("DELETE FROM knowledge_file_links")
+    await api.pool.execute("DELETE FROM knowledge_file_link_notes")
+    with patch.object(api.forge, "get_file_content") as git:
+        await api.sweep()
+        git.assert_not_called()
+    assert set(await links(api)) == set(fresh)
+
+
+async def test_hidden_namesake_wins_as_in_a_file_move(api):
+    path = "knowledge/visible/leaf.png"
+    body = "![[leaf.png]]"
+    api.forge.push(
+        REPO, {NOTE: body, "knowledge/.x/leaf.png": "private", path: "public"}
+    )
+    await api.sweep()
+    before = await links(api)
+    await write_note(api, NOTE, body)
+    inline = await links(api)
+    await api.ask(
+        "PATCH",
+        f"{BASE}/files/{path}",
+        headers={"If-Match": blob_id("public")},
+        json={"to": "knowledge/show.png", "update_links": True},
+    )
+    await api.index.tasks.drain()
+    assert api.forge.text(REPO, NOTE) == body
+    assert before == inline == [("leaf.png", False, None, None)]
+
+
+async def test_long_git_paths_do_not_block_other_files(api):
+    def nested(part, n):
+        return "knowledge/" + (part + "/") * n + "icon.png"
+
+    ascii_path = nested("x" * 200, 5)
+    wide = nested("🦉" * 60, 12)
+    fits = nested("x" * 195, 5)
+    path = "knowledge/added.jpg"
+    head = api.forge.push(REPO, {ascii_path: "a", wide: "b", fits: "c", path: "d"})
+    await api.sweep()
+    assert set(await api.store.indexed_files(HOME)) == {PHOTO, fits, path}
+    assert (await api.store.get_watermark(HOME)).files_commit == head
+
+
+async def test_only_matching_names_are_resolved_on_inline_writes(api, monkeypatch):
+    far = "knowledge/folder/leaf.png"
+    near = "knowledge/LEAF.png.md"
+    api.forge.push(
+        REPO,
+        {
+            NOTE: "![[leaf.png]]",
+            far: "image",
+            **{f"knowledge/n{i}.md": f"![Other](p{i}.png)" for i in range(25)},
+        },
+    )
+    await api.sweep()
+    seen = []
+    original = knowledge_store.Names.path_of
+
+    def track(self, ref, **kw):
+        seen.append(ref)
+        return original(self, ref, **kw)
+
+    monkeypatch.setattr(knowledge_store.Names, "path_of", track)
+    with patch.object(api.store, "_lock_links", wraps=api.store._lock_links) as lock:
+        await write_note(api, "knowledge/plain.md", "plain")
+        lock.assert_not_called()
+    await write_note(api, "knowledge/card.md", "[Photo](photo.png)")
+    assert seen == ["photo.png"]
+    seen.clear()
+    await write_note(api, near, "a note")
+    assert await links(api) == [("leaf.png", False, None, None)]
+    assert seen == ["leaf.png"]
+    seen.clear()
+    await api.store.delete_kb_note(HOME, near)
+    assert await links(api) == [("leaf.png", False, None, far)]
+    assert not any(name.startswith("p") and name.endswith(".png") for name in seen)
+
+
+async def test_backfill_pages_before_reading_markers(api):
+    async with api.pool.acquire() as conn:
+
+        async def visits():
+            await conn.execute("SELECT pg_stat_force_next_flush()")
+            return await conn.fetchval(
+                """SELECT seq_tup_read + idx_tup_fetch FROM pg_stat_user_tables
+                   WHERE relname='knowledge_file_link_notes'"""
+            )
+
+        await conn.execute("DELETE FROM knowledge_index")
+        for kb in (HOME, WORK):
+            await conn.execute(
+                """INSERT INTO knowledge_index
+                   (kb_id,project_id,note_id,path,title,note_type,blob_sha,content,body_line,changed_at)
+                   SELECT $1,$1,'n'||i,'knowledge/n'||i||'.md','Dish','learning',
+                          'hash','![a](1.png)',1,now() FROM generate_series(1,4000) i""",
+                kb,
+            )
+            await conn.execute(
+                "ANALYZE knowledge_index; ANALYZE knowledge_file_link_notes"
+            )
+            before = await visits()
+
+            # Use this session for both the work and the statistics flush.
+            class SingleDB:
+                fetch = conn.fetch
+
+                @asynccontextmanager
+                async def acquire(self):
+                    yield conn
+
+            store = knowledge_store.KnowledgeStore(SingleDB(), None)
+            await store.read_indexed_file_links(kb, knowledge_store.Names([], []))
+            assert await visits() - before < 4000 * 4
+            # A resumed upgrade also has to check the marks already present.
+            await conn.execute("ANALYZE knowledge_file_link_notes")
+            before = await visits()
+            await store.read_indexed_file_links(kb, knowledge_store.Names([], []))
+            assert await visits() - before < 4000 * 4
+        assert await conn.fetchval("SELECT count(*) FROM knowledge_file_links") == 8000
+
+
+async def test_sweep_resolves_outside_lock_and_handles_inline_write(api, monkeypatch):
+    api.forge.push(REPO, {NOTE: "![](new.png)"})
+    await api.sweep()
+    api.forge.push(REPO, {"knowledge/new.png": "v1"})
+    entered, resume = asyncio.Event(), threading.Event()
+    loop = asyncio.get_running_loop()
+    original = knowledge_store.Names.path_of
+
+    def pause(self, ref, **kw):
+        if ref == "new.png" and kw["at"] == NOTE and not resume.is_set():
+            loop.call_soon_threadsafe(entered.set)
+            assert resume.wait(5)
+        return original(self, ref, **kw)
+
+    monkeypatch.setattr(knowledge_store.Names, "path_of", pause)
+    sweep = asyncio.create_task(api.sweep())
+    try:
+        await asyncio.wait_for(entered.wait(), 5)
+        await asyncio.wait_for(
+            write_note(api, "knowledge/card.md", "![Inline](new.png)"), 2
+        )
+    finally:
+        resume.set()
+        await sweep
+    assert await links(api, "knowledge/card.md") == [
+        ("new.png", True, "Inline", "knowledge/new.png")
+    ]
+    assert await links(api) == [("new.png", True, None, "knowledge/new.png")]
+
+
+async def test_exhausted_history_is_read_once(api):
+    calls = 0
+
+    async def history(repo_name, sha, page, limit, files):
+        nonlocal calls
+        calls += 1
+        return [
+            {
+                "committed_at": "2025-01-01T10:20:30+00:00",
+                "files": ["knowledge/shopping.md"],
+            }
+        ] * limit
+
+    api.forge.push(REPO, {PHOTO: "new"})
+    with patch.object(api.forge, "get_commits", return_value=None):
+        await api.sweep()
+    first = await api.pool.fetchval(
+        "SELECT first_seen_at FROM knowledge_files WHERE path=$1", PHOTO
+    )
+    assert (await api.store.indexed_files(HOME))[PHOTO][1] is None
+    with patch.object(api.forge, "get_commits", history):
+        for i in range(2):
+            api.forge.push(REPO, {"knowledge/shopping.md": f"New {i}"})
+            await api.sweep()
+            assert calls == 400 + i
+    assert (await api.store.indexed_files(HOME))[PHOTO][1] == first
