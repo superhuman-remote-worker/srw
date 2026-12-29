@@ -350,7 +350,9 @@ class FileTransfers:
         self.app = app
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if scope["type"] != "http" or not scope["path"].startswith("/api/knowledge/"):
+        if scope["type"] != "http" or not scope["path"].startswith(
+            ("/api/knowledge/", "/api/session-runtime/knowledge/")
+        ):
             return await self.app(scope, receive, send)
         with transfer(scope, receive) as active:
 

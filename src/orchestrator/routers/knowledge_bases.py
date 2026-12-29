@@ -472,13 +472,7 @@ async def get_file(
             for tag in header.split(",")
         ):
             return kb_files.response(path, version, None)
-    size = files.sizes.get(path, kb_files.READ_LIMIT)
-    if size > kb_files.READ_LIMIT:
-        raise kb_files.too_large(kb_files.READ_LIMIT)
-    await dependencies.service.hold(size)
-    data = await kb_files.read_bytes(
-        history.client, history.ref.repo, ref, path, version, kb_files.READ_LIMIT
-    )
+    data = await history.read_bytes(ref, files, path, kb_files.READ_LIMIT)
     media = await asyncio.to_thread(kb_files.media_type, path, data)
     return kb_files.response(path, version, data, media)
 
