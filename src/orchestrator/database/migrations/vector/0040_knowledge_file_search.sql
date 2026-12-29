@@ -23,16 +23,6 @@ LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE AS $$
     )
 $$;
 
--- The sweep already split paths. For labels keep both loginFlow2 and its parts.
-CREATE FUNCTION public.knowledge_label_terms(label text) RETURNS text[]
-LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE AS $$
-    SELECT public.knowledge_file_terms(
-        lower(regexp_replace(normalize(label) || ' ' || regexp_replace(normalize(label),
-            '(?<=[[:lower:]])(?=[[:upper:]])|(?<=[[:alpha:]])(?=[[:digit:]])|(?<=[[:digit:]])(?=[[:alpha:]])',
-            ' ', 'g'), '[^[:alnum:]]+', ' ', 'g'))
-    )
-$$;
-
 -- Publish both expressions and their indexes together. Only the sweep and
 -- link updates on the new file tables wait for the builds. Reads stay open.
 -- squawk-ignore require-concurrent-index-creation
@@ -40,6 +30,6 @@ CREATE INDEX idx_knowledge_files_terms ON public.knowledge_files
     USING gin (public.knowledge_file_terms(words));
 -- squawk-ignore require-concurrent-index-creation
 CREATE INDEX idx_knowledge_file_links_terms ON public.knowledge_file_links
-    USING gin (public.knowledge_label_terms(label)) WHERE file_path IS NOT NULL;
+    USING gin (public.knowledge_file_terms(words)) WHERE file_path IS NOT NULL;
 
 COMMIT;

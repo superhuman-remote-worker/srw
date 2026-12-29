@@ -48,7 +48,14 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tupl
 
 from shared.backlog_tags import strip_machine_tags
 from shared.runtime.knowledge.note_header import as_list
-from shared.runtime.knowledge.note_links import Link, Named, Names, body_links
+from shared.runtime.knowledge.note_links import (
+    Link,
+    Named,
+    Names,
+    body_links,
+    file_words,
+    property_links,
+)
 from shared.runtime.services.knowledge_queries import (
     LINK_TARGET_SQL,
     NOTE_COLUMNS,
@@ -445,9 +452,27 @@ def _link_rows(
     return rows
 
 
-def _file_path(names: Names, path: str, ref: str, markdown: bool) -> str | None:
-    found = names.path_of(ref, at=path, markdown=markdown)
-    return found if found and not found.lower().endswith(".md") else None
+def _file_key(link: Link) -> str:
+    # Even a dangling reference must fit the B-tree key. Names always
+    # compares the full spelling after this candidate lookup.
+    key = link.key
+    return (
+        key
+        if len(key.encode()) <= 2676
+        else "." + hashlib.sha256(key.encode()).hexdigest()
+    )
+
+
+class FileNames(Names):
+    """The same candidates as a move, but only indexed files can receive links."""
+
+    def __init__(self, files: Iterable[str], other: Iterable[str], *, root: str):
+        self.indexed = set(files)
+        super().__init__([*self.indexed, *other], (), root=root)
+
+    def path_of(self, ref: str, *, at: str, markdown: bool) -> str | None:
+        path = super().path_of(ref, at=at, markdown=markdown)
+        return path if path in self.indexed else None
 
 
 def _file_links(
@@ -467,31 +492,38 @@ def _file_links(
         ):
             continue
         seen.add(key)
-        target = _file_path(names, path, link.ref, link.markdown) if names else None
-        rows.append((*key, target))
+        target = (
+            names.path_of(link.ref, at=path, markdown=link.markdown) if names else None
+        )
+        rows.append((*key, _file_key(link), target))
     return rows
 
 
 async def _write_file_links(
-    conn: Any, kb_id: uuid.UUID, notes: dict[uuid.UUID, tuple[str, list[tuple]]]
+    conn: Any, kb_id: uuid.UUID, notes: dict[uuid.UUID, tuple[str, str, list[tuple]]]
 ) -> None:
-    links = [(row, *link) for row, (_, targets) in notes.items() for link in targets]
+    links = [(row, *link) for row, (_, _, targets) in notes.items() for link in targets]
     await conn.execute(
         """WITH removed AS (
                DELETE FROM knowledge_file_links WHERE source_note_row = ANY($1::uuid[])
            ), marked AS (
-               INSERT INTO knowledge_file_link_notes (note_row, blob_sha)
-               SELECT * FROM unnest($1::uuid[], $2::text[])
-               ON CONFLICT (note_row) DO UPDATE SET blob_sha = EXCLUDED.blob_sha
+               INSERT INTO knowledge_file_link_notes (kb_id, note_row, blob_sha, path, target_key)
+               SELECT $2, * FROM unnest($1::uuid[], $3::text[], $4::text[], $5::text[])
+               ON CONFLICT (note_row) DO UPDATE SET blob_sha = EXCLUDED.blob_sha,
+                   path = EXCLUDED.path, target_key = EXCLUDED.target_key
            )
            INSERT INTO knowledge_file_links
-               (kb_id, source_note_row, target_ref, target_markdown, label, file_path)
-           SELECT $3, * FROM unnest($4::uuid[], $5::text[], $6::boolean[],
-                                    $7::text[], $8::text[])""",
+               (kb_id, source_note_row, target_ref, target_markdown, label,
+                target_key, file_path, words)
+           SELECT $2, * FROM unnest($6::uuid[], $7::text[], $8::boolean[],
+                                    $9::text[], $10::text[], $11::text[], $12::text[])""",
         list(notes),
-        [sha for sha, _ in notes.values()],
         kb_id,
-        *(zip(*links) if links else ([], [], [], [], [])),
+        [sha for sha, _, _ in notes.values()],
+        [path for _, path, _ in notes.values()],
+        [_file_key(Link(path, False)) for _, path, _ in notes.values()],
+        *(zip(*links) if links else ([], [], [], [], [], [])),
+        [file_words(label) if label else None for _, _, _, label, _, _ in links],
     )
 
 
@@ -508,10 +540,12 @@ def _link_names(
         if path in changed_names or note_id in changed_names:
             changed_names.add(note_id)
             keys.update(Link(name, False).key for name in (path, note_id, *aliases))
-    ids = {n.path: n.id for n in by_id.values()}
-    names = Names(ids, by_id.values(), root=root_path)
 
     def resolve(links: Sequence[Any]) -> list[tuple[uuid.UUID, str]]:
+        if not links:
+            return []
+        ids = {n.path: n.id for n in by_id.values()}
+        names = Names(ids, by_id.values(), root=root_path)
         result = []
         for row_id, source, target, ref, markdown in links:
             if source not in by_id:
@@ -1730,19 +1764,26 @@ class KnowledgeStore:
         )
         return {path: (sha, date) for path, sha, date in rows}
 
+    async def excluded_file_names(self, kb_id: uuid.UUID) -> set[str]:
+        rows = await self.db.fetch(
+            "SELECT path FROM knowledge_file_exclusions WHERE kb_id = $1", kb_id
+        )
+        return {r[0] for r in rows}
+
     async def replace_files(
         self,
         kb_id: uuid.UUID,
         commit: str,
         files: dict[str, tuple[str, int | None, str]],
-        dates: dict[str, datetime],
+        dates: dict[str, datetime | None],
         *,
         root_path: str = "knowledge",
+        other: Iterable[str] = (),
     ) -> None:
         """Publish the tree, resolved links and mark together under the sweep lock.
 
-        Files map paths to (blob, size, words). A known date follows its blob
-        through a rebuild. A missing date can be filled on a later pass.
+        A missing date key means history could not be read. An explicit None
+        dates an older blob by the first time we saw it, even after a retry.
         """
         async with self.db.acquire() as conn, conn.transaction():
             await conn.execute(
@@ -1753,20 +1794,42 @@ class KnowledgeStore:
             if files:
                 await conn.execute(
                     """INSERT INTO knowledge_files AS f
-                           (kb_id, path, blob_sha, size, words, changed_at)
-                       SELECT $1, * FROM unnest($2::text[], $3::text[], $4::bigint[],
-                                                $5::text[], $6::timestamptz[])
+                           (kb_id, path, blob_sha, size, words, target_key, first_seen_at, changed_at)
+                       SELECT $1, v.path, v.sha, v.size, v.words, v.key, COALESCE(old.first_seen_at, now()),
+                              CASE WHEN known THEN COALESCE(changed, old.first_seen_at, now()) END
+                       FROM unnest($2::text[], $3::text[], $4::bigint[], $5::text[],
+                                   $6::text[], $7::timestamptz[], $8::boolean[])
+                            AS v(path, sha, size, words, key, changed, known)
+                       LEFT JOIN knowledge_files old
+                         ON old.kb_id = $1 AND old.path = v.path AND old.blob_sha = v.sha
                        ON CONFLICT (kb_id, path) DO UPDATE
                        SET blob_sha = EXCLUDED.blob_sha, size = EXCLUDED.size,
-                           words = EXCLUDED.words, changed_at = EXCLUDED.changed_at
+                           words = EXCLUDED.words,
+                           first_seen_at = EXCLUDED.first_seen_at, changed_at = EXCLUDED.changed_at
                        WHERE f.blob_sha <> EXCLUDED.blob_sha
                           OR (f.changed_at IS NULL AND EXCLUDED.changed_at IS NOT NULL)""",
                     kb_id,
                     list(files),
                     *zip(*files.values()),
+                    [_file_key(Link(p, False)) for p in files],
                     [dates.get(p) for p in files],
+                    [p in dates for p in files],
                 )
-            await self._lock_links(conn, kb_id)
+            notes = await conn.fetch(
+                "SELECT path FROM knowledge_file_link_notes WHERE kb_id = $1", kb_id
+            )
+            excluded = set(other).difference(r[0] for r in notes)
+            await conn.execute(
+                "DELETE FROM knowledge_file_exclusions WHERE kb_id = $1", kb_id
+            )
+            if excluded:
+                await conn.execute(
+                    """INSERT INTO knowledge_file_exclusions (kb_id, path, target_key)
+                       SELECT $1, * FROM unnest($2::text[], $3::text[])""",
+                    kb_id,
+                    list(excluded),
+                    [_file_key(Link(p, False)) for p in excluded],
+                )
             await self.resolve_file_links(kb_id, root_path=root_path, conn=conn)
             await conn.execute(
                 "UPDATE kb_index_watermark SET files_commit = $2 WHERE kb_id = $1",
@@ -1780,50 +1843,107 @@ class KnowledgeStore:
         *,
         root_path: str = "knowledge",
         conn: Any = None,
-        source: uuid.UUID | None = None,
+        changed: Iterable[str] | None = None,
+        pending: tuple[uuid.UUID, str, list[tuple]] | None = None,
     ) -> int:
-        """Resolve with both kinds of paths. Only a file can be the answer."""
+        """Update incoming links to changed names and the pending note's own links.
+
+        The sweep resolves the whole tree. A writer needs just the basenames
+        in its links and any dotted note names it added or removed.
+        """
         if conn is None:
             async with self.db.acquire() as own, own.transaction():
-                await self._lock_links(own, kb_id)
                 return await self.resolve_file_links(
-                    kb_id, root_path=root_path, conn=own, source=source
+                    kb_id, root_path=root_path, conn=own, changed=changed
                 )
-        links = await conn.fetch(
-            """SELECT l.id, n.path, l.target_ref, l.target_markdown, l.file_path
-               FROM knowledge_file_links l JOIN knowledge_index n ON n.id = l.source_note_row
-               WHERE l.kb_id = $1 AND ($2::uuid IS NULL OR l.source_note_row = $2)""",
-            kb_id,
-            source,
+        source, path, outgoing = pending or (None, None, [])
+        affected = (
+            None
+            if changed is None
+            else [key for p in changed if "." in (key := _file_key(Link(p, False)))]
         )
-        if not links:
+        if affected == [] and not outgoing:
             return 0
-        paths = await conn.fetch(
-            """SELECT path FROM knowledge_files WHERE kb_id = $1
-               UNION ALL
-               SELECT path FROM knowledge_index WHERE kb_id = $1 AND path IS NOT NULL""",
-            kb_id,
-        )
-
-        def resolve():
-            # Ids and aliases can only lead to a note, never to a file.
-            names = Names((r[0] for r in paths), (), root=root_path)
-            changes = []
-            for row, path, ref, markdown, old in links:
-                target = _file_path(names, path, ref, markdown)
-                if target != old:
-                    changes.append((row, target))
-            return changes
-
-        changes = await asyncio.to_thread(resolve)
-        if changes:
-            await conn.execute(
-                """UPDATE knowledge_file_links l SET file_path = v.path
-                   FROM unnest($1::uuid[], $2::text[]) AS v(id, path)
-                   WHERE l.id = v.id""",
-                *zip(*changes),
+        while True:
+            revision = await conn.fetchval(
+                "SELECT file_link_revision FROM kb_index_watermark WHERE kb_id = $1",
+                kb_id,
             )
-        return len(changes)
+            incoming = []
+            if affected is None or affected:
+                incoming = await conn.fetch(
+                    """SELECT l.id, m.path, l.target_ref, l.target_markdown, l.file_path
+                       FROM knowledge_file_links l JOIN knowledge_file_link_notes m
+                         ON m.note_row = l.source_note_row
+                       WHERE l.kb_id = $1 AND l.source_note_row IS DISTINCT FROM $2
+                         AND ($3::text[] IS NULL OR l.target_key = ANY($3))""",
+                    kb_id,
+                    source,
+                    affected,
+                )
+            changes = []
+            if incoming or outgoing:
+                keys = (
+                    None
+                    if affected is None
+                    else [*affected, *(link[3] for link in outgoing)]
+                )
+                paths = await conn.fetch(
+                    """SELECT path, true FROM knowledge_files WHERE kb_id = $1
+                         AND ($2::text[] IS NULL OR target_key = ANY($2))
+                       UNION ALL
+                       SELECT path, false FROM knowledge_file_exclusions WHERE kb_id = $1
+                         AND ($2::text[] IS NULL OR target_key = ANY($2))
+                       UNION ALL
+                       SELECT path, false FROM knowledge_file_link_notes WHERE kb_id = $1
+                         AND ($2::text[] IS NULL OR target_key = ANY($2))
+                         AND note_row IS DISTINCT FROM $3""",
+                    kb_id,
+                    keys,
+                    source,
+                )
+
+                def resolve():
+                    other = [p for p, indexed in paths if not indexed]
+                    if path:
+                        other.append(path)
+                    names = FileNames(
+                        (p for p, indexed in paths if indexed), other, root=root_path
+                    )
+                    updates = []
+                    for row, at, ref, markdown, old in incoming:
+                        target = names.path_of(ref, at=at, markdown=markdown)
+                        if target != old:
+                            updates.append((row, target))
+                    new = [
+                        (ref, md, label, key, names.path_of(ref, at=path, markdown=md))
+                        for ref, md, label, key, _ in outgoing
+                    ]
+                    return updates, new
+
+                changes, new = await asyncio.to_thread(resolve)
+
+            # A writer can commit while the sweep is resolving thousands of
+            # links, or vice versa. Publish only if the lookup is still current.
+            if revision is not None and not await conn.fetchval(
+                """UPDATE kb_index_watermark SET file_link_revision = file_link_revision + 1
+                   WHERE kb_id = $1 AND file_link_revision = $2 RETURNING true""",
+                kb_id,
+                revision,
+            ):
+                continue
+            if changes or outgoing:
+                await self._lock_links(conn, kb_id)
+            if outgoing:
+                outgoing[:] = new
+            if changes:
+                await conn.execute(
+                    """UPDATE knowledge_file_links l SET file_path = v.path
+                       FROM unnest($1::uuid[], $2::text[]) AS v(id, path)
+                       WHERE l.id = v.id""",
+                    *zip(*changes),
+                )
+            return len(changes)
 
     async def has_unread_file_links(self, kb_id: uuid.UUID) -> bool:
         return await self.db.fetchval(
@@ -1831,33 +1951,59 @@ class KnowledgeStore:
                    SELECT 1 FROM knowledge_index n
                    LEFT JOIN knowledge_file_link_notes m ON m.note_row = n.id
                    WHERE n.kb_id = $1 AND n.path IS NOT NULL AND n.blob_sha IS NOT NULL
-                     AND m.blob_sha IS DISTINCT FROM n.blob_sha)""",
+                     AND (m.blob_sha IS DISTINCT FROM n.blob_sha OR m.path IS DISTINCT FROM n.path))""",
             kb_id,
         )
 
     async def read_indexed_file_links(self, kb_id: uuid.UUID, names: Names) -> None:
         """Catch up after an older writer, without reading Git or touching vectors."""
-        after = None
+        # On the first pass there is no need to look up marks we just wrote.
+        has_marks = bool(
+            await self.db.fetch(
+                "SELECT 1 FROM knowledge_file_link_notes WHERE kb_id = $1 LIMIT 1",
+                kb_id,
+            )
+        )
+        after = ""
         while True:
             rows = await self.db.fetch(
-                """SELECT n.id, n.path, n.blob_sha, n.content FROM knowledge_index n
-                   LEFT JOIN knowledge_file_link_notes m ON m.note_row = n.id
-                   WHERE n.kb_id = $1 AND n.path IS NOT NULL AND n.blob_sha IS NOT NULL
-                     AND m.blob_sha IS DISTINCT FROM n.blob_sha
-                     AND ($2::uuid IS NULL OR n.id > $2)
-                   ORDER BY n.id LIMIT 200""",
+                """WITH page AS MATERIALIZED (
+                       SELECT id, path, blob_sha, content, properties FROM knowledge_index
+                       WHERE kb_id = $1 AND path > $2 AND blob_sha IS NOT NULL
+                       ORDER BY path LIMIT 200
+                   ), marked AS MATERIALIZED (
+                       SELECT note_row, path, blob_sha FROM knowledge_file_link_notes
+                       WHERE $3 AND note_row = ANY(ARRAY(SELECT id FROM page))
+                   )
+                   SELECT p.id, p.path, p.blob_sha,
+                          CASE WHEN m.note_row IS NULL THEN p.content END AS content,
+                          CASE WHEN m.note_row IS NULL THEN p.properties::text END
+                   FROM page p LEFT JOIN marked m
+                     ON m.note_row = p.id AND m.path = p.path AND m.blob_sha = p.blob_sha
+                   ORDER BY p.path""",
                 kb_id,
                 after,
+                has_marks,
             )
             if not rows:
                 return
-            after = rows[-1]["id"]
+            after = rows[-1]["path"]
+            unread = [row for row in rows if row["content"] is not None]
+            if not unread:
+                continue
 
             def read():
-                return {
-                    row: (sha, _file_links(path, body_links(body), names.root, names))
-                    for row, path, sha, body in rows
-                }
+                notes = {}
+                for row, path, sha, body, properties in unread:
+                    targets = body_links(body)
+                    if properties:
+                        targets.extend(property_links(json.loads(properties)))
+                    notes[row] = (
+                        sha,
+                        path,
+                        _file_links(path, targets, names.root, names),
+                    )
+                return notes
 
             notes = await asyncio.to_thread(read)
             # An inline edit may have replaced the text while we parsed it.
@@ -1868,11 +2014,10 @@ class KnowledgeStore:
                     kb_id,
                     list(notes),
                 )
-                versions = {(r["id"], r["path"], r["blob_sha"]) for r in rows}
                 current = {
                     row: notes[row]
                     for row, path, sha in held
-                    if (row, path, sha) in versions
+                    if notes[row][:2] == (sha, path)
                 }
                 if current:
                     await _write_file_links(conn, kb_id, current)
@@ -1920,8 +2065,6 @@ class KnowledgeStore:
             _file_links, path, links, root_path, file_names
         )
         async with self.db.acquire() as conn, conn.transaction():
-            if file_names is None:
-                await self._lock_links(conn, kb_id)
             held = await conn.fetchrow(
                 "SELECT blob_sha FROM knowledge_index "
                 "WHERE kb_id = $1 AND path = $2 FOR UPDATE",
@@ -2075,17 +2218,20 @@ class KnowledgeStore:
                 ),
                 conn=conn,
             )
-            await _write_file_links(conn, kb_id, {note_row: (blob_sha, file_links)})
-            # Only adding or moving a path can change another note's target.
             if file_names is None:
-                paths_changed = held is None or bool(movable_paths)
-                if paths_changed or file_links:
-                    await self.resolve_file_links(
-                        kb_id,
-                        root_path=root_path,
-                        conn=conn,
-                        source=None if paths_changed else note_row,
-                    )
+                changed = list(movable_paths or ())
+                if held is None:
+                    changed.append(path)
+                await self.resolve_file_links(
+                    kb_id,
+                    root_path=root_path,
+                    conn=conn,
+                    changed=changed,
+                    pending=(note_row, path, file_links),
+                )
+            await _write_file_links(
+                conn, kb_id, {note_row: (blob_sha, path, file_links)}
+            )
         return StoredNote(stored=True, blob_sha=blob_sha, embedded=embedded)
 
     @staticmethod
@@ -2281,7 +2427,7 @@ class KnowledgeStore:
         )
         if result is not None and not defer_links:
             await self.resolve_note_links(kb_id, {path})
-            await self.resolve_file_links(kb_id)
+            await self.resolve_file_links(kb_id, changed=[path])
         return result is not None
 
     async def reconcile_orphans(
@@ -2395,9 +2541,12 @@ class KnowledgeStore:
             await self._lock_links(conn, kb_id)
             notes = await conn.fetch(
                 """SELECT path, note_id, (properties -> 'aliases')::text AS aliases
-                   FROM knowledge_index WHERE kb_id = $1 AND path IS NOT NULL""",
+                   FROM knowledge_index WHERE kb_id = $1 AND path IS NOT NULL
+                   AND EXISTS (SELECT 1 FROM knowledge_links WHERE kb_id = $1)""",
                 kb_id,
             )
+            if not notes:
+                return 0
             resolve, ids, keys = await asyncio.to_thread(
                 _link_names, notes, changed, root_path
             )

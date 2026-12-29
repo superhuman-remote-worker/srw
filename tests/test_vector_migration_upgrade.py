@@ -407,8 +407,8 @@ async def test_file_search_finds_existing_paths_and_labels_without_a_sweep(
         kb = uuid4()
         await pool.execute("INSERT INTO kb_index_watermark(kb_id) VALUES ($1)", kb)
         await pool.execute(
-            """INSERT INTO knowledge_files(kb_id, path, blob_sha, words)
-               VALUES ($1, 'knowledge/receipt.jpg', 'blob', 'receipt jpg')""",
+            """INSERT INTO knowledge_files(kb_id, path, blob_sha, words, target_key)
+               VALUES ($1, 'knowledge/receipt.jpg', 'blob', 'receipt jpg', 'receipt.jpg')""",
             kb,
         )
         await pool.execute(
@@ -417,9 +417,10 @@ async def test_file_search_finds_existing_paths_and_labels_without_a_sweep(
                    VALUES ($1, $1, 'shop', 'knowledge/shop.md', 'Shop', 'plan', '![Rechnung](receipt.jpg)')
                    RETURNING id
                )
-               INSERT INTO knowledge_file_links(kb_id, source_note_row, target_ref,
-                                                target_markdown, label, file_path)
-               SELECT $1, id, 'receipt.jpg', true, 'Rechnung', 'knowledge/receipt.jpg' FROM note""",
+               INSERT INTO knowledge_file_links(kb_id, source_note_row, target_ref, target_key,
+                                                target_markdown, label, words, file_path)
+               SELECT $1, id, 'receipt.jpg', 'receipt.jpg', true, 'Rechnung', 'rechnung',
+                      'knowledge/receipt.jpg' FROM note""",
             kb,
         )
         await run_migrations(pool, VECTOR_MIGRATIONS)

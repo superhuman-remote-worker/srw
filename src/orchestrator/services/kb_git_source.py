@@ -996,28 +996,33 @@ class _GiteaSnapshot:
             )
             return None
 
-    async def last_changes(self, paths: set[str]) -> dict[str, datetime]:
+    async def last_changes(self, paths: set[str]) -> dict[str, datetime | None]:
         """When each of these files last changed, from the commits.
 
         Walks back from this snapshot until every file is accounted for, so a
         few changed files cost one request and a whole vault one per 50
-        commits. A file whose commit is not found is left out.
+        commits. None means the history ran out. A failed read leaves the
+        missing paths out so that we can try them again.
         """
         read = getattr(self._client, "get_commits", None)
-        missing, found = set(paths), {}
+        missing = set(paths)
+        found: dict[str, datetime | None] = {}
         if read is None:
             return found
         for page in range(1, _MAX_COMMIT_PAGES + 1):
             commits = await read(
                 self._repo_name, sha=self._ref, page=page, limit=50, files=True
             )
-            for commit in commits or []:
+            if commits is None:
+                return found
+            for commit in commits:
                 for path in missing.intersection(commit["files"]):
                     with contextlib.suppress(ValueError):
                         found[path] = datetime.fromisoformat(commit["committed_at"])
                     missing.discard(path)
             if not missing or not commits:
                 break
+        found.update(dict.fromkeys(missing))
         return found
 
     def close(self) -> None:

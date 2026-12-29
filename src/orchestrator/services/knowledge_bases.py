@@ -36,14 +36,11 @@ from orchestrator.services.kb_files import (
 )
 from orchestrator.services import knowledge_index as kb_index
 from orchestrator.services.kb_forge import KbForgeConfigurationError, kb_client_for_repo
-from orchestrator.services.kb_reindex import (
-    file_words,
-    knowledge_blob_map,
-    resolve_kb_repo,
-)
+from orchestrator.services.kb_reindex import knowledge_blob_map, resolve_kb_repo
 from shared.commit_turns import CommitTurns
 from shared.runtime.knowledge.chunker import embedding_version_for_service
 from shared.runtime.knowledge.note_header import as_list
+from shared.runtime.knowledge.note_links import file_words
 from shared.runtime.services.knowledge_queries import (
     NOTE_COLUMNS,
     NoteFilter,

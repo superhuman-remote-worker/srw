@@ -56,18 +56,19 @@ async def test_large_base(api):
     await api.pool.execute("DELETE FROM knowledge_files")
     await api.pool.execute(
         """
-        INSERT INTO knowledge_files(kb_id, path, blob_sha, size, words, changed_at)
+        INSERT INTO knowledge_files(kb_id, path, blob_sha, size, words, target_key, changed_at)
         SELECT $1, 'knowledge/pics/garden-' || i || '.jpg', md5(i::text), 123,
-               'pics garden ' || i || ' jpg', now() - i * interval '1 minute'
+               'pics garden ' || i || ' jpg', 'garden-' || i || '.jpg', now() - i * interval '1 minute'
         FROM generate_series(1, 20000) i
     """,
         HOME,
     )
     await api.pool.execute(
         """
-        INSERT INTO knowledge_file_links(kb_id, source_note_row, target_ref, label, file_path, target_markdown)
-        SELECT $1, n.id, 'garden-' || i || '.jpg',
+        INSERT INTO knowledge_file_links(kb_id, source_note_row, target_ref, target_key, label, words, file_path, target_markdown)
+        SELECT $1, n.id, 'garden-' || i || '.jpg', 'garden-' || i || '.jpg',
                CASE WHEN i = 42 THEN 'Yellow roses' ELSE 'Plant ' || i END,
+               CASE WHEN i = 42 THEN 'yellow roses' ELSE 'plant ' || i END,
                'knowledge/pics/garden-' || i || '.jpg', true
         FROM generate_series(1, 5000) i, knowledge_index n
         WHERE n.note_id = 'party' AND n.kb_id = $1

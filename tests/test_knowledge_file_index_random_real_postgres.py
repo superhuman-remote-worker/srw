@@ -109,17 +109,19 @@ def fold(value):
     return unicodedata.normalize("NFC", value).casefold()
 
 
-def resolve(source, ref, markdown, files, notes):
+def resolve(source, ref, markdown, files, notes, excluded):
     """The walks use direct Markdown paths and bare names, including dotted notes."""
     name = fold(unquote(ref) if markdown else ref)
     folder = posixpath.dirname(source) + "/"
     if markdown:
         for base in (folder, ROOT):
-            for path in files:
+            for path in [*files, *excluded]:
                 if fold(path) == fold(base) + name:
-                    return path
+                    return path if path in files else None
     choices = [
-        p for p in files if fold(posixpath.basename(p)) == posixpath.basename(name)
+        p
+        for p in [*files, *excluded]
+        if fold(posixpath.basename(p)) == posixpath.basename(name)
     ]
     if not markdown:
         choices.extend(p for p in notes if fold(posixpath.basename(p)[:-3]) == name)
@@ -169,8 +171,15 @@ class Model:
 
     def links(self, files):
         notes = self.notes
+        # A symlink or hidden blob can win a move lookup but cannot receive a link.
+        excluded = {
+            p
+            for p, v in self.tree.items()
+            if p.startswith(ROOT)
+            and (isinstance(v, Symlink) or any(c.startswith(".") for c in p.split("/")))
+        }
         return Counter(
-            (p, ref, md, label, resolve(p, ref, md, files, notes))
+            (p, ref, md, label, resolve(p, ref, md, files, notes, excluded))
             for p, note in notes.items()
             for ref, md, label in set(note.links)
         )
@@ -382,13 +391,13 @@ async def check_files(db, model, previous, undated=None):
 
 async def check_links(db, kb, model, files):
     rows = await db.fetch(
-        """SELECT n.path, n.blob_sha, m.blob_sha
+        """SELECT n.path, n.blob_sha, m.blob_sha, m.path
            FROM knowledge_index n LEFT JOIN knowledge_file_link_notes m ON m.note_row = n.id
            WHERE n.kb_id = $1""",
         kb,
     )
-    assert {p: (sha, read) for p, sha, read in rows} == {
-        p: (blob(note.text),) * 2 for p, note in model.notes.items()
+    assert {p: (sha, read, marked) for p, sha, read, marked in rows} == {
+        p: (blob(note.text), blob(note.text), p) for p, note in model.notes.items()
     }
     rows = await db.fetch(
         """SELECT n.path, l.target_ref, l.target_markdown, l.label, l.file_path
@@ -671,7 +680,7 @@ async def sweep(api, kind, commit):
     elif kind.startswith("old"):
         result = await repair(api, commit)
     elif kind == "undated":
-        with patch.object(api.forge, "get_commits", return_value=[]):
+        with patch.object(api.forge, "get_commits", return_value=None):
             result = await api.sweep()
     elif kind == "odd tree":
         # A Git link and a path with an undecodable byte cannot go in our
@@ -807,7 +816,7 @@ def test_model_walk(seed):
                     "small.png",
                     False,
                     None,
-                    ROOT + "small.png",
+                    None,
                 ]
                 == 1
             )

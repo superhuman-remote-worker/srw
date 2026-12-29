@@ -493,21 +493,6 @@ $$;
 
 
 --
--- Name: knowledge_label_terms(text); Type: FUNCTION; Schema: public; Owner: -
---
-
-CREATE FUNCTION public.knowledge_label_terms(label text) RETURNS text[]
-    LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE
-    AS $$
-    SELECT public.knowledge_file_terms(
-        lower(regexp_replace(normalize(label) || ' ' || regexp_replace(normalize(label),
-            '(?<=[[:lower:]])(?=[[:upper:]])|(?<=[[:alpha:]])(?=[[:digit:]])|(?<=[[:digit:]])(?=[[:alpha:]])',
-            ' ', 'g'), '[^[:alnum:]]+', ' ', 'g'))
-    )
-$$;
-
-
---
 -- Name: knowledge_multi_project_hybrid_search(text, public.vector, uuid[], integer, double precision, double precision, double precision, integer); Type: FUNCTION; Schema: public; Owner: -
 --
 
@@ -1009,6 +994,7 @@ CREATE TABLE public.kb_index_watermark (
     types_derived_at timestamp with time zone,
     headers_read_at timestamp with time zone,
     files_commit character varying(64),
+    file_link_revision bigint DEFAULT 0 NOT NULL,
     CONSTRAINT kb_index_watermark_status_valid CHECK ((status = ANY (ARRAY['pending'::text, 'indexing'::text, 'ready'::text, 'partial'::text, 'failed'::text])))
 );
 
@@ -1032,11 +1018,25 @@ CREATE TABLE public.knowledge_chunks (
 
 
 --
+-- Name: knowledge_file_exclusions; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.knowledge_file_exclusions (
+    kb_id uuid NOT NULL,
+    path text NOT NULL,
+    target_key text NOT NULL
+);
+
+
+--
 -- Name: knowledge_file_link_notes; Type: TABLE; Schema: public; Owner: -
 --
 
 CREATE TABLE public.knowledge_file_link_notes (
     note_row uuid NOT NULL,
+    kb_id uuid NOT NULL,
+    path text NOT NULL,
+    target_key text NOT NULL,
     blob_sha text NOT NULL
 );
 
@@ -1050,8 +1050,10 @@ CREATE TABLE public.knowledge_file_links (
     source_note_row uuid NOT NULL,
     kb_id uuid NOT NULL,
     target_ref text NOT NULL,
+    target_key text NOT NULL,
     target_markdown boolean NOT NULL,
     label text,
+    words text,
     file_path text
 );
 
@@ -1085,6 +1087,8 @@ CREATE TABLE public.knowledge_files (
     blob_sha text NOT NULL,
     size bigint,
     words text NOT NULL,
+    target_key text NOT NULL,
+    first_seen_at timestamp with time zone DEFAULT now() NOT NULL,
     changed_at timestamp with time zone
 );
 
@@ -1781,10 +1785,31 @@ CREATE INDEX idx_knowledge_embedding_halfvec ON public.knowledge_index USING hns
 
 
 --
+-- Name: idx_knowledge_file_exclusions_key; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_knowledge_file_exclusions_key ON public.knowledge_file_exclusions USING btree (kb_id, target_key);
+
+
+--
+-- Name: idx_knowledge_file_link_notes_key; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_knowledge_file_link_notes_key ON public.knowledge_file_link_notes USING btree (kb_id, target_key);
+
+
+--
 -- Name: idx_knowledge_file_links_file; Type: INDEX; Schema: public; Owner: -
 --
 
 CREATE INDEX idx_knowledge_file_links_file ON public.knowledge_file_links USING btree (kb_id, file_path);
+
+
+--
+-- Name: idx_knowledge_file_links_key; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_knowledge_file_links_key ON public.knowledge_file_links USING btree (kb_id, target_key);
 
 
 --
@@ -1798,7 +1823,14 @@ CREATE INDEX idx_knowledge_file_links_source ON public.knowledge_file_links USIN
 -- Name: idx_knowledge_file_links_terms; Type: INDEX; Schema: public; Owner: -
 --
 
-CREATE INDEX idx_knowledge_file_links_terms ON public.knowledge_file_links USING gin (public.knowledge_label_terms(label)) WHERE (file_path IS NOT NULL);
+CREATE INDEX idx_knowledge_file_links_terms ON public.knowledge_file_links USING gin (public.knowledge_file_terms(words)) WHERE (file_path IS NOT NULL);
+
+
+--
+-- Name: idx_knowledge_files_key; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_knowledge_files_key ON public.knowledge_files USING btree (kb_id, target_key);
 
 
 --
@@ -2167,6 +2199,14 @@ ALTER TABLE ONLY public.job_sources
 
 ALTER TABLE ONLY public.knowledge_chunks
     ADD CONSTRAINT knowledge_chunks_note_row_fkey FOREIGN KEY (note_row) REFERENCES public.knowledge_index(id) ON DELETE CASCADE;
+
+
+--
+-- Name: knowledge_file_exclusions knowledge_file_exclusions_kb_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.knowledge_file_exclusions
+    ADD CONSTRAINT knowledge_file_exclusions_kb_id_fkey FOREIGN KEY (kb_id) REFERENCES public.kb_index_watermark(kb_id) ON DELETE CASCADE;
 
 
 --

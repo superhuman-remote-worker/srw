@@ -598,7 +598,7 @@ _FILE_WORDS = """
         UNION
         SELECT l.kb_id, l.file_path COLLATE "C", q.ix
         FROM question q JOIN knowledge_file_links l
-          ON knowledge_label_terms(l.label) && q.terms
+          ON knowledge_file_terms(l.words) && q.terms
         WHERE l.file_path IS NOT NULL AND array_position($1::uuid[], l.kb_id) IS NOT NULL
     ), frequencies AS (
         SELECT kb_id, path, count(*) OVER (PARTITION BY ix) AS frequency

@@ -23,13 +23,11 @@ import logging
 import os
 import posixpath
 import re
-import unicodedata
 import uuid
 from collections import Counter
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
-from itertools import groupby
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Set, Tuple
 from urllib.parse import urlparse
 from weakref import WeakValueDictionary
@@ -47,11 +45,12 @@ from shared.runtime.knowledge.note_header import (
     split_note,
     storable_text,
 )
-from shared.runtime.knowledge.note_links import Names, link_targets
+from shared.runtime.knowledge.note_links import file_words, link_targets
 from shared.runtime.services.forge import parse_owner_repo
 from shared.runtime.services.knowledge_store import (
     ANY_VERSION,
     WEDGE_STREAK_THRESHOLD,
+    FileNames,
 )
 
 logger = logging.getLogger(__name__)
@@ -255,6 +254,13 @@ def _text_pipeline(pipeline_version: str) -> List[str]:
     return pipeline_version.rsplit(":", 2)[1:]
 
 
+def _indexable_path(path: str) -> bool:
+    # The B-tree tuple has 2,704 bytes for its header, UUID and text.
+    return (
+        len(path) <= 1000 and storable_text(path) == path and len(path.encode()) <= 2676
+    )
+
+
 def knowledge_blob_map(
     tree: List[Dict[str, str]], root_path: Optional[str] = "knowledge"
 ) -> Dict[str, str]:
@@ -274,33 +280,12 @@ def knowledge_blob_map(
         path = str(entry.get("path", ""))
         if prefix and not path.startswith(prefix):
             continue
-        if not path.endswith(".md") or storable_text(path) != path:
+        if not path.endswith(".md") or not _indexable_path(path):
             continue
         if posixpath.basename(path) in _RESERVED_BASENAMES:
             continue
         result[path] = str(entry.get("sha", ""))
     return result
-
-
-def file_words(path: str) -> str:
-    words = []
-    for keep, chars in groupby(
-        unicodedata.normalize("NFC", path), lambda c: c.isalpha() or c.isdigit()
-    ):
-        if not keep:
-            continue
-        word = "".join(chars)
-        words.append(word)
-        start = 0
-        for i in range(1, len(word)):
-            left, right = word[i - 1], word[i]
-            capital = left.islower() and right.isupper()
-            if capital or left.isdigit() != right.isdigit():
-                words.append(word[start:i])
-                start = i
-        if start:
-            words.append(word[start:])
-    return unicodedata.normalize("NFC", " ".join(words).lower())
 
 
 def _knowledge_files(
@@ -316,7 +301,7 @@ def _knowledge_files(
             or not path.startswith(prefix)
             or path.lower().endswith(".md")
             or any(part.startswith(".") for part in path.split("/"))
-            or storable_text(path) != path
+            or not _indexable_path(path)
         ):
             continue
         files[path] = (
@@ -596,7 +581,7 @@ async def index_single_note(
     changed_at: Optional[datetime] = None,
     keep_vectors: bool = True,
     root_path: str = "knowledge",
-    file_names: Names | None = None,
+    file_names: FileNames | None = None,
 ) -> NoteIndexOutcome:
     """Store ONE note in the disposable index: its text, words and links.
 
@@ -1430,7 +1415,7 @@ async def _read_indexed_headers(
 
 async def _date_changes(
     *, snapshot: Any, store: Any, kb_id: uuid.UUID, changed: Set[str], files: set[str]
-) -> dict[str, datetime]:
+) -> dict[str, datetime | None]:
     """Note down when each file last changed, for the notes that lack it.
 
     A file that is another one than the index held (``changed``) gets the time
@@ -1506,9 +1491,11 @@ async def _reindex_snapshot(
 
     current_map = knowledge_blob_map(tree, root_path)
     previous_files = {}
+    excluded = set()
     if lists_files:
         try:
             previous_files = await store.indexed_files(kb_id)
+            excluded = await store.excluded_file_names(kb_id)
         except Exception as exc:
             logger.warning(
                 "kb_reindex[%s]: could not read indexed files: %r", kb_id, exc
@@ -1516,9 +1503,9 @@ async def _reindex_snapshot(
     # Share one lookup across note transactions. Until the tree is published,
     # only a file from the previous sweep can be a target.
     file_names = await asyncio.to_thread(
-        Names,
-        [*current_map, *previous_files] if previous_files else (),
-        (),
+        FileNames,
+        previous_files,
+        [*current_map, *excluded],
         root=root_path,
     )
 
@@ -1554,8 +1541,24 @@ async def _reindex_snapshot(
             logger.warning("kb_reindex[%s]: dates not stored: %r", kb_id, exc)
         if lists_files:
             try:
+                # The move planner sees every blob, including symlinks,
+                # hidden paths and notes which could not be indexed.
+                prefix = root_path + "/" if root_path else ""
+                other = {
+                    path
+                    for entry in tree
+                    if entry.get("type") == "blob"
+                    and (path := entry.get("path") or "").startswith(prefix)
+                    and path not in files
+                    and storable_text(path) == path
+                }
                 await store.replace_files(
-                    kb_id, head, files, dates, root_path=root_path
+                    kb_id,
+                    head,
+                    files,
+                    dates,
+                    root_path=root_path,
+                    other=other,
                 )
             except Exception as exc:
                 logger.warning("kb_reindex[%s]: files not stored: %r", kb_id, exc)
