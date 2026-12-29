@@ -164,6 +164,20 @@ def single_vector(response: object) -> list[float]:
     return vector
 
 
+class _QueryClient(openai.DefaultAsyncHttpxClient):
+    """Meter each attempt while leaving retries and response handling to the SDK."""
+
+    async def send(self, *args, **kwargs):
+        result = None
+        try:
+            response = await super().send(*args, **kwargs)
+            with suppress(ValueError):
+                result = response.json()
+            return response
+        finally:
+            await self.record_usage(result, False, None)
+
+
 class EmbeddingService:
     """Service for generating text embeddings via configurable provider.
 
@@ -369,10 +383,16 @@ class EmbeddingService:
 
     async def embed_query(self, text: str) -> List[float]:
         """Embed a question for retrieval."""
-        if self._picture_model or self.record_usage:
-            vector = await self._picture_request(self._query_prefix + text, None)
-            return self._padded(vector)
-        return await self._embed_one(self._query_prefix + text)
+        question = self._query_prefix + text
+        if self._picture_model:
+            return self._padded(await self._picture_request(question, None))
+        if self.record_usage and self.api == "content":
+            http = pinned_sdk_http_client(_QueryClient, self.tls_pin, self.base_url)
+            async with http or _QueryClient() as client:
+                client.record_usage = self.record_usage
+                sdk = self._client.with_options(http_client=client)
+                return await self._embed_one(question, client=sdk)
+        return await self._embed_one(question)
 
     async def embed_picture(
         self, data: bytes, media_type: str, *, project_id: str | None = None
@@ -427,11 +447,11 @@ class EmbeddingService:
         """Remove storage padding from this model's embed_query result."""
         return query[: self.expected_dimensions]
 
-    async def _embed_one(self, text: str) -> List[float]:
+    async def _embed_one(self, text: str, *, client=None) -> List[float]:
         if self.api == "messages":
             return self._padded(await self._picture_request(text, None))
         self._fail_fast_if_degraded()
-        response = await self._client.embeddings.create(
+        response = await (client or self._client).embeddings.create(
             input=text,
             model=self.model,
         )

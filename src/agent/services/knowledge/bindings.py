@@ -15,8 +15,12 @@ from shared.native_kb import (
 
 def split_note_handle(value: str) -> tuple[Optional[str], str]:
     """Split ``alias:slug`` while preserving legacy unqualified slugs."""
-    raw = (value or "").strip()
-    if ":" not in raw or raw.startswith("knowledge/"):
-        return None, raw
-    alias, slug = raw.split(":", 1)
-    return alias.strip() or None, slug.strip()
+    slug = (value or "").lstrip()
+    alias = ""
+    if ":" in slug and not slug.startswith("knowledge/"):
+        alias, slug = slug.split(":", 1)
+        slug = slug.lstrip()
+    # A trailing space can distinguish two Git paths.
+    if not slug.startswith("knowledge/"):
+        slug = slug.rstrip()
+    return alias.strip() or None, slug

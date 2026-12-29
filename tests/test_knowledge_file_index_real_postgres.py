@@ -131,6 +131,30 @@ async def test_pushes_move_files_without_changing_the_note_graph(api):
         api.forge.write_outside(REPO, path, None)
 
 
+async def test_later_tree_fills_missing_size_without_losing_the_date(api):
+    original = api.forge.list_tree
+
+    async def no_size(*args, **kwargs):
+        tree = await original(*args, **kwargs)
+        for item in tree:
+            if item["path"] == PHOTO:
+                item.pop("size")
+        return tree
+
+    async def photo():
+        return (await api.search(kind="file", query="photo", mode="words"))["files"][0]
+
+    api.forge.push(REPO, {PHOTO: b"soup"})
+    with patch.object(api.forge, "list_tree", no_size):
+        await api.sweep()
+    before = await photo()
+    assert before["size"] is None and before["modified_at"]
+    api.forge.push(REPO, {"knowledge/other.txt": "ok"})
+    await api.sweep()
+    assert (await api.sweep())["status"] == "up-to-date"
+    assert await photo() == {**before, "size": 4}
+
+
 async def test_commit_dates_unchanged_rows_and_forced_rebuild(api):
     async def photo():
         return await api.pool.fetchrow(

@@ -164,6 +164,7 @@ class Model:
             )
             for p, v in self.tree.items()
             if p.startswith(ROOT)
+            and "\n" not in p
             and not p.lower().endswith(".md")
             and not isinstance(v, Symlink)
             and not any(part.startswith(".") for part in p.split("/"))

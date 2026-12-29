@@ -612,7 +612,7 @@ _FILE_WORDS = rf"""
                sum(1::float8 / frequency) AS rarity
         FROM frequencies GROUP BY kb_id, path
         HAVING count(*) * 2 >= (SELECT count(*) FROM question)
-            OR ($7::boolean AND NOT ($8::boolean AND path ~* '{_PICTURE}'))
+            OR ($8::boolean AND NOT ($9::boolean AND path ~* '{_PICTURE}'))
     )
 """
 
@@ -622,6 +622,7 @@ _FILE_FILTER = """
     AND ($4::text IS NULL OR starts_with(f.path, $4))
     AND ($5::timestamptz IS NULL OR f.changed_at >= $5)
     AND ($6::timestamptz IS NULL OR f.changed_at < $6)
+    AND ($7::bigint IS NULL OR f.size IS NULL OR f.size <= $7)
 """
 
 
@@ -631,6 +632,7 @@ async def find_files(
     query: str | list[str],
     wanted: NoteFilter,
     *,
+    max_bytes: int | None = None,
     regex: bool = False,
     files_only: bool = False,
     pictures_seen: bool = False,
@@ -650,6 +652,7 @@ async def find_files(
         wanted.path_prefix,
         wanted.modified_after,
         wanted.modified_before,
+        max_bytes,
     ]
     if words:
         params += [files_only, pictures_seen]
@@ -703,7 +706,7 @@ _PICTURES = rf"""
            count(*) FILTER (WHERE pending) OVER () AS pending_files
     FROM pictures
     ORDER BY distance, kb_id, path COLLATE "C"
-    LIMIT $7
+    LIMIT $8
 """
 
 
@@ -714,6 +717,8 @@ async def find_pictures(
     vector: list[float] | None,
     wanted: NoteFilter,
     limit: int,
+    *,
+    max_bytes: int | None = None,
 ) -> list:
     """With no query vector, only count pictures still waiting for this model."""
     return await db.fetch(
@@ -724,6 +729,7 @@ async def find_pictures(
         wanted.path_prefix,
         wanted.modified_after,
         wanted.modified_before,
+        max_bytes,
         limit if vector is not None else 1,
     )
 

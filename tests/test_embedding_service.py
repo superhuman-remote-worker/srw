@@ -586,6 +586,9 @@ class TestEmbeddingPin:
             monkeypatch.setenv("EMBEDDING_TLS_PINNED_CERT", pin_of(tls_certs.leaf).wire)
             service = EmbeddingService(model="m1", expected_dimensions=2)
             assert await service.embed("hi") == [0.1, 0.2] + [0.0] * 4094
+            service.record_usage = AsyncMock()
+            assert await service.embed_query("hi") == [0.1, 0.2] + [0.0] * 4094
+            service.record_usage.assert_awaited_once()
             await service._client.close()
         assert server.requests[0]["path"] == "/v1/embeddings"
 

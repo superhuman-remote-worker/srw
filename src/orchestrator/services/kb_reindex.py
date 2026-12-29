@@ -32,6 +32,8 @@ from typing import Any, Awaitable, Callable, Dict, List, Optional, Set, Tuple
 from urllib.parse import urlparse
 from weakref import WeakValueDictionary
 
+from orchestrator.security.knowledge_access import KnowledgeApiError
+from orchestrator.services import kb_files
 from orchestrator.services.kb_forge import kb_client_for_repo
 from shared.backlog_tags import normalize_tags
 from shared.runtime.knowledge.chunker import (
@@ -303,6 +305,10 @@ def _knowledge_files(
             or any(part.startswith(".") for part in path.split("/"))
             or not _indexable_path(path)
         ):
+            continue
+        try:
+            kb_files.check_path(path)
+        except KnowledgeApiError:
             continue
         files[path] = (
             entry["sha"],

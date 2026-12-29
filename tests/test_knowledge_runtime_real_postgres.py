@@ -216,6 +216,28 @@ async def test_search_only_the_selected_bases(web, db, home):
         search.assert_awaited_once()
 
 
+async def test_runtime_search_offers_files_the_session_can_open(web, api, db, home):
+    actor = await session(db, home)
+    web.headers[RUNTIME_ACTOR_HEADER] = actor.access_credential
+    large, small = "knowledge/telescope.png", "knowledge/telescope.txt"
+    api.forge.push(REPO, {large: b"x" * (25 * kb_files.MB + 1), small: b"notes"})
+    await api.sweep(UUID(home.project))
+    assert (await read(web, home.project, large)).status_code == 413
+    assert (await read(web, home.project, small)).content == b"notes"
+    for mode in ("exact", "words"):
+        response = await web.post(
+            ROOT + "/search-files",
+            json={
+                "query": "telescope",
+                "mode": mode,
+                "bases": [home.project],
+                "kind": "file",
+                "limit": 1,
+            },
+        )
+        assert [f["path"] for f in response.json()["files"]] == [small]
+
+
 async def test_runtime_picture_search(web, api, db, home):
     actor = await session(db, home)
     web.headers[RUNTIME_ACTOR_HEADER] = actor.access_credential
@@ -242,6 +264,14 @@ async def test_runtime_picture_search(web, api, db, home):
             assert file["path"] == PATH and file["kb_id"] == home.project
             assert file.get("picture_only", False) == (question == "blue")
             assert file["links"]["incoming"][0]["id"] == "menu"
+        for size in (25 * kb_files.MB, 25 * kb_files.MB + 1):
+            await api.pool.execute(
+                "UPDATE knowledge_files SET size=$1 WHERE path=$2", size, PATH
+            )
+            response = await web.post(
+                f"{ROOT}/search-files", json={"query": "blue", "bases": [home.project]}
+            )
+            assert bool(response.json()["files"]) == (size == 25 * kb_files.MB)
 
 
 async def test_paths_internal_gate_size_and_budget(web, api, db, home):

@@ -30,8 +30,10 @@ import asyncpg
 from orchestrator.schemas.knowledge_bases import KnowledgeSearch, NoteFilters
 from orchestrator.security.knowledge_access import KnowledgeApiError, KnowledgeBase
 from orchestrator.services.kb_files import (
+    AGENT_READ_LIMIT,
     MAX_NOTE_BYTES,
     MB,
+    READ_LIMIT,
     FileBudget,
     Transfer,
     storage_unavailable,
@@ -465,8 +467,8 @@ async def search_embeddings(
             target.result = exc
 
     if note and picture and pictures.same_model(text):
-        await embed(picture)
-        note.result = picture.result
+        await embed(note)
+        picture.result = note.result
     else:
         await asyncio.gather(*(embed(target) for target in (note, picture) if target))
     return note, picture
@@ -677,6 +679,7 @@ async def search_file_index(
     """The project route and the knowledge base API read the same index."""
     if not ids:
         return _FileResults()
+    max_bytes = AGENT_READ_LIMIT if agent else READ_LIMIT
     pattern = mode in _LINE_MODES
     # Fuse before the final cut: second place in both lists can beat either first.
     depth = 50 if picture and mode == "hybrid" else limit
@@ -687,6 +690,7 @@ async def search_file_index(
                 ids,
                 query if pattern else sorted(set(file_words(query).split())),
                 wanted,
+                max_bytes=max_bytes,
                 regex=mode == "regex",
                 files_only=files_only,
                 pictures_seen=mode == "hybrid"
@@ -713,7 +717,13 @@ async def search_file_index(
         start = perf_counter()
         try:
             rows = await find_pictures(
-                db, ids, kb_index.picture_stamp(model), vector, wanted, depth
+                db,
+                ids,
+                kb_index.picture_stamp(model),
+                vector,
+                wanted,
+                depth,
+                max_bytes=max_bytes,
             )
         except asyncpg.UndefinedTableError:
             # During an upgrade the name index may predate the vector table.
