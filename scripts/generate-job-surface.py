@@ -6,8 +6,10 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
+from typing import get_args
 
 from shared.orch_surface.jobs import JOB_DESCRIPTORS
+from shared.orch_surface.jobs.descriptors import CallerKind
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -28,6 +30,7 @@ GROUP_PRESENTATION = {
 
 
 def _typescript() -> str:
+    caller_types = " | ".join(repr(kind) for kind in sorted(get_args(CallerKind)))
     rows = []
     for item in JOB_DESCRIPTORS:
         callers = ", ".join(json.dumps(value) for value in sorted(item.caller_defaults))
@@ -57,7 +60,7 @@ def _typescript() -> str:
         "  | 'job_observability'\n"
         "  | 'job_evidence'\n"
         "  | 'job_workspace';\n"
-        "export type JobToolCaller = 'mcp' | 'officer' | 'session';\n\n"
+        f"export type JobToolCaller = {caller_types};\n\n"
         "export interface GeneratedJobToolDescriptor {\n"
         "  readonly name: string;\n"
         "  readonly group: JobToolGroup;\n"

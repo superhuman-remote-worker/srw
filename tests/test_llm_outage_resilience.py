@@ -270,7 +270,7 @@ class TestDetermineJobStatusLlmUnavailable:
         assert status == "failed"
         assert err is not None
         assert "unavailable" in err.lower()
-        assert "Admin" in err  # actionable operator pointer
+        assert "Settings → Models" in err  # actionable operator pointer
 
     def test_attempts_backstop_fails(self):
         job = _llm_job(_real_outage_ctx(LLM_OUTAGE_MAX_ATTEMPTS, 3600, 60))
@@ -492,6 +492,18 @@ class TestDeterminismFailFast:
         assert status == "failed"
         assert "deterministic" in err.lower()
 
+    def test_a_credential_at_the_cut_does_not_leave_its_first_half(self):
+        """The text is cut at 200 characters, and half a token matches nothing."""
+        head = "Error code: 400 - {'error': {'type': 'bad_request_error'}} "
+        summary = (
+            head.ljust(170, ".") + " https://oauth2:9f86d081884c7d659a2feaa0@git/r"
+        )
+        fp = llm_outage_fingerprint({"error_summary": summary})
+        status, err = determine_job_status(self._job_with_fp(fp, summary), STOP)
+        assert status == "failed"
+        assert "bad_request_error" in err
+        assert "9f86" not in err
+
     def test_first_400_still_pauses(self):
         status, err = determine_job_status(self._job_with_fp(None, MINIMAX_400), STOP)
         assert status == "paused"
@@ -536,6 +548,12 @@ CODEX_503 = (
     "Error code: 503 - {'error': {'message': 'auth_unavailable: no auth "
     "available (providers=codex, model=gpt-5.6-sol)', 'type': 'server_error', "
     "'code': 'internal_server_error'}}"
+)
+
+
+COOLDOWN_SUMMARY = (
+    "Model 'claude-opus-5' in quota cooldown (all credentials cooling down); "
+    "resets in ~0.1h"
 )
 
 
@@ -592,6 +610,16 @@ class TestLlmOutageRepeatKey:
             is None
         )
 
+    def test_quota_cooldown_excluded(self):
+        # The agent words a cooldown without "429" or "rate limit", so only the
+        # classification tells it apart from a repeating 5xx.
+        assert (
+            llm_outage_repeat_key(
+                {"error_summary": COOLDOWN_SUMMARY, "classification": "cooldown"}
+            )
+            is None
+        )
+
     def test_no_text_returns_none(self):
         assert llm_outage_repeat_key({}) is None
 
@@ -627,7 +655,7 @@ class TestRepeatGiveUp:
         status, err = determine_job_status(job, STOP)
         assert status == "failed"
         assert str(LLM_OUTAGE_REPEAT_CEILING) in err
-        assert "Admin" in err  # actionable operator pointer
+        assert "Settings → Models" in err  # actionable operator pointer
 
     def test_first_failure_pauses(self):
         job = self._job(CODEX_503, repeats=0, key=None)
@@ -666,6 +694,18 @@ class TestRepeatGiveUp:
         )
         status, err = determine_job_status(job, STOP)
         assert status == "paused"
+
+    def test_quota_cooldown_streak_never_gives_up(self):
+        # Waiting is the only thing that clears a quota window; the duration and
+        # attempt ceilings still bound it.
+        job = self._job(
+            COOLDOWN_SUMMARY,
+            repeats=LLM_OUTAGE_REPEAT_CEILING + 1,
+            extra={"classification": "cooldown", "retry_after_seconds": 360},
+        )
+        status, err = determine_job_status(job, STOP)
+        assert status == "paused"
+        assert err is None
 
     def test_message_prefers_the_initial_error(self):
         # The retry storm's LAST error is a symptom; the FIRST is the cause.

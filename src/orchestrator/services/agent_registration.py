@@ -87,6 +87,7 @@ from orchestrator.services.session_runtime_admission import (
     thread_runtime_refusal_detail,
 )
 from orchestrator.services.stateless_workspace_gate import thread_metadata_object
+from shared.peer_messages import waiting_for_job
 from shared.run_queue import LANE_PINNED
 from shared.session_subagent_batch import (
     SESSION_SUBAGENT_BATCH_SETTLE_CONTRACT,
@@ -782,12 +783,30 @@ async def agent_heartbeat(
                     # (a completed todo), so it needs them locally.
                     _hb_qr = _hb_ctx.get("queued_replies")
                     queued_replies = _hb_qr if isinstance(_hb_qr, list) else []
+                else:
+                    # Deleted under the agent. "cancelled" is the word every SRW
+                    # agent image stops a run for; a word of its own would let
+                    # the older ones run on.
+                    job_status = "cancelled"
             except Exception:
                 # Never fail a heartbeat over this — a missing job_status just
                 # degrades to the old push-only behaviour.
                 job_status = None
                 pending_guidance = None
                 queued_replies = None
+
+        # Messages of other running agents, in a field of their own: an agent
+        # from before does not know it, so it never shows one as a person's.
+        # None means "no information", as above.
+        peer_messages: list[dict[str, str]] | None = None
+        if heartbeat.current_job_id:
+            try:
+                async with postgres_db.acquire() as conn:
+                    peer_messages = await waiting_for_job(
+                        conn, heartbeat.current_job_id
+                    )
+            except Exception:
+                logger.debug("peer messages of a job not read", exc_info=True)
 
         # A pinned session's fan-out switch (P5). Best-effort like the rest:
         # an absent pair means "no change" to the agent, never "off".
@@ -811,6 +830,7 @@ async def agent_heartbeat(
             "job_status": job_status,
             "pending_guidance": pending_guidance,
             "queued_replies": queued_replies,
+            "peer_messages": peer_messages,
             **advertisement,
         }
     except HTTPException:

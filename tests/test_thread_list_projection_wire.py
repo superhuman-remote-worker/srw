@@ -170,7 +170,11 @@ def test_list_projects_settled_permanent_cleanup_without_failing_other_rows(
     assert "_stateless_workspace_retirement_settled" not in response.text
     assert "6a5b7eb8-ba34-4179-884d-7da1bee7bcc8" not in response.text
     store.list_threads.assert_awaited_once_with(
-        user_id="owner-1", project_id=None, status=None, include_other_users=False
+        user_id="owner-1",
+        project_id=None,
+        status=None,
+        include_other_users=False,
+        token_project_id=None,
     )
 
 

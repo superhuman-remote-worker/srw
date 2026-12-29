@@ -31,9 +31,18 @@ which stages the agent's changes to it for review; the level is chosen at
 creation. Use the focused protected-cloud guide before relying on it.
 
 A new chat (**New chat** in the rail) starts a session too: type and send,
-and the session starts with the defaults. **Settings** in a new chat's header
-opens the same **New Session** form and carries the typed text into the
-session it creates.
+and the session starts with the defaults. The line above the message box names
+the project and the workspace the session will use; both can be changed there.
+The project is the one on screen when the chat was opened from a project (its
+**New chat** button, or **New chat** in the rail while its page is open),
+otherwise the project of the user's last session, otherwise their only project
+besides the personal one, otherwise the personal project. **New Session** and
+**New Job** start with the same project. A Container named with "because this
+Expert uses a shell" means the default would have been Virtual, but the
+expert runs commands, which Virtual cannot. If the user has never connected
+their cloud, the line also offers to connect it; until then new sessions start
+without it. **Settings** in a new chat's header opens the same **New Session**
+form and carries the typed text into the session it creates.
 
 ## What the session agent can do
 
@@ -99,13 +108,20 @@ deployment authorization.
 
 ## The chat view
 
-- **Composer**: attach files (documents, images, audio, video — drag-and-drop
-  and paste work too; on mobile you can take a photo), and use slash commands.
-  Typing `/` opens a menu that lists only the commands this session supports:
-  `/compact` (condense the conversation), `/done` (end the session), `/undo`
-  (revert the last turn's file changes; needs a workspace with file history),
-  `/auto`, `/readonly`, `/autonomous`, `/silent`, `/verbose`, and `/rewind`
-  where the session offers it.
+- **Session help** opens from **Help** beside Attach, the question mark on
+  phones, or `/help` in the message field. It works before the first message
+  and never starts a turn. The guide lists all commands. Once connected, it
+  marks commands the current session does not support as **Unavailable here**.
+- **Slash commands** appear when you start a message with `/`. The menu
+  offers only commands available here. Use ↑ and ↓ to choose, Tab or a tap
+  to insert, then Enter on desktop or the action button on a phone to run.
+  `/done` ends the session. If files in a cloud folder are not uploaded yet,
+  it names them and asks before it ends without them. `/undo` reverts the last turn's file changes in
+  a workspace with file history. `/rewind` opens the picker for an earlier
+  conversation point. `/upgrade-workspace` requests a larger workspace.
+  `/auto`, `/readonly` and `/autonomous` change the permission mode.
+  `/silent` and `/verbose` control reasoning and tool detail.
+- **Compaction** frees space for the current conversation.
   `/compact` takes optional focus text (`/compact keep the pricing decisions`).
   Sent while the agent is still replying, it waits and runs after that reply.
   Compaction also happens automatically when the **CTX** bar above the
@@ -115,15 +131,30 @@ deployment authorization.
   Compaction is a context-window operation, not a durable-recording answer;
   questions about future recall or preserving a project decision require the
   focused **Memory and knowledge** guide.
+- **Attachments** can include documents, images, audio and video. Use Attach,
+  drag and drop, paste or take a photo on mobile.
 - **Voice**: a mic button dictates your message (speech-to-text), and
   finished agent replies have a read-aloud button. Both depend on your
   deployment having voice models configured; the voice and speaking style are
   set in Settings.
-- **Send / Stop**: the send button becomes a stop button while the agent is
-  working — interrupt it anytime.
+- **While the agent works**, use **Queue** for a separate task or **Steer**
+  where available to guide the next step. If the turn finishes before the
+  agent picks up a steer, it joins the queue. The ↵ mark indicates the
+  desktop Enter action. **Stop** interrupts the turn and pauses the queue.
+- **Prompt history** starts with editable waiting messages, then earlier
+  prompts in this session. Use ↑ at the beginning of the message, ↓ to
+  move forward and Escape to restore the draft. Saving a pending edit
+  updates the original message in place.
 - **Progress**: a collapsible checklist shows the agent's current todos; a
   token-usage panel shows context fill; reasoning and tool calls can be
   expanded or collapsed.
+- **Cost**: the figure at the right of the line above the message box is what
+  this session's model calls have cost so far, about 3 minutes behind. Pressing
+  it says what it covers. A dash means that the cost is unknown (most often:
+  no price is set for the model), not that it was free. **Settings → Usage**
+  shows everything the user's own sessions and jobs used, by model and
+  project. The agent has no tool that reads a cost: when the user asks what a
+  chat or a day cost, name these two places instead of guessing.
 - **Chat display**: whether reasoning blocks and tool calls start expanded or
   collapsed, the reading width, the text size, and how officer logs fold are
   set in **Settings → General → Chat display**, not inside the session. They
@@ -161,7 +192,9 @@ deployment authorization.
 2. In its **Settings** tab, change **Workspace**, permission mode, narration,
    model, temperature, or the model's supported reasoning level. The **Tools**
    and **Connectors** sections are in the same tab. The live pane has no
-   Advanced tab.
+   Advanced tab. A model of another family starts with its own defaults: a
+   line under the model says how many settings were reset, and **Undo** brings
+   them back. New Job, New Session and the Expert editor do the same.
 3. Enable the tool category the task needs, such as **Browser**, **Shell**,
    **Canvas**, or **Job Control**. The panel shows the session's resolved
    categories and a reason for unavailable or locked choices. Browser and
@@ -200,3 +233,6 @@ Sessions idle out after a period of inactivity (default 30 minutes) but are
 not lost: resume any session from the Sessions list. Ended sessions show a
 resume card in the chat. Rename sessions inline from the list or chat header;
 delete them from the list.
+
+If a session says that its VM failed, opening it again does not help: end the
+session and resume it, and it starts with a new VM.

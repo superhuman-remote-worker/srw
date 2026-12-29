@@ -9,15 +9,12 @@ never caller turns.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+
+from shared.live_voice.schema import CHECKING_PHRASES, PERSON_PHRASES
 from voice_gateway.engines.cascade.settings import LANGUAGE_NAMES
 
 DELEGATE_TOOL = "delegate"
-#: The holding sentences the rules prescribe, per language (checking, asking
-#: for a person); the engine keeps their audio ready, so they play at once.
-HOLDING_PHRASES = {
-    "de": ("Einen Moment, ich schaue nach.", "Einen Moment, ich frage nach."),
-    "en": ("One moment, I'll check.", "One moment, I'll ask."),
-}
 #: What the voice must not say before the answer is back, per language.
 _HANDOVER_WORDS = {
     "de": '"Ich verbinde Sie", "Ich leite das weiter"',
@@ -34,13 +31,15 @@ Answer only what was asked, in one or two short sentences, from the facts.
 # Handing a request on
 You cannot look anything up, book, change, cancel, connect the call or pass \
 on a message yourself: only the back office can, through the tool `{tool}`. \
-Whenever the caller needs any of that, or data the facts do not hold, call \
-`{tool}` in the same reply. When the caller leaves a message for someone, \
-call it right away with that message; ask for a missing name or number only \
-after.
+Whenever the caller needs any of that, or asks something the facts do not \
+answer, call `{tool}` in the same reply, whatever the question is about: the \
+back office can find out anything, general knowledge too. Never say that you \
+do not know or cannot help before it has answered. When the caller leaves a \
+message for someone, call it right away with that message; ask for a missing \
+name or number only after.
 With that call, say at most one short sentence, and only that you are \
-checking or asking: "{holding[0]}", or when the caller \
-wants a person, "{holding[1]}" Never add a second holding \
+checking or asking: {checking}, or when the caller \
+wants a person, {person} Never add a second holding \
 sentence. Until the answer is back, never guess it, and never say that \
 you connect, put through, forward or pass on anything ({handover}): \
 whether that happens is decided by the answer. Never say that \
@@ -97,15 +96,41 @@ _OPEN_QUOTES = '"„“«'
 _CLOSE_QUOTES = '"“”»'
 
 
-def system_prompt(instructions: str, language: str, extra: str = "") -> str:
+def system_prompt(
+    instructions: str,
+    language: str,
+    extra: str = "",
+    *,
+    checking: Sequence[str] | None = None,
+    person: Sequence[str] | None = None,
+) -> str:
+    """``checking`` and ``person``: the voice's ``checking_phrases`` and
+    ``person_phrases``, None for the language's own."""
+    if checking is None:
+        checking = CHECKING_PHRASES[language]
+    if person is None:
+        person = PERSON_PHRASES[language]
+    person_rule = _one_of(person)
+    if not person_rule.endswith(('."', '!"', '?"')):
+        person_rule += "."  # it ends the rule's sentence
     rules = ENGINE_RULES.format(
         language=LANGUAGE_NAMES[language],
         tool=DELEGATE_TOOL,
-        holding=HOLDING_PHRASES[language],
+        checking=_one_of(checking),
+        person=person_rule,
         handover=_HANDOVER_WORDS[language],
     )
     parts = [rules.strip(), extra.strip(), instructions.strip()]
     return "\n\n".join(p for p in parts if p)
+
+
+def _one_of(phrases: Sequence[str]) -> str:
+    if not phrases:
+        return "in your own words"
+    quoted = ", ".join(f'"{p}"' for p in phrases)
+    return (
+        quoted if len(phrases) == 1 else f"one of these, not always the same: {quoted}"
+    )
 
 
 def delegate_schema() -> dict:
@@ -145,13 +170,25 @@ def exact_words(content: str) -> str | None:
     return words or None
 
 
+#: How a note begins that the voice keeps in mind and does not say.
+FOR_LATER = "Back office note for later replies (do not answer it now): "
+#: A request another voice handed on before this one took over the talk.
+STILL_OPEN = FOR_LATER + (
+    "the back office is already working on this request and its answer will "
+    "follow, do not hand it on again: "
+)
+#: What a voice is told that takes over in the middle of a reply.
+BROKE_OFF = (
+    "A technical fault cut your last reply off after these words. Go on from "
+    "there in one or two short sentences, without repeating what you said and "
+    "without mentioning the fault."
+)
+
+
 def note(kind: str, content: str) -> str:
     """A job append as the voice LLM reads it."""
     if kind == "thinking":
-        return (
-            "Back office note for later replies (do not answer it now): "
-            + content.strip()
-        )
+        return FOR_LATER + content.strip()
     if kind == "instructions":
         return "Back office instruction, follow it now: " + content.strip()
     return (

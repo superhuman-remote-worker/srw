@@ -538,6 +538,17 @@
             "$ref": "#/$defs/SecretValue"
           }
         },
+        "toolSelection": {
+          "description": "Linked MCP connector's current selection. Edit through its connector.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["mode", "names", "revision"],
+          "properties": {
+            "mode": {"enum": ["all", "selected"]},
+            "names": {"type": "array", "uniqueItems": true, "items": {"type": "string"}},
+            "revision": {"type": "integer", "minimum": 1}
+          }
+        },
         "access": {
           "enum": [
             "ReadOnly",
@@ -608,6 +619,15 @@
         "connectors": {
           "$ref": "#/$defs/ConnectorMap"
         },
+        "voice": {
+          "description": "The voice a live-session Job speaks with: a stored voice (an Expert whose SRW configuration has driver: live) or one written out here. It takes the place of the engine and the prompt in the live entry of the Job's Expert, both together; the Expert keeps its persona, facts and greeting. Omit it for the Expert's own voice, then the model of the line. Requires liveSession.",
+          "$ref": "#/$defs/ExpertSelection"
+        },
+        "voicePrompt": {
+          "description": "What the voice should know for this Job, added after the persona and the facts of its Expert. The agent behind the voice reads it too. Plain text. Requires liveSession.",
+          "type": "string",
+          "minLength": 1
+        },
         "session": {
           "description": "The live session a live-session Job starts in: an alias of connectors (a live connector) and the provider's session id.",
           "type": "object",
@@ -621,6 +641,12 @@
         "network": {
           "description": "The network of the Job's workspace: no-internet reaches only the cluster's own services, internet-only also the public internet, home-allowed also private and LAN addresses. Omit it for the Project's default, then the installation's. Anyone may choose a narrower network than the default; only an administrator may choose a wider one. A network without internet is refused for a VM workspace and for a generic image's workspace.",
           "enum": ["no-internet", "internet-only", "home-allowed"]
+        },
+        "memory": {
+          "description": "The memory the Job starts with, by name or ID: one of its Project's memories. The Job goes on as whoever it belongs to, reads it and writes it. It attaches the Project's memory connector by itself. Omit it for nobody in particular.",
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
         }
       }
     },
@@ -861,6 +887,99 @@
         }
       }
     },
+    "OfficerAutomation": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "schedule": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["cron"],
+          "properties": {
+            "cron": {"type": "string", "minLength": 1, "maxLength": 200},
+            "timezone": {"type": "string", "maxLength": 64}
+          }
+        },
+        "enabled": {"type": "boolean"},
+        "expert": {"$ref": "#/$defs/Name"},
+        "expertName": {"$ref": "#/$defs/NonemptyString"},
+        "expertId": {"$ref": "#/$defs/NonemptyString"},
+        "workspace": {
+          "oneOf": [
+            {"$ref": "#/$defs/NullableAlias"},
+            {"$ref": "#/$defs/WorkspaceBinding"}
+          ]
+        },
+        "connectors": {
+          "oneOf": [
+            {"$ref": "#/$defs/AliasList"},
+            {
+              "type": "object",
+              "propertyNames": {"$ref": "#/$defs/Name"},
+              "additionalProperties": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["ref"],
+                "properties": {
+                  "ref": {
+                    "oneOf": [
+                      {"$ref": "#/$defs/Ref"},
+                      {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["uid"],
+                        "properties": {"uid": {"$ref": "#/$defs/NonemptyString"}}
+                      }
+                    ]
+                  }
+                }
+              }
+            }
+          ]
+        },
+        "prompt": {"$ref": "#/$defs/NonemptyString"},
+        "config": {"type": "object"},
+        "network": {"enum": ["no-internet", "internet-only", "home-allowed"]},
+        "maxFiresPerDay": {"type": "integer", "minimum": 1, "maximum": 10000},
+        "catchupWindowSeconds": {"type": "integer", "minimum": 0, "maximum": 604800},
+        "name": {"type": "string", "minLength": 1, "maxLength": 200},
+        "description": {"type": "string", "maxLength": 2000},
+        "autonomy": {"enum": ["full", "review", "partial", "guided", "dependent"]},
+        "priority": {"type": "integer", "minimum": 0, "maximum": 10},
+        "maxChainDepth": {"type": "integer", "minimum": 1, "maximum": 100}
+      },
+      "not": {
+        "anyOf": [
+          {"required": ["expert", "expertName"]},
+          {"required": ["expert", "expertId"]},
+          {"required": ["expertName", "expertId"]}
+        ]
+      }
+    },
+    "ProjectOfficer": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "state": {"enum": ["Active", "Held"]},
+        "memory": {
+          "description": "The memory of the officer, by name or ID; null for none. A new officer without it gets one of its own, named like the officer. An officer that exists keeps the memory it has when it is omitted, also when an earlier version of the document named one.",
+          "oneOf": [
+            {"type": "null"},
+            {"type": "string", "minLength": 1, "maxLength": 200}
+          ]
+        },
+        "notices": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "woken": {"type": "boolean"},
+            "stillRunningHours": {"type": "integer", "minimum": 1, "maximum": 720}
+          }
+        },
+        "wake": {"$ref": "#/$defs/OfficerAutomation"},
+        "worker": {"$ref": "#/$defs/OfficerAutomation"}
+      }
+    },
     "ProjectSpec": {
       "type": "object",
       "additionalProperties": false,
@@ -900,6 +1019,11 @@
         },
         "defaults": {
           "$ref": "#/$defs/ProjectDefaults"
+        },
+        "officers": {
+          "type": "object",
+          "propertyNames": {"$ref": "#/$defs/Name"},
+          "additionalProperties": {"$ref": "#/$defs/ProjectOfficer"}
         },
         "team": {
           "type": "object",

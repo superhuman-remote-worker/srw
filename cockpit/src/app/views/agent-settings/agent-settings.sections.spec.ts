@@ -1,7 +1,7 @@
 import {beforeAll, describe, expect, it} from 'vitest';
 import {Component, signal, ɵresolveComponentResources} from '@angular/core';
 import {TestBed} from '@angular/core/testing';
-import {TranslocoTestingModule} from '@jsverse/transloco';
+import {TranslocoService, TranslocoTestingModule} from '@jsverse/transloco';
 import en from '../../../assets/i18n/en.json';
 import {AgentSettingsComponent, changedLeaves} from './agent-settings.component';
 import {ModelService} from '../../core/services/model.service';
@@ -218,6 +218,21 @@ describe("AgentSettingsComponent — merging the groups' overrides", () => {
     expect(advanced).toEqual({llm: {temperature: 0.2}, interactive: {idle_timeout_minutes: 30}});
   });
 
+  it("clears the template's own values a model change replaced, in the Expert part only", () => {
+    const host = stubbed({modelGroup: {llm: {model: 'm2'}}});
+    Object.assign(host.modelGroup!, {inferenceReset: {cleared: () => ({llm: {temperature: null}})}});
+    expect(host.getExpertOverrides()).toEqual({llm: {model: 'm2', temperature: null}});
+    expect(host.getOverrides()).toEqual({llm: {model: 'm2'}});
+  });
+
+  it("a new template's config pins no inference value: the form inherits it", () => {
+    const {host} = mount({});
+    const prefill = vi.fn();
+    (host as unknown as Record<string, unknown>)['advancedAccordion'] = {prefillFromConfig: prefill};
+    host.prefillFromConfig({llm: {temperature: 0, reasoning_level: 'high'}});
+    expect(prefill).toHaveBeenCalledExactlyOnceWith({});
+  });
+
   it('puts the idle timeout beside the task groups in the task overrides', () => {
     const host = stubbed({
       executionGroup: {autonomy: 'full', interactive: {narration: 'on'}},
@@ -227,5 +242,41 @@ describe("AgentSettingsComponent — merging the groups' overrides", () => {
       autonomy: 'full',
       interactive: {narration: 'on', idle_timeout_minutes: 30},
     });
+  });
+});
+
+describe('AgentSettingsComponent connectors summary', () => {
+  beforeAll(async () => {
+    await ɵresolveComponentResources(() => Promise.resolve(''));
+  });
+
+  const row = (name: string, extra: Record<string, unknown> = {}) => ({id: name, name, type: 'postgresql', ...extra});
+  function summary(inputs: Record<string, unknown>, memory: {id: string; name: string} | null) {
+    configure(AgentSettingsComponent);
+    TestBed.inject(TranslocoService).setTranslation(en, 'en');
+    const fixture = TestBed.createComponent(AgentSettingsComponent);
+    for (const [name, value] of Object.entries(inputs)) {
+      Object.defineProperty(fixture.componentInstance, name, {value: () => value});
+    }
+    Object.defineProperty(fixture.componentInstance, 'datasourcesQuery', {value: () => ({
+      selectedList: () => [row('orders'), ...(memory ? [row('Family Memory', {type: 'project_memory', managed_key: 'project-memory:p1'})] : [])],
+      getMemory: () => memory,
+    })});
+    const text = fixture.componentInstance.connectorsSummary();
+    TestBed.resetTestingModule();
+    return text;
+  }
+
+  it('says who the agent is while the section is closed, and counts the memory as no connector', () => {
+    const connectors = summary({mode: 'session'}, null);
+    expect(connectors).toContain('orders');
+    expect(summary({mode: 'session'}, {id: 'a', name: 'Anna'})).toBe(`Memory: Anna · ${connectors}`);
+  });
+
+  it('names the memory of a running session, unless it was deleted', () => {
+    const live = (deleted: boolean) =>
+      summary({mode: 'live', sessionMemory: {id: 'a', name: 'Anna', deleted}}, null);
+    expect(live(false)).toMatch(/^Memory: Anna · /);
+    expect(live(true)).not.toContain('Anna');
   });
 });

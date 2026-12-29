@@ -23,6 +23,7 @@ from orchestrator.services.job_workspace_history_cleanup import (
     reclaim_job_workspace_history,
 )
 from tests import test_container_recovery_cleanup_real_postgres as recovery
+from tests.test_container_idle_wait_real_postgres import write_past_the_guards
 from tests.test_non_pinned_workspace_lifecycle_real_postgres import (
     _create_settled_authoritative_runtime,
     _execute_pre_0195,
@@ -53,6 +54,7 @@ async def test_settled_recovery_cancel_supersedes_then_purges_exact_retained_pvc
             delete_workspace=AsyncMock(side_effect=AssertionError("untyped cleanup")),
             trigger_dispatch=Mock(side_effect=AssertionError("automatic replay")),
             probe=AsyncMock(return_value=False),
+            workspace_has_ended=AsyncMock(return_value=True),
             completion_command_id=runner.command_id,
             completion_finalizing_by=runner.owner,
         )
@@ -968,14 +970,14 @@ async def test_job_history_is_not_settled_while_a_workspace_resource_survives(
     db, caplog
 ):
     caplog.set_level(logging.WARNING, logger=job_history.__name__)
-    owner, _runtime, successor, p, _intent = await let_go_then_new_pod(db, "deleted")
+    owner, _runtime, successor, p, intent = await let_go_then_new_pod(db, "deleted")
     assert await db.cancel_job(owner.id)
     await settle_terminal(
         db, UUID(owner.id), successor, p.workspace_cleanup_location(owner)
     )
     p.capture_workspace_teardown_identity = AsyncMock(
         return_value=WorkspaceTeardownIdentity(
-            pod_uid=None, pvc_uid=str(uuid4()), service_uid=None
+            pod_uid=None, pvc_uid=str(intent["pvc_uid"]), service_uid=None
         )
     )
 
@@ -1140,9 +1142,43 @@ async def test_a_job_terminal_reclaim_removes_the_claim_its_let_go_pod_left_behi
 
 
 @pytest.mark.asyncio
-async def test_a_claim_no_pod_of_the_job_recorded_still_blocks_its_terminal_reclaim(
+async def test_a_claim_no_record_of_the_job_names_stays_and_the_job_can_be_deleted(
     db, caplog
 ):
+    """It is not the job's own, as after a restore from a backup."""
+    another = str(uuid4())
+    (
+        owner,
+        _runtime,
+        successor,
+        p,
+        resources,
+        _intent,
+        terminal,
+    ) = await ended_on_a_pod_without_a_claim(db, another)
+    caplog.set_level(logging.WARNING, logger=PROVISIONER_LOGGER)
+
+    outcome = await p.reconcile_workspace_cleanup_intent(
+        owner,
+        expected_runtime_incarnation=successor,
+        intent_generation=int(terminal["intent_generation"]),
+    )
+
+    assert outcome.settled
+    [warning] = leftover_claim_warnings(caplog, "")
+    assert f"leaves volume claim pvc-{owner.pod_name}" in warning
+    assert await reclaim_job_workspace_history(db, p, owner.id) is True
+    assert await db.job_workspace_delete_blocker(owner.id) is None
+    assert await db.delete_job(owner.id) is True
+    assert resources["pvc"].metadata.uid == another
+
+
+@pytest.mark.asyncio
+async def test_a_claim_no_pod_is_known_to_have_used_blocks_the_end_of_an_old_job(
+    db, caplog
+):
+    """A job from before creations were recorded: nothing says whose claim it
+    is, or what is in it."""
     unrecorded = str(uuid4())
     (
         owner,
@@ -1153,6 +1189,18 @@ async def test_a_claim_no_pod_of_the_job_recorded_still_blocks_its_terminal_recl
         _intent,
         terminal,
     ) = await ended_on_a_pod_without_a_claim(db, unrecorded)
+    await write_past_the_guards(
+        db,
+        "DELETE FROM managed_repository_workspace_creation_reservations "
+        "WHERE owner_id=$1",
+        UUID(owner.id),
+    )
+    await write_past_the_guards(
+        db,
+        "DELETE FROM managed_repository_workspace_cleanup_intents "
+        "WHERE owner_id=$1 AND resource_policy='preserve'",
+        UUID(owner.id),
+    )
     caplog.set_level(logging.WARNING, logger=PROVISIONER_LOGGER)
 
     outcome = await p.reconcile_workspace_cleanup_intent(

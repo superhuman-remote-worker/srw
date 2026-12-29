@@ -67,7 +67,8 @@ describe('legion.model against fixtures/legion.json', () => {
       if (century.officer) expect(states.has(century.officer.state)).toBe(true);
       for (const unit of century.units) {
         expect(states.has(unit.state)).toBe(true);
-        expect([null, 'asleep', 'waking', 'releasing', 'held']).toContain(unit.workspace);
+        expect([null, 'asleep', 'waking', 'releasing', 'held', 'volume_missing', 'volume_replaced'])
+          .toContain(unit.workspace);
       }
     }
   });

@@ -1,6 +1,6 @@
 """Authoritative capability and risk contract for the SRW MCP server.
 
-The function signatures in :mod:`orchestrator.mcp.server` remain the source of
+The function signatures in :mod:`mcp_server.server` remain the source of
 the protocol input/output schemas. This manifest is the authority for tool
 identity, REST mapping, authorization intent, side effects, retry semantics,
 and MCP risk annotations. Server registration fails if a tool has no entry.
@@ -98,6 +98,12 @@ def _read(
     )
 
 
+_JOB_CREATION_RETRY = (
+    "asks again with the same idempotency key after an ambiguous post-send "
+    "timeout, so a lost answer never creates a second job"
+)
+
+
 def _mutation(
     name: str,
     operation: str,
@@ -107,6 +113,9 @@ def _mutation(
     destructive: bool = False,
     idempotent: bool = False,
     open_world: bool = False,
+    retry_policy: str = (
+        "single attempt; ambiguous post-send timeout is reported as outcome unknown"
+    ),
 ) -> ToolCapability:
     return ToolCapability(
         name=name,
@@ -116,9 +125,7 @@ def _mutation(
         read_only=False,
         destructive=destructive,
         idempotent=idempotent,
-        retry_policy=(
-            "single attempt; ambiguous post-send timeout is reported as outcome unknown"
-        ),
+        retry_policy=retry_policy,
         open_world=open_world,
     )
 
@@ -166,7 +173,10 @@ _READ_CAPABILITIES = (
     _read("get_job_progress", "GET /api/jobs/{job_id}/progress"),
     _read("list_job_evidence", "GET /api/jobs/{job_id}/evidence"),
     _read("read_job_evidence", "GET /api/jobs/{job_id}/evidence/{evidence_id}"),
-    _read("get_job_completion_report", "GET /api/jobs/{job_id}/completion-report"),
+    _read(
+        "get_job_completion_report",
+        "GET /api/jobs/{job_id}/result + /completion-report",
+    ),
     _read("get_job_run_record", "GET /api/jobs/{job_id}/run-record"),
     _read("get_job_stats", "GET /api/stats/jobs"),
     _read("get_agent_stats", "GET /api/stats/agents", authorization=_ADMIN_AUTH),
@@ -213,10 +223,13 @@ _READ_CAPABILITIES = (
     _read("list_todo_archives", "GET /api/jobs/{job_id}/todos/archives"),
     _read("get_todo_archive", "GET /api/jobs/{job_id}/todos/archives/{filename}"),
     _read("get_audit_timerange", "GET /api/jobs/{job_id}/audit/timerange"),
-    _read("get_knowledge_summary", "GET /api/projects/{project_id}/knowledge/summary"),
-    _read("list_knowledge_notes", "GET /api/projects/{project_id}/knowledge"),
-    _read("get_knowledge_note", "GET /api/projects/{project_id}/knowledge/{note_id}"),
-    _read("search_knowledge", "POST /api/projects/{project_id}/knowledge/search"),
+    _read(
+        "get_knowledge_summary",
+        "GET /api/knowledge/bases/{kb_id} and GET /api/knowledge/bases/{kb_id}/notes?limit=5",
+    ),
+    _read("list_knowledge_notes", "GET /api/knowledge/bases/{kb_id}/notes"),
+    _read("get_knowledge_note", "GET /api/knowledge/bases/{kb_id}/notes/{note_id}"),
+    _read("search_knowledge", "POST /api/knowledge/search"),
     _read("list_projects", "GET /api/projects"),
     _read("get_project", "GET /api/projects/{project_id}"),
     _read("list_project_jobs", "GET /api/projects/{project_id}/jobs"),
@@ -230,7 +243,10 @@ _READ_CAPABILITIES = (
     _read("list_sudo_requests", "GET /api/sudo/requests"),
     _read("list_message_threads", "GET /api/jobs/{job_id}/messages"),
     _read("get_message_thread", "GET /api/jobs/{job_id}/messages (client filter)"),
-    _read("list_officers", "GET /api/officers"),
+    _read(
+        "list_officers", "GET /api/officers or GET /api/projects/{project_id}/officers"
+    ),
+    _read("get_officer", "GET /api/projects/{project_id}/officers/{name}"),
     _read(
         "get_project_officer",
         "GET /api/projects/{project_id}/officer + "
@@ -309,6 +325,13 @@ _MUTATION_CAPABILITIES = (
         "create_job",
         "POST /api/jobs",
         "creates a job/repository and triggers automatic dispatch",
+        retry_policy=_JOB_CREATION_RETRY,
+    ),
+    _mutation(
+        "schedule_job",
+        "POST /api/scheduled-jobs",
+        "stores a job that starts once by itself at a set time",
+        retry_policy=_JOB_CREATION_RETRY,
     ),
     _mutation(
         "delete_job",
@@ -354,6 +377,7 @@ _MUTATION_CAPABILITIES = (
         "POST /api/projects/{project_id}/jobs",
         "creates a project job/repository branch and triggers automatic dispatch",
         authorization=_EDITOR_AUTH,
+        retry_policy=_JOB_CREATION_RETRY,
     ),
     _mutation(
         "update_project",
@@ -424,28 +448,22 @@ _MUTATION_CAPABILITIES = (
     ),
     _mutation(
         "update_knowledge_note",
-        "PATCH /api/projects/{project_id}/knowledge/{note_id}",
-        "changes knowledge-note status/tags in both stores",
+        "PATCH /api/knowledge/bases/{kb_id}/notes/{note_id}",
+        "changes note status or tags in Git and refreshes the index",
         authorization=_EDITOR_AUTH,
         idempotent=True,
     ),
     _mutation(
         "delete_knowledge_note",
-        "DELETE /api/projects/{project_id}/knowledge/{note_id}",
-        "hard-deletes a knowledge note from both stores",
+        "DELETE /api/knowledge/bases/{kb_id}/notes/{note_id}",
+        "deletes a note that can be restored from history",
         authorization=_EDITOR_AUTH,
         destructive=True,
     ),
     _mutation(
-        "export_knowledge",
-        "POST /api/projects/{project_id}/knowledge/export",
-        "writes an Obsidian-compatible export artifact",
-        authorization=_EDITOR_AUTH,
-    ),
-    _mutation(
         "reindex_knowledge",
-        "POST /api/projects/{project_id}/knowledge/reindex",
-        "rebuilds or refreshes the project knowledge index",
+        "POST /api/knowledge/bases/{kb_id}/reindex",
+        "schedules a refresh of the project knowledge index",
         authorization=_EDITOR_AUTH,
     ),
     _mutation(
@@ -519,16 +537,6 @@ _MUTATION_CAPABILITIES = (
         open_world=True,
     ),
     _mutation(
-        "commission_officer",
-        "POST /api/projects/{project_id}/officer/commission",
-        "starts a standing project officer with his own pod that wakes, "
-        "dispatches worker jobs and spends tokens until decommissioned",
-        authorization=(
-            _OWNER_AUTH + "; unattended_operations grant enforced server-side"
-        ),
-        open_world=True,
-    ),
-    _mutation(
         "decommission_officer",
         "POST /api/projects/{project_id}/officer/decommission",
         "ends the officer's session and leaves the post vacant; jobs keep running",
@@ -537,14 +545,14 @@ _MUTATION_CAPABILITIES = (
     ),
     _mutation(
         "hold_officer",
-        "POST /api/projects/{project_id}/officer/hold",
+        "POST /api/projects/{project_id}/officer/hold or POST /api/projects/{project_id}/officers/{name}/hold",
         "pauses the officer: no wakes or dispatches until released",
         authorization=_OWNER_AUTH,
         idempotent=True,
     ),
     _mutation(
         "release_officer",
-        "POST /api/projects/{project_id}/officer/release",
+        "POST /api/projects/{project_id}/officer/release or POST /api/projects/{project_id}/officers/{name}/release",
         "lifts the officer's maintenance hold; queued events reach him",
         authorization=_OWNER_AUTH,
         idempotent=True,
@@ -557,7 +565,8 @@ _MUTATION_CAPABILITIES = (
     _mutation(
         "end_persistent_thread",
         "DELETE /api/persistent/threads/{thread_id}",
-        "ends a session; permanent=true also deletes its durable record",
+        "ends a session; permanent=true also deletes its durable record; "
+        "force=true stops a running turn and gives up files not uploaded yet",
         destructive=True,
     ),
     _mutation(
@@ -585,10 +594,10 @@ WORKFLOW_DECISIONS: tuple[WorkflowDecision, ...] = (
     ),
     WorkflowDecision(
         "job accept/reject review actions",
-        "POST /api/jobs/{id}/accept|reject",
-        "required",
+        "POST /api/jobs/{job_id}/accept|reject",
+        "superseded",
         _EDITOR_AUTH,
-        "review semantics are not equivalent to approve/resume and need a designed tool",
+        "accept_job_diff and reject_job_diff decide the job's project-folder diff",
     ),
     WorkflowDecision(
         "job export",

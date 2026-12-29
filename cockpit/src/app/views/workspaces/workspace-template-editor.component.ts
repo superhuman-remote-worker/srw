@@ -1,19 +1,18 @@
 import {Component, OnInit, computed, inject, signal} from '@angular/core';
-import {injectProjectName} from '../../core/pipes/project-name.pipe';
 import {ActivatedRoute, Router} from '@angular/router';
 import {HttpErrorResponse} from '@angular/common/http';
 import {TranslocoPipe, TranslocoService} from '@jsverse/transloco';
-import {catchError, of, switchMap} from 'rxjs';
+import {switchMap} from 'rxjs';
 import {ApiService} from '../../core/services/api.service';
 import {UserService} from '../../core/services/user.service';
-import {Project} from '../../core/models/api.model';
 import {
-  ACCOUNT_ME, CATALOG_SHARED, ManifestErrorDetail, WorkspaceTemplateDocument, WorkspaceTemplateItem,
+  ACCOUNT_ME, ManifestErrorDetail, WorkspaceTemplateDocument, WorkspaceTemplateItem,
 } from '../../core/models/workspace-template.model';
 import {AppButtonComponent} from '../../ui/button';
 import {AppDialogComponent} from '../../ui/dialog';
 import {EditorHeaderComponent} from '../../shell/editor-header/editor-header.component';
-import {ScopeOption, WorkspaceTemplateFormComponent} from './workspace-template-form.component';
+import {injectScopeOptions} from './scope-options';
+import {WorkspaceTemplateFormComponent} from './workspace-template-form.component';
 import {
   FormField, PreservedParts, TemplateFormValue, canEditItem, duplicateValue, emptyFormValue, errorField,
   expectedVersionKey, fromDocument, srwImages, toDocument, validateTemplateForm,
@@ -110,7 +109,6 @@ export class WorkspaceTemplateEditorComponent implements OnInit {
   private readonly router = inject(Router);
   private readonly route = inject(ActivatedRoute);
   private readonly transloco = inject(TranslocoService);
-  private readonly projectNameOf = injectProjectName();
   private readonly users = inject(UserService);
   /** Router state is only readable during construction (expert-editor.component.ts does the same). */
   private readonly duplicateOf = (this.router.getCurrentNavigation()?.extras.state as WorkspaceEditorNavigationState | undefined)?.duplicateOf;
@@ -119,7 +117,6 @@ export class WorkspaceTemplateEditorComponent implements OnInit {
   readonly value = signal<TemplateFormValue>(emptyFormValue(ACCOUNT_ME));
   readonly preserved = signal<PreservedParts>(NO_PRESERVED);
   readonly shared = signal<WorkspaceTemplateItem[]>([]);
-  readonly projects = signal<Project[]>([]);
   readonly saving = signal(false);
   readonly showErrors = signal(false);
   readonly fieldErrors = signal<Partial<Record<FormField, string>>>({});
@@ -150,25 +147,10 @@ export class WorkspaceTemplateEditorComponent implements OnInit {
   readonly vmAllowed = computed(() => this.vmInstalled() && this.canUseVm());
   readonly vmReasonKey = computed(() =>
     !this.vmInstalled() ? 'workspaces.vm.notInstalled' : !this.canUseVm() ? 'workspaces.vm.notAllowed' : '');
-  readonly scopeOptions = computed<ScopeOption[]>(() => {
-    const stored = this.item()?.resource.metadata.scope;
-    if (stored) return [{key: `${stored.kind}/${stored.name}`, scope: stored, label: this.scopeLabel(stored.kind, stored.name)}];
-    const user = this.users.currentUser();
-    const options: ScopeOption[] = [{key: 'Account/me', scope: ACCOUNT_ME, label: this.transloco.translate('workspaces.scope.mine')}];
-    for (const p of this.projects()) {
-      if (user?.is_admin || p.user_role === 'owner' || p.user_role === 'editor') {
-        options.push({key: `Project/${p.id}`, scope: {kind: 'Project', name: p.id}, label: this.transloco.translate('workspaces.scope.project', {name: p.name})});
-      }
-    }
-    if (user?.is_admin) options.push({key: 'Catalog/shared', scope: CATALOG_SHARED, label: this.transloco.translate('workspaces.scope.shared')});
-    return options;
-  });
+  protected readonly scopeOptions = injectScopeOptions(() => this.item()?.resource.metadata.scope).options;
 
   ngOnInit(): void {
     this.api.listWorkspaceTemplates('Catalog', 'shared').subscribe((list) => this.shared.set(list.resources));
-    this.api.getProjects(this.users.currentUserId() ?? undefined, ['active'])
-      .pipe(catchError(() => of([] as Project[])))
-      .subscribe((projects) => this.projects.set(projects));
     const uid = this.route.snapshot.paramMap.get('uid');
     if (uid) this.load(uid);
     else if (this.duplicateOf) {
@@ -290,12 +272,5 @@ export class WorkspaceTemplateEditorComponent implements OnInit {
   private detail(err: unknown): string | null {
     const d = (err as {error?: {detail?: unknown}})?.error?.detail;
     return typeof d === 'string' ? d : null;
-  }
-
-  private scopeLabel(kind: string, name: string): string {
-    if (kind === 'Catalog') return this.transloco.translate('workspaces.scope.shared');
-    if (kind === 'Account') return this.transloco.translate('workspaces.scope.mine');
-    const project = this.projects().find((p) => p.id === name);
-    return this.transloco.translate('workspaces.scope.project', {name: this.projectNameOf(project?.name, project?.id) ?? name});
   }
 }

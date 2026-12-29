@@ -44,7 +44,29 @@ def _make_store():
     mock_db = AsyncMock()
     mock_embed = AsyncMock()
     mock_embed.embed = AsyncMock(return_value=[0.1, 0.2, 0.3])
+
+    # A connection taken from the pool records its statements on ``mock_db``.
+    @asynccontextmanager
+    async def transaction():
+        yield
+
+    @asynccontextmanager
+    async def acquire():
+        yield mock_db
+
+    mock_db.acquire = acquire
+    mock_db.transaction = transaction
     return KnowledgeStore(db=mock_db, embedding_service=mock_embed), mock_db, mock_embed
+
+
+def _inserted_rows(mock_db, table):
+    """The rows of the one batched INSERT into ``table``."""
+    [call] = [
+        c
+        for c in mock_db.executemany.call_args_list
+        if f"INSERT INTO {table}" in c[0][0]
+    ]
+    return call[0][1]
 
 
 # =============================================================================
@@ -309,49 +331,6 @@ class TestGetIndexedBlobShas:
 # =============================================================================
 
 
-class TestClearNoteStamps:
-    """Batching is the whole point, not an implementation detail.
-
-    ``knowledge_index`` carries an HNSW index plus two GIN indexes, so this
-    UPDATE costs ~9ms/row. Shipped as one statement it ran past the pool's 60s
-    ``command_timeout`` on a large KB and asyncpg cancelled it — with an
-    empty-message ``asyncio.TimeoutError``, so the caller's fallback logged
-    nothing useful and the rebuild silently stayed non-resumable.
-    """
-
-    @pytest.mark.asyncio
-    async def test_keeps_paging_until_a_short_batch(self):
-        store, mock_db, _ = _make_store()
-        kb = uuid.uuid4()
-        mock_db.fetch.side_effect = [
-            [{"id": uuid.uuid4()} for _ in range(200)],
-            [{"id": uuid.uuid4()} for _ in range(200)],
-            [{"id": uuid.uuid4()} for _ in range(37)],
-        ]
-
-        assert await store.clear_note_stamps(kb, batch_size=200) == 437
-        assert mock_db.fetch.await_count == 3
-        query, *params = mock_db.fetch.call_args[0]
-        assert "LIMIT $3" in query
-        assert params == [kb, None, 200]
-
-    @pytest.mark.asyncio
-    async def test_single_short_batch_is_one_statement(self):
-        store, mock_db, _ = _make_store()
-        mock_db.fetch.return_value = [{"id": uuid.uuid4()}]
-        assert await store.clear_note_stamps(uuid.uuid4(), batch_size=200) == 1
-        assert mock_db.fetch.await_count == 1
-
-    @pytest.mark.asyncio
-    async def test_embedding_version_narrows_to_other_versions(self):
-        store, mock_db, _ = _make_store()
-        mock_db.fetch.return_value = []
-        assert await store.clear_note_stamps(uuid.uuid4(), embedding_version="v2") == 0
-        query, *params = mock_db.fetch.call_args[0]
-        assert "embedding_version IS DISTINCT FROM" in query
-        assert params[1] == "v2"
-
-
 # =============================================================================
 # KnowledgeChunk dataclass
 # =============================================================================
@@ -536,92 +515,36 @@ class TestUpsertKbNote:
         # semantics themselves; this test only pins the position.
         assert "priority = COALESCE($21, knowledge_index.priority)" in query
         assert params[20] == 0
-        assert "ready_at = COALESCE($22, knowledge_index.ready_at)" in query
+        assert "ready_at = CASE WHEN 'ready' = ANY(EXCLUDED.tags)" in query
+        assert "THEN COALESCE($22, knowledge_index.ready_at) END" in query
         assert params[21] is None
 
 
 # =============================================================================
-# upsert_kb_note seeds the convergence TTL (Slice A task 5): after Slice A
-# the file-canonical write is the only writer for a new note, so it must seed
-# remaining_cycles the same way upsert_note (the agent-write path) already
-# does -- and must never reset it on a later reindex.
+# upsert_kb_note says nothing about the convergence TTL: only a completed loop
+# cycle gives a note one (age_moving_notes), and a reindex is a replay that must
+# not reset a countdown.
 # =============================================================================
 
 
-class TestUpsertKbNoteSeedsTtl:
-    """A file-canonical write must seed the convergence TTL, because after
-    Slice A nothing else does — and must never reset it on a later reindex."""
-
+class TestUpsertKbNoteLeavesTheTtlAlone:
     @pytest.mark.asyncio
-    async def test_seeds_the_note_types_ttl_on_insert(self):
+    @pytest.mark.parametrize("note_type", ["state", "decision"])
+    async def test_never_writes_remaining_cycles(self, note_type):
         store, mock_db, _ = _make_store()
         mock_db.fetchval.return_value = uuid.uuid4()
         await store.upsert_kb_note(
             kb_id=uuid.uuid4(),
-            note_id="ttl-seed",
-            path="knowledge/ttl-seed.md",
-            title="TTL seed",
-            note_type="state",  # KB_TTL_BY_NOTE_TYPE['state'] == 2
-            content="body",
-            blob_sha=None,
-            embedding_version=None,
-        )
-        query, *params = mock_db.fetchval.call_args[0]
-        # Fix round: pin the column list AND the bound value's own ordinal
-        # ($23, params[22]) -- "remaining_cycles" in query / "2 in params"
-        # would each pass even if the value landed at the wrong position
-        # (swapped with a neighbour) or the identifier only appeared in a
-        # comment. The $21/$22 tests above constrain renumbering below this
-        # point; this is the tripwire for $23 itself.
-        assert "priority, ready_at, remaining_cycles, description)" in query
-        assert params[22] == 2
-
-    @pytest.mark.asyncio
-    async def test_a_durable_note_type_stays_null(self):
-        # KB_TTL_DEFAULT is None: 'decision' notes never count down. Coercing
-        # that to a number would put durable knowledge on a countdown.
-        store, mock_db, _ = _make_store()
-        mock_db.fetchval.return_value = uuid.uuid4()
-        await store.upsert_kb_note(
-            kb_id=uuid.uuid4(),
-            note_id="durable",
-            path="knowledge/durable.md",
-            title="Durable",
-            note_type="decision",
-            content="body",
-            blob_sha=None,
-            embedding_version=None,
-        )
-        _query, *params = mock_db.fetchval.call_args[0]
-        # Fix round: `2 not in params` / `3 not in params` waved through the
-        # most dangerous coercion -- None becoming 0. Per
-        # 0007_knowledge_index_ttl.sql:42-46 the expiry sweep is
-        # `WHERE remaining_cycles <= 0 AND status = 'active'`, so a stray 0
-        # here would mark every durable note in the vault as already
-        # expired. Pin the exact ordinal ($23 / params[22]) to its exact
-        # expected value instead of merely excluding two unrelated numbers.
-        assert params[22] is None
-
-    @pytest.mark.asyncio
-    async def test_on_conflict_never_touches_remaining_cycles(self):
-        # The mechanism that preserves a decremented TTL across reindexes: the
-        # column is seeded on INSERT and absent from DO UPDATE. If it appeared
-        # there, every sweep would re-arm every note's countdown.
-        store, mock_db, _ = _make_store()
-        mock_db.fetchval.return_value = uuid.uuid4()
-        await store.upsert_kb_note(
-            kb_id=uuid.uuid4(),
-            note_id="ttl-keep",
-            path="knowledge/ttl-keep.md",
-            title="TTL keep",
-            note_type="state",
+            note_id="n",
+            path="knowledge/n.md",
+            title="N",
+            note_type=note_type,
             content="body",
             blob_sha=None,
             embedding_version=None,
         )
         query, *_params = mock_db.fetchval.call_args[0]
-        _insert_half, conflict_half = query.split("DO UPDATE", 1)
-        assert "remaining_cycles" not in conflict_half
+        assert "remaining_cycles" not in query
 
 
 # =============================================================================
@@ -656,18 +579,26 @@ class TestUpsertKbNoteDescription:
         return query, params
 
     @pytest.mark.asyncio
-    async def test_binds_the_description_as_the_last_parameter(self):
+    async def test_binds_the_description(self):
         query, params = await self._upsert(description="Why JWT.")
-        assert "remaining_cycles, description)" in query
-        assert "$23, $24)" in query
-        assert params[23] == "Why JWT."
+        assert "ready_at, description, derived_type, properties," in query
+        assert "$22, $23, $24, $25::text::jsonb," in query
+        assert params[22] == "Why JWT."
+
+    @pytest.mark.asyncio
+    async def test_a_file_that_names_its_type_clears_a_derived_one(self):
+        query, params = await self._upsert()
+        assert "derived_type = $24" in query.split("ON CONFLICT")[1]
+        assert params[23] is None
+        _, params = await self._upsert(derived_type="issue")
+        assert params[23] == "issue"
 
     @pytest.mark.asyncio
     async def test_overwrites_on_conflict_without_a_sentinel(self):
         query, params = await self._upsert()
-        assert "description = $24" in query
-        assert "COALESCE($24" not in query
-        assert params[23] is None
+        assert "description = $23" in query
+        assert "COALESCE($23" not in query
+        assert params[22] is None
 
 
 class TestUpsertKbNoteRetrievalMessagesCoalesceSentinel:
@@ -882,80 +813,6 @@ class TestUpsertKbNoteProvenanceCoalesceSentinel:
 # =============================================================================
 
 
-class TestReplaceNoteChunks:
-    @pytest.mark.asyncio
-    async def test_deletes_then_inserts_each_chunk(self):
-        store, mock_db, _ = _make_store()
-        note_row = uuid.uuid4()
-        kb = uuid.uuid4()
-        chunks = [
-            {
-                "chunk_ix": 0,
-                "heading_path": "Intro",
-                "content": "first",
-                "embedding": [0.1, 0.2],
-            },
-            {
-                "chunk_ix": 1,
-                "heading_path": "Design > Storage",
-                "content": "second",
-                "embedding": [0.3, 0.4],
-            },
-        ]
-        n = await store.replace_note_chunks(
-            note_row=note_row,
-            kb_id=kb,
-            chunks=chunks,
-            embedding_version="v1",
-        )
-        assert n == 2
-        calls = mock_db.execute.call_args_list
-        # first call clears the note's existing chunks
-        assert "DELETE FROM knowledge_chunks" in calls[0][0][0]
-        assert calls[0][0][1] == note_row
-        # then one INSERT per chunk
-        insert_calls = [c for c in calls if "INSERT INTO knowledge_chunks" in c[0][0]]
-        assert len(insert_calls) == 2
-        first_insert = insert_calls[0]
-        assert "to_tsvector" in first_insert[0][0]  # search_doc populated at write
-        assert note_row in first_insert[0]
-        assert kb in first_insert[0]
-        assert "first" in first_insert[0]
-        assert "v1" in first_insert[0]
-
-    @pytest.mark.asyncio
-    async def test_empty_chunks_clears_and_returns_zero(self):
-        store, mock_db, _ = _make_store()
-        note_row = uuid.uuid4()
-        n = await store.replace_note_chunks(
-            note_row=note_row,
-            kb_id=uuid.uuid4(),
-            chunks=[],
-            embedding_version="v1",
-        )
-        assert n == 0
-        calls = mock_db.execute.call_args_list
-        assert len(calls) == 1
-        assert "DELETE FROM knowledge_chunks" in calls[0][0][0]
-
-    @pytest.mark.asyncio
-    async def test_embedding_passed_through_prepare(self):
-        # A legacy string embedding must be normalized to a list before the codec.
-        store, mock_db, _ = _make_store()
-        await store.replace_note_chunks(
-            note_row=uuid.uuid4(),
-            kb_id=uuid.uuid4(),
-            chunks=[{"chunk_ix": 0, "content": "c", "embedding": "[0.1,0.2]"}],
-            embedding_version="v1",
-        )
-        insert_call = [
-            c
-            for c in mock_db.execute.call_args_list
-            if "INSERT INTO knowledge_chunks" in c[0][0]
-        ][0]
-        assert [0.1, 0.2] in insert_call[0]
-
-
 # =============================================================================
 # adopt_legacy_row — claim a legacy row or move a stable id after a Git rename
 # =============================================================================
@@ -1048,7 +905,9 @@ class TestDeleteKbNote:
         store, mock_db, _ = _make_store()
         mock_db.fetchval.return_value = uuid.uuid4()
         kb = uuid.uuid4()
+        store.resolve_note_links = AsyncMock()
         assert await store.delete_kb_note(kb, "knowledge/n.md") is True
+        store.resolve_note_links.assert_awaited_once_with(kb, {"knowledge/n.md"})
         query, *params = mock_db.fetchval.call_args[0]
         assert "DELETE FROM knowledge_index" in query
         assert "kb_id = $1" in query
@@ -1068,50 +927,6 @@ class TestDeleteKbNote:
 # =============================================================================
 
 
-class TestStampNoteIndexed:
-    """blob_sha/embedding_version mean "this note's chunks are fully written".
-    The reindexer upserts the note UNSTAMPED, writes chunks, then stamps — so a
-    chunk-write failure leaves blob_sha NULL and the next diff retries the note
-    (live gap 2026-07-05: notes stamped, zero chunks, self-heal defeated)."""
-
-    @pytest.mark.asyncio
-    async def test_stamps_blob_sha_and_version_by_row_id(self):
-        store, db, _ = _make_store()
-        row_id = uuid.uuid4()
-        await store.stamp_note_indexed(row_id, "abc123", "m:4096:c1")
-        query = db.execute.await_args[0][0]
-        params = db.execute.await_args[0][1:]
-        assert "UPDATE knowledge_index" in query
-        assert "blob_sha" in query
-        assert "embedding_version" in query
-        assert "WHERE id = $1" in query
-        assert params == (row_id, "abc123", "m:4096:c1")
-
-    @pytest.mark.asyncio
-    async def test_no_centroid_leaves_embedding_untouched(self):
-        # Backward-compatible: without a centroid the stamp must not clobber the
-        # note row's embedding column (an empty-body note has no centroid).
-        store, db, _ = _make_store()
-        await store.stamp_note_indexed(uuid.uuid4(), "abc123", "m:4096:c1")
-        query = db.execute.await_args[0][0]
-        assert "embedding =" not in query
-
-    @pytest.mark.asyncio
-    async def test_centroid_written_to_embedding_column(self):
-        # PR4d: the reindexer's whole-note centroid lands on the note row so
-        # find_near_duplicate_pairs (which filters embedding IS NOT NULL) sees
-        # reindexed notes again. Atomic with the stamp — same UPDATE.
-        store, db, _ = _make_store()
-        row_id = uuid.uuid4()
-        centroid = [0.1, 0.2, 0.3]
-        await store.stamp_note_indexed(row_id, "abc123", "m:4096:c1", centroid=centroid)
-        query = db.execute.await_args[0][0]
-        params = db.execute.await_args[0][1:]
-        assert "UPDATE knowledge_index" in query
-        assert "embedding = $4" in query
-        assert params == (row_id, "abc123", "m:4096:c1", centroid)
-
-
 # =============================================================================
 # KnowledgeStore.replace_note_links — the body-link edge set for the 1-hop
 # graph-tool degrade when Neo4j is absent (slice-3 PR4c)
@@ -1119,10 +934,7 @@ class TestStampNoteIndexed:
 
 
 class TestReplaceNoteLinks:
-    """Body markdown links become rows the reindexer rewrites per note (delete +
-    re-insert, mirroring replace_note_chunks). Targets are stored as slugs and
-    resolved to note rows at read time — so a link to a not-yet-indexed note is
-    kept, not dropped (dead links fall out of the read-time join naturally)."""
+    """Each distinct written target survives until the note is replaced."""
 
     @pytest.mark.asyncio
     async def test_deletes_then_inserts_each_target(self):
@@ -1139,9 +951,9 @@ class TestReplaceNoteLinks:
         calls = mock_db.execute.call_args_list
         assert "DELETE FROM knowledge_links" in calls[0][0][0]
         assert calls[0][0][1] == note_row
-        insert_calls = [c for c in calls if "INSERT INTO knowledge_links" in c[0][0]]
-        assert len(insert_calls) == 2
-        first = insert_calls[0][0]
+        rows = _inserted_rows(mock_db, "knowledge_links")
+        assert len(rows) == 2
+        first = rows[0]
         assert note_row in first
         assert kb in first
         assert "note-a" in first  # source_id denormalized for query
@@ -1169,12 +981,7 @@ class TestReplaceNoteLinks:
             targets=["b", "b", "c"],
         )
         assert n == 2  # one edge per distinct target
-        insert_calls = [
-            c
-            for c in mock_db.execute.call_args_list
-            if "INSERT INTO knowledge_links" in c[0][0]
-        ]
-        assert len(insert_calls) == 2
+        assert len(_inserted_rows(mock_db, "knowledge_links")) == 2
 
     @pytest.mark.asyncio
     async def test_default_rel_type_is_references(self):
@@ -1185,25 +992,13 @@ class TestReplaceNoteLinks:
             source_id="a",
             targets=["b"],
         )
-        insert = [
-            c
-            for c in mock_db.execute.call_args_list
-            if "INSERT INTO knowledge_links" in c[0][0]
-        ][0][0]
+        [insert] = _inserted_rows(mock_db, "knowledge_links")
         assert "references" in insert
 
     @pytest.mark.asyncio
-    async def test_over_long_target_is_clamped_to_the_column_bound(self):
-        """Live wedge: 17 archive notes could never finish indexing.
-
-        source_id/target_id are VARCHAR(100). An unclamped long `[[wikilink]]`
-        raised "value too long for type character varying(100)" here, and since
-        links are written before stamp_note_indexed the note stayed unstamped —
-        so every later sweep retried it and failed the same way, pinning the
-        whole KB at `partial`.
-        """
+    async def test_long_target_fits_the_index_and_keeps_its_spelling(self):
         store, mock_db, _ = _make_store()
-        long_target = "x" * 250
+        long_target = "茶" * 1000
         n = await store.replace_note_links(
             source_note_row=uuid.uuid4(),
             kb_id=uuid.uuid4(),
@@ -1211,32 +1006,24 @@ class TestReplaceNoteLinks:
             targets=[long_target],
         )
         assert n == 1
-        insert = [
-            c
-            for c in mock_db.execute.call_args_list
-            if "INSERT INTO knowledge_links" in c[0][0]
-        ][0][0]
-        source_id, target_id = insert[3], insert[4]
-        assert len(target_id) == NOTE_ID_MAX
-        assert target_id == long_target[:NOTE_ID_MAX]
-        assert len(source_id) == NOTE_ID_MAX
+        [insert] = _inserted_rows(mock_db, "knowledge_links")
+        assert len(insert[2]) == NOTE_ID_MAX
+        assert insert[3] == long_target[:NOTE_ID_MAX]
+        assert insert[5] == long_target
 
     @pytest.mark.asyncio
-    async def test_targets_differing_past_the_bound_collapse_to_one_edge(self):
-        """Clamp before dedupe, not after.
-
-        Both of these resolve to the same note, so writing two edges would be
-        redundant — and the dedupe is the only thing keeping them apart.
-        """
+    async def test_paths_with_the_same_first_hundred_characters_stay_distinct(self):
         store, mock_db, _ = _make_store()
         prefix = "z" * NOTE_ID_MAX
+        targets = [prefix + "-one", prefix + "-two"]
         n = await store.replace_note_links(
             source_note_row=uuid.uuid4(),
             kb_id=uuid.uuid4(),
             source_id="a",
-            targets=[prefix + "-one", prefix + "-two"],
+            targets=targets,
         )
-        assert n == 1
+        assert n == 2
+        assert [row[5] for row in _inserted_rows(mock_db, "knowledge_links")] == targets
 
     @pytest.mark.asyncio
     async def test_target_at_the_bound_is_untouched(self):
@@ -1248,12 +1035,8 @@ class TestReplaceNoteLinks:
             source_id="a",
             targets=[exact],
         )
-        insert = [
-            c
-            for c in mock_db.execute.call_args_list
-            if "INSERT INTO knowledge_links" in c[0][0]
-        ][0][0]
-        assert insert[4] == exact
+        [insert] = _inserted_rows(mock_db, "knowledge_links")
+        assert insert[3] == exact
 
 
 class TestWalkRelatedNotes:
@@ -1283,6 +1066,7 @@ class TestGetNoteBySlug:
         store, mock_db, _ = _make_store()
         mock_db.fetchrow.return_value = {
             "note_id": "chose-jwt",
+            "priority": 1,
             "title": "Chose JWT",
             "note_type": "decision",
             "status": "active",
@@ -1338,8 +1122,10 @@ class TestListNotes:
         mock_db.fetch.return_value = [
             {
                 "note_id": "n1",
+                "priority": 1,
                 "title": "T",
                 "note_type": "decision",
+                "derived_type": None,
                 "status": "active",
                 "confidence": "high",
             }
@@ -1363,7 +1149,7 @@ class TestListNotes:
         )
         sql, *params = mock_db.fetch.call_args[0]
         assert "kb_id" in sql
-        assert "note_type =" in sql
+        assert "COALESCE(derived_type, note_type) =" in sql
         assert "status =" in sql
         assert "job_id =" in sql
         assert "ANY(tags)" in sql  # tag membership against the array column
@@ -1380,7 +1166,7 @@ class TestListNotes:
         await store.list_notes(kb_id=kb)
         sql, *params = mock_db.fetch.call_args[0]
         assert "kb_id = $1" in sql
-        assert "note_type =" not in sql  # no type filter clause when unfiltered
+        assert "COALESCE(" not in sql  # no type filter clause when unfiltered
         assert kb in params
 
 

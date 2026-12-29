@@ -147,17 +147,20 @@ for prerequisites and checks.
 {{- end }}
 {{- if .Values.voiceGateway.enabled }}
 
-Local phone lines (voice gateway)
-=================================
-The gateway serves {{ len .Values.voiceGateway.lines }} line(s) with the profiles {{ keys .Values.voiceGateway.profiles | sortAlpha | join ", " }}.
+Voice gateway
+=============
+{{- if include "srw.voiceAudioSocket" . }}
+Pages talk to it at {{ include "srw.voiceAudioSocketUrl" . }}
+{{- end }}
+The gateway serves {{ len .Values.voiceGateway.lines }} phone line(s) with the profiles {{ keys .Values.voiceGateway.profiles | sortAlpha | join ", " }}.
 Its live_voice endpoint is {{ include "srw.voiceGatewayBaseUrl" . }}
 {{- if include "srw.voiceCatalogSeeded" . }} (seeded by the
 llm-seed Job with the key from Secret {{ include "srw.voiceSecretName" . }}).
 {{- else }}; add it in Settings -> Administration -> Models
 with the `api-key` of Secret {{ include "srw.voiceSecretName" . }} and import the profiles.
 {{- end }}
-Each line's phone-line connector names one profile as its model and holds
-the line's webhook secret.
+Each line's connector names one profile as its model; a phone line's also
+holds the line's webhook secret.
 
   kubectl -n {{ .Release.Namespace }} logs deploy/{{ include "srw.voiceGatewayName" . }}
 {{- if .Values.asterisk.enabled }}

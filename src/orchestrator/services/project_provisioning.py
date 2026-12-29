@@ -73,6 +73,8 @@ class ProjectRepairState:
     heal_locks: dict[str, asyncio.Lock] = field(default_factory=dict)
     bg_repair_tasks: set[asyncio.Task] = field(default_factory=set)
     bg_repair_last: dict[str, float] = field(default_factory=dict)
+    #: When a failure of (repair, cause) was last logged as a warning.
+    bg_repair_warned: dict[tuple[str, str], float] = field(default_factory=dict)
     bg_repair_cooldown_s: float = BG_REPAIR_COOLDOWN_S
 
     async def drain(self) -> None:
@@ -123,7 +125,8 @@ def fire_background_repair(
     """Run ``coro`` as a fire-and-forget task, at most once per cooldown per key.
 
     Returns True if the task was scheduled, False if throttled (the coroutine
-    is closed so it never warns "never awaited").
+    is closed so it never warns "never awaited"). Nobody awaits the task, so
+    an error it raises ends here, as a warning (:func:`_warn_repair_failed`).
     """
     repair = dependencies.repair
     now = time.monotonic()
@@ -134,8 +137,44 @@ def fire_background_repair(
     repair.bg_repair_last[key] = now
     task = asyncio.create_task(coro)
     repair.bg_repair_tasks.add(task)
-    task.add_done_callback(repair.bg_repair_tasks.discard)
+
+    def done(finished: asyncio.Task[Any]) -> None:
+        repair.bg_repair_tasks.discard(finished)
+        if not finished.cancelled() and (error := finished.exception()) is not None:
+            _warn_repair_failed(key, error, dependencies=dependencies)
+
+    task.add_done_callback(done)
     return True
+
+
+def _warn_repair_failed(
+    key: str,
+    error: BaseException,
+    *,
+    dependencies: ProjectProvisioningDependencies,
+) -> None:
+    """Log a failed background repair, once per cooldown for the same cause.
+
+    A cloud that is down fails the repair of every user or project opened
+    meanwhile. The first failure is the warning; the others are debug lines.
+    Only an error that is not the cloud's own answer keeps its traceback.
+    """
+    repair = dependencies.repair
+    from_cloud = isinstance(error, CloudBackendError)
+    cause = f"{error.backend}:{error.kind}" if from_cloud else type(error).__name__
+    warned_key = (key.partition(":")[0], cause)
+    now = time.monotonic()
+    last = repair.bg_repair_warned.get(warned_key)
+    if last is not None and now - last < repair.bg_repair_cooldown_s:
+        dependencies.logger.debug("Background repair %s failed: %s", key, error)
+        return
+    repair.bg_repair_warned[warned_key] = now
+    dependencies.logger.warning(
+        "Background repair %s failed: %s",
+        key,
+        error,
+        exc_info=None if from_cloud else error,
+    )
 
 
 async def sync_project_member_to_groups(
@@ -563,6 +602,7 @@ async def provision_project_knowledge_repo(
     project: dict[str, Any],
     owner_id: str | None,
     *,
+    reserved_connector: dict[str, Any] | None = None,
     dependencies: ProjectProvisioningDependencies,
 ) -> dict[str, Any] | None:
     """Create the project's knowledge repo and attach it as its own KB.
@@ -591,8 +631,6 @@ async def provision_project_knowledge_repo(
 
     Returns the created datasource row, or None when Gitea refused the repo.
     """
-    from orchestrator.services.kb_datasources import NATIVE_PROJECT_CONFIG_KEY
-
     store = dependencies.store
     logger = dependencies.logger
 
@@ -644,9 +682,35 @@ async def provision_project_knowledge_repo(
                 f"knowledge repo: {e}"
             )
 
+    # Manifest officer setup reserves the connector in the same revision as
+    # the officer, so attaching the vault cannot invalidate the apply result.
+    datasource = reserved_connector or await create_knowledge_connector(
+        store, project, owner_id
+    )
+    logger.info(
+        "Provisioned knowledge repo '%s' + KB connector %s for project %s",
+        repo_name,
+        datasource["id"],
+        project_id,
+    )
+    return datasource
+
+
+async def create_knowledge_connector(store, project, owner_id):
+    """The native vault's project link, independent of forge provisioning."""
+    from orchestrator.services.kb_datasources import NATIVE_PROJECT_CONFIG_KEY
+
+    project_id = str(project["id"])
+    id8 = project_id[:8]
+    repo_name = f"project-{id8}-knowledge"
+    from orchestrator.services.memory_connectors import ensure_memory_connector
+
+    # The project's memories lie in the same repository, with a connector of
+    # their own.
+    await ensure_memory_connector(store, project, owner_id=owner_id)
     # Names are unique per (name, type, owner), so the id8 keeps two projects
     # with the same title from colliding on their KB connectors.
-    datasource = await store.create_datasource(
+    return await store.create_datasource(
         name=f"{project['name']} Knowledge ({id8})",
         ds_type="kb",
         connection_url=None,
@@ -661,13 +725,6 @@ async def provision_project_knowledge_repo(
         auto_attach=True,
         project_ids=[project_id],
     )
-    logger.info(
-        "Provisioned knowledge repo '%s' + KB connector %s for project %s",
-        repo_name,
-        datasource["id"],
-        project_id,
-    )
-    return datasource
 
 
 @dataclass(frozen=True, repr=False)

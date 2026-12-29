@@ -1,15 +1,14 @@
-import {Injector, runInInjectionContext, signal} from '@angular/core';
+import {Injector, NO_ERRORS_SCHEMA, runInInjectionContext, signal} from '@angular/core';
+import {TestBed} from '@angular/core/testing';
 import {HttpErrorResponse} from '@angular/common/http';
-import {ActivatedRoute, Router} from '@angular/router';
-import {TranslocoService} from '@jsverse/transloco';
-import {of, Subject, throwError} from 'rxjs';
+import {ActivatedRoute, convertToParamMap, Router} from '@angular/router';
+import {TranslocoPipe, TranslocoService, TranslocoTestingModule} from '@jsverse/transloco';
+import {BehaviorSubject, of, Subject, throwError} from 'rxjs';
 import {afterEach, describe, expect, it, vi} from 'vitest';
 
 import {
   Datasource,
   Job,
-  KnowledgeNoteDetail,
-  KnowledgeRelationship,
   NetworkDefaults,
   ProjectDatasource,
   ProjectMemberRole,
@@ -18,6 +17,7 @@ import {
 } from '../../core/models/api.model';
 import {ApiService} from '../../core/services/api.service';
 import {CapabilitiesService} from '../../core/services/capabilities.service';
+import {ProjectNamePipe} from '../../core/pipes/project-name.pipe';
 import {PersonalMemoryService} from '../../core/services/personal-memory.service';
 import {ErrorMessageService} from '../../core/services/error-message.service';
 import {UserService} from '../../core/services/user.service';
@@ -117,7 +117,6 @@ function createComponent(
     getProjectRepositories: vi.fn().mockReturnValue(of([])),
     ensureProjectRepoAccess: vi.fn().mockReturnValue(of(null)),
     attachProjectKnowledgeRepository: vi.fn().mockReturnValue(of({status: 'attached'})),
-    getKnowledgeSummary: vi.fn().mockReturnValue(of(null)),
     getProject: vi.fn().mockReturnValue(
       of(
         opts.userRole
@@ -149,6 +148,7 @@ function createComponent(
           datasourceScopeAutoAttachAvailable: () => policyAvailable,
           datasourceScopeAutoAttachAvailability$: of(policyAvailable),
           personalMemoryAvailable: () => true,
+          canRunUnattendedOperations: () => true,
         },
       },
       {provide: PersonalMemoryService, useValue: personalMemory},
@@ -170,6 +170,88 @@ function createComponent(
   (component as unknown as {projectId: string}).projectId = 'project-a';
   return {api, component, currentUser, connectorDrivers};
 }
+
+describe('Project officer navigation', () => {
+  it('only offers the named Officers tab even when the owner can run unattended work', () => {
+    const {component} = createComponent();
+    const tabs = component.tabList().map(tab => tab.id);
+    expect(tabs).toContain('officers');
+    expect(tabs).toContain('loop');
+    expect(tabs).not.toContain('centurion');
+  });
+});
+
+describe('Project tab navigation', () => {
+  const ID = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+
+  function route({component, api}: ReturnType<typeof createComponent>, start: Record<string, string>) {
+    Object.assign(api, {getUsers: () => of([]), getExpertDetail: () => of(null)});
+    const query = new BehaviorSubject(convertToParamMap(start));
+    const navigate = vi.fn().mockResolvedValue(true);
+    Object.assign(component, {
+      route: {
+        paramMap: of(convertToParamMap({})), queryParamMap: query,
+        get snapshot() { return {queryParamMap: query.value}; },
+      },
+      router: {navigate},
+    });
+    return {query, navigate};
+  }
+
+  it('opens the tab and the memory a link names, and follows the address back to the list', () => {
+    const made = createComponent();
+    const {component} = made;
+    const {query} = route(made, {tab: 'memories', memory: ID});
+    component.ngOnInit();
+    expect(component.activeTab()).toBe('memories');
+    expect(component.openMemory()).toBe(ID);
+    query.next(convertToParamMap({tab: 'memories'}));
+    expect(component.openMemory()).toBeNull();
+    query.next(convertToParamMap({tab: 'officers', memory: ID}));
+    expect([component.activeTab(), component.openMemory()]).toEqual(['officers', null]);
+    // Neither an unknown tab nor something that is no ID reaches the page.
+    query.next(convertToParamMap({tab: 'nonsense'}));
+    expect(component.activeTab()).toBe('officers');
+    query.next(convertToParamMap({tab: 'memories', memory: '../officers'}));
+    expect(component.openMemory()).toBeNull();
+    component.ngOnDestroy();
+  });
+
+  it('follows note addresses and waits for navigation before leaving knowledge', () => {
+    const made = createComponent();
+    const {component} = made;
+    const {query, navigate} = route(made, {tab: 'knowledge', note: 'soup'});
+    component.ngOnInit();
+    expect(component.activeTab()).toBe('knowledge');
+    expect(component.openKnowledgeNote()).toBe('soup');
+    query.next(convertToParamMap({tab: 'knowledge', note: 'peas'}));
+    expect(component.openKnowledgeNote()).toBe('peas');
+    query.next(convertToParamMap({tab: 'knowledge', file: 'knowledge/Pot #1.png'}));
+    expect(component.openKnowledgeNote()).toBeNull();
+    expect(component.openKnowledgeFile()).toBe('knowledge/Pot #1.png');
+    component.selectTab('jobs');
+    expect(navigate).toHaveBeenCalledWith([], expect.objectContaining({queryParams: {tab: 'jobs'}}));
+    expect(component.activeTab()).toBe('knowledge');
+    query.next(convertToParamMap({}));
+    expect(component.activeTab()).toBe('overview');
+    expect(component.openKnowledgeNote()).toBeNull();
+    expect(component.openKnowledgeFile()).toBeNull();
+    component.ngOnDestroy();
+  });
+
+  it('drops the address of a linked tab when another is picked by hand', () => {
+    const made = createComponent();
+    const {component} = made;
+    const {query, navigate} = route(made, {tab: 'memories', memory: ID});
+    component.selectTab('jobs');
+    expect(component.activeTab()).toBe('jobs');
+    expect(navigate).toHaveBeenCalledWith([], expect.objectContaining({queryParams: {}, replaceUrl: true}));
+    navigate.mockClear();
+    query.next(convertToParamMap({}));
+    component.selectTab('knowledge');
+    expect(navigate).toHaveBeenCalledWith([], expect.objectContaining({queryParams: {tab: 'knowledge'}}));
+  });
+});
 
 describe('ProjectDetailPageComponent connector candidates', () => {
   afterEach(() => vi.useRealTimers());
@@ -357,119 +439,6 @@ describe('ProjectDetailPageComponent job outcomes', () => {
   });
 });
 
-
-describe('ProjectDetailPageComponent knowledge note controls', () => {
-  // Mirrors the server gates (routers/knowledge.py, D9): a viewer reads, an
-  // editor changes or deletes, the owner alone touches the charter.
-  function asMember(role: 'viewer' | 'editor' | 'owner' | null) {
-    const created = createComponent();
-    created.component.members.set(
-      role ? [{project_id: 'project-a', user_id: 'user-1', role, joined_at: ''}] : [],
-    );
-    return created;
-  }
-
-  it('hides note status and delete from a viewer', () => {
-    const {component} = asMember('viewer');
-
-    expect(component.canEditKnowledgeNote({note_type: 'issue'})).toBe(false);
-  });
-
-  it('shows them to an editor, except on the charter', () => {
-    const {component} = asMember('editor');
-
-    expect(component.canEditKnowledgeNote({note_type: 'issue'})).toBe(true);
-    expect(component.canEditKnowledgeNote({note_type: 'charter'})).toBe(false);
-  });
-
-  it('lets the owner change the charter', () => {
-    const {component} = asMember('owner');
-
-    expect(component.canEditKnowledgeNote({note_type: 'charter'})).toBe(true);
-  });
-
-  it('lets an admin through without a membership', () => {
-    const {component, currentUser} = asMember(null);
-    currentUser.set({id: 'user-1', is_admin: true});
-
-    expect(component.canEditKnowledgeNote({note_type: 'charter'})).toBe(true);
-  });
-});
-
-describe('ProjectDetailPageComponent knowledge note links', () => {
-  function rel(overrides: Partial<KnowledgeRelationship> = {}): KnowledgeRelationship {
-    return {type: 'references', target: 'n2', ...overrides};
-  }
-
-  function noteWith(
-    relationships: KnowledgeRelationship[],
-    total?: number,
-  ): KnowledgeNoteDetail {
-    return {
-      note_id: 'n1',
-      relationships,
-      ...(total === undefined ? {} : {relationships_total: total}),
-    } as KnowledgeNoteDetail;
-  }
-
-  it('labels a link by its direction with a key the template translates', () => {
-    const {component} = createComponent();
-    // The template pipes the key, so a language switch never shows a key
-    // asked for before its file has loaded.
-    const translate = vi.spyOn(
-      (component as unknown as {transloco: TranslocoService}).transloco,
-      'translate',
-    );
-
-    expect(component.relationshipLabel(rel({direction: 'outgoing'}))).toBe(
-      'projectDetail.knowledge.linkOutgoing',
-    );
-    expect(component.relationshipLabel(rel({direction: 'incoming'}))).toBe(
-      'projectDetail.knowledge.linkIncoming',
-    );
-    expect(component.relationshipLabel(rel({direction: 'both'}))).toBe(
-      'projectDetail.knowledge.linkBoth',
-    );
-    expect(translate).not.toHaveBeenCalled();
-  });
-
-  it('falls back to the link type without a direction', () => {
-    const {component} = createComponent();
-
-    // No key: the template prints the link type itself.
-    expect(component.relationshipLabel({type: 'SUPPORTS', target: 'n2'})).toBeNull();
-  });
-
-  it('counts the links that are not listed', () => {
-    const {component} = createComponent();
-    const listed = Array.from({length: 100}, (_, i) => rel({target: `t${i}`}));
-
-    expect(component.relationshipsNotShown(noteWith(listed, 725))).toBe(625);
-  });
-
-  it('counts nothing as hidden without a total', () => {
-    const {component} = createComponent();
-    const listed = [rel({target: 'a'}), rel({target: 'b'}), rel({target: 'c'})];
-
-    expect(component.relationshipsNotShown(noteWith(listed))).toBe(0);
-  });
-
-  it('has the four texts in both languages', () => {
-    type Texts = {projectDetail: {knowledge: Record<string, string>}};
-    const enText = (en as Texts).projectDetail.knowledge;
-    const deText = (de as Texts).projectDetail.knowledge;
-
-    expect(enText['linkOutgoing']).toBe('links to');
-    expect(enText['linkIncoming']).toBe('linked from');
-    expect(enText['linkBoth']).toBe('both ways');
-    expect(enText['relationshipsMore']).toBe('and {{count}} more');
-    expect(deText['linkOutgoing']).toBe('verweist auf');
-    expect(deText['linkIncoming']).toBe('verlinkt von');
-    expect(deText['linkBoth']).toBe('gegenseitig');
-    expect(deText['relationshipsMore']).toBe('und {{count}} weitere');
-  });
-});
-
 function kbConnector(id: string, overrides: Partial<Datasource> = {}): Datasource {
   return datasource(id, {
     type: 'kb',
@@ -562,6 +531,15 @@ describe('ProjectDetailPageComponent repository access', () => {
 
     expect(api.ensureProjectRepoAccess).toHaveBeenCalledTimes(1);
     expect(api.ensureProjectRepoAccess).toHaveBeenCalledWith('project-a');
+  });
+});
+
+describe('ProjectDetailPageComponent new chat', () => {
+  it('opens a new chat in this project', () => {
+    const {component} = createComponent();
+    component.startChatInProject();
+    const router = (component as unknown as {router: {navigate: ReturnType<typeof vi.fn>}}).router;
+    expect(router.navigate).toHaveBeenCalledExactlyOnceWith(['/'], {queryParams: {project: 'project-a'}});
   });
 });
 
@@ -1356,6 +1334,94 @@ describe('ProjectDetailPageComponent cloud storage settings', () => {
   });
 });
 
+describe('ProjectDetailPageComponent cloud link', () => {
+  // The real template with inert child elements: what the page says the link is.
+  // `owner` is the project's owner; the viewer is user-1.
+  const cloudLinks = (isDefault: boolean, {owner = 'user-1', isAdmin = false} = {}) => {
+    const project = {
+      id: 'project-a',
+      name: 'Agentur',
+      status: 'active',
+      is_default: isDefault,
+      cloud_storage_url: 'https://cloud.example/files',
+    };
+    TestBed.configureTestingModule({
+      imports: [
+        TranslocoTestingModule.forRoot({
+          langs: {en},
+          translocoConfig: {availableLangs: ['en'], defaultLang: 'en'},
+          preloadLangs: true,
+        }),
+      ],
+      providers: [
+        {
+          provide: ApiService,
+          useValue: {
+            ...createComponent({userRole: 'owner'}).api,
+            getUsers: () => of([]),
+            getExpertDetail: () => of(null),
+          },
+        },
+        {provide: ActivatedRoute, useValue: {paramMap: of({get: () => null}), queryParamMap: of({get: () => null})}},
+        {provide: Router, useValue: {navigate: vi.fn()}},
+        {provide: UserService, useValue: {currentUser: signal({id: 'user-1', is_admin: isAdmin})}},
+        {
+          provide: CapabilitiesService,
+          useValue: {
+            datasourceScopeAutoAttachAvailable: () => true,
+            datasourceScopeAutoAttachAvailability$: of(true),
+            personalMemoryAvailable: () => true,
+            canRunUnattendedOperations: () => true,
+          },
+        },
+        {provide: PersonalMemoryService, useValue: {}},
+        {provide: ViewportService, useValue: {isMobile: signal(false)}},
+        {provide: ConnectorDriversService, useValue: {drivers: signal(null), load: vi.fn(), forType: () => null}},
+      ],
+    }).overrideComponent(ProjectDetailPageComponent, {
+      set: {imports: [TranslocoPipe, ProjectNamePipe], schemas: [NO_ERRORS_SCHEMA]},
+    });
+    const fixture = TestBed.createComponent(ProjectDetailPageComponent);
+    fixture.componentInstance.project.set(project as never);
+    fixture.componentInstance.members.set([{project_id: 'project-a', user_id: owner, role: 'owner', joined_at: ''}]);
+    const links = (tab: 'overview' | 'settings') => {
+      fixture.componentInstance.activeTab.set(tab);
+      fixture.detectChanges();
+      const link = (fixture.nativeElement as HTMLElement).querySelector(`a[href="${project.cloud_storage_url}"]`);
+      const text = (element: Element | null | undefined) => element?.textContent?.replace(/\s+/g, ' ').trim();
+      return {link: text(link), section: text(link?.closest('.settings-group'))};
+    };
+    return {overview: links('overview'), settings: links('settings')};
+  };
+
+  afterEach(() => TestBed.resetTestingModule());
+
+  it("calls a personal project's link the user's own cloud, never a folder under the project's name", () => {
+    const {overview, settings} = cloudLinks(true);
+    expect(overview.link).toBe('Open My cloud (only you)');
+    expect(settings.link).toBe('My cloud (only you) open_in_new');
+    expect(settings.section).toContain('not a folder of this project');
+    expect(settings.section).not.toContain('Agentur');
+    expect(settings.section).not.toContain('Agents get this folder');
+    // The connector is called the same.
+    expect(settings.link).toContain(en.datasources.platform.kind.userCloudRoot);
+  });
+
+  it("does not call another user's cloud the administrator's own", () => {
+    const {overview, settings} = cloudLinks(true, {owner: 'user-2', isAdmin: true});
+    expect(overview.link).toBe('Open Project Folder');
+    expect(settings.link).toBe('Agentur open_in_new');
+    expect(settings.section).not.toContain('only you');
+  });
+
+  it("keeps a team project's link a folder under the project's name", () => {
+    const {overview, settings} = cloudLinks(false);
+    expect(overview.link).toBe('Open Project Folder');
+    expect(settings.link).toBe('Agentur open_in_new');
+    expect(settings.section).toContain('Agents get this folder');
+  });
+});
+
 describe("ProjectDetailPageComponent the project's own connectors", () => {
   const PROJECT = '11111111-1111-1111-1111-111111111111';
 
@@ -1530,6 +1596,12 @@ describe('ProjectDetailPageComponent connectors tab', () => {
     config: {},
     managed_key: `project-cloud-checkout:${PROJECT}`,
   });
+  const MEMORY = linked('memory', {
+    type: 'project_memory',
+    connection_url: null,
+    config: {},
+    managed_key: `project-memory:${PROJECT}`,
+  });
 
   function withUpdate() {
     const made = createComponent({drivers: BUILTIN_DRIVERS});
@@ -1542,11 +1614,11 @@ describe('ProjectDetailPageComponent connectors tab', () => {
   it("lists what SRW keeps for the project first, in a fixed order, then what was linked", () => {
     const {component} = createComponent({drivers: BUILTIN_DRIVERS});
     // As the server sends them: by link time, the knowledge base first.
-    component.projectDatasources.set([KB, linked('pg'), COPY, FOLDER, linked('mail', {type: 'email'})]);
+    component.projectDatasources.set([MEMORY, KB, linked('pg'), COPY, FOLDER, linked('mail', {type: 'email'})]);
 
     const groups = component.connectorGroups();
     expect(groups.map((group) => group.id)).toEqual(['included', 'linked']);
-    expect(groups[0].rows.map((ds) => ds.id)).toEqual(['folder', 'copy', 'kb']);
+    expect(groups[0].rows.map((ds) => ds.id)).toEqual(['folder', 'copy', 'kb', 'memory']);
     expect(groups[1].rows.map((ds) => ds.id)).toEqual(['pg', 'mail']);
   });
 
@@ -1565,8 +1637,21 @@ describe('ProjectDetailPageComponent connectors tab', () => {
     const {component} = createComponent({drivers: BUILTIN_DRIVERS});
     expect(component.linkTitleKey(FOLDER)).toBe('datasources.platform.kind.projectCloud');
     expect(component.linkTitleKey(KB)).toBe('datasources.platform.kind.projectKb');
+    expect(component.linkTitleKey(MEMORY)).toBe('datasources.platform.kind.projectMemory');
     // A member's own connector shows its name.
     expect(component.linkTitleKey(linked('pg'))).toBeNull();
+  });
+
+  it("shows the connection state on the reader's own My cloud only", () => {
+    const {component} = createComponent({drivers: BUILTIN_DRIVERS});
+    const root = (user: string) =>
+      linked('root', {type: 'cloud_folder', config: {}, managed_key: `user-cloud-root:${user}`});
+    expect(component.ownCloudRoot(root('user-1'))).toBe(true);
+    // Another member's: its state is not the reader's to see or to change.
+    expect(component.ownCloudRoot(root('user-2'))).toBe(false);
+    expect(component.ownCloudRoot(FOLDER)).toBe(false);
+    expect(component.ownCloudRoot(linked('box', {type: 'cloud_outbox', managed_key: 'cloud-outbox:user-1'}))).toBe(false);
+    expect(component.ownCloudRoot(linked('pg'))).toBe(false);
   });
 
   it('gives every type an icon, and an unknown one the generic icon', () => {
@@ -1582,6 +1667,14 @@ describe('ProjectDetailPageComponent connectors tab', () => {
     expect(component.linkNoteEditable(KB)).toBe(true);
     expect(component.linkNoteEditable(FOLDER)).toBe(false);
     expect(component.linkNoteEditable(COPY)).toBe(false);
+    // Nor on the memories, which no agent gets as a connector.
+    expect(component.linkNoteEditable(MEMORY)).toBe(false);
+  });
+
+  it('shows the access of the memories in words, not as the driver spells it', () => {
+    const {component} = createComponent({drivers: BUILTIN_DRIVERS});
+    expect(component.linkAccessManaged(MEMORY)).toBe(true);
+    expect(component.accessLevelKey(component.linkAccessLevel(MEMORY)!.id)).toBe('projectDetail.datasources.accessReadWrite');
   });
 
   it("does not copy the connector's description onto the link when the note is left as shown", () => {
@@ -1736,4 +1829,12 @@ describe('ProjectDetailPageComponent connectors tab', () => {
     expect(en.datasources.platform.managedByProject).toContain('Kept by SRW');
     expect(en.projectDetail.datasources.accessEnforcedBy).toBe('How SRW limits it:');
   });
+});
+
+it('filters project jobs at the server so wake checks cannot fill the first page', () => {
+  const {component, api} = createComponent();
+  component.loadJobs();
+  expect(api.getProjectJobs).toHaveBeenLastCalledWith('project-a', undefined, 100, ['user', 'session']);
+  component.toggleJobOrigin('wake_check');
+  expect(api.getProjectJobs).toHaveBeenLastCalledWith('project-a', undefined, 100, ['user', 'session', 'wake_check']);
 });

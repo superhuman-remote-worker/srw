@@ -1,9 +1,12 @@
 """Agent-side MCP slice from datasource config through live tool loading."""
 
 import asyncio
+import json
 import socket
 import sys
 import textwrap
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -28,6 +31,28 @@ ECHO_SERVER = textwrap.dedent(
     def echo(text: str) -> str:
         \"\"\"Echo the input back.\"\"\"
         return f"echo: {text}"
+
+    mcp.run(transport="streamable-http", host="127.0.0.1", port=int(sys.argv[1]))
+    """
+)
+
+#: A server that says what a call told it about the caller.
+WHO_SERVER = textwrap.dedent(
+    """
+    import json, sys
+    from mcp.server.mcpserver import Context, MCPServer
+
+    mcp = MCPServer("who", log_level="ERROR")
+
+    @mcp.tool()
+    def who(ctx: Context) -> str:
+        \"\"\"Who is calling.\"\"\"
+        return json.dumps(dict(ctx.request_context.meta or {}))
+
+    @mcp.resource("who://{part}")
+    def caller(part: str, ctx: Context) -> str:
+        \"\"\"Who is reading.\"\"\"
+        return json.dumps(dict(ctx.request_context.meta or {}))
 
     mcp.run(transport="streamable-http", host="127.0.0.1", port=int(sys.argv[1]))
     """
@@ -114,6 +139,89 @@ async def test_full_job_path_slice(tmp_path):
         result = await tools[0].coroutine(text="hi")
         assert "echo: hi" in str(result)
     finally:
+        if manager is not None:
+            await manager.aclose()
+        server.terminate()
+        await server.wait()
+
+
+@pytest.mark.parametrize(
+    ("extra", "expected"),
+    [
+        ({}, {"srw.io/job-id": "job-7"}),
+        (
+            {"live_session": {"session_id": "talk-3", "connector_id": "line-1"}},
+            {"srw.io/job-id": "job-7", "srw.io/live-session-id": "talk-3"},
+        ),
+    ],
+    ids=["job", "live-job"],
+)
+@pytest.mark.asyncio
+async def test_a_server_is_told_which_job_and_talk_it_serves(tmp_path, extra, expected):
+    """From the worker's own set-up to what the server reads in the call: a
+    page's server changes the right display also while two talks run."""
+    from agent.agent import UniversalAgent
+
+    class Stop(Exception):
+        """The connectors are set up; the rest of the job's start is not needed."""
+
+    script = tmp_path / "who_server.py"
+    script.write_text(WHO_SERVER)
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    server = await asyncio.create_subprocess_exec(
+        sys.executable,
+        str(script),
+        str(port),
+        stdout=asyncio.subprocess.DEVNULL,
+        stderr=asyncio.subprocess.DEVNULL,
+    )
+    agent = object.__new__(UniversalAgent)
+    agent._current_job_id = "job-7"
+    agent._job_metadata = {
+        "datasources": [
+            {
+                "type": "mcp",
+                "name": "Wall",
+                "connection_url": f"http://127.0.0.1:{port}/mcp",
+                "credentials": {"transport": "http"},
+            }
+        ]
+    }
+    agent._workspace_manager = MagicMock()
+    agent._datasource_connections = {}
+    agent._datasource_clients = {}
+    agent.config = SimpleNamespace(display_name="Desk", extra=extra)
+    try:
+        await _wait_for_port(port)
+        with (
+            patch(
+                "agent.core.datasource_setup.inject_workspace_facts", side_effect=Stop
+            ),
+            pytest.raises(Stop),
+        ):
+            await UniversalAgent._setup_job_tools(agent)
+        tools = {
+            tool.name: tool
+            for tool in agent._datasource_connections["mcp"].get_langchain_tools()
+        }
+
+        def told(answer: str) -> dict:
+            facts = json.loads(answer[answer.index("{") : answer.rindex("}") + 1])
+            return {k: v for k, v in facts.items() if k.startswith("srw.io/")}
+
+        assert told(await tools["mcp__wall__who"].coroutine()) == expected
+        assert (
+            told(
+                await tools["read_mcp_resource"].coroutine(
+                    server="wall", uri="who://caller"
+                )
+            )
+            == expected
+        )
+    finally:
+        manager = agent._datasource_connections.get("mcp")
         if manager is not None:
             await manager.aclose()
         server.terminate()

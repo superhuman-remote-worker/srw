@@ -10,6 +10,7 @@ import pytest
 from fastapi import HTTPException
 
 from orchestrator.services import stateless_workspace_upgrade as swu
+from shared.runtime.core.backends.object_store import ObjectInfo
 
 THREAD_ID = "11111111-2222-4333-8444-555555555555"
 RECORD = {"upgrade_config": {"image": "r.example/c:1"}, "upgrade_sources": None}
@@ -60,7 +61,7 @@ async def _prepare(thread, *, grants=None, provisioner=None, template=None):
 @pytest.mark.asyncio
 async def test_happy_path_returns_the_record_for_a_container(tracking, record):
     grants = AsyncMock()
-    assert await _prepare(_thread(), grants=grants) == RECORD
+    assert await _prepare(_thread(), grants=grants) == {**RECORD, "files": None}
     grants.assert_awaited_once()
     assert grants.await_args.kwargs == {"target_tier": "sandbox"}
     kwargs = record.await_args.kwargs
@@ -360,6 +361,142 @@ def test_workspace_upgrade_view_says_when_the_upgrade_was_requested(
     assert (
         swu.workspace_upgrade_view(thread, creation, latest_request=latest) == expected
     )
+
+
+# --- How many files the copy step names -------------------------------------
+
+
+class _Listing:
+    """The old storage's listing, as the upgrade request reads it once."""
+
+    def __init__(self, monkeypatch, *names, error=None, big=()):
+        self.prefixes: list[str] = []
+        self.error = error
+        self.objects = [
+            ObjectInfo(
+                key=f"threads/{THREAD_ID}/{name}",
+                size=101 * 1024 * 1024 if name in big else 10,
+            )
+            for name in names
+        ]
+        monkeypatch.setenv("VIRTUAL_WORKSPACE_RCLONE_TYPE", "s3")
+        monkeypatch.setenv("VIRTUAL_WORKSPACE_RCLONE_ROOT", "srw-workspaces")
+        monkeypatch.setattr(
+            "shared.runtime.core.backends.rclone.RcloneObjectStore",
+            lambda **_kwargs: self,
+        )
+
+    def list(self, prefix):
+        self.prefixes.append(prefix)
+        if self.error is not None:
+            raise self.error
+        return self.objects
+
+    def close(self):
+        pass
+
+
+@pytest.mark.asyncio
+async def test_the_request_counts_the_files_the_copy_will_carry(
+    tracking, record, monkeypatch
+):
+    """Like the copy: no folder marker, and no file over its size limit."""
+    listing = _Listing(
+        monkeypatch, "a.md", "uploads/b.pdf", "empty/.keep", "big.iso", big=("big.iso",)
+    )
+    assert (await _prepare(_thread()))["files"] == 2
+    assert listing.prefixes == [f"threads/{THREAD_ID}/"]
+
+
+@pytest.mark.asyncio
+async def test_a_workspace_without_storage_has_no_files_to_carry(
+    tracking, record, monkeypatch
+):
+    listing = _Listing(monkeypatch, "a.md")
+    assert (await _prepare(_thread(backend="none")))["files"] == 0
+    assert listing.prefixes == []
+
+
+@pytest.mark.asyncio
+async def test_an_unknown_number_does_not_stop_the_upgrade(
+    tracking, record, monkeypatch
+):
+    _Listing(monkeypatch, error=RuntimeError("storage is away"))
+    assert await _prepare(_thread()) == {**RECORD, "files": None}
+
+
+@pytest.mark.asyncio
+async def test_no_number_when_it_could_be_wrong(tracking, record, monkeypatch):
+    """Files under ``cloud/`` are copied or not by what the new workspace
+    mounts there, and another object store's listing says nothing."""
+    _Listing(monkeypatch, "a.md", "cloud/reports/b.pdf")
+    assert (await _prepare(_thread()))["files"] is None
+    _Listing(monkeypatch, "a.md")
+    bound_elsewhere = _thread(
+        _workspace_binding={"backing_kind": "virtual", "backing_id": "rclone:other"}
+    )
+    assert (await _prepare(bound_elsewhere))["files"] is None
+
+
+@pytest.mark.asyncio
+async def test_a_refused_upgrade_lists_nothing(tracking, record, monkeypatch):
+    listing = _Listing(monkeypatch, "a.md")
+    with pytest.raises(HTTPException):
+        await _prepare(_thread(), provisioner=_provisioner(available=False))
+    assert listing.prefixes == []
+
+
+@pytest.mark.parametrize("status", ["pending", "ready"])
+@pytest.mark.parametrize(
+    "seed,expected",
+    [
+        ({**SEED, "files": 55}, {"file_count": 55}),
+        ({**SEED, "files": 0}, {"file_count": 0}),
+        (SEED, {}),
+        ({**SEED, "files": "55"}, {}),
+        ({**SEED, "files": True}, {}),
+    ],
+)
+def test_the_view_names_the_number_of_files_from_the_start(status, seed, expected):
+    thread = _thread(backend="sandbox")
+    thread["metadata"]["workspace_container"] = {"status": status, "seed_from": seed}
+    assert swu.workspace_upgrade_view(thread, None) == {
+        "target_tier": "sandbox",
+        "phase": "copying" if status == "ready" else "provisioning",
+        **expected,
+    }
+
+
+def test_a_failed_upgrade_names_no_number_of_files():
+    thread = _thread(backend="sandbox")
+    thread["metadata"]["workspace_container"] = {
+        "status": "pending",
+        "seed_from": {**SEED, "files": 55},
+    }
+    assert "file_count" not in swu.workspace_upgrade_view(thread, ATTENTION)
+
+
+@pytest.mark.parametrize(
+    "source,expected",
+    [({**SEED, "files": 7}, {"file_count": 7}), (None, {}), (SEED, {})],
+)
+def test_the_view_of_a_vm_upgrade_names_the_number_of_files(source, expected):
+    thread = _thread(
+        lane="pinned",
+        vm={
+            "status": "provisioning",
+            "upgrade_seed": {
+                "control_request_id": THREAD_ID,
+                "state": "pending",
+                "source": source,
+            },
+        },
+    )
+    assert swu.workspace_upgrade_view(thread, None) == {
+        "target_tier": "vm",
+        "phase": "provisioning",
+        **expected,
+    }
 
 
 def test_seed_spec_for_a_virtual_source_carries_the_lite_mount(monkeypatch):

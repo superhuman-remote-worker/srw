@@ -6,7 +6,11 @@ is ``/bin/bash`` for a ``-c`` wrapper) and the full UUID, and approve/deny
 must accept the short id the listing prints back.
 """
 
+import inspect
 import os
+import re
+from pathlib import Path
+from typing import get_args
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -41,6 +45,23 @@ def _client(**attrs):
 
 
 class TestListing:
+    def test_the_status_filter_names_every_status(self):
+        """The route answers an unknown status with an empty list, which reads
+        as "no requests"; the schema has to say which statuses exist."""
+        hint = inspect.get_annotations(
+            _mcp_server_mod.list_sudo_requests, eval_str=True
+        )["status"]
+        values = {v for branch in get_args(hint) for v in get_args(branch)}
+        schema = Path(__file__).parents[1] / (
+            "src/orchestrator/database/schema_current.sql"
+        )
+        enum = re.search(
+            r"CREATE TYPE public\.sudo_request_status AS ENUM \((.*?)\);",
+            schema.read_text(),
+            re.DOTALL,
+        )
+        assert values == set(re.findall(r"'(\w+)'", enum.group(1)))
+
     @pytest.mark.asyncio
     async def test_listing_shows_the_command_line_the_gate_evaluated(self):
         client = _client(list_sudo_requests=[LOGIN_SHELL_REQUEST])

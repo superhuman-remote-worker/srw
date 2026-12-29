@@ -527,7 +527,7 @@ async def test_denied_server_grant_cannot_be_widened_by_loaded_email_tool():
 
 
 @pytest.mark.asyncio
-async def test_send_tool_without_current_unattended_send_gate_can_only_guide():
+async def test_send_tool_without_a_current_session_send_path_can_only_guide():
     _raw, output = await _invoke(
         await _server_payload("datasources.email.send"),
         facts=_facts(

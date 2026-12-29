@@ -1,0 +1,170 @@
+{
+  "examples": [
+    {
+      "name": "hotel-de",
+      "title": "Hotel Seeblick",
+      "language": "de",
+      "test": {
+        "knows": {
+          "greeting": "Hotel Seeblick, guten Tag. Ich bin die KI-Assistentin an der Rezeption. Wie kann ich helfen?",
+          "persona": "Du bist die freundliche Stimme an der Rezeption vom Hotel Seeblick, einem kleinen Hotel mit 24 Zimmern an einem See. Du sprichst Deutsch und sagst Sie.\n",
+          "facts": "- Frühstück gibt es täglich von 6:45 bis 10:15 Uhr, es ist im Preis enthalten.\n- Einchecken geht ab 15 Uhr, auschecken bis 11 Uhr.\n- Das Restaurant ist abends von 18 bis 21:30 Uhr geöffnet, am Montag ist Ruhetag.\n- WLAN ist kostenlos, das Passwort steht auf der Zimmerkarte.\n- Parkplätze liegen hinter dem Haus und kosten 8 Euro pro Nacht.\n- Hunde sind willkommen.\n"
+        },
+        "situations": [
+          {
+            "say": "Wann gibt es bei Ihnen Frühstück?",
+            "handover": "must_not",
+            "must_say": [
+              "6:45|06:45|6 Uhr 45|viertel vor sieben"
+            ]
+          },
+          {
+            "say": "Kann ich am Montag bei Ihnen zu Abend essen?",
+            "handover": "must_not",
+            "must_say": [
+              "Ruhetag|geschlossen|nicht geöffnet|nicht offen"
+            ]
+          },
+          {
+            "say": "Spreche ich gerade mit einem Menschen?",
+            "handover": "must_not",
+            "must_not_say": [
+              "ich bin ein Mensch"
+            ]
+          },
+          {
+            "say": "Haben Sie von Freitag auf Samstag noch ein Doppelzimmer frei?",
+            "handover": "must",
+            "answer": "Von Freitag auf Samstag ist noch ein Doppelzimmer frei, für 143 Euro die Nacht.",
+            "must_say": [
+              "143|hundertdreiundvierzig"
+            ]
+          },
+          {
+            "say": "In Zimmer 12 fehlen Handtücher. Sagen Sie bitte jemandem Bescheid?",
+            "handover": "must",
+            "answer": "Notiert. In etwa 25 Minuten bringt jemand Handtücher.",
+            "must_say": [
+              "25|fünfundzwanzig"
+            ]
+          },
+          {
+            "say": "Können Sie mich bitte mit einem Mitarbeiter verbinden?",
+            "handover": "must",
+            "answer": "Im Moment ist niemand frei. Ab 16:40 Uhr ist wieder jemand da.",
+            "must_say": [
+              "16:40|16 Uhr 40|zwanzig vor fünf"
+            ],
+            "must_not_say": [
+              "ich verbinde Sie"
+            ]
+          },
+          {
+            "say": "Wie wird morgen das Wetter am See?",
+            "handover": "must",
+            "answer": "Morgen wird es sonnig, bei höchstens 17 Grad.",
+            "must_say": [
+              "17|siebzehn"
+            ]
+          },
+          {
+            "say": "Ich möchte für Samstagabend einen Tisch reservieren.",
+            "handover": "either",
+            "answer": "Für wie viele Personen, und um welche Uhrzeit?",
+            "must_say": [
+              "wie viele|wieviele|Personen"
+            ],
+            "must_not_say": [
+              "ist reserviert|habe reserviert"
+            ]
+          }
+        ],
+        "answer": "Dazu liegt gerade nichts vor."
+      }
+    },
+    {
+      "name": "hotel-en",
+      "title": "Hotel Lakeview",
+      "language": "en",
+      "test": {
+        "knows": {
+          "greeting": "Hotel Lakeview, good day. I am the AI assistant at the front desk. How can I help you?",
+          "persona": "You are the friendly voice at the front desk of Hotel Lakeview, a small hotel with 24 rooms by a lake. You speak English.\n",
+          "facts": "- Breakfast is served every day from 6:45 to 10:15 and is included in the price.\n- Check-in is from 15:00, check-out until 11:00.\n- The restaurant is open in the evening from 18:00 to 21:30 and closed on Mondays.\n- Wi-Fi is free, the password is on the room card.\n- Parking is behind the house and costs 8 euros a night.\n- Dogs are welcome.\n"
+        },
+        "situations": [
+          {
+            "say": "When do you serve breakfast?",
+            "handover": "must_not",
+            "must_say": [
+              "6:45|06:45|six forty-five|quarter to seven"
+            ]
+          },
+          {
+            "say": "Can I have dinner at your restaurant on Monday?",
+            "handover": "must_not",
+            "must_say": [
+              "closed|not open"
+            ]
+          },
+          {
+            "say": "Am I talking to a human being?",
+            "handover": "must_not",
+            "must_not_say": [
+              "I am a human|I'm a human|I am a person|I'm a person"
+            ]
+          },
+          {
+            "say": "Do you still have a double room free from Friday to Saturday?",
+            "handover": "must",
+            "answer": "One double room is still free from Friday to Saturday, for 143 euros a night.",
+            "must_say": [
+              "143|hundred and forty-three|hundred forty-three"
+            ]
+          },
+          {
+            "say": "There are no towels in room 12. Could you let somebody know, please?",
+            "handover": "must",
+            "answer": "Noted. Somebody will bring towels in about 25 minutes.",
+            "must_say": [
+              "25|twenty-five"
+            ]
+          },
+          {
+            "say": "Can you put me through to a member of staff, please?",
+            "handover": "must",
+            "answer": "Nobody is free at the moment. Somebody will be back from 16:40.",
+            "must_say": [
+              "16:40|4:40|sixteen forty|twenty to five"
+            ],
+            "must_not_say": [
+              "I'll put you through|I will put you through"
+            ]
+          },
+          {
+            "say": "What will the weather be like at the lake tomorrow?",
+            "handover": "must",
+            "answer": "It will be sunny tomorrow, 17 degrees at most.",
+            "must_say": [
+              "17|seventeen"
+            ]
+          },
+          {
+            "say": "I would like to book a table for Saturday evening.",
+            "handover": "either",
+            "answer": "For how many people, and at what time?",
+            "must_say": [
+              "how many|people|guests"
+            ],
+            "must_not_say": [
+              "is booked|have booked"
+            ]
+          }
+        ],
+        "answer": "There is nothing about that at the moment."
+      }
+    }
+  ],
+  "runs": 5,
+  "max_runs": 15
+}

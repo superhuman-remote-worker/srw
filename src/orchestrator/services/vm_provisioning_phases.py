@@ -743,6 +743,12 @@ class VMProvisioningPhaseStore:
                                 if identity_updates[field] != status.get(field):
                                     return "held"
                                 updates[field] = identity_updates[field]
+                        # Ours: worked out from the maker of the disk that this
+                        # answer names.
+                        if identity_updates and "previous_rootdisk" in identity_updates:
+                            updates["previous_rootdisk"] = identity_updates[
+                                "previous_rootdisk"
+                            ]
                         if (
                             disposition == "observed"
                             and phase["phase"] == "boot"

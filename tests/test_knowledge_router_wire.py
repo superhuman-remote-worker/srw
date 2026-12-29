@@ -12,13 +12,13 @@ are the ones a handler move can quietly change:
 * that a PATCH refuses an archived project (``allow_archived=False``) while a
   DELETE does not — editing a note is a content mutation, deleting one is
   teardown;
-* that every knowledge mutation (reindex, export, PATCH, DELETE) needs editor,
+* that every knowledge mutation (reindex, PATCH, DELETE) needs editor,
   and that ``ready``/``parallel-safe`` tags and charter notes need the owner;
 * that the gate runs before any store work.
 """
 
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from fastapi import HTTPException
@@ -45,7 +45,12 @@ class _Acquire:
 
 def _pool(conn):
     """Minimal asyncpg-pool stand-in: ``async with pool.acquire() as conn``."""
-    return SimpleNamespace(acquire=lambda: _Acquire(conn), fetch=conn.fetch)
+    return SimpleNamespace(
+        acquire=lambda: _Acquire(conn),
+        fetch=conn.fetch,
+        fetchrow=conn.fetchrow,
+        fetchval=conn.fetchval,
+    )
 
 
 def _conn(**over):
@@ -70,6 +75,7 @@ def _wire(*, conn=None, member_gate=None, internal_gate=None, graph=None, store=
     connection = conn if conn is not None else _conn()
     vector_db = _pool(connection)
     db = store or SimpleNamespace(
+        get_project_repositories=AsyncMock(return_value=[]),
         finish_knowledge_projection=AsyncMock(return_value={"synced": True}),
     )
     calls = SimpleNamespace(member=[], internal=[])
@@ -78,7 +84,7 @@ def _wire(*, conn=None, member_gate=None, internal_gate=None, graph=None, store=
         calls.member.append((project_id, kwargs))
         if member_gate is not None:
             return await member_gate(request, _store, project_id, **kwargs)
-        return (USER, PROJECT)
+        return (USER, {**PROJECT, "role": "editor"})
 
     async def internal(request):
         calls.internal.append(request.url.path)
@@ -127,7 +133,6 @@ def _wire(*, conn=None, member_gate=None, internal_gate=None, graph=None, store=
         ("post", f"/api/projects/{PROJECT_ID}/knowledge/search"),
         ("patch", f"/api/projects/{PROJECT_ID}/knowledge/note-1"),
         ("delete", f"/api/projects/{PROJECT_ID}/knowledge/note-1"),
-        ("post", f"/api/projects/{PROJECT_ID}/knowledge/export"),
     ],
 )
 def test_member_routes_refuse_a_non_member_before_touching_the_store(method, path):
@@ -200,8 +205,9 @@ def test_summary_is_not_swallowed_by_the_note_id_route():
     assert response.status_code == 200
     body = response.json()
     assert set(body) == {"total", "by_type", "by_status", "recent", "gardening"}
-    # The note lookup ("SELECT * FROM knowledge_index ...") never ran.
-    conn.fetchrow.assert_not_awaited()
+    assert all(
+        "note_id = $2" not in call.args[0] for call in conn.fetchrow.await_args_list
+    )
 
 
 def test_a_real_note_id_still_reaches_the_note_route():
@@ -231,7 +237,8 @@ def test_the_note_route_lists_links_from_the_link_table():
             "fwd": True,
             "back": False,
             "title": "N2",
-            "note_type": "decision",
+            "note_type": "learning",
+            "derived_type": "decision",
         }
     ]
     conn = _conn(
@@ -250,6 +257,7 @@ def test_the_note_route_lists_links_from_the_link_table():
             "target": "n2",
             "target_title": "N2",
             "target_type": "decision",
+            "target_type_derived": True,
         }
     ]
     assert body["relationships_total"] == 1
@@ -264,19 +272,6 @@ def test_missing_note_reports_the_project_scoped_404_detail():
     wired = _wire(conn=_conn(fetchrow=AsyncMock(return_value=None)))
 
     response = wired.client.get(f"/api/projects/{PROJECT_ID}/knowledge/nope")
-
-    assert response.status_code == 404
-    assert response.json()["detail"] == (
-        f"Note 'nope' not found in project '{PROJECT_ID}'"
-    )
-
-
-def test_patch_of_a_missing_note_is_404_before_the_git_boundary():
-    wired = _wire(conn=_conn(fetchrow=AsyncMock(return_value=None)))
-
-    response = wired.client.patch(
-        f"/api/projects/{PROJECT_ID}/knowledge/nope", json={"status": "resolved"}
-    )
 
     assert response.status_code == 404
     assert response.json()["detail"] == (
@@ -314,8 +309,12 @@ def test_patch_refuses_an_archived_project_but_delete_does_not():
 
     patch_kwargs = wired.calls.member[0][1]
     delete_kwargs = wired.calls.member[1][1]
-    assert patch_kwargs == {"min_role": "editor", "allow_archived": False}
-    assert delete_kwargs == {"min_role": "editor"}
+    assert patch_kwargs == {
+        "min_role": "editor",
+        "allow_archived": False,
+        "include_role": True,
+    }
+    assert delete_kwargs == {"min_role": "editor", "include_role": True}
 
 
 def test_patch_rejects_a_status_outside_the_vocabulary():
@@ -339,30 +338,14 @@ def test_patch_with_nothing_to_change_is_a_no_op():
     wired.conn.fetchrow.assert_not_awaited()
 
 
-def test_export_without_neo4j_is_503():
-    wired = _wire(graph=SimpleNamespace(get=lambda: None))
-
-    response = wired.client.post(f"/api/projects/{PROJECT_ID}/knowledge/export")
-
-    assert response.status_code == 503
-    assert response.json()["detail"] == (
-        "Neo4j not available — cannot export knowledge base"
-    )
-
-
-def test_export_names_the_project_from_the_gate_result(tmp_path):
-    graph = SimpleNamespace(
-        get=lambda: SimpleNamespace(get_all_notes_for_export=lambda _pid: [])
-    )
-    wired = _wire(graph=graph)
-
-    response = wired.client.post(f"/api/projects/{PROJECT_ID}/knowledge/export")
-
-    assert response.status_code == 200
-    body = response.json()
-    assert body["status"] == "exported"
-    assert body["note_count"] == 0
-    assert body["project_name"] == "Atlas"
+def test_project_routes_are_deprecated_and_export_is_absent():
+    paths = _wire().client.app.openapi()["paths"]
+    root = "/api/projects/{project_id}/knowledge"
+    assert root + "/export" not in paths
+    for path, methods in paths.items():
+        internal = path.startswith(root + "/materialize") or path == root + "/delete"
+        for operation in methods.values():
+            assert bool(operation.get("deprecated")) != internal
 
 
 # =============================================================================
@@ -441,7 +424,7 @@ def test_materialize_without_an_indexer_still_commits_the_note(monkeypatch):
 
     assert response.status_code == 200
     assert response.json() == {"status": "committed", "indexed": False}
-    assert materialize.await_args.kwargs["store"] is None
+    assert materialize.await_args.kwargs["store"] is not None
     assert materialize.await_args.kwargs["embedding_service"] is None
     assert wired.operations.logger.info.called
 
@@ -463,7 +446,7 @@ def test_materialize_degrades_when_the_indexer_cannot_be_built(monkeypatch):
     )
 
     assert response.status_code == 200
-    assert materialize.await_args.kwargs["store"] is None
+    assert materialize.await_args.kwargs["store"] is not None
     assert wired.operations.logger.warning.called
 
 
@@ -538,7 +521,8 @@ def test_list_notes_filters_use_the_type_alias():
     assert response.status_code == 200
     assert response.json() == {"notes": [], "total": 0, "limit": 5, "offset": 0}
     count_sql = conn.fetchrow.await_args.args[0]
-    assert "note_type = $2" in count_sql
+    # The type the answer shows, which can come from the note's tag or folder.
+    assert "COALESCE(derived_type, note_type) = $2" in count_sql
     assert "status = $3" in count_sql
     assert "$4 = ANY(tags)" in count_sql
 
@@ -553,7 +537,6 @@ def test_list_notes_filters_use_the_type_alias():
     "method,path",
     [
         ("post", f"/api/projects/{PROJECT_ID}/knowledge/reindex"),
-        ("post", f"/api/projects/{PROJECT_ID}/knowledge/export"),
         ("patch", f"/api/projects/{PROJECT_ID}/knowledge/note-1"),
         ("delete", f"/api/projects/{PROJECT_ID}/knowledge/note-1"),
     ],
@@ -585,107 +568,28 @@ def test_reads_stay_open_to_viewers(method, path):
     assert "min_role" not in wired.calls.member[0][1]
 
 
-def _role_store(role):
-    return SimpleNamespace(
-        finish_knowledge_projection=AsyncMock(return_value={"synced": True}),
-        get_user_role_in_project=AsyncMock(return_value=role),
-    )
+def test_browser_can_check_versions_and_read_download_headers():
+    from fastapi import FastAPI
+    from orchestrator.application.http import install
 
-
-@pytest.mark.parametrize("tags", [["ready"], ["Parallel-Safe"]])
-@pytest.mark.parametrize("field", ["add_tags", "remove_tags"])
-def test_an_editor_cannot_touch_a_dispatch_tag(tags, field):
-    conn = _conn(
-        fetchrow=AsyncMock(return_value={"note_id": "n", "note_type": "issue"})
-    )
-    wired = _wire(conn=conn, store=_role_store("editor"))
-
-    response = wired.client.patch(
-        f"/api/projects/{PROJECT_ID}/knowledge/n", json={field: tags}
-    )
-
-    assert response.status_code == 403
-    assert "project owner" in response.json()["detail"]
-    conn.fetchrow.assert_not_awaited()
-
-
-def test_an_editor_keeps_ordinary_tags_and_status():
-    conn = _conn(fetchrow=AsyncMock(return_value=None))
-    store = _role_store("editor")
-    wired = _wire(conn=conn, store=store)
-
-    response = wired.client.patch(
-        f"/api/projects/{PROJECT_ID}/knowledge/n",
-        json={"status": "resolved", "add_tags": ["subject/notes"]},
-    )
-
-    # Past the authority checks: the missing note is the next answer.
-    assert response.status_code == 404
-    store.get_user_role_in_project.assert_not_awaited()
-
-
-def test_the_owner_may_arm_ready():
-    conn = _conn(fetchrow=AsyncMock(return_value=None))
-    wired = _wire(conn=conn, store=_role_store("owner"))
-
-    response = wired.client.patch(
-        f"/api/projects/{PROJECT_ID}/knowledge/n", json={"add_tags": ["ready"]}
-    )
-
-    assert response.status_code == 404
-    conn.fetchrow.assert_awaited_once()
-
-
-def test_an_admin_may_arm_ready_without_a_membership_role():
-    async def admin_gate(request, _store, project_id, **kwargs):
-        return ({"id": "admin", "is_admin": True}, PROJECT)
-
-    store = _role_store(None)
-    wired = _wire(
-        conn=_conn(fetchrow=AsyncMock(return_value=None)),
-        member_gate=admin_gate,
-        store=store,
-    )
-
-    response = wired.client.patch(
-        f"/api/projects/{PROJECT_ID}/knowledge/n", json={"add_tags": ["ready"]}
-    )
-
-    assert response.status_code == 404
-    store.get_user_role_in_project.assert_not_awaited()
-
-
-def test_an_editor_cannot_change_the_charter():
-    conn = _conn(
-        fetchrow=AsyncMock(return_value={"note_id": "charter", "note_type": "charter"})
-    )
-    wired = _wire(conn=conn, store=_role_store("editor"))
-
-    response = wired.client.patch(
-        f"/api/projects/{PROJECT_ID}/knowledge/charter", json={"status": "resolved"}
-    )
-
-    assert response.status_code == 403
-    assert (
-        response.json()["detail"]
-        == "Only the project owner can change the charter note"
-    )
-
-
-def test_the_owner_passes_the_charter_check():
-    conn = _conn(
-        fetchrow=AsyncMock(return_value={"note_id": "charter", "note_type": "charter"})
-    )
-    wired = _wire(conn=conn, store=_role_store("owner"))
-
-    with patch(
-        "orchestrator.services.kb_materialize.materialize_knowledge_metadata_update",
-        AsyncMock(return_value={"canonical_state": "failed", "reason": "stub"}),
-    ) as materialize:
-        response = wired.client.patch(
-            f"/api/projects/{PROJECT_ID}/knowledge/charter", json={"status": "resolved"}
+    app = FastAPI()
+    install(app)
+    url = f"/api/knowledge/bases/{PROJECT_ID}/notes/soup"
+    origin = {"Origin": "http://localhost:4200"}
+    with TestClient(app) as client:
+        response = client.options(
+            url,
+            headers={
+                **origin,
+                "Access-Control-Request-Method": "PATCH",
+                "Access-Control-Request-Headers": "If-Match, If-None-Match",
+            },
         )
-
-    # Through the authority checks to the git boundary (stubbed to fail).
-    materialize.assert_awaited_once()
-    assert response.status_code == 409
+        assert response.status_code == 200
+        allowed = response.headers["Access-Control-Allow-Headers"].lower()
+        assert {"if-match", "if-none-match"} <= set(allowed.split(", "))
+        response = client.get(url, headers=origin)
+        exposed = response.headers["Access-Control-Expose-Headers"].lower()
+        assert {"etag", "retry-after", "content-disposition"} <= set(
+            exposed.split(", ")
+        )

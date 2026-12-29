@@ -16,6 +16,7 @@ leaves it out.
 from typing import Any, Dict
 
 from shared.orch_surface.jobs import registry_metadata
+from shared.orch_surface.peers import PEER_DESCRIPTORS
 
 from shared.tool_catalog.names import (
     APP_GUIDE_LOADER_TOOL,
@@ -303,8 +304,8 @@ SESSION_TASK_METADATA: Dict[str, Dict[str, Any]] = {
     "task_add": {
         "module": "core.session_task_tools",
         "function": "task_add",
-        "description": "Add a task to the session task list",
-        "category": "session_task",
+        "description": "Add a task to your task list",
+        "category": "tasks",
         "effect": "bookkeeping",
         "public_internet": False,
         "phases": ["strategic", "tactical"],
@@ -312,8 +313,8 @@ SESSION_TASK_METADATA: Dict[str, Dict[str, Any]] = {
     "task_complete": {
         "module": "core.session_task_tools",
         "function": "task_complete",
-        "description": "Mark a session task as completed",
-        "category": "session_task",
+        "description": "Mark a task on your list as completed",
+        "category": "tasks",
         "effect": "bookkeeping",
         "public_internet": False,
         "phases": ["strategic", "tactical"],
@@ -321,13 +322,16 @@ SESSION_TASK_METADATA: Dict[str, Dict[str, Any]] = {
     "task_list": {
         "module": "core.session_task_tools",
         "function": "task_list",
-        "description": "List all session tasks with status",
-        "category": "session_task",
+        "description": "List your tasks with their status",
+        "category": "tasks",
         "effect": "read",
         "public_internet": False,
         "phases": ["strategic", "tactical"],
     },
 }
+
+#: The task list tools, in the order they are declared.
+TASK_LIST_TOOL_NAMES: tuple[str, ...] = tuple(SESSION_TASK_METADATA)
 
 
 # core/todo
@@ -444,8 +448,9 @@ CONTROL_PLANE_METADATA: Dict[str, Dict[str, Any]] = {
             "report first. The next report is pushed automatically; do not "
             "poll after messaging. For a live voice subagent, reply_to "
             "answers one of its questions (the voice says your message to "
-            "the caller), no reply_to steers the voice, and "
-            "call_action='transfer' hands the caller to a person.",
+            "the caller), no reply_to steers the voice, "
+            "call_action='transfer' hands the caller to a person, and "
+            "then_wait=true returns its next question in the same step.",
             "Steer a live child or durably revive a terminal one.",
         ),
         "function": "message_agent",
@@ -576,7 +581,7 @@ EMAIL_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         "public_internet": False,
         "phases": ["tactical"],
         "description": (
-            "Compose a plain-text draft into the Drafts folder "
+            "Save, replace or withdraw a plain-text draft with attachments "
             "(reply in-thread or to allowlisted recipients)"
         ),
     },
@@ -588,7 +593,7 @@ EMAIL_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         "public_internet": False,
         "phases": ["tactical"],
         "description": (
-            "Send mail as the user via SMTP (gated unless unattended send is enabled)"
+            "Send mail after session approval or within the job’s authorized delivery settings"
         ),
     },
 }
@@ -713,14 +718,23 @@ GRAPH_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
 
 
 # knowledge/knowledge_tools
+
+READ_FILE_SENTENCE = "Open a file or picture by its path, such as knowledge/pics/bowl.png or project:knowledge/pics/bowl.png."
+SEARCH_FILES_SENTENCE = (
+    "Matching files and pictures appear after the notes when file search is available."
+)
+
+
 KNOWLEDGE_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
-    # Write tools
+    # Write tools. A session keeps its notes as it goes, like its tasks and its
+    # notes about the user, so these run in every permission mode: the notes
+    # are the project's own, git keeps every version, a retired one is archived.
     "kb_write": {
         "module": "knowledge.knowledge_tools",
         "function": "kb_write",
         "description": "Create a new knowledge note (Neo4j + pgvector write-through)",
         "category": "knowledge",
-        "effect": "write",
+        "effect": "bookkeeping",
         "public_internet": False,
         "short_description": "Create a knowledge note in the project knowledge base.",
         "phases": ["strategic", "tactical"],
@@ -730,7 +744,7 @@ KNOWLEDGE_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         "function": "kb_update",
         "description": "Update an existing knowledge note",
         "category": "knowledge",
-        "effect": "write",
+        "effect": "bookkeeping",
         "public_internet": False,
         "short_description": "Update a knowledge note (append, status, tags, links).",
         "phases": ["strategic", "tactical"],
@@ -743,7 +757,7 @@ KNOWLEDGE_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
             "hidden from search, purged later by the grace-period lane)"
         ),
         "category": "knowledge",
-        "effect": "write",
+        "effect": "bookkeeping",
         "public_internet": False,
         "short_description": "Retire a knowledge note with a reason (archive, reversible).",
         "phases": ["strategic", "tactical"],
@@ -752,7 +766,8 @@ KNOWLEDGE_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
     "kb_read": {
         "module": "knowledge.knowledge_tools",
         "function": "kb_read",
-        "description": "Read a full knowledge note with metadata and relationships",
+        "description": "Read a full knowledge note with metadata and relationships. "
+        + READ_FILE_SENTENCE,
         "category": "knowledge",
         "effect": "read",
         "public_internet": False,
@@ -772,7 +787,8 @@ KNOWLEDGE_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
     "kb_search": {
         "module": "knowledge.knowledge_tools",
         "function": "kb_search",
-        "description": "Hybrid search over knowledge base (semantic + keyword + recency)",
+        "description": "Hybrid search over knowledge base (semantic + keyword + recency). "
+        + SEARCH_FILES_SENTENCE,
         "category": "knowledge",
         "effect": "read",
         "public_internet": False,
@@ -1125,6 +1141,11 @@ ORCHESTRATOR_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
     },
     **_orchestrator_api_calls(registry_metadata()),
 }
+
+# orch_surface/peers: the other running agents of the project
+PEER_TOOLS_METADATA: Dict[str, Dict[str, Any]] = _orchestrator_api_calls(
+    {item.name: item.registry_metadata() for item in PEER_DESCRIPTORS}
+)
 
 
 # orchestrator/projects
@@ -1636,11 +1657,11 @@ BROWSER_DIRECT_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
     "browser_screenshot": {
         "module": "research.browser_direct",
         "function": "browser_screenshot",
-        "description": "Take a screenshot of the current page. Always returns an image regardless of multimodal setting.",
+        "description": "Take a screenshot of the current page. Always returns an image regardless of multimodal setting. save_as also saves it as a PNG in the workspace; full_page captures the whole page.",
         "category": "browser_direct",
         "effect": "read",
         "public_internet": False,
-        "short_description": "Take full screenshot of current page.",
+        "short_description": "Take a screenshot of the current page, optionally saved to a file.",
         "phases": ["tactical"],
     },
     "browser_back": {

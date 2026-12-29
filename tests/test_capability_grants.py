@@ -980,3 +980,26 @@ def test_resolved_roster_children_are_safe_for_a_new_principal():
     assert evaluate(cap["merged_fragment"], DEFAULTS) == []
     flagged = evaluate(cap["merged_fragment"], SHELL_RESTRICTED)
     assert len(flagged) == 1 and "subagents.roster.inline" in flagged[0]
+
+
+def test_the_models_a_voice_is_made_of_are_selections():
+    """browser_live_talk.md §4.11 "Who may use what": an expert's live entry
+    loses its whole own voice; a voice keeps its engine, so its copy is refused."""
+    grants = {**_deny_only("model_selection"), "model_selection": ["allowed"]}
+    live = {"persona": "Desk.", "engine": {"model": "blocked"}, "prompt": "Calm."}
+    entry = {"driver": "live", "live": live}
+    desk = {"subagents": {"roster": {"voice": entry, "other": {"live": {}}}}}
+    refusal = ["model_selection: model 'blocked' is not in the permitted set"]
+
+    assert evaluate(desk, grants) == refusal
+    stripped, dropped = strip_to_grants(desk, grants)
+    assert dropped == ["model_selection"] and evaluate(stripped, grants) == []
+    assert stripped["subagents"]["roster"]["voice"]["live"] == {"persona": "Desk."}
+
+    voice = {"driver": "live", "live": {"engine": {"model": "blocked"}}}
+    assert evaluate(voice, grants) == refusal
+    stripped, _dropped = strip_to_grants(voice, grants)
+    assert evaluate(stripped, grants) == refusal
+
+    live["engine"]["model"] = "allowed"
+    assert evaluate(desk, grants) == [] and strip_to_grants(desk, grants) == (desk, [])

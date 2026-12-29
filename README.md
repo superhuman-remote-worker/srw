@@ -1,6 +1,6 @@
 # Superhuman Remote Worker
 
-**A complete agent platform — Under your control**
+**Self-hosted AI agents on your own Kubernetes, with the models you choose.**
 
 [![Main CI](https://github.com/superhuman-remote-worker/srw/actions/workflows/main.yml/badge.svg)](https://github.com/superhuman-remote-worker/srw/actions/workflows/main.yml)
 [![Latest tag](https://img.shields.io/github/v/tag/superhuman-remote-worker/srw?label=release)](https://github.com/superhuman-remote-worker/srw/tags)
@@ -10,21 +10,27 @@
 [Website](https://superhuman-remote-worker.com/) ·
 [Documentation](https://docs.superhuman-remote-worker.com/) ·
 [Get started](docs/getting-started.md) ·
+[Hardware requirements](#hardware-requirements) ·
 [Helm install](helm/README.md)
 
 [![SRW — A complete agent platform, under your control. Travertine banner with a three-pillar Roman temple.](docs/assets/readme-hero.png)](https://superhuman-remote-worker.com/)
 
-Superhuman Remote Worker (SRW) is an open-source, self-hosted agent platform
-for interactive assistance and autonomous work, under the Apache License 2.0.
-Choose your models, tools and infrastructure, then combine three reusable
-building blocks to create agents that research, create and automate:
+Superhuman Remote Worker (SRW) runs AI agents on your own Kubernetes cluster.
+You talk to an agent in a live session, or hand it a job and let it work
+unattended. Anything that needs a shell runs in a separate pod or VM, one per
+job or session, and an agent gets scoped access to the repositories, databases
+and folders you connect. SRW works with hosted model providers and with any
+OpenAI-compatible server, including one you run yourself. It is open source
+under the Apache License 2.0.
 
-- an **expert** — the harness image and its private settings. The included SRW
+You build an agent from three reusable parts:
+
+- an **expert**: the harness image and its private settings. The included SRW
   harness supplies configurable prompts, models and tools;
-- a **workspace** — where the work happens: none, files in your object store, a
-  throwaway pod, or a VM with its own kernel;
-- a **connector** — what it can reach: a repository, a database, a cloud folder,
-  a mailbox, an MCP server. A knowledge base is a connector too.
+- a **workspace**: where the work happens. It can be nothing at all, files in
+  your object store, a throwaway pod, or a VM with its own kernel;
+- a **connector**: what it can reach, such as a repository, a database, a cloud
+  folder, a mailbox or an MCP server. A knowledge base is a connector too.
 
 A job brings an expert, a workspace and connectors together. The SRW
 orchestrator deploys and manages the work, coordinates execution, and returns
@@ -88,9 +94,39 @@ cloud files, email, MCP servers, and other external systems.
 Depending on the selected expert, workspace, connectors, and deployment
 configuration, agents can research the web, interact with websites, process
 documents, work in git repositories, query databases, create file deliverables,
-manage citations, and delegate work to other agents.
+manage citations, delegate work to other agents, and
+[talk with people](docs/live-talks.md) by phone or from a web page.
 
 ## Quick start
+
+### Hardware requirements
+
+You can [try SRW in one Docker container](docs/trial.md) on a Linux amd64
+machine with **2 vCPU, 4 GiB RAM and 25 GiB of free disk space**.
+
+| Setup | Smallest tested host | Recommended host | Idle RAM | Peak RAM |
+|---|---|---|---:|---:|
+| Docker trial | 2 vCPU, 4 GiB | **2 vCPU, 6 GiB** | 2.90 GiB | 3.57 GiB |
+| Preloaded Docker trial (offline) | 2 vCPU, 4 GiB | **2 vCPU, 6 GiB** | 3.03 GiB | 3.58 GiB |
+| Kubernetes Evaluation | 3 vCPU, 7 GiB | **4 vCPU, 8 GiB** | 3.75 GiB | 4.26 GiB |
+
+RAM figures cover the entire smallest tested host in each row. We measured
+idle use after startup and peak use with a chat open and one light job.
+The 6 GiB trial handled two jobs at once. The 8 GiB Evaluation node had
+room to start a spare worker while the first was still running.
+Budget separately for local model inference and larger workloads.
+See [measurements and production sizing](docs/getting-started.md#requirements).
+
+### Try SRW with Docker
+
+The [Docker trial](docs/trial.md#start-the-trial) runs its own K3s node,
+serves Cockpit at <https://localhost:8443>
+and generates an administrator login. It needs privileged Docker access on
+a trusted machine. Check the [release notes](https://github.com/superhuman-remote-worker/srw/releases)
+for available image tags and digests. The [preloaded image](docs/trial.md#preload-images-for-offline-use)
+can start without registry access.
+
+### Install on Kubernetes
 
 SRW installs as one Helm chart on Kubernetes: a fresh Linux machine running
 k3s, or a cluster you already have.
@@ -102,19 +138,26 @@ k3s, or a cluster you already have.
    the install and the first login, then adding models and running a first
    session and job.
 
-A single k3s node needs at least **8 vCPU and 16 GiB RAM**. You also need an
-[OpenRouter](https://openrouter.ai/keys) API key: that one key covers the
-chat, embedding and rerank models SRW requires (see [Models](docs/models.md)).
+The bundled **Evaluation** profile includes Nextcloud and keeps an agent
+ready.
+
+One tool-capable model can serve both **chat** and **auxiliary**. Connect a
+supported subscription, add a provider key or point SRW to your own
+OpenAI-compatible endpoint. Embeddings and reranking are optional for
+ordinary sessions and jobs. [Models](docs/models.md) explains what depends
+on them and how to set up a fully self-hosted system.
 
 ### Run from a clone on k3d
 
 To develop SRW or evaluate changes to it, run the same chart on a single-node
 [k3d](https://k3d.io) cluster from a clone.
 
-You need a Linux host with at least **8 vCPU and 16 GiB RAM**, plus Docker,
-`kubectl`, Helm 3.12+, k3d, OpenSSL, and an SSH client. The default multi-host
-local profile also needs `mkcert`; the single-origin profile does not. Bring
-the same OpenRouter key. See the
+For the full development setup, we recommend **8 vCPU and 16 GiB RAM**
+on Linux. Install Docker, `kubectl`, Helm 3.12+ or Helm 4, k3d, OpenSSL,
+and an SSH client. The default multi-host
+local profile also needs `mkcert`; the single-origin profile does not. For the
+models, an OpenRouter key is the quickest start and your own model server
+works as well. See the
 [complete local prerequisites](docs/local-kubernetes.md#prerequisites)
 before starting.
 
@@ -122,9 +165,11 @@ before starting.
 git clone https://github.com/superhuman-remote-worker/srw.git
 cd srw
 
-# Paste your OpenRouter key into llm.seed.systemApiKeys.openrouter.value.
-# The file already seeds a chat model, the Qwen embedding and reranker, and
-# their defaults from that key (docs/models.md covers other providers).
+# Quickest start: paste an OpenRouter key into
+# llm.seed.systemApiKeys.openrouter.value. The file already seeds a chat model,
+# the Qwen embedding and reranker, and their defaults from that key.
+# OpenRouter is optional: the same block shows a self-hosted model server, and
+# docs/models.md covers that and other providers.
 cp deployment/values-local.yaml.example deployment/values-local.yaml
 $EDITOR deployment/values-local.yaml
 
@@ -287,6 +332,7 @@ vulnerabilities privately according to [SECURITY.md](SECURITY.md).
 | Work from a terminal or a pipeline | [srw CLI](docs/cli.md) |
 | Try the v1alpha1 resource configuration contract | [Manifest examples and preview](examples/manifests/README.md) |
 | Connect to a session workspace over SSH | [SSH access](ssh-access.md) |
+| See where the work is heading | [Roadmap](docs/roadmap.md) |
 | Browse all public documentation | [docs.superhuman-remote-worker.com](https://docs.superhuman-remote-worker.com/) |
 
 ## Contributing

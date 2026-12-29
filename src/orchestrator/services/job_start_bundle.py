@@ -43,9 +43,11 @@ from fastapi import HTTPException
 from orchestrator.logging_config import bind_log_context, reset_log_context
 from orchestrator.schemas.job_runtime import JobStartRequest
 from orchestrator.security.access import externalize_gitea_url, redact_config_override
+from orchestrator.security.config_redaction import with_sent_request_fields
 from orchestrator.services import connector_bind_time, connector_credential_leases
 from orchestrator.services.config_resolver import unrouted_model_slots
 from orchestrator.services.datasource_policy import SHELL_WORKSPACE_DETAIL
+from orchestrator.services.dispatch_credentials import catalog_model_limits
 from orchestrator.services.job_datasource_selection import shell_connector_names
 from orchestrator.services.implied_project_knowledge import (
     with_implied_project_knowledge,
@@ -63,18 +65,29 @@ from orchestrator.services.managed_repository_authority import (
 from orchestrator.services.manifest_execution_snapshot import (
     apply_srw_delivery_bindings,
     delivered_network,
+    job_delivery_override,
     read_execution,
     srw_snapshot_config,
     with_delivered_network,
 )
 from shared.backend_kinds import LITE_BACKENDS
 from shared.connectors.builtin import needs_knowledge_profile
+from shared.content_redaction import sanitize_text
 from orchestrator.services.model_availability import (
     WHERE_JOB,
     ModelUnavailable,
     unavailable_slots,
 )
 from orchestrator.services import run_record_capture
+from orchestrator.services.person_timezone import (
+    delivered_timezone,
+    with_delivered_timezone,
+)
+from orchestrator.services.stored_config_check import (
+    REFUSAL_REASON as STORED_CONFIG_REFUSAL,
+    StoredConfigUnusable,
+    stored_config_check,
+)
 from orchestrator.services.job_mutation_target import (
     FRESH_PINNED_RECIPIENT_ATTESTATION_ATTEMPTS,
     FRESH_PINNED_RECIPIENT_ATTESTATION_DELAY_S,
@@ -454,7 +467,8 @@ async def build_job_start_request(
         # Parse config_override if stored as string
         config_override = job.get("config_override")
         if isinstance(config_override, str):
-            config_override = json.loads(config_override)
+            with stored_config_check():
+                config_override = json.loads(config_override)
         execution_snapshot = await read_execution(postgres_db, "Job", job_id)
         frozen_blob = frozen_policy = None
         # The override as stored: the flat fallback's record diffs against it.
@@ -467,7 +481,7 @@ async def build_job_start_request(
             frozen_blob, frozen_policy = srw_snapshot_config(execution_snapshot)
             # New work reads the admitted specification. The old columns are
             # a historical compatibility projection, never a second source.
-            config_override = dict(frozen_policy)
+            config_override = job_delivery_override(frozen_blob, frozen_policy)
             run_record_capture.note_execution(
                 run_record, execution_snapshot, frozen_blob
             )
@@ -723,6 +737,7 @@ async def build_job_start_request(
         # before jobs had one has none in its snapshot, and the flat fallback
         # below has no snapshot at all. No row, no bundle.
         network = await delivered_network(postgres_db, job_id, "job")
+        timezone_name = await delivered_timezone(postgres_db, job.get("user_id"))
 
         # Current work delivers its frozen snapshot with current authorization
         # and transient credentials. Only historical jobs without a snapshot
@@ -730,20 +745,21 @@ async def build_job_start_request(
         resolved_config: dict[str, Any] | None = None
         if execution_snapshot is not None:
             try:
-                _resolved, _policy = apply_srw_delivery_bindings(
-                    frozen_blob, frozen_policy, config_override, network=network
-                )
-                if await dependencies.user_experts_enabled():
-                    await dependencies.enforce_dispatch_grants(
-                        _policy,
-                        runner_user_id=str(job["user_id"])
-                        if job.get("user_id")
-                        else None,
-                        project_ids=[str(job["project_id"])]
-                        if job.get("project_id")
-                        else [],
-                        runner_kind=str(job.get("runner_kind") or "user"),
+                with stored_config_check():
+                    _resolved, _policy = apply_srw_delivery_bindings(
+                        frozen_blob, frozen_policy, config_override, network=network
                     )
+                    if await dependencies.user_experts_enabled():
+                        await dependencies.enforce_dispatch_grants(
+                            _policy,
+                            runner_user_id=str(job["user_id"])
+                            if job.get("user_id")
+                            else None,
+                            project_ids=[str(job["project_id"])]
+                            if job.get("project_id")
+                            else [],
+                            runner_kind=str(job.get("runner_kind") or "user"),
+                        )
                 resolved_config = await dependencies.inject_blob_credentials(
                     _resolved,
                     lambda co: dependencies.inject_dispatch_credentials(
@@ -754,7 +770,10 @@ async def build_job_start_request(
                 )
                 if persist_dispatch_state:
                     await postgres_db.store_resolved_config(
-                        job_id, redact_config_override(_resolved)
+                        job_id,
+                        with_sent_request_fields(
+                            redact_config_override(_resolved), resolved_config
+                        ),
                     )
             except dependencies.grant_denied_error as gd:
                 detail = dependencies.grant_violations_detail(gd.violations)
@@ -774,71 +793,75 @@ async def build_job_start_request(
                 )
         elif dependencies.is_experts_db_enabled():
             try:
-                expert_row = None
-                if job.get("expert_id"):
-                    expert_row = await postgres_db.get_expert_by_id(
-                        str(job["expert_id"])
+                with stored_config_check():
+                    expert_row = None
+                    if job.get("expert_id"):
+                        expert_row = await postgres_db.get_expert_by_id(
+                            str(job["expert_id"])
+                        )
+                    _base_name = canonical_config_name(
+                        job.get("config_name") or "worker_base"
                     )
-                _base_name = canonical_config_name(
-                    job.get("config_name") or "worker_base"
-                )
-                # Default-model floor (model names only): the base config carries
-                # a placeholder model; the effective default is the user's pinned
-                # model else the system capability default. Resolution applies it
-                # below the expert; inject_blob_credentials adds the transport.
-                _base_defaults = await dependencies.resolve_default_models(
-                    job.get("user_id")
-                )
-                _cap: dict = {}
-                _skills_payload = await dependencies.gather_in_scope_skills(
-                    str(job["user_id"]) if job.get("user_id") else None,
-                    [str(job["project_id"])] if job.get("project_id") else None,
-                )
-                # Per-model registry overrides (context_window; later
-                # max_output_tokens) must reach the matrix as explicit llm keys,
-                # else the blob bakes the family window and the admin cap is
-                # silently dropped (see seed_registry_model_overrides).
-                _req_override = await dependencies.seed_registry_model_overrides(
-                    config_override,
-                    user_id=str(job["user_id"]) if job.get("user_id") else None,
-                )
-                _resolved = dependencies.resolve_config(
-                    base_config_name=_base_name,
-                    base_defaults=_base_defaults,
-                    expert_row=expert_row,
-                    request_override=_req_override,
-                    expert_type="worker",
-                    capture=_cap,
-                    skills=_skills_payload,
-                    db_refs=await dependencies.prefetch_roster_refs(
-                        expert_row=expert_row,
-                        overrides=(config_override,),
+                    # Default-model floor (model names only): the base config carries
+                    # a placeholder model; the effective default is the user's pinned
+                    # model else the system capability default. Resolution applies it
+                    # below the expert; inject_blob_credentials adds the transport.
+                    _base_defaults = await dependencies.resolve_default_models(
+                        job.get("user_id")
+                    )
+                    _cap: dict = {}
+                    _skills_payload = await dependencies.gather_in_scope_skills(
+                        str(job["user_id"]) if job.get("user_id") else None,
+                        [str(job["project_id"])] if job.get("project_id") else None,
+                    )
+                    # Per-model registry overrides (context_window; later
+                    # max_output_tokens) must reach the matrix as explicit llm keys,
+                    # else the blob bakes the family window and the admin cap is
+                    # silently dropped (see seed_registry_model_overrides).
+                    _req_override = await dependencies.seed_registry_model_overrides(
+                        config_override,
                         user_id=str(job["user_id"]) if job.get("user_id") else None,
-                        project_ids=[str(job["project_id"])]
-                        if job.get("project_id")
-                        else [],
-                    ),
-                )
-                # Bound skills are delivered deterministically (instructions channel);
-                # strip them from the model-invoked catalog so they aren't double-offered.
-                from shared.runtime.core.skill_resolution import filter_bound_skills
-
-                filter_bound_skills(_resolved)
-                _resolved, _ = with_delivered_network(_resolved, None, network)
-                # Dispatch PEP (decision 9): the merged config must fit the runner's
-                # grants. GrantDenied is caught BELOW the generic fallback so a denial
-                # is never downgraded to the unchecked config_override (fail closed).
-                if await dependencies.user_experts_enabled():
-                    await dependencies.enforce_dispatch_grants(
-                        _cap["merged_fragment"],
-                        runner_user_id=str(job["user_id"])
-                        if job.get("user_id")
-                        else None,
-                        project_ids=[str(job["project_id"])]
-                        if job.get("project_id")
-                        else [],
-                        runner_kind=str(job.get("runner_kind") or "user"),
                     )
+                    _resolved = dependencies.resolve_config(
+                        base_config_name=_base_name,
+                        base_defaults=_base_defaults,
+                        expert_row=expert_row,
+                        request_override=_req_override,
+                        expert_type="worker",
+                        capture=_cap,
+                        skills=_skills_payload,
+                        model_limits=await catalog_model_limits(
+                            _base_defaults, expert_row=expert_row
+                        ),
+                        db_refs=await dependencies.prefetch_roster_refs(
+                            expert_row=expert_row,
+                            overrides=(config_override,),
+                            user_id=str(job["user_id"]) if job.get("user_id") else None,
+                            project_ids=[str(job["project_id"])]
+                            if job.get("project_id")
+                            else [],
+                        ),
+                    )
+                    # Bound skills are delivered deterministically (instructions channel);
+                    # strip them from the model-invoked catalog so they aren't double-offered.
+                    from shared.runtime.core.skill_resolution import filter_bound_skills
+
+                    filter_bound_skills(_resolved)
+                    _resolved, _ = with_delivered_network(_resolved, None, network)
+                    # Dispatch PEP (decision 9): the merged config must fit the runner's
+                    # grants. Nothing that fails here may fall back to the unchecked
+                    # config_override (fail closed).
+                    if await dependencies.user_experts_enabled():
+                        await dependencies.enforce_dispatch_grants(
+                            _cap["merged_fragment"],
+                            runner_user_id=str(job["user_id"])
+                            if job.get("user_id")
+                            else None,
+                            project_ids=[str(job["project_id"])]
+                            if job.get("project_id")
+                            else [],
+                            runner_kind=str(job.get("runner_kind") or "user"),
+                        )
                 resolved_config = await dependencies.inject_blob_credentials(
                     _resolved,
                     lambda co: dependencies.inject_dispatch_credentials(
@@ -849,7 +872,10 @@ async def build_job_start_request(
                 )
                 if persist_dispatch_state:
                     await postgres_db.store_resolved_config(
-                        job_id, redact_config_override(resolved_config)
+                        job_id,
+                        with_sent_request_fields(
+                            redact_config_override(resolved_config), resolved_config
+                        ),
                     )
                 logger.info(
                     "Dispatch: resolved config for job %s (expert_id=%s)",
@@ -874,13 +900,6 @@ async def build_job_start_request(
                 return _refused(
                     "model_unavailable", unavailable.message(where=WHERE_JOB)
                 )
-            except Exception:
-                logger.exception(
-                    "Dispatch: resolve_config failed for job %s; falling back "
-                    "to config_name + config_override",
-                    job_id,
-                )
-                resolved_config = None
 
         # Resolve API keys, model routing, and capability defaults.
         # Same helper drives both first-dispatch and resume so an orphaned
@@ -919,7 +938,7 @@ async def build_job_start_request(
                 msg = (
                     "Pinned model(s) have no resolvable endpoint or provider after "
                     f"dispatch resolution: {', '.join(_unrouted)}. Set the model's "
-                    "endpoint/provider key (Admin → Providers / Models) or pin a "
+                    "endpoint/provider key (Settings → Models) or pin a "
                     "different model."
                 )
                 logger.error(
@@ -960,11 +979,12 @@ async def build_job_start_request(
                 # one that failed for good fails the job with its reason.
                 logger.warning("Dispatch: job %s connector binds: %s", job_id, exc)
                 if isinstance(exc, connector_bind_time.BindTimeRefused):
+                    reason = sanitize_text(str(exc), limit=1000)
                     if persist_dispatch_state:
                         await postgres_db.update_job_status(
-                            job_id, status="failed", error_message=str(exc)[:1000]
+                            job_id, status="failed", error_message=reason
                         )
-                    return _refused("connector_bind_refused", str(exc)[:1000])
+                    return _refused("connector_bind_refused", reason)
                 return None
 
         # What the job is told about its project-folder copy follows the
@@ -997,9 +1017,14 @@ async def build_job_start_request(
             postgres_db,
             project_id=str(job["project_id"]) if job.get("project_id") else None,
             user_id=str(job["user_id"]) if job.get("user_id") else None,
+            job_id=str(job["id"]),
+            job_lease_token=job.get("_worker_job_lease"),
         )
         resolved_config, config_override = with_delivered_network(
             resolved_config, config_override, network
+        )
+        resolved_config, config_override = with_delivered_timezone(
+            resolved_config, config_override, timezone_name
         )
         run_record_capture.note_delivery(
             run_record,
@@ -1042,6 +1067,16 @@ async def build_job_start_request(
 
         return job_start
 
+    except StoredConfigUnusable as unusable:
+        # The same row fails the same way at every attempt, and the raw
+        # override was never checked: the job ends with the cause. An outage
+        # during the check is not this, and lands below (tried again).
+        logger.error("Dispatch: job %s refused: %s", job_id, unusable)
+        if persist_dispatch_state:
+            await postgres_db.update_job_status(
+                job_id, status="failed", error_message=str(unusable)
+            )
+        return _refused(STORED_CONFIG_REFUSAL, str(unusable))
     except Exception as e:
         logger.error(
             "Dispatch: failed to build start bundle for job %s: %s",

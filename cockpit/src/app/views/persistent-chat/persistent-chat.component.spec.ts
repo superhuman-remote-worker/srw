@@ -20,6 +20,7 @@ import {
     LANDING_DRAFT_ID,
     moveLandingDraft,
     sendButtonTitleKey,
+    formatTurnTime,
     extractClipboardFiles,
     filterRewindCandidates,
     formatPermissionArgs,
@@ -52,7 +53,6 @@ import {
     reconnectRetryingKey,
     saveDraft,
     shouldFoldHeaderActions,
-    shouldFoldToolRun,
     shouldPin,
     shouldSendOnEnter,
     shouldShowReconnectBanner,
@@ -62,7 +62,7 @@ import {
     uploadStageKey,
 } from './persistent-chat.component';
 import {cloudReviewBannerVisible} from './cloud-review-banner/cloud-review-banner.component';
-import {AssistantTurn, MIN_FOLD_RUN, Turn, UserTurn} from '../../core/models/turn.model';
+import {AssistantTurn, Turn, UserTurn} from '../../core/models/turn.model';
 import de from '../../../assets/i18n/de-DE.json';
 import en from '../../../assets/i18n/en.json';
 
@@ -683,7 +683,10 @@ describe('disconnectAndLeave', () => {
         const warning = vi.fn();
         const host = {
             isDisconnecting,
-            chat: {endSession: vi.fn(endSession)},
+            chat: {
+                endSession: vi.fn(endSession),
+                cloudUploadsLost: signal<unknown[]>([]),
+            },
             router: {navigate},
             toast: {danger, warning},
             errors: {translate: (_e: unknown, fallback?: string) => fallback},
@@ -718,6 +721,20 @@ describe('disconnectAndLeave', () => {
         expect(isDisconnecting()).toBe(false);
     });
 
+    it('says why an End has not begun, in the words of the API', async () => {
+        const message = 'The session was not ended: it could not be checked whose disk its VM runs on.';
+        const {host, isDisconnecting, navigate, danger, warning} = makeHost(() =>
+            Promise.reject({status: 503, error: {detail: {code: 'vm_check_failed', message}}}),
+        );
+
+        await PersistentChatComponent.prototype.disconnectAndLeave.call(host);
+
+        expect(warning).toHaveBeenCalledExactlyOnceWith(message);
+        expect(danger).not.toHaveBeenCalled();
+        expect(navigate).not.toHaveBeenCalled();
+        expect(isDisconnecting()).toBe(false);
+    });
+
     it('leaves after an accepted End', async () => {
         const done = makeHost(() => Promise.resolve('done'));
         await PersistentChatComponent.prototype.disconnectAndLeave.call(done.host);
@@ -725,6 +742,23 @@ describe('disconnectAndLeave', () => {
         expect(done.danger).not.toHaveBeenCalled();
         expect(done.warning).not.toHaveBeenCalled();
 
+    });
+
+    it('names the files a forced End went on without', async () => {
+        const {host, warning, navigate} = makeHost(() => Promise.resolve('done'));
+        host.chat.cloudUploadsLost.set([{folder: 'docs', count: 1, files: ['a.txt']}]);
+        await PersistentChatComponent.prototype.disconnectAndLeave.call(host);
+        expect(warning).toHaveBeenCalledWith('sessions.uploads.lost', {duration: 0});
+        expect(navigate).toHaveBeenCalledWith(['/sessions']);
+    });
+
+    it('says where the home folder still has files of a detached folder', async () => {
+        const {host, warning} = makeHost(() => Promise.resolve('done'));
+        host.chat.cloudUploadsLost.set([
+            {folder: 'docs', count: 1, files: ['a.txt'], keptIn: '~/unsent-cloud-files/docs-1'},
+        ]);
+        await PersistentChatComponent.prototype.disconnectAndLeave.call(host);
+        expect(warning).toHaveBeenCalledWith('sessions.uploads.lost. sessions.uploads.keptIn', {duration: 0});
     });
 
     it.each([0, 409, 503, 500])('keeps failed End visible and retryable for HTTP %s', async (status) => {
@@ -898,34 +932,6 @@ describe('describeAttachmentRejection', () => {
             key: 'chat.upload.tooLarge',
             params: {name: 'huge.pdf'},
         });
-    });
-});
-
-describe('shouldFoldToolRun', () => {
-    // MIN_FOLD_RUN. Was 4 under the old "runs of consecutive tool calls" rule;
-    // now that groupEvents pins the live edge and folds everything else, the only
-    // question left is whether a run is long enough to be worth a chip at all —
-    // and a 1-event chip is the same height as the card it hides.
-    const T = MIN_FOLD_RUN;
-
-    it('folds any run of 2+ when the Tool calls preference is Collapsed (default)', () => {
-        expect(shouldFoldToolRun(2, false, T)).toBe(true);
-        expect(shouldFoldToolRun(40, false, T)).toBe(true);
-    });
-
-    it('leaves a lone event inline — a 1× chip saves nothing', () => {
-        expect(shouldFoldToolRun(1, false, T)).toBe(false);
-        expect(shouldFoldToolRun(0, false, T)).toBe(false);
-    });
-
-    it('never folds when Tool calls is Expanded — the escape hatch still works', () => {
-        expect(shouldFoldToolRun(2, true, T)).toBe(false);
-        expect(shouldFoldToolRun(50, true, T)).toBe(false);
-    });
-
-    it('treats the threshold as inclusive (>=); one below stays inline', () => {
-        expect(shouldFoldToolRun(T, false, T)).toBe(true);
-        expect(shouldFoldToolRun(T - 1, false, T)).toBe(false);
     });
 });
 
@@ -1364,12 +1370,16 @@ describe('composerPlaceholderKey', () => {
         expect(composerPlaceholderKey(state)).toBe(key);
     });
 
-    it("says the old subtitle's sentence on a new session, without the live session's key hints", () => {
-        expect(en.chat.input.draft).toBe('Just start typing — your session spins up when you send.');
-        expect(en.chat.input.draft).not.toContain('Enter');
-        expect(en.chat.input.draftMobile.length).toBeLessThan(en.chat.input.draft.length);
-        expect(de.chat.input.draft).toBeTruthy();
-        expect(de.chat.input.draftMobile).toBeTruthy();
+    it('explains the first send and points to local help before session commands are available', () => {
+        expect(en.chat.input.draft).toContain('start a session');
+        for (const {chat} of [en, de]) {
+            expect(chat.input.draft).not.toContain('Enter');
+            expect(chat.input.draft).toContain('/help');
+            expect(chat.input.draftMobile).toContain('/help');
+            expect(chat.input.draftMobile.length).toBeLessThan(chat.input.draft.length);
+            expect(chat.input.default).toContain('/');
+            expect(chat.input.defaultMobile).toContain('/');
+        }
         expect((en.chat.draft as Record<string, string>)['subtitle']).toBeUndefined();
         expect((en.chat.draft as Record<string, string>)['advanced']).toBeUndefined();
     });
@@ -1661,5 +1671,17 @@ describe('focusComposerOnLanding', () => {
         filter.focus();
         PersistentChatComponent.prototype.focusComposerOnLanding.call(ctx);
         expect(document.activeElement).toBe(filter);
+    });
+});
+
+
+describe('turn time', () => {
+    it('uses the full elapsed duration and localized units', () => {
+        expect(formatTurnTime(-10)).toBe('0s');
+        expect(formatTurnTime(59999)).toBe('59s');
+        expect(formatTurnTime(60000)).toBe('1m 00s');
+        expect(formatTurnTime(215000)).toBe('3m 35s');
+        expect(formatTurnTime(3600000)).toBe('1h 00m');
+        expect(formatTurnTime(215000, true)).toBe('3 Min. 35 Sek.');
     });
 });

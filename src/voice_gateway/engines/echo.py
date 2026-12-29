@@ -26,6 +26,7 @@ class EchoEngine:
     async def start(self, session: Session, accept_body: dict) -> None:
         # A call without audio (the scripted source) has nothing to echo.
         if session.audio is not None:
+            session.status("listening")
             self.task = asyncio.create_task(self.echo(session.audio))
 
     async def echo(self, audio: AudioPort) -> None:
@@ -36,6 +37,10 @@ class EchoEngine:
         self, session: Session, kind: str, content: str, delegation_id: str | None
     ) -> None:
         pass
+
+    async def interrupt(self, session: Session) -> None:
+        if session.audio is not None:
+            await session.audio.flush()
 
     async def stop(self, session: Session) -> None:
         if self.task is not None:

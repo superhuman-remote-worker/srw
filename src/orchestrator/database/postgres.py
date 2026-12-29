@@ -22,6 +22,7 @@ import logging
 import math
 import os
 import re
+import time
 from contextlib import AbstractAsyncContextManager, asynccontextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass
@@ -48,7 +49,15 @@ if TYPE_CHECKING:
     )
 
 
+from shared.embedding_recipes import VECTOR_SIZE
 from shared.helm_provenance import provenance_from_breadcrumb
+from shared.thread_conversation import INCLUDED_CORRECTION_SQL
+from shared.thread_rewind import (
+    REWIND_SWEEP_SQL,
+    SESSION_MEMORY_REWIND_GUARD_SQL,
+    SURVIVING_TURN_SQL,
+    UnsafeRewind,
+)
 from shared.credential_connectors import CredentialConnectorAttachedError
 from shared.connectors.builtin import (
     legacy_types_where,
@@ -114,6 +123,23 @@ from orchestrator.database.job_end_snapshot_hold import (
     JobEndCleanupHoldWrite,
     job_end_snapshot_hold_sql,
 )
+from orchestrator.database.session_end_snapshot_hold import (
+    session_end_cleanup_hold_sql,
+    session_end_needs_snapshot_sql,
+)
+from orchestrator.database.unsaved_workspace import UNSAVED_WORKSPACE_KEY
+from orchestrator.database.workspace_start_retry import (
+    WORKSPACE_START_RETRY_KEY,
+    retry_names_start,
+    start_retries_used,
+    with_start_retries,
+    workspace_start_retry_limit,
+)
+from orchestrator.database import checkpoint_prune_steps
+from orchestrator.database.checkpoint_prune_steps import (
+    CheckpointPrunePacer,
+    CheckpointPruneStep,
+)
 
 from orchestrator.services.container_idle_settings import (
     container_restore_start_deadline_seconds,
@@ -127,15 +153,21 @@ from orchestrator.services.datasource_policy_errors import (
     DatasourceMaterializationAuthorizationError as DatasourceMaterializationAuthorizationError,
 )
 
+from orchestrator.database.repositories.agent_memories import (
+    AgentMemoryRepository,
+    require_memory,
+)
 from orchestrator.database.repositories.personal_memory import (
     PersonalMemoryRepository,
 )
+from orchestrator.database.repositories.peer_messages import read_by_job
 from orchestrator.database.repositories.past_sessions import (
     PastSessionScope,
     PastSessionsRepository,
 )
 from orchestrator.database.repositories.memory_review import MemoryReviewRepository
 from orchestrator.database.repositories import legion as legion_store
+from orchestrator.database.repositories import officers as officers_store
 from orchestrator.database.repositories import (
     legion_sessions as legion_session_store,
 )
@@ -149,6 +181,7 @@ from orchestrator.database.repositories.contacts import (
     ContactsRepository,
 )
 
+from orchestrator.schemas.provider_catalog import DEFAULT_PIN_CAPABILITY_BY_KIND
 from orchestrator.security.crypto import (
     DecryptionError,
     decrypt,
@@ -159,7 +192,9 @@ from orchestrator.security.crypto import (
 from shared.db_url import build_postgres_url, postgres_database_name
 from shared.job_freeze_types import AUTO_REDISPATCH_FREEZE_TYPES
 from shared.job_steering import context_delivery_key, queued_reply_key
+from shared.phase_boundary_approval import PHASE_APPROVAL_KEY, phase_approval_drop_sql
 from shared.pinned_session_identity import PinnedJobRecipient, PinnedSessionBinding
+from shared.pinned_vm_creation_retirement import ONLY_WANTED_VM_SQL
 from shared.pinned_workspace_evidence import (
     canonical_virtual_binding,
     has_pinned_physical_workspace_evidence,
@@ -224,6 +259,7 @@ from orchestrator.services.cloud_staging.source_identity import (
     ProtectedMountSourceIdentity,
 )
 from shared.container_idle_wait import (
+    automatic_cleanup_refuses,
     container_job_runtime_identity,
     container_job_wait_kind,
 )
@@ -241,17 +277,24 @@ from shared.worker_execution_hold import (
 from shared.operator_pause_hold import (
     HELD_FEEDBACK_REASON,
     OPERATOR_PAUSE_HOLD_CONTEXT_KEY,
-    OPERATOR_PAUSE_HOLD_VERSION,
+    STOPPED_PARENT_STATUSES_SQL,
     appended_queued_feedback_sql,
+    error_message_without_hold_sql,
+    job_hold,
+    joined_queued_feedback,
     operator_pause_held_ancestor_sql,
     operator_pause_hold_jsonb_sql,
     operator_pause_hold_lift_sql,
     operator_pause_hold_matches_sql,
     operator_pause_hold_merged_feedback_sql,
     operator_pause_hold_present_sql,
+    stopped_ancestor_sql,
 )
+from shared.vm_replacement import vm_replacement_open_sql
 from shared.workspace_disk import (
+    RESTORE_VOLUME_MISSING_KEY,
     RESUME_REQUIRED,
+    SavedVolumeUnproven,
     WorkspaceDiskFullReport,
     WorkspaceMemoryKill,
     WorkspaceTermination,
@@ -259,6 +302,7 @@ from shared.workspace_disk import (
     decide_memory_growth,
     new_memory_growth_record,
     recorded_termination,
+    volume_uid_from_backing,
     workspace_disk_full_action,
     workspace_hold_facts,
     workspace_kept_clause,
@@ -266,10 +310,25 @@ from shared.workspace_disk import (
 )
 from orchestrator.services.container_idle_release_store import (
     idle_release_from_context,
-    idle_release_snapshot,
+    job_volume_claim_on_conn,
+    released_files_are_kept,
+)
+from orchestrator.services.job_workspace_restore_record import (
+    end_wait_for_last_pod_on_conn,
 )
 from orchestrator.services.workspace_access_leases import live_access_lease_sql
+from orchestrator.services.workspace_sleep_gate import (
+    live_talk_holds_on_conn,
+    shared_child_exists_on_conn,
+    unfinished_execution_work_on_conn,
+)
 from orchestrator.services.ssh_handles import is_valid_handle, mint_ssh_handle
+from orchestrator.services.vm_workspace_recovery_store import (
+    CANCELLED_AGENT_WORKS_SQL,
+    CHILD_IN_JOB_VM_SQL,
+    JOB_WITHOUT_CHARGE_SQL,
+    WORKS_IN_A_VM_SQL,
+)
 
 
 class JobVMAuditNotReady(RuntimeError):
@@ -278,6 +337,27 @@ class JobVMAuditNotReady(RuntimeError):
 
 class JobCheckpointPruneNotReady(RuntimeError):
     """Final owner deletion still has durable checkpoint rows."""
+
+
+class SessionMemoryEffectsPending(RuntimeError):
+    """Permanent session deletion waits for its final-memory extraction."""
+
+
+class CloudFilesNotUploaded(RuntimeError):
+    """Nobody was asked about files that were not uploaded and that a Delete
+    would take: the whole record of the Session (``cloud_uploads_lost``)."""
+
+    def __init__(self, folders: list[dict[str, Any]]) -> None:
+        super().__init__("the session has files that were not uploaded")
+        self.folders = folders
+
+
+class JobCheckpointPruneBlocked(RuntimeError):
+    """A strict prune was refused while the job's workspace is still settling.
+
+    Nothing was deleted, and the same request goes through once the workspace
+    is released.
+    """
 
 
 logger = logging.getLogger(__name__)
@@ -341,9 +421,6 @@ _DOCKER_WORKSPACE_TRANSITION_PRESERVED_FIELDS = _DOCKER_WORKSPACE_PRESERVED_FIEL
     "ide_host",
     "ide_port",
 }
-# Terminal checkpoint prune batch size. An unbounded single-statement DELETE is
-# what got cancelled under bloat on 2026-07-27 (Defect 6); batching makes the
-# prune insensitive to row count. The max-batches value is a runaway guard.
 # C2 (spec D3): a stateless -> VM lane switch leaves its upgrade request for
 # the first pinned owner. While no agent has taken it (no adoption, no receipt)
 # it has no consumer to strand, so ending that life passes it: Begin, and the
@@ -360,8 +437,9 @@ _UNTAKEN_REQUEST_SQL = (
 # (officer double-wake, 2026-11-05). Kept short so a genuine re-entry into the
 # same status (resume → pending_review again) is never swallowed.
 OFFICER_JOB_TRANSITION_REPEAT_SECONDS = 60.0
-_CHECKPOINT_DELETE_BATCH = 1000
-_CHECKPOINT_DELETE_MAX_BATCHES = 1000
+# Seconds a strict checkpoint prune (permanent Job deletion) steps before it
+# answers that checkpoint cleanup is still running. Read at call time.
+_STRICT_CHECKPOINT_PRUNE_BUDGET_S = 20.0
 _CHECKPOINT_RETENTION_SOURCE_PREFIX = "checkpoint_retention_prune:v1:"
 _CHECKPOINT_RETENTION_SOURCE_RE = re.compile(
     r"^checkpoint_retention_prune:v1:thread:"
@@ -396,6 +474,11 @@ def _parse_checkpoint_retention_source(source: object) -> tuple[str, int] | None
     return str(UUID(matched.group(1))), int(matched.group(2))
 
 
+# Migration 0328's answer to a cleanup admission for a job that is gone and had a
+# VM, a recovery or another cleanup. Nothing brings the job back, so it is final.
+_RETIRED_JOB_VM_OWNER = "retired Job VM owner cannot acquire obligations"
+
+
 @dataclass(frozen=True, slots=True)
 class _CheckpointPruneAuthority:
     """Durable recovery exclusion for one UUID-backed checkpoint thread."""
@@ -413,12 +496,48 @@ class _CheckpointPruneAuthority:
 class _CheckpointPruneResult:
     deleted: int
     boundary_complete: bool
+    step: CheckpointPruneStep | None = None
+    job_not_ended: bool = False
+    refused: Exception | None = None
+
+    @property
+    def stopped(self) -> bool:
+        """The step was not begun: the Job went on, or its Delete may not. Nothing
+        is deleted, and the admission of the step is done with."""
+        return self.job_not_ended or self.refused is not None
 
 
 @dataclass(frozen=True, slots=True)
-class _CheckpointBatchDeleteResult:
+class CheckpointThreadPrune:
+    """What the step loop did to one checkpoint thread.
+
+    ``seconds`` is the wall time of the loop, pacing included; ``steps``
+    counts the steps that committed. ``stopped_on`` is ``None`` (drained or
+    refused), ``"budget"``, ``"timeouts"``, ``"error"``, ``"no_progress"``,
+    ``"status"`` or ``"archive"``. ``prunable_bytes`` comes from the first
+    step.
+    """
+
     deleted: int
+    blob_bytes: int
+    steps: int
+    seconds: float
     drained: bool
+    refused: bool
+    stopped_on: str | None
+    prunable_bytes: int | None
+
+
+@dataclass(frozen=True, slots=True)
+class CheckpointRetentionPass:
+    """What one keep-last retention pass did, per thread and in total."""
+
+    deleted: int
+    threads: dict[str, CheckpointThreadPrune]
+    stale_open_admissions: int
+    oldest_open_admission: datetime | None
+    wal_rate_bytes_s: float
+    held_by_other_cleanup: int = 0
 
 
 _DOCKER_WORKSPACE_GENERATION_KEY = "_canvas_workspace_generation"
@@ -483,6 +602,87 @@ _CANCELLED_CREATION_GENERATION_SQL = (
     "~ '^[1-9][0-9]{0,17}$' "
     "THEN (i.lifecycle_fingerprint ->> 'cancelled_creation_generation')::bigint "
     "END"
+)
+
+# A person deletes this Job for good, and because of that the removal of its VM's
+# node counts as the VM's stop (VMProvisioner.release_vm_captured). The VM may
+# still write to its disk there, so the Job cannot go on with that disk.
+_VM_DELETE_COUNTS_REMOVED_NODE_SQL = (
+    "(COALESCE(context #> '{vm,stop_without_guest}', "
+    "context #> '{last_vm,stop_without_guest}', '{}'::jsonb) "
+    "?& ARRAY['deleted_by_person', 'removed_at'])"
+)
+
+# A Resume puts the record of a VM aside. One that only says that a VM is to be made
+# stays: the next pass of the dispatcher makes it, with what the upgrade wrote there,
+# and PostgreSQL would refuse to drop it. For a CASE whose ``$2`` is the key.
+_KEEPS_A_WANTED_VM_SQL = (
+    f"WHEN $2::text='vm' AND {ONLY_WANTED_VM_SQL} "
+    "THEN jsonb_set(context,'{vm,status}','null'::jsonb)"
+)
+
+# A person deletes the VM or the disk of this Job, and that is not finished. The
+# Job's own end has the same source as a Delete of the VM, so that one counts only
+# with the note that the Delete writes with it (``job_vm_final_save``).
+_JOB_VM_DELETE_OPEN_SQL = (
+    "EXISTS (SELECT 1 FROM vm_workspace_cleanup_admissions by_person "
+    "WHERE by_person.owner_kind='job' AND by_person.owner_id=jobs.id "
+    "AND by_person.parent_admission_id IS NULL AND by_person.completed_at IS NULL "
+    "AND (by_person.source='public_vm_delete' "
+    "OR by_person.source='job_terminal_vm_release' AND COALESCE("
+    "jobs.context #>> '{vm,deleted_by_person}', "
+    "jobs.context #>> '{vm,stop_without_guest,deleted_by_person}') IS NOT NULL))"
+)
+#: The other clean-ups of a Job's VM or disk that its Resume waits for: the Job ended
+#: while its VM was replaced. The VM may still run, and the reaper finishes it by the
+#: record that a Resume would drop. Also of a Job that waits, when an older version
+#: has dropped that record: no next VM can start before.
+_RESUME_WAITS_FOR_CLEANUPS = ("dispatcher_vm_recycle", "legacy_vm_recovery_release")
+# One of them is open, or a person's delete: no other VM can take that disk, so the
+# Job cannot go on before the delete is repeated and done, also one that waits. Or an
+# agent of a cancelled Job still works in the VM: a second one would write in it
+# beside the first. Read it with the Job's row locked: they are admitted under that
+# lock.
+_ENDED_JOB_VM_CLEANUP_OPEN_SQL = (
+    f"({_JOB_VM_DELETE_OPEN_SQL} "
+    "OR EXISTS (SELECT 1 FROM vm_workspace_cleanup_admissions vm_cleanup "
+    "WHERE vm_cleanup.owner_kind='job' AND vm_cleanup.owner_id=jobs.id "
+    f"AND vm_cleanup.source IN ({', '.join(map(repr, _RESUME_WAITS_FOR_CLEANUPS))}) "
+    "AND (jobs.status::text IN ('completed', 'failed', 'cancelled') "
+    "OR jobs.context->'vm'->>'provision_generation' IS NULL) "
+    "AND vm_cleanup.parent_admission_id IS NULL "
+    "AND vm_cleanup.completed_at IS NULL) "
+    f"OR ({WORKS_IN_A_VM_SQL} AND {CANCELLED_AGENT_WORKS_SQL}))"
+)
+# The pinned agent that works in the VM of an uncharged Job. After a Pause the row
+# does not name it any more. Its claim does, and counts while the agent may not have
+# said yet that it took the Job. One that has another Job by now has left this one.
+_AGENT_IN_THE_VM_SQL = f"""(SELECT a.id FROM agents a WHERE a.id=COALESCE(
+        jobs.assigned_agent_id,
+        (SELECT (claim->>'agent_id')::uuid
+         FROM (SELECT jobs.context->'{WORKSPACE_DISPATCH_AUTHORITY_CONTEXT_KEY}') c(claim)
+         WHERE claim->>'dispatch_kind'='pinned'
+           AND (claim->>'lease_expires_at')::timestamptz>clock_timestamp()))
+    AND {WORKS_IN_A_VM_SQL} AND {JOB_WITHOUT_CHARGE_SQL}
+    AND NOT EXISTS(SELECT 1 FROM jobs other WHERE other.assigned_agent_id=a.id
+        AND other.id<>jobs.id AND other.status='processing'))"""
+# Of a waiting Job with a charge: the creation of its first VM waits for room, and
+# nothing was sent for it (``job_delete_check.vm_was_never_sent_for``). A Delete that
+# cancels it then says so, as a Cancel does, and the VM is given up.
+_WAITS_FOR_ITS_FIRST_VM_SQL = f"""(jobs.status::text
+        NOT IN ('completed', 'failed', 'cancelled')
+    AND jobs.context #>> '{{vm,status}}'='waiting_creation_configuration'
+    AND jobs.context #>> '{{vm,preparation_request}}' IS NULL
+    AND jobs.context #>> '{{vm,vm_uid}}' IS NULL
+    AND jobs.context #>> '{{vm,rootdisk_pvc_uid}}' IS NULL
+    AND NOT {JOB_WITHOUT_CHARGE_SQL})"""
+
+
+#: A held Job is offered to the dispatcher only while its old VM is replaced.
+_NOT_HELD_OR_VM_REPLACED_SQL = (
+    f"(NOT {operator_pause_hold_present_sql('j.context')} "
+    f"OR ({vm_replacement_open_sql('j.context')} "
+    f"AND NOT {worker_execution_held_sql('j.context')}))"
 )
 
 
@@ -658,6 +858,11 @@ def project_officer_harvested_state(value: Any) -> Dict[str, Any]:
     }
 
 
+# In ``agents.metadata``: the job the agent named in its last heartbeat. Beside
+# ``agents.current_job_id``, which empties when that job is deleted while the
+# agent's process still works on it.
+REPORTED_JOB_METADATA_KEY = "reported_job_id"
+
 _LEASE_RECOVERY_CONTEXT_KEY = "_lease_recovery"
 LEASE_RECOVERY_UNCHANGED_LIMIT = 3
 LEASE_RECOVERY_AUDIT_TIMEOUT_SECONDS = 5.0
@@ -763,13 +968,12 @@ class CompletionDecisionBlocked(RuntimeError):
         }
 
 
-#: Every lifecycle status a job row may carry. Mirrors the cockpit's
-#: ``JobStatus`` union; the jobs list validates ``?status=`` against it and
+#: Every lifecycle status a job row may carry: the values of the jobs table's
+#: ``valid_status`` constraint. Mirrors the cockpit's ``JobStatus`` union; the jobs list validates ``?status=`` against it and
 #: 422s on anything else, because silently returning zero rows for a typo
 #: produces bug reports that read as data loss.
 KNOWN_JOB_STATUSES: tuple[str, ...] = (
     "created",
-    "pending",
     "processing",
     "completed",
     "failed",
@@ -778,6 +982,7 @@ KNOWN_JOB_STATUSES: tuple[str, ...] = (
     "paused",
     "reviewing",
     "waiting",
+    "waiting_for_reply",
 )
 JOB_STATUS_FILTER_VALUES: tuple[str, ...] = (
     *KNOWN_JOB_STATUSES,
@@ -800,6 +1005,11 @@ KNOWN_JOB_ORIGINS: frozenset[str] = frozenset(
         "user",
         "session",
         "automation",
+        # The scheduled check of an officer (an automation whose officer_role
+        # is 'wake'). Its own value, so a job list can hide these apart from
+        # other automation jobs: there are 96 a day at the default schedule.
+        "wake_check",
+        "job",
         "telephony",
         "loop",
         "officer",
@@ -834,6 +1044,12 @@ class JobQueryResult:
     has_more: bool = False
 
 
+#: The newest open sudo or VM request of the job ``j``, which its decision ends.
+_OPEN_REQUEST_SQL = """SELECT s.id FROM sudo_approval_requests s
+    WHERE s.job_id = j.id AND s.status = 'pending' AND s.expires_at > NOW()
+    ORDER BY s.requested_at DESC LIMIT 1"""
+
+
 def _completion_sweep_exclusion_clause(
     enabled: bool, *, job_alias: str = "jobs"
 ) -> str:
@@ -854,6 +1070,80 @@ def _completion_sweep_exclusion_clause(
         "SELECT 1 FROM job_completion_sweep_exclusions AS completion_route "
         f"WHERE completion_route.job_id = {job_alias}.id"
         ")"
+    )
+
+
+def _error_message_after_cancel_sql() -> str:
+    """What a cancelled Job still says: not why it waited."""
+    from orchestrator.services.vm_provisioning_cleanup import WHILE_THE_VM_IS_REPLACED
+
+    return error_message_without_hold_sql(WHILE_THE_VM_IS_REPLACED)
+
+
+def _session_in_project_sql(thread: str, project: str) -> str:
+    """SQL predicate: the session belongs to this project and to no other.
+
+    ``services.thread_project_authorization.session_in_project`` over the row
+    aliased ``thread``, for a list; ``project`` is a uuid expression. Change
+    both together.
+    """
+
+    mounts = (
+        f"SELECT 1 FROM thread_mounts m WHERE m.thread_id = {thread}.id "
+        "AND m.mount_kind IN ('project', 'project_default') AND m.source_ref"
+    )
+    legacy = f"{thread}.metadata->'project_ids'"
+    return (
+        f"(NOT EXISTS ({mounts} <> {project}) "
+        f"AND ({thread}.project_id = {project} "
+        f"OR ({thread}.project_id IS NULL "
+        f"AND (EXISTS ({mounts} = {project}) "
+        f"OR CASE WHEN jsonb_typeof({legacy}) = 'array' "
+        f"THEN {legacy} @> to_jsonb({project}::text) "
+        f"AND NOT EXISTS (SELECT 1 FROM jsonb_array_elements_text({legacy}) v "
+        f"WHERE v.value NOT IN ('', {project}::text)) "
+        "ELSE false END))))"
+    )
+
+
+_UUID_SHAPE = "^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$"
+
+
+def _notification_in_project_sql(project: str) -> str:
+    """SQL predicate on ``notifications``: everything the row is about belongs
+    to this project (a uuid expression).
+
+    A row stores no project. Its actions all carry the ids of the work it is
+    about, and those are what the action handlers use, so each named project,
+    job, session and automation has to be inside. A row that names none (an SSH
+    key, a new user) is about the account.
+    """
+
+    about = "notifications.actions->0->'params'"
+
+    def named(key: str) -> str:
+        return f"{about}->>'{key}'"
+
+    def inside(key: str, table: str, condition: str) -> str:
+        # An id that is no uuid finds nothing instead of failing the feed.
+        row_id = (
+            f"CASE WHEN {named(key)} ~ '{_UUID_SHAPE}' THEN ({named(key)})::uuid END"
+        )
+        return f"EXISTS (SELECT 1 FROM {table} w WHERE w.id = {row_id} AND {condition})"
+
+    in_project = f"w.project_id = {project}"
+    session = inside("thread_id", "threads", _session_in_project_sql("w", project))
+    return (
+        f"(COALESCE({named('project_id')}, {named('job_id')}, {named('thread_id')}, "
+        f"{named('automation_id')}) IS NOT NULL "
+        f"AND COALESCE({named('project_id')} = {project}::text, true) "
+        f"AND ({named('job_id')} IS NULL OR {inside('job_id', 'jobs', in_project)}) "
+        # A worker's message names its mail thread, which is no session.
+        f"AND ({named('thread_id')} IS NULL "
+        "OR CASE WHEN notifications.source_kind = 'message_thread' "
+        f"THEN {named('job_id')} IS NOT NULL ELSE {session} END) "
+        f"AND ({named('automation_id')} IS NULL "
+        f"OR {inside('automation_id', 'automations', in_project)}))"
     )
 
 
@@ -1392,6 +1682,24 @@ def _stateless_runtime_creation_context(
     return metadata, workspace, runtime, marker
 
 
+def _unattempted_restore_of(
+    workspace: dict[str, Any], marker: dict[str, Any], released: str
+) -> bool:
+    """A restore armed for the Pod ``released``, with no Pod asked for yet.
+
+    The record still names that Pod (``suspended``) until the wake clears it,
+    or a Resume armed the restore on the cleared one (``deleted``).
+    """
+
+    return bool(
+        marker["mode"] == "restore"
+        and marker["attempted"] is False
+        and marker["replaces_uid"] == released
+        and (workspace.get("_runtime_incarnation"), workspace.get("status"))
+        in {(released, "suspended"), (None, "deleted")}
+    )
+
+
 def _settled_preserved_cleanup_matches(
     intent: Any, *, runtime: str, target: str
 ) -> bool:
@@ -1652,6 +1960,35 @@ async def _transaction_if(conn, enabled: bool):
             yield
     else:
         yield
+
+
+async def _write_tool_selection(conn, connector_id, selection, *, creating=False):
+    """Called under the datasource write lock, before projecting its manifest."""
+    from shared.mcp_selection import checked_selection
+
+    selection = checked_selection(selection, creating=creating)
+    row = await conn.fetchrow(
+        """UPDATE mcp_tool_selections
+              SET mode=$2, names=$3, revision=revision+
+                  CASE WHEN $5 OR (mode=$2 AND names=$3) THEN 0 ELSE 1 END
+            WHERE connector_id=$1 AND revision=$4
+        RETURNING revision""",
+        connector_id,
+        selection["mode"],
+        selection["names"],
+        selection.get("revision", 1),
+        creating,
+    )
+    if not row:
+        raise DatasourcePolicyConflictError(
+            "Tool selection changed. Reload the connector."
+        )
+    if not creating and row["revision"] != selection["revision"]:
+        # PostgreSQL delivers NOTIFY only on commit.
+        await conn.execute(
+            "SELECT pg_notify('mcp_selection', $1)",
+            f"{connector_id}:{row['revision']}",
+        )
 
 
 def _writes_connector(*, from_result: bool = False):
@@ -2063,6 +2400,10 @@ def _encrypt_optional(value: str | None) -> str | None:
     return encrypt(value)
 
 
+#: Ciphertexts whose failed decryption this process already reported.
+_undecryptable_values: set[str] = set()
+
+
 def _decrypt_stored(value: str | None, *, field: str) -> str | None:
     """Decrypt a credential after fetch. NULL stays NULL.
 
@@ -2082,7 +2423,16 @@ def _decrypt_stored(value: str | None, *, field: str) -> str | None:
     try:
         return decrypt(value)
     except DecryptionError as exc:
-        logger.error("Failed to decrypt %s: %s", field, exc)
+        # The same ciphertext fails on every read (a model endpoint's key on
+        # every dispatch): one ERROR per process, until the key is replaced.
+        reported = value in _undecryptable_values
+        _undecryptable_values.add(value)
+        logger.log(
+            logging.INFO if reported else logging.ERROR,
+            "Failed to decrypt %s: %s",
+            field,
+            exc,
+        )
         return None
 
 
@@ -2206,6 +2556,15 @@ def _datasource_row_to_dict(
     raw JSONB string).
     """
     d = dict(row)
+    if "tool_selection" in d:
+        from shared.connectors.builtin import spec_for_type
+
+        spec = spec_for_type(d.get("type"))
+        if spec is None or "mcp_client" not in spec.delivery_forms:
+            d.pop("tool_selection")
+            d.pop("selection_expires_at", None)
+        elif isinstance(d["tool_selection"], str):
+            d["tool_selection"] = json.loads(d["tool_selection"])
     if "credentials" in d:
         d["credentials"] = _decrypt_credentials_field(d["credentials"], field=field)
     if "config" in d:
@@ -2334,6 +2693,8 @@ JOB_LEASE_RUN_SECONDS = 90
 # updated_at + the partial index makes lease writes non-HOT). Effective
 # renewal write rate: about one per (RUN - THROTTLE) = 30s per running job.
 JOB_LEASE_RENEW_BELOW_SECONDS = 60
+# An agent without a heartbeat for this long is marked offline by the sweep.
+AGENT_OFFLINE_AFTER_MINUTES = 3
 MIGRATIONS_VECTOR_DIR = Path(__file__).parent / "migrations" / "vector"
 MIGRATIONS_AUDIT_DIR = Path(__file__).parent / "migrations" / "audit"
 
@@ -3300,6 +3661,10 @@ class PostgresDB:
     supports_vm_phase_observations = True
     supports_vm_creation_retry = True
 
+    #: The lane of a root VM Job that names none, by assigned backend. The
+    #: application binds it; unbound, or answering None, is ``pinned``.
+    default_job_lane: Callable[[str], str | None] | None = None
+
     async def activate_vm_remote_operation_protocol(
         self,
         *,
@@ -3890,6 +4255,7 @@ class PostgresDB:
         self._pool: Optional[asyncpg.Pool] = None
         self._contacts = ContactsRepository(lambda: self.acquire())
         self._personal_memory = PersonalMemoryRepository(lambda: self.acquire())
+        self._agent_memories = AgentMemoryRepository(lambda: self.acquire())
         self._past_sessions = PastSessionsRepository(lambda: self.acquire())
         self._memory_review = MemoryReviewRepository(lambda: self.acquire())
         self._account_retirement = AccountRetirementRepository(lambda: self.acquire())
@@ -4272,6 +4638,7 @@ class PostgresDB:
         table_name: str,
         page: int = 1,
         page_size: int = 50,
+        offset: int | None = None,
     ) -> Dict[str, Any]:
         """Get paginated data from a table.
 
@@ -4279,6 +4646,7 @@ class PostgresDB:
             table_name: Name of table to query
             page: Page number (1-indexed). Use -1 to request the last page.
             page_size: Number of rows per page
+            offset: Rows to skip; wins over ``page`` when given
         """
         if table_name not in ALLOWED_TABLES:
             raise ValueError(f"Table '{table_name}' not allowed")
@@ -4294,7 +4662,8 @@ class PostgresDB:
             if page == -1:
                 page = max(1, math.ceil(total / page_size))
 
-            offset = (page - 1) * page_size
+            if offset is None:
+                offset = (page - 1) * page_size
 
             # Get schema for type info
             columns = await self.get_table_schema(table_name)
@@ -4329,6 +4698,7 @@ class PostgresDB:
             "total": total,
             "page": page,
             "pageSize": page_size,
+            "offset": offset,
         }
 
     # =========================================================================
@@ -4648,6 +5018,8 @@ class PostgresDB:
                        j.config_override AS _workspace_config_override,
                        j.context AS _workspace_context,
                        j.context->'snapshot'->>'status' AS snapshot_status,
+                       j.completed_at AS _completed_at,
+                       j.updated_at AS _updated_at,
                        -- Whether the job plans in phases (shared.job_phases),
                        -- as admission wrote it on the job; NULL when unknown.
                        CASE j.config_override->>'phases' WHEN 'true' THEN true
@@ -4656,6 +5028,8 @@ class PostgresDB:
                        (p.main_cloud_folder_handle IS NOT NULL) AS project_has_cloud_folder,
                        (pa.id IS NOT NULL) AS pending_approval,
                        pa.id AS pending_approval_request_id,
+                       j.freeze_data->>'freeze_type' AS freeze_type,
+                       {stopped_ancestor_sql("j")} AS _stopped_ancestor_id,
                        page.id AS display_root_id,
                        (page.id = j.id) AS is_display_root,
                        COALESCE(sc.n, 0) AS subjob_count,
@@ -4698,13 +5072,7 @@ class PostgresDB:
                          WHEN j.context->>'expert_based_on' ~* {expert_id_pattern}
                          THEN (j.context->>'expert_based_on')::uuid END
                 LEFT JOIN subtree_counts sc ON sc.root_id = j.id
-                LEFT JOIN LATERAL (
-                    SELECT s.id FROM sudo_approval_requests s
-                    WHERE s.job_id = j.id AND s.status = 'pending'
-                      AND s.expires_at > NOW()
-                    ORDER BY s.requested_at DESC
-                    LIMIT 1
-                ) pa ON TRUE
+                LEFT JOIN LATERAL ({_OPEN_REQUEST_SQL}) pa ON TRUE
                 LEFT JOIN LATERAL (
                     SELECT jsonb_build_object(
                         'operation_id', r.id,
@@ -4764,7 +5132,15 @@ class PostgresDB:
         from orchestrator.services.job_workspace_restore_record import (
             workspace_restored_from,
         )
+        from orchestrator.services.snapshot_retention import (
+            SYSTEM_SETTING_KEY,
+            settings_from_row,
+            snapshot_kept_until,
+        )
 
+        snapshot_days = settings_from_row(
+            await self.get_system_setting(SYSTEM_SETTING_KEY)
+        )["ended_job_days"]
         for row in rows:
             # Decoded once; every reader below takes the dicts.
             workspace_context = _json_object_or_empty(
@@ -4783,6 +5159,7 @@ class PostgresDB:
                     "parent_job_id": row.get("parent_job_id"),
                     "config_override": workspace_config,
                     "context": workspace_context,
+                    "_stopped_ancestor_id": row.get("_stopped_ancestor_id"),
                 }
             )
             # Where the workspace last came from (a snapshot or the Git
@@ -4791,6 +5168,23 @@ class PostgresDB:
                 row["workspace_restored_from"],
                 row["workspace_restored_at"],
             ) = workspace_restored_from(workspace_context)
+            # A parked completion report is not in the row: the list service adds it.
+            row.update(
+                job_hold(
+                    workspace_context,
+                    status=row.get("status"),
+                    stopped_ancestor_id=row.pop("_stopped_ancestor_id", None),
+                )
+            )
+            row["snapshot_kept_until"] = snapshot_kept_until(
+                {
+                    "status": row.get("status"),
+                    "context": workspace_context,
+                    "completed_at": row.pop("_completed_at", None),
+                    "updated_at": row.pop("_updated_at", None),
+                },
+                snapshot_days,
+            )
             if not row.get("_vm_creation"):
                 row["_vm_creation"] = preflight_creation_progress(workspace_context)
             if row.get("status") in {"created", "paused"} and not row.get(
@@ -4847,10 +5241,12 @@ class PostgresDB:
         except (ValueError, AttributeError, TypeError):
             return None
 
+        from orchestrator.services.snapshot_retention import SETTING_SQL
+
         async with self.acquire() as conn:
             row = await conn.fetchrow(
                 """
-                SELECT j.id, j.status, j.completion_outcome_kind,
+                SELECT j.id, j.status, j.completion_outcome_kind, j.origin, j.officer_role, j.automation_id, j.creator_job_id,
                        j.config_name, j.expert_id, j.config_override,
                        execution.harness_adapter AS execution_harness_adapter,
                        workspace_binding.instance_id AS workspace_instance_id,
@@ -4870,9 +5266,10 @@ class PostgresDB:
                        j.exported_folder_handle, j.exported_at,
                        j.creation_order, j.worktree_path, j.delegation_context,
                        j.error_message, j.error_details, j.runner_kind,
-                       j.execution_lane, j.network_tier,
+                       j.execution_lane, j.network_tier, j.memory_id,
                        j.created_by_thread_id, j.wake_on_complete,
-                       j.created_at, j.updated_at, j.description, j.title,
+                       j.created_at, j.updated_at, j.completed_at,
+                       j.description, j.title,
                        j.context,
                        (p.main_cloud_folder_handle IS NOT NULL) AS project_has_cloud_folder,
                        wr.workspace_recovery AS _workspace_recovery,
@@ -4898,7 +5295,12 @@ class PostgresDB:
                                 OR COALESCE(j.context->'vm'->>'status' IN ('retiring_process_zero','deleting','deleted','delete_failed'), false)
                         ) FROM vm_creation_retries c WHERE c.owner_kind='job' AND c.job_id=j.id
                             AND c.provision_generation::text=j.context->'vm'->>'provision_generation'
-                       ) AS _vm_creation
+                       ) AS _vm_creation,
+                       """
+                + f"({_OPEN_REQUEST_SQL}) AS pending_approval_request_id, "
+                + f"{stopped_ancestor_sql('j')} AS _stopped_ancestor_id, "
+                + SETTING_SQL
+                + """
                 FROM jobs j
                 LEFT JOIN projects p ON p.id = j.project_id
                 LEFT JOIN srw_execution_specs execution
@@ -4973,6 +5375,13 @@ class PostgresDB:
         harness_image: str | None = None,
         requested_network_tier: str | None = None,
         caller_is_admin: bool = False,
+        automation_id: str | None = None,
+        officer_role: str | None = None,
+        creator_grant_id: str | None = None,
+        create_key: Any = None,
+        live_voice: Mapping[str, Any] | None = None,
+        planned_by: Any = None,
+        memory_id: str | None = None,
     ) -> Dict[str, Any]:
         """Create a new job.
 
@@ -5023,7 +5432,9 @@ class PostgresDB:
                 :data:`KNOWN_JOB_ORIGINS`. Every caller passes its own value;
                 the default only covers a human REST/MCP submission.
             execution_lane: Explicit execution plane, or None to inherit an
-                authoritative parent job's lane. Root jobs default to pinned.
+                authoritative parent job's lane. A root VM job without a live
+                session asks ``default_job_lane``; every other root job is
+                pinned.
             job_id: Optional preallocated UUID. Officer admission uses this to
                 write the durable ticket claim before the matching job INSERT
                 in the same transaction. Ordinary callers omit it.
@@ -5063,6 +5474,24 @@ class PostgresDB:
             caller_is_admin: The caller's shadow-aware ``is_admin``: an
                 administrator may choose a network wider than the project's
                 default, except for work that other work starts.
+
+            creator_grant_id: Current worker delivery requesting independent work.
+            create_key: The request's idempotency key
+                (``services.job_create_keys.JobCreateKey``), claimed with the
+                INSERT. Raises ``JobCreateKeyTaken`` when another request
+                with the key created its job first.
+            automation_id: The automation that fired this job. Only
+                ``services.automations.create_job_from_automation`` passes it;
+                no request body or tool argument reaches this parameter.
+            memory_id: The memory the job is started with, already resolved
+                (``services.memory_connectors.pick_memory``). Raises
+                ``MemoryNotInProject`` when the job's project has none by that
+                id, or it was deleted meanwhile.
+            planned_by: The session or job that planned this job earlier
+                (``shared.network_tiers.Creator``), a limit for its network.
+            officer_role: ``wake`` or ``worker`` when that automation is one
+                half of an officer, else None. Server-written, like
+                ``automation_id``.
 
         Returns:
             Created job dict with id
@@ -5137,6 +5566,8 @@ class PostgresDB:
         # caller-provided job context may never seed/reset its counter or
         # forge a circuit-trip diagnostic.
         context.pop(_LEASE_RECOVERY_CONTEXT_KEY, None)
+        # Only a person's approval of a stop writes it, and a new job has none.
+        context.pop(PHASE_APPROVAL_KEY, None)
         if authoritative_officer_admission:
             if conn is None:
                 raise ValueError(
@@ -5156,6 +5587,20 @@ class PostgresDB:
                 assignment_source=workspace_assignment_source,
             )
         )
+        # Manifests, automations, loops and officers name no lane; they all end
+        # here. A container Job stays pinned, and so does a custom or generic
+        # image: its pod is started for its Job. A live session (a phone call)
+        # needs one agent throughout: the end of a stateless batch detaches it.
+        if (
+            execution_lane is None
+            and parent_uuid is None
+            and harness_image is None
+            and (execution_manifest or {}).get("harness_adapter") != "generic"
+            and "live_session" not in context
+            and _workspace_contract.assigned_backend == "vm"
+            and self.default_job_lane is not None
+        ):
+            execution_lane = self.default_job_lane(_workspace_contract.assigned_backend)
         safe_provenance = dict(datasource_selection_provenance or {})
         safe_provenance["datasource_ids"] = [
             str(datasource_id) for datasource_id in datasource_uuids
@@ -5237,6 +5682,12 @@ class PostgresDB:
 
             from shared.worker_queue import lock_workspace_recovery_membership
 
+            # First, before any other lock: a repeat of a request that is
+            # still inserting waits here for its outcome.
+            if create_key is not None:
+                from orchestrator.services import job_create_keys
+
+                await job_create_keys.claim(active_conn, create_key, job_uuid)
             # Publish inherited membership under the same owner lock used by
             # recovery's dependent scan, before taking any jobs-row lock.
             if context.get("inherits_parent_workspace") in (True, "true"):
@@ -5261,6 +5712,23 @@ class PostgresDB:
             )
             from orchestrator.database.network_tiers import admit_network_tier
 
+            creator_uuid = None
+            job_origin = origin
+            if creator_grant_id is not None:
+                from orchestrator.database.repositories.job_creators import lock_creator
+
+                if parent_uuid or thread_uuid or automation_id or officer_role:
+                    raise ValueError("An independent job has only one creator")
+                creator = await lock_creator(
+                    active_conn, UUID(str(creator_grant_id)), project_uuid, user_uuid
+                )
+                if not creator:
+                    raise DatasourceMaterializationAuthorizationError(
+                        "The creating job is no longer authorized"
+                    )
+                creator_uuid = creator["id"]
+                job_origin = "officer" if creator["officer_role"] == "worker" else "job"
+
             # Written in the INSERT: a later UPDATE of a running job can be
             # refused (the open pinned idle guard).
             network_choice = await admit_network_tier(
@@ -5269,6 +5737,7 @@ class PostgresDB:
                 settings=network,
                 project_id=project_uuid,
                 parent_job_id=parent_uuid,
+                creator_job_id=creator_uuid,
                 created_by_thread_id=thread_uuid,
                 # Scholar and critic sub-jobs may run on their parent's pod.
                 same_workspace_as_creator=parent_uuid is not None
@@ -5281,14 +5750,16 @@ class PostgresDB:
                 manifest_hosted=(execution_manifest or {}).get("harness_adapter")
                 == "generic"
                 and _workspace_contract.assigned_backend in REMOTE_WORKSPACE_BACKENDS,
+                planned_by=planned_by,
             )
             context["workspace_sources"] = {
                 **(context.get("workspace_sources") or {}),
                 "network": network_choice.source,
             }
+            await require_memory(active_conn, memory_id, project_uuid)
             written = await active_conn.fetchrow(
                 """
-                INSERT INTO jobs (description, document_path, config_name, config_override, context, status, user_id, project_id, branch_name, parent_job_id, priority, repo_name, creation_order, worktree_path, delegation_context, expert_id, runner_kind, freeze_data, created_by_thread_id, wake_on_complete, origin, execution_lane, id, harness_image, network_tier)
+                INSERT INTO jobs (description, document_path, config_name, config_override, context, status, user_id, project_id, branch_name, parent_job_id, priority, repo_name, creation_order, worktree_path, delegation_context, expert_id, runner_kind, freeze_data, created_by_thread_id, wake_on_complete, origin, execution_lane, id, harness_image, network_tier, automation_id, officer_role, creator_job_id, memory_id)
                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21,
                         COALESCE(
                             $22::text,
@@ -5298,8 +5769,8 @@ class PostgresDB:
                               FOR SHARE),
                             'pinned'
                         ),
-                        $23, NULLIF($24, ''), $25)
-                RETURNING id, status, config_name, assigned_agent_id, user_id, project_id, parent_job_id, priority, branch_name, repo_name, created_at, updated_at, description, creation_order, worktree_path, expert_id, runner_kind, created_by_thread_id, wake_on_complete, origin, execution_lane, network_tier
+                        $23, NULLIF($24, ''), $25, $26, $27, $28, $29)
+                RETURNING id, status, config_name, assigned_agent_id, user_id, project_id, parent_job_id, priority, branch_name, repo_name, created_at, updated_at, description, creation_order, worktree_path, expert_id, runner_kind, created_by_thread_id, wake_on_complete, origin, execution_lane, network_tier, creator_job_id, memory_id
                 """,
                 description,
                 document_path or document_dir,
@@ -5321,11 +5792,17 @@ class PostgresDB:
                 json.dumps(freeze_data) if freeze_data else None,
                 thread_uuid,
                 wake_on_complete,
-                origin,
+                job_origin,
                 execution_lane,
                 job_uuid,
                 harness_image,
                 network_choice.tier,
+                # Written here and nowhere else: which automation fired the
+                # job, and its role for an officer (migration 0600).
+                UUID(str(automation_id)) if automation_id else None,
+                officer_role,
+                creator_uuid,
+                UUID(str(memory_id)) if memory_id else None,
             )
             if datasource_uuids:
                 await active_conn.executemany(
@@ -5392,6 +5869,8 @@ class PostgresDB:
                 # custom-image Expert that job admission did not select.
                 harness_image=harness_image,
                 network_tier=network_choice.tier,
+                # A live job's own ``voice`` and ``voice_prompt``.
+                **(live_voice or {}),
             )
             return written
 
@@ -5422,31 +5901,53 @@ class PostgresDB:
         *,
         status: str,
         deletion_reason: str,
-        retire_expired_ide_tabs: bool = False,
+        prepared_stateless: bool = False,
+        vm_proof: Mapping[str, Any] | None = None,
     ) -> None:
-        """Freeze every typed generation and cascaded terminal field before Delete."""
+        """Freeze every typed generation and cascaded terminal field before Delete.
+
+        Who still works in the VM refuses it, and no name that is left in a record
+        (``job_delete_check``). ``vm_proof``: see :meth:`delete_job`.
+        """
+        from orchestrator.services.vm_workspace_recovery_store import AGENT_WORKS_SQL
+
+        without_charge = None
         owner = await conn.fetchrow(
             "SELECT * FROM vm_job_creation_owners WHERE job_id=$1 FOR UPDATE",
             job_id,
         )
         if owner is None:
-            if await conn.fetchval(
+            if not await conn.fetchval(
                 "SELECT jsonb_typeof(context->'vm')='object' "
-                "AND context->'vm'<>'{}'::jsonb FROM jobs WHERE id=$1",
+                "AND context->'vm'<>'{}'::jsonb "
+                "OR jsonb_typeof(context->'last_vm')='object' "
+                "AND context->'last_vm'<>'{}'::jsonb FROM jobs WHERE id=$1",
                 job_id,
             ):
-                raise JobVMAuditNotReady(
-                    "VM Job has no classifiable creation source history"
-                )
-            return
+                return
+            from orchestrator.services.job_delete_check import JobDeleteRefused
+            from orchestrator.services.job_vm_without_charge import evidence_on_conn
+
+            try:
+                without_charge = await evidence_on_conn(conn, job_id, vm_proof)
+            except JobDeleteRefused as exc:
+                raise JobVMAuditNotReady(str(exc)) from exc
+            if without_charge is None:
+                return
+            # The same tombstone, with no creation to name.
+            owner = await conn.fetchrow(
+                "INSERT INTO vm_job_creation_owners(job_id,live_job_id) "
+                "VALUES($1,$1) RETURNING *",
+                job_id,
+            )
         if owner["live_job_id"] != job_id or owner["deleted_at"] is not None:
             raise JobVMAuditNotReady("VM Job audit owner is already retired")
         if status not in {"completed", "cancelled", "failed"}:
             raise JobVMAuditNotReady("VM Job is not terminal")
-        if await conn.fetchval(
-            "SELECT execution_lane='stateless' FROM jobs WHERE id=$1",
-            job_id,
-        ):
+        stateless = await conn.fetchval(
+            "SELECT execution_lane='stateless' FROM jobs WHERE id=$1", job_id
+        )
+        if stateless:
             if not await conn.fetchval(
                 "SELECT state='done' FROM run_queue WHERE unit_id=$1 "
                 "AND unit_kind='worker_batch'",
@@ -5458,17 +5959,23 @@ class PostgresDB:
             ):
                 raise JobVMAuditNotReady("VM Job worker queue is not closed")
         if await conn.fetchval(
-            f"SELECT assigned_agent_id IS NOT NULL OR "
+            # An ended pinned Job names its last agent for good, and an approved
+            # one the clean-up that the background owes its VM. Neither counts: the
+            # agent itself says whether it still works on it, and the proof that
+            # there is nothing left to clean up. Only the keep of a pinned Cancel
+            # must be settled, and PostgreSQL holds the row for it too. A Job without
+            # a charge has none.
+            "SELECT ($2::boolean AND COALESCE(context #>> "
+            "'{_job_terminal_vm_cleanup,retention_policy}','')='4') OR "
             f"({_completion_control_active_sql('context')}) OR "
-            "context ? '_job_terminal_vm_cleanup' OR "
             "COALESCE(context->'vm'->>'status','') NOT IN ('deleted','') "
             "FROM jobs WHERE id=$1",
             job_id,
+            without_charge is None,
         ):
             raise JobVMAuditNotReady("VM Job still has active workspace authority")
         if await conn.fetchval(
-            "SELECT EXISTS(SELECT 1 FROM agents WHERE current_job_id=$1)",
-            job_id,
+            f"SELECT {AGENT_WORKS_SQL} FROM jobs WHERE id=$1", job_id
         ):
             raise JobVMAuditNotReady("VM Job still has an agent writer")
         if await conn.fetchval(
@@ -5509,7 +6016,7 @@ class PostgresDB:
             "WHERE owner_kind='job' AND job_id=$1 ORDER BY request_id FOR SHARE",
             job_id,
         )
-        if not retries:
+        if not retries and without_charge is None:
             raise JobVMAuditNotReady("VM Job audit owner has no source")
         request_ids = [row["request_id"] for row in retries]
         await conn.fetch(
@@ -5600,7 +6107,6 @@ class PostgresDB:
             job_id,
         )
         packets: list[dict[str, Any]] = []
-        physical_identities: set[tuple[UUID, UUID]] = set()
         for retry in retries:
             raw = await conn.fetchval(
                 "SELECT vm_job_terminal_packet_evidence($1)",
@@ -5630,13 +6136,12 @@ class PostgresDB:
                     raise JobVMAuditNotReady(
                         "VM Job physical packet VM identity changed"
                     )
-                physical_identities.add((retry["provision_generation"], vm_uid))
 
-        if retire_expired_ide_tabs:
+        if without_charge is None and (prepared_stateless or not stateless):
             from orchestrator.services.vm_idle_access import VMIdleAccessStore
 
-            if not await VMIdleAccessStore.close_expired_job_ide_tabs_on_conn(
-                conn, job_id, physical_identities=physical_identities
+            if not await VMIdleAccessStore.close_expired_job_access_on_conn(
+                conn, job_id
             ):
                 raise JobVMAuditNotReady("VM Job cleanup or access remains open")
         # This strict predicate remains the final access gate for all callers.
@@ -5682,6 +6187,7 @@ class PostgresDB:
                 else r["evidence"]
                 for r in recoveries
             ],
+            **({"without_charge": without_charge} if without_charge else {}),
         }
         result = await conn.execute(
             "UPDATE vm_job_creation_owners SET deleted_at=transaction_timestamp(),"
@@ -5701,6 +6207,7 @@ class PostgresDB:
         deletion_actor_user_id: str | None = None,
         deletion_reason: str = "database_delete",
         return_claim_state: bool = False,
+        vm_proof: Mapping[str, Any] | None = None,
     ) -> bool | Dict[str, bool]:
         """Delete a job while retaining and auditing any Officer claim.
 
@@ -5712,6 +6219,8 @@ class PostgresDB:
             return_claim_state: Return the deletion result together with claim
                 retention truth captured inside this transaction. The default
                 preserves the historical boolean collaborator contract.
+            vm_proof: ``JobVMWithoutCharge.proof``. A Job whose VM ran without a
+                charge does not go without it.
 
         Returns:
             A boolean by default. With ``return_claim_state``, a mapping with
@@ -5762,7 +6271,7 @@ class PostgresDB:
                 )
                 # Cleanup takes VM owner/PVC advisory locks before the Job
                 # row. Join that order before final deletion locks the owner.
-                if await conn.fetchval(
+                if vm_proof is not None or await conn.fetchval(
                     "SELECT EXISTS(SELECT 1 FROM vm_job_creation_owners WHERE job_id=$1)",
                     uuid_val,
                 ):
@@ -5872,7 +6381,22 @@ class PostgresDB:
                         uuid_val,
                         status=str(deleting_job["status"]),
                         deletion_reason=str(deletion_reason or "database_delete"),
-                        retire_expired_ide_tabs=prepared_stateless,
+                        prepared_stateless=prepared_stateless,
+                        vm_proof=vm_proof,
+                    )
+                    # Of a Job that was approved while its VM slept. The decision
+                    # names the command of the review, and that goes with this row.
+                    # PostgreSQL allows it only here (guard_vm_idle_terminal_decision).
+                    # For every Job: a Resume can take ``context.vm`` away, and the
+                    # foreign key of a decision that is left would hold this Delete.
+                    await conn.execute(
+                        "UPDATE vm_idle_operations SET terminal_source_command_id=NULL,"
+                        "terminal_decided_at=NULL,storage_disposition=NULL,"
+                        "terminal_publication=NULL,terminal_published_at=NULL,"
+                        "terminal_publication_retry_after=NULL "
+                        "WHERE owner_kind='job' AND owner_id=$1 "
+                        "AND terminal_source_command_id IS NOT NULL",
+                        uuid_val,
                     )
                     # Deletion is never a release. This update and the jobs
                     # DELETE share the transaction, so a fault cannot leave an
@@ -5943,6 +6467,9 @@ class PostgresDB:
                 await revoke_execution_leases(
                     conn, job_id=uuid_val, reason="job_deleted"
                 )
+                from orchestrator.services.live.store import delete_job_talks
+
+                await delete_job_talks(conn, uuid_val)
                 if prepared_stateless:
                     queue_result = await conn.execute(
                         "DELETE FROM run_queue "
@@ -6001,6 +6528,23 @@ class PostgresDB:
                     "SELECT 1 FROM officer_ticket_claims WHERE job_id = $1)",
                     uuid_val,
                 )
+            )
+
+    async def refuse_a_delete_that_cannot_finish(
+        self, job_id: str, *, vm_gone: bool = False
+    ) -> None:
+        """See ``job_delete_check``: raises ``JobDeleteRefused``."""
+        from orchestrator.services.job_delete_check import (
+            refuse_a_delete_that_cannot_finish,
+        )
+
+        async with self.acquire() as conn:
+            await refuse_a_delete_that_cannot_finish(
+                conn,
+                job_id,
+                vm_gone=vm_gone,
+                # ``free_job_vm_for_delete`` comes next.
+                ends_its_sleep=not vm_gone,
             )
 
     async def job_workspace_delete_blocker(self, job_id: str) -> str | None:
@@ -6143,33 +6687,165 @@ class PostgresDB:
                 )
             )
 
-    async def has_active_job_workspace_access(self, job_id: str) -> bool:
-        """Read the existing Cancel fence for truthful rejection reporting.
+    @staticmethod
+    async def _access_goes_with_the_job_on_conn(
+        conn, job_uuid: UUID, *, by_person: bool = True
+    ) -> bool:
+        """Close the connections of a Job that a person ends. False: its editor is
+        open (``editor_is_open``), or nobody asked for the end (a deadline) and
+        somebody is connected. Then nothing was closed."""
+        from orchestrator.services.vm_idle_access import VMIdleAccessStore
 
-        This fresh diagnostic read does not authorize cancellation or replace
-        the queue/Job locks held by the actual cancellation transactions.
-        """
-        try:
-            job_uuid = UUID(job_id)
-        except ValueError:
-            return False
+        if by_person:
+            await VMIdleAccessStore.close_owner_access_on_conn(
+                conn, owner_kind="job", owner_id=job_uuid
+            )
+        return not await conn.fetchval(
+            "SELECT EXISTS(SELECT 1 FROM vm_idle_access_leases "
+            "WHERE owner_kind='job' AND owner_id=$1 AND closed_at IS NULL "
+            "AND expires_at>clock_timestamp())",
+            job_uuid,
+        )
+
+    async def _end_the_sleep_on_conn(self, conn, job_uuid: UUID) -> str:
+        """See ``VMIdleLifecycleStore.close_ended_job_on_conn``."""
+        from orchestrator.services.vm_idle_lifecycle import VMIdleLifecycleStore
+
+        return await VMIdleLifecycleStore(self).close_ended_job_on_conn(
+            conn, str(job_uuid)
+        )
+
+    async def job_editor_is_open(self, job_id: str) -> bool:
+        """Why a Cancel was refused. It decides nothing: that was done under locks."""
         async with self.acquire() as conn:
             return bool(
                 await conn.fetchval(
                     "SELECT EXISTS(SELECT 1 FROM vm_idle_access_leases "
                     "WHERE owner_kind='job' AND owner_id=$1 AND closed_at IS NULL "
-                    "AND expires_at>clock_timestamp())",
-                    job_uuid,
+                    "AND expires_at>clock_timestamp() "
+                    "AND claimed_by LIKE '%:operation:%')",
+                    UUID(str(job_id)),
                 )
             )
 
-    async def cancel_job(self, job_id: str) -> bool:
+    async def job_vm_sleep_is_open(self, job_id: str) -> bool:
+        """Whether the VM of this Job still stops, sleeps or starts."""
+        async with self.acquire() as conn:
+            return bool(
+                await conn.fetchval(
+                    "SELECT EXISTS(SELECT 1 FROM vm_idle_operations "
+                    "WHERE owner_kind='job' AND owner_id=$1 AND closed_at IS NULL)",
+                    UUID(str(job_id)),
+                )
+            )
+
+    async def free_job_vm_for_delete(self, job_id: str) -> bool:
+        """The first step of a Delete whose VM an open connection or a sleep holds.
+
+        Nothing else of a Delete could work before. The connections are closed. With
+        a sleep the Job is cancelled if it waits, as by a Cancel. False: the Job is
+        as it was, apart from its connections.
+
+        Raises :class:`JobDeleteRefused`: either the Delete could not finish, and
+        the Job is as it was; or a stop or a start is still being finished, and the
+        next Delete goes on.
+        """
+        from orchestrator.services.job_delete_check import (
+            approval_is_written_down,
+            job_running,
+            refuse_a_delete_that_cannot_finish,
+            vm_in_use,
+        )
+        from shared.worker_queue import hold_worker_batch_for_preflight
+
+        owner = UUID(str(job_id))
+        held = (
+            "SELECT EXISTS(SELECT 1 FROM vm_idle_operations WHERE owner_kind='job' "
+            "AND owner_id=$1 AND closed_at IS NULL) AS sleeps,"
+            "EXISTS(SELECT 1 FROM vm_idle_access_leases WHERE owner_kind='job' "
+            "AND owner_id=$1 AND closed_at IS NULL) AS connected"
+        )
+        async with self.acquire() as conn:
+            # Its approval names what is written into the repository and the project,
+            # and goes with the row. Not for good: a Git server that is gone for
+            # longer holds no Delete.
+            waits = await conn.fetchval(
+                "SELECT terminal_decided_at>clock_timestamp()-interval '10 minutes' "
+                "FROM vm_idle_operations WHERE owner_kind='job' AND owner_id=$1 "
+                "AND terminal_source_command_id IS NOT NULL "
+                "AND terminal_published_at IS NULL",
+                owner,
+            )
+            if waits:
+                raise approval_is_written_down()
+            if waits is False:
+                logger.warning(
+                    "Job %s is deleted, and its approval was not written into its "
+                    "repository and its project within ten minutes. That is dropped",
+                    owner,
+                )
+            if not any((await conn.fetchrow(held, owner)).values()):
+                return False
+        async with self.acquire() as conn, conn.transaction():
+            stateless = (
+                await conn.fetchval(
+                    "SELECT execution_lane FROM jobs WHERE id=$1", owner
+                )
+                == "stateless"
+            )
+            await conn.fetchrow(
+                "SELECT unit_id FROM run_queue WHERE unit_id=$1 FOR UPDATE", owner
+            )
+            job = await conn.fetchrow(
+                "SELECT status::text AS status FROM jobs WHERE id=$1 FOR UPDATE", owner
+            )
+            if job is None:
+                return False
+            await refuse_a_delete_that_cannot_finish(conn, owner, ends_its_sleep=True)
+            await self._access_goes_with_the_job_on_conn(conn, owner)
+            if not (await conn.fetchrow(held, owner))["sleeps"]:
+                return False
+            if job["status"] not in {"completed", "failed", "cancelled"}:
+                if stateless:
+                    await hold_worker_batch_for_preflight(conn, job_id=owner)
+                if not await self.cancel_job_on_conn(
+                    conn, owner, while_it_waits=not stateless
+                ):
+                    raise job_running()
+                if stateless:
+                    await conn.execute(
+                        "UPDATE jobs SET context=COALESCE(context,'{}'::jsonb) "
+                        "|| '{\"_stateless_cancel_cleanup_pending\": true}'::jsonb "
+                        "WHERE id=$1",
+                        owner,
+                    )
+            state = await self._end_the_sleep_on_conn(conn, owner)
+        if state in {"stopping", "waking"}:
+            raise vm_in_use("sleep")
+        return True
+
+    async def cancel_job(
+        self,
+        job_id: str,
+        *,
+        prune_checkpoints: bool = True,
+        for_delete: bool = False,
+        as_it_was: Any = None,
+        cancelled_by: Mapping[str, Any] | None = None,
+    ) -> bool:
         """Cancel a job by setting its status to 'cancelled'.
 
         Clears assigned_agent_id so the agent is no longer associated with this job.
 
         Args:
             job_id: Job UUID as string
+            prune_checkpoints: False when the caller does that itself, later
+            for_delete: A person deletes the Job, and its VM is gone. Raises, and
+                cancels nothing, when that Delete cannot finish
+                (``job_delete_check``)
+            as_it_was: That Delete refuses when the Job was resumed since
+                (``job_vm_without_charge.AsItWas``)
+            cancelled_by: Who asked for it (``services.job_canceller``)
 
         Returns:
             True if cancelled, False if not found or already completed/cancelled
@@ -6179,52 +6855,76 @@ class PostgresDB:
         except ValueError:
             return False
 
-        async with self.acquire() as conn:
-            async with conn.transaction():
-                # Access admission takes queue -> Job before inserting a lease.
-                # Lock both rows first, then read leases in a fresh statement:
-                # an UPDATE blocked on Job would otherwise retain a snapshot
-                # from before the winning admission committed.
-                await conn.fetchrow(
-                    "SELECT unit_id FROM run_queue WHERE unit_id=$1 FOR UPDATE",
-                    uuid_val,
-                )
-                job = await conn.fetchrow(
-                    "SELECT status::text AS status FROM jobs WHERE id=$1 FOR UPDATE",
-                    uuid_val,
-                )
-                if job is None or job["status"] in {"completed", "cancelled"}:
-                    return False
-                if await conn.fetchval(
-                    "SELECT EXISTS(SELECT 1 FROM vm_idle_access_leases "
-                    "WHERE owner_kind='job' AND owner_id=$1 AND closed_at IS NULL "
-                    "AND expires_at>clock_timestamp())",
-                    uuid_val,
-                ):
-                    return False
-                result = await conn.execute(
-                    "UPDATE jobs SET status='cancelled', assigned_agent_id=NULL, "
-                    "updated_at=CURRENT_TIMESTAMP WHERE id=$1 "
-                    "AND status NOT IN ('completed','cancelled')",
-                    uuid_val,
-                )
-                if result == "UPDATE 1":
-                    from orchestrator.services.connector_credential_leases import (
-                        revoke_execution_leases,
-                    )
-
-                    await revoke_execution_leases(
-                        conn, job_id=uuid_val, reason="job_cancelled"
-                    )
-
-        cancelled = result == "UPDATE 1"
-        if cancelled:
+        async with self.acquire() as conn, conn.transaction():
+            if as_it_was is not None:
+                await as_it_was.check(conn)
+            cancelled = await self.cancel_job_on_conn(
+                conn, uuid_val, while_it_waits=for_delete, cancelled_by=cancelled_by
+            )
+            if for_delete:
+                refused = await self._refusal_of_a_delete_on_conn(conn, job_id)
+                if refused is not None:
+                    raise refused
+        if cancelled and prune_checkpoints:
             # Terminal → prune the LangGraph checkpoint (no-op on sqlite backend).
             try:
                 await self.delete_checkpoint_thread(job_id)
             except Exception as e:
                 logger.debug("checkpoint prune skipped for %s: %s", job_id, e)
         return cancelled
+
+    async def cancel_job_on_conn(
+        self,
+        conn,
+        job_uuid: UUID,
+        *,
+        while_it_waits: bool = False,
+        cancelled_by: Mapping[str, Any] | None = None,
+    ) -> bool:
+        """The write of :meth:`cancel_job`, in the transaction of the caller.
+
+        It takes the row of the queue and then that of the Job. ``while_it_waits``:
+        not when an agent works on it.
+        """
+        # Access admission takes queue -> Job before inserting a lease.
+        # Lock both rows first, then read leases in a fresh statement:
+        # an UPDATE blocked on Job would otherwise retain a snapshot
+        # from before the winning admission committed.
+        await conn.fetchrow(
+            "SELECT unit_id FROM run_queue WHERE unit_id=$1 FOR UPDATE", job_uuid
+        )
+        job = await conn.fetchrow(
+            "SELECT status::text AS status FROM jobs WHERE id=$1 FOR UPDATE", job_uuid
+        )
+        if job is None or job["status"] in {"completed", "cancelled"}:
+            return False
+        if while_it_waits:
+            from orchestrator.services.vm_workspace_recovery_store import (
+                WAITING_JOB_STATUSES,
+            )
+
+            if job["status"] not in WAITING_JOB_STATUSES:
+                return False
+        if not await self._access_goes_with_the_job_on_conn(conn, job_uuid):
+            return False
+        result = await conn.execute(
+            "UPDATE jobs SET status='cancelled', assigned_agent_id=NULL, "
+            f"error_message={_error_message_after_cancel_sql()}, "
+            "updated_at=CURRENT_TIMESTAMP WHERE id=$1 "
+            "AND status NOT IN ('completed','cancelled')",
+            job_uuid,
+        )
+        if result != "UPDATE 1":
+            return False
+        from orchestrator.services.connector_credential_leases import (
+            revoke_execution_leases,
+        )
+        from orchestrator.services.job_canceller import record_canceller_on_conn
+
+        await record_canceller_on_conn(conn, job_uuid, cancelled_by)
+        await revoke_execution_leases(conn, job_id=job_uuid, reason="job_cancelled")
+        await self._end_the_sleep_on_conn(conn, job_uuid)
+        return True
 
     async def linearize_pinned_cancel(
         self,
@@ -6233,6 +6933,7 @@ class PostgresDB:
         expected_status: str,
         completion_commands_enabled: bool = False,
         expected_execution_deadline: Any = None,
+        cancelled_by: Mapping[str, Any] | None = None,
     ) -> bool:
         """Publish pinned cancellation before external quiescence/cleanup.
 
@@ -6240,6 +6941,7 @@ class PostgresDB:
         checkpoint.  The API performs that destructive step only after the
         agent has been asked to quiesce and workspace cleanup has returned.
         """
+        from orchestrator.services.job_delete_check import has_no_charge
 
         try:
             uuid_val = UUID(job_id)
@@ -6250,9 +6952,19 @@ class PostgresDB:
             if completion_commands_enabled
             else ""
         )
+        can_be_cancelled = (
+            "id=$1 AND execution_lane='pinned' AND status::text=$2::text "
+            f"AND status NOT IN ('completed','cancelled'){control_guard}"
+        )
         recovery_cancellation = None
+        agent_in_the_vm = f"SELECT {_AGENT_IN_THE_VM_SQL} FROM jobs WHERE id=$1"
         async with self.acquire() as conn:
             async with conn.transaction():
+                # The agent before its Job, as a claim and a heartbeat lock them.
+                await conn.execute(
+                    "SELECT 1 FROM agents WHERE id=$1 FOR UPDATE",
+                    await conn.fetchval(agent_in_the_vm, uuid_val),
+                )
                 tentative_pvc = await conn.fetchval(
                     "SELECT context->'vm'->>'rootdisk_pvc_uid' FROM jobs WHERE id=$1",
                     uuid_val,
@@ -6307,7 +7019,35 @@ class PostgresDB:
                     "retiring_process_zero",
                 } or (retry is not None and retry["ready_at"] is not None)
                 retain_ready = False
-                if ready_claim and vm.get("workspace_storage") is None:
+                if (
+                    ready_claim
+                    and vm.get("workspace_storage") is None
+                    # The sleep has the VM: it is stopped, or stops, with its disk
+                    # kept. One that its wake has brought up is like any other.
+                    and not await conn.fetchval(
+                        "SELECT EXISTS(SELECT 1 FROM vm_idle_operations "
+                        "WHERE owner_kind='job' AND owner_id=$1 AND closed_at IS NULL "
+                        "AND (wake_generation::text IS DISTINCT FROM $2 "
+                        "OR wake_ready_at IS NULL AND $3::text IS DISTINCT FROM 'ready'))",
+                        uuid_val,
+                        vm.get("provision_generation"),
+                        vm.get("status"),
+                    )
+                    # Without a charge its VM ends as that of any ended Job. So does the
+                    # VM of a wake that no agent was sent to: it is not marked as ready.
+                    and not await has_no_charge(conn, uuid_val)
+                    and not (
+                        retry is not None
+                        and retry["ready_at"] is None
+                        and await conn.fetchval(
+                            "SELECT EXISTS(SELECT 1 FROM vm_idle_operations "
+                            "WHERE owner_kind='job' AND owner_id=$1 "
+                            "AND wake_generation=$2)",
+                            uuid_val,
+                            retry["provision_generation"],
+                        )
+                    )
+                ):
                     reservation = (
                         await conn.fetchrow(
                             "SELECT * FROM vm_resource_reservations WHERE request_id=$1 FOR UPDATE",
@@ -6343,13 +7083,19 @@ class PostgresDB:
                     ):
                         return False
                     retain_ready = True
-                if await conn.fetchval(
-                    "SELECT EXISTS(SELECT 1 FROM vm_idle_access_leases "
-                    "WHERE owner_kind='job' AND owner_id=$1 AND closed_at IS NULL "
-                    "AND expires_at>clock_timestamp())",
+                # Before its connections are closed: this transaction is not undone
+                # when the write below finds no row.
+                if not await conn.fetchval(
+                    f"SELECT EXISTS(SELECT 1 FROM jobs WHERE {can_be_cancelled})",
                     uuid_val,
+                    expected_status,
                 ):
                     return False
+                if not await self._access_goes_with_the_job_on_conn(
+                    conn, uuid_val, by_person=expected_execution_deadline is None
+                ):
+                    return False
+                works_in_the_vm = await conn.fetchval(agent_in_the_vm, uuid_val)
                 result = await conn.execute(
                     f"""
                     UPDATE jobs
@@ -6372,12 +7118,9 @@ class PostgresDB:
                                 THEN '{{"retention_policy":4}}'::jsonb
                                 ELSE '{{}}'::jsonb END, true)
                           ELSE context END,
+                        error_message = {_error_message_after_cancel_sql()},
                         updated_at = CURRENT_TIMESTAMP
-                    WHERE id = $1
-                      AND execution_lane = 'pinned'
-                      AND status::text = $2::text
-                      AND status NOT IN ('completed', 'cancelled')
-                      {control_guard}
+                    WHERE {can_be_cancelled}
                     """,
                     uuid_val,
                     expected_status,
@@ -6387,7 +7130,25 @@ class PostgresDB:
                     from orchestrator.services.connector_credential_leases import (
                         revoke_execution_leases,
                     )
+                    from orchestrator.services.job_canceller import (
+                        record_canceller_on_conn,
+                    )
 
+                    await record_canceller_on_conn(conn, uuid_val, cancelled_by)
+                    if works_in_the_vm is not None:
+                        # It works on the Job until it says that it does not
+                        # (``CANCELLED_AGENT_WORKS_SQL``). One that has just taken
+                        # the Job may not have said yet that it does. If that is
+                        # another one than above, this does not wait for its row.
+                        await conn.execute(
+                            "UPDATE agents SET current_job_id=$1 WHERE id=("
+                            "SELECT id FROM agents WHERE id=$2 "
+                            "FOR UPDATE SKIP LOCKED) "
+                            "AND current_job_id IS NULL AND thread_id IS NULL "
+                            "AND status NOT IN ('offline','failed')",
+                            uuid_val,
+                            works_in_the_vm,
+                        )
                     await revoke_execution_leases(
                         conn, job_id=uuid_val, reason="job_cancelled"
                     )
@@ -6396,6 +7157,7 @@ class PostgresDB:
                             conn, uuid_val
                         )
                     )
+                    await self._end_the_sleep_on_conn(conn, uuid_val)
         if recovery_cancellation is not None:
             self._emit_workspace_recovery_cancel(recovery_cancellation, job_id=uuid_val)
         return result == "UPDATE 1"
@@ -6500,6 +7262,7 @@ class PostgresDB:
         *,
         completion_commands_enabled: bool = False,
         expected_execution_deadline: Any = None,
+        cancelled_by: Mapping[str, Any] | None = None,
     ) -> tuple[bool, bool]:
         """Cancel a stateless job with queue-first serialization.
 
@@ -6540,19 +7303,15 @@ class PostgresDB:
                     # a new statement after the owner lock so an admission
                     # which committed while we waited cannot be missed by an
                     # UPDATE snapshot; abort before closing the queue.
-                    if (
-                        await conn.fetchrow(
-                            "SELECT id FROM jobs WHERE id=$1 FOR UPDATE",
-                            job_uuid,
-                        )
-                        is None
-                    ):
-                        raise _CancelCASLostError
-                    if await conn.fetchval(
-                        "SELECT EXISTS(SELECT 1 FROM vm_idle_access_leases "
-                        "WHERE owner_kind='job' AND owner_id=$1 AND closed_at IS NULL "
-                        "AND expires_at>clock_timestamp())",
+                    before = await conn.fetchrow(
+                        "SELECT status::text AS status FROM jobs "
+                        "WHERE id=$1 FOR UPDATE",
                         job_uuid,
+                    )
+                    if before is None:
+                        raise _CancelCASLostError
+                    if not await self._access_goes_with_the_job_on_conn(
+                        conn, job_uuid, by_person=expected_execution_deadline is None
                     ):
                         raise _CancelCASLostError
                     queue_closed = await cancel_queued_worker_batch(
@@ -6572,6 +7331,7 @@ class PostgresDB:
                         UPDATE jobs
                            SET status = 'cancelled',
                                assigned_agent_id = NULL,
+                               error_message = {_error_message_after_cancel_sql()},
                                updated_at = CURRENT_TIMESTAMP
                          WHERE id = $1
                            AND execution_lane = 'stateless'
@@ -6608,7 +7368,13 @@ class PostgresDB:
                     from orchestrator.services.connector_credential_leases import (
                         revoke_execution_leases,
                     )
+                    from orchestrator.services.job_canceller import (
+                        record_canceller_on_conn,
+                    )
 
+                    if before["status"] != "cancelled":
+                        # A second Cancel only cleans up again.
+                        await record_canceller_on_conn(conn, job_uuid, cancelled_by)
                     await revoke_execution_leases(
                         conn, job_id=job_uuid, reason="job_cancelled"
                     )
@@ -6617,6 +7383,7 @@ class PostgresDB:
                             conn, job_uuid
                         )
                     )
+                    await self._end_the_sleep_on_conn(conn, job_uuid)
         except _CancelCASLostError:
             return False, False
 
@@ -6920,11 +7687,30 @@ class PostgresDB:
             return None
         return bool(row["cleanup_pending"])
 
+    async def agents_that_hold_a_cancelled_vm(self) -> list[Any]:
+        """The pinned agents that still work in the VM of an ended Job, each as
+        ``agent_id`` and the cancelled ``job_id`` it works on: that Job, or a child."""
+        async with self.acquire() as conn:
+            return await conn.fetch(
+                "SELECT DISTINCT a.id::text AS agent_id, child.id::text AS job_id "
+                "FROM agents a "
+                "JOIN jobs child ON child.id=a.current_job_id "
+                "AND child.status='cancelled' "
+                "JOIN jobs ON jobs.id IN (child.id,child.parent_job_id) "
+                f"AND (child.id=jobs.id OR ({CHILD_IN_JOB_VM_SQL})) "
+                "WHERE a.status NOT IN ('offline','failed') "
+                "AND jsonb_typeof(jobs.context->'vm')='object' "
+                "AND COALESCE(jobs.context->'vm'->>'status','') "
+                "NOT IN ('deleted','deleting') "
+                f"AND {CANCELLED_AGENT_WORKS_SQL}"
+            )
+
     async def list_terminal_vm_cleanup_jobs(
         self,
         *,
         limit: int = 4,
         after_id: str | None = None,
+        without: Sequence[str] = (),
     ) -> list[dict[str, Any]]:
         """Nominate shared stateless cancellation and terminal VM cleanup.
 
@@ -6937,6 +7723,18 @@ class PostgresDB:
         use the normal snapshot and purge policy. A pending parent admission
         stays nominated even after context.vm changes to ``deleting``. A
         completed exact parent also remains nominated until its marker clears.
+
+        A stateless Job that ended and still has its VM is nominated without any
+        of these: its end was cut off, or the save of the VM failed and is due
+        again. Its worker and its completion are done, so they need no files any
+        more. The VM of a pinned one belongs to the reaper.
+
+        One whose end an older version left with a broad claim is nominated on
+        both lanes: that claim refuses the reaper too, and the end takes it over.
+        While a completion command still runs, a claim like it can be that one's.
+
+        ``without``: Jobs that are left out for now. One that a person cancelled
+        comes back while a child of it still works: the pass cancels them.
         """
         cursor = UUID(after_id) if after_id is not None else None
         async with self.acquire() as conn:
@@ -6947,6 +7745,22 @@ class PostgresDB:
                 FROM jobs j
                 WHERE j.status IN ('completed','failed','cancelled')
                   AND ($2::uuid IS NULL OR j.id > $2::uuid)
+                  AND (j.id <> ALL($3::uuid[]) OR (
+                    j.status='cancelled'
+                    AND (j.context ? '_stateless_cancel_cleanup_pending'
+                         OR j.context ? '_job_terminal_vm_cleanup')
+                    AND EXISTS (
+                      WITH RECURSIVE below AS (
+                        SELECT id,status,0 AS depth FROM jobs WHERE parent_job_id=j.id
+                        UNION ALL
+                        SELECT child.id,child.status,below.depth+1 FROM jobs child
+                        JOIN below ON child.parent_job_id=below.id
+                        WHERE below.depth < 20 -- as get_descendant_jobs
+                      )
+                      SELECT 1 FROM below
+                      WHERE status NOT IN ('completed','failed','cancelled')
+                    )
+                  ))
                   AND (j.parent_job_id IS NULL OR
                        j.context->>'inherits_parent_workspace' IS DISTINCT FROM 'true')
                   AND (
@@ -6961,7 +7775,12 @@ class PostgresDB:
                         j.context ? '_job_terminal_vm_cleanup'
                         OR j.context ? '_stateless_cancel_cleanup_pending'
                         OR (
-                            j.status IN ('failed','completed') AND j.execution_lane='stateless'
+                            (j.status IN ('failed','completed')
+                             OR j.completion_outcome_kind='blocked_undelivered')
+                            AND NOT EXISTS (
+                                SELECT 1 FROM job_completion_sweep_exclusions c
+                                WHERE c.job_id=j.id
+                            )
                             AND EXISTS (
                                 SELECT 1 FROM vm_workspace_cleanup_admissions legacy
                                 WHERE legacy.owner_kind='job' AND legacy.owner_id=j.id
@@ -6975,6 +7794,23 @@ class PostgresDB:
                             WHERE a.owner_kind='job' AND a.owner_id=j.id
                               AND a.source='job_terminal_vm_release'
                               AND a.completed_at IS NULL
+                        )
+                        OR (
+                            j.execution_lane='stateless'
+                            AND j.context->'vm'->>'vm_uid' IS NOT NULL
+                            AND COALESCE(j.context->'vm'->>'status','') NOT IN
+                                ('deleted','deleting','suspended','suspending')
+                            AND j.updated_at < now() - interval '2 minutes'
+                            AND COALESCE((j.context->'vm'->>'save_retry_at')::float8,0)
+                                <= extract(epoch FROM now())
+                            AND NOT EXISTS (
+                                SELECT 1 FROM run_queue q WHERE q.unit_id=j.id
+                                  AND q.unit_kind='worker_batch' AND q.state<>'done'
+                            )
+                            AND NOT EXISTS (
+                                SELECT 1 FROM job_completion_sweep_exclusions c
+                                WHERE c.job_id=j.id
+                            )
                         )
                       )
                       AND (
@@ -7002,6 +7838,16 @@ class PostgresDB:
                                   AND a.completed_at IS NOT NULL AND a.outcome='completed'
                             )
                         )
+                        OR EXISTS (
+                            -- Ended in its sleep: the rest of its end is due.
+                            SELECT 1 FROM vm_idle_operations slept
+                            WHERE slept.owner_kind='job' AND slept.owner_id=j.id
+                              AND slept.phase='superseded'
+                              AND j.context ? '_job_terminal_vm_cleanup'
+                              AND slept.provision_generation::text=
+                                  j.context->'vm'->>'provision_generation'
+                              AND slept.reason IS DISTINCT FROM 'disk_goes_with_vm'
+                        )
                         OR (
                             j.status='completed' AND j.execution_lane='pinned'
                             AND j.context->'vm'->>'status'='deleted'
@@ -7022,11 +7868,16 @@ class PostgresDB:
                           j.context->'vm'->>'provision_generation'
                       AND idle.pvc_uid::text=
                           j.context->'vm'->>'rootdisk_pvc_uid'
+                      -- This VM was never stopped by the sleep, which gave it
+                      -- back to the ordinary end.
+                      AND NOT (idle.phase='superseded' AND idle.reason
+                          IS NOT DISTINCT FROM 'disk_goes_with_vm')
                   )
                 ORDER BY j.id LIMIT $1
                 """,
                 max(1, min(int(limit), 25)),
                 cursor,
+                [UUID(job_id) for job_id in without],
             )
         return [dict(row) for row in rows]
 
@@ -7223,6 +8074,9 @@ class PostgresDB:
             return False
 
         from types import SimpleNamespace
+        from orchestrator.services.vm_legacy_completion_cleanup import (
+            open_legacy_completion_of_a_vm,
+        )
         from orchestrator.services.vm_workspace_recovery_store import (
             _job_workspace_owner,
             vm_cleanup_request_identity,
@@ -7244,7 +8098,8 @@ class PostgresDB:
                 "AND unit_kind='worker_batch'",
                 owner_id,
             )
-            if queue is None or queue["state"] != "done":
+            # Without a row no worker ever had it: its first VM did not come up.
+            if queue is not None and queue["state"] != "done":
                 return False
             row = await conn.fetchrow(
                 "SELECT status::text AS status, execution_lane, parent_job_id, "
@@ -7301,6 +8156,14 @@ class PostgresDB:
                 # linked retained continuation, never a legacy cleanup hint.
                 return False
             vm = context.get("vm")
+            if (
+                not retention_only
+                and context.get("_stateless_cancel_cleanup_pending") is True
+                and await open_legacy_completion_of_a_vm(conn, owner_id, context)
+            ):
+                # What an older version left open refuses the strict prune too.
+                # Archive takes it over, or says why it cannot.
+                return True
             if not isinstance(vm, dict) or vm.get("workspace_storage") is not None:
                 # Retained storage needs its durable reservation proof, which
                 # this narrow purge-parent continuation does not infer.
@@ -7387,7 +8250,8 @@ class PostgresDB:
             ):
                 # Permanent Delete defers prune only for a linked retaining parent.
                 return False
-            expected_owner, expected_pvc, request_id, digest, _ = (
+            # Its purge, or the keep of a disk whose files could not be saved.
+            expected = [
                 vm_cleanup_request_identity(
                     owner_kind="job",
                     owner_id=owner_id,
@@ -7397,9 +8261,11 @@ class PostgresDB:
                         rootdisk_pvc_uid=pvc_uid,
                     ),
                     source="job_terminal_vm_release",
-                    purge_disk=True,
+                    purge_disk=purge_disk,
                 )
-            )
+                for purge_disk in (True, False)
+            ]
+            expected_owner, expected_pvc, request_id = expected[0][:3]
             parents = await conn.fetch(
                 "SELECT owner_id,pvc_uid,request_id,intent_digest,"
                 "parent_admission_id FROM vm_workspace_cleanup_admissions "
@@ -7420,7 +8286,7 @@ class PostgresDB:
                 and parents[0]["owner_id"] == expected_owner
                 and parents[0]["pvc_uid"] == expected_pvc
                 and parents[0]["request_id"] == request_id
-                and parents[0]["intent_digest"] == digest
+                and parents[0]["intent_digest"] in {entry[3] for entry in expected}
                 and parents[0]["parent_admission_id"] is None
             )
 
@@ -7489,7 +8355,19 @@ class PostgresDB:
         # The marker remains set until the orchestrator has also completed the
         # external workspace teardown. A strict failure is retried by the
         # settle loop and can never expose a half-pruned resume.
-        await self.delete_checkpoint_thread(job_id, strict=True)
+        try:
+            await self.delete_checkpoint_thread(job_id, strict=True)
+        except JobCheckpointPruneBlocked:
+            from orchestrator.services.job_vm_final_save import JobVMCleanupStuck
+            from orchestrator.services.vm_legacy_completion_cleanup import (
+                why_a_job_without_its_vm_is_held,
+            )
+
+            async with self.acquire() as conn:
+                held_by = await why_a_job_without_its_vm_is_held(conn, job_uuid)
+            if held_by is None:
+                raise
+            raise JobVMCleanupStuck(held_by) from None
         return True
 
     async def complete_stateless_cancel_cleanup(self, job_id: str) -> bool:
@@ -7714,7 +8592,9 @@ class PostgresDB:
                 )
             )
 
-    async def prepare_stateless_job_for_delete(self, job_id: str) -> bool:
+    async def prepare_stateless_job_for_delete(
+        self, job_id: str, *, with_vm: Any = None
+    ) -> bool:
         """Fence a stateless worker and prune its checkpoint before row deletion.
 
         Permanent deletion cannot use the terminal prune's best-effort order.
@@ -7724,9 +8604,15 @@ class PostgresDB:
         jobs lock order, retain the jobs row as a non-runnable cleanup anchor,
         then require all canonical checkpoint rows to be gone. The caller may
         tear down external resources and delete the jobs row only after this
-        method succeeds. A linked typed VM retention parent defers strict prune
-        until its workspace cleanup settles; the Delete service completes that
-        prune before removing the jobs row.
+        method succeeds. A linked typed VM retention parent, an open clean-up of
+        the Job's VM that blocks it, or the broad claim an older version left in
+        front of that clean-up defer strict prune until that workspace cleanup
+        settles. So does a VM with a charge that is not proven gone. The Delete
+        service completes that prune before removing the jobs row.
+
+        ``with_vm`` (``job_vm_without_charge.EndsWithItsVM``) admits the clean-up of
+        the Job's VM in the same transaction. When that is refused, or the Delete
+        could not finish (``job_delete_check``), it raises, and the Job is as it was.
 
         Returns ``False`` if the row no longer exists on the stateless lane.
         Strict checkpoint failures raise and deliberately leave a cancelled,
@@ -7737,6 +8623,13 @@ class PostgresDB:
         except ValueError:
             return False
 
+        from orchestrator.services.completion_teardown_replay import (
+            legacy_completion_cleanup_identity,
+        )
+        from orchestrator.services.job_delete_check import (
+            JobDeleteRefused,
+            refuse_a_delete_that_cannot_finish,
+        )
         from shared.worker_queue import hold_worker_batch_for_preflight
 
         class _DeleteCASLostError(Exception):
@@ -7745,9 +8638,15 @@ class PostgresDB:
         try:
             async with self.acquire() as conn:
                 async with conn.transaction():
+                    if with_vm is not None:
+                        await with_vm.lock(conn)
                     # Creates a durable done tombstone when absent; a live
                     # generation is token-bumped before its jobs row changes.
                     await hold_worker_batch_for_preflight(conn, job_id=job_uuid)
+                    await conn.execute(
+                        "SELECT 1 FROM jobs WHERE id=$1 FOR UPDATE", job_uuid
+                    )
+                    await refuse_a_delete_that_cannot_finish(conn, job_uuid)
                     row = await conn.fetchrow(
                         """
                         UPDATE jobs
@@ -7758,16 +8657,44 @@ class PostgresDB:
                                END,
                                assigned_agent_id = NULL,
                                context = COALESCE(context, '{}'::jsonb)
-                                   || '{"_stateless_delete_pending": true}'::jsonb,
+                                   || '{"_stateless_delete_pending": true}'::jsonb
+                                   || CASE WHEN """
+                        + _WAITS_FOR_ITS_FIRST_VM_SQL
+                        + """ THEN
+                                       '{"_stateless_cancel_cleanup_pending": true}'
+                                       ELSE '{}' END::jsonb,
+                               error_message = """
+                        + _error_message_after_cancel_sql()
+                        + """,
                                updated_at = CURRENT_TIMESTAMP
                          WHERE id = $1
                            AND execution_lane = 'stateless'
-                        RETURNING id, context
+                        RETURNING id, context, EXISTS (
+                            SELECT 1 FROM vm_workspace_cleanup_admissions a
+                            WHERE a.owner_kind = 'job' AND a.owner_id = jobs.id
+                              AND a.completed_at IS NULL
+                              AND (a.source IN (
+                                  'job_terminal_vm_release',
+                                  'lifecycle_vm_delete',
+                                  'public_vm_delete',
+                                  'dispatcher_vm_recycle',
+                                  'legacy_vm_recovery_release'
+                              ) OR (
+                                  a.request_id = $2
+                                  AND jsonb_typeof(jobs.context->'vm') = 'object'
+                                  AND jobs.context->'vm' <> '{}'::jsonb
+                              ))
+                        ) AS vm_cleanup_open
                         """,
                         job_uuid,
+                        legacy_completion_cleanup_identity(job_uuid)[0],
                     )
                     if row is None:
                         raise _DeleteCASLostError
+                    # One that was opened since the Delete began.
+                    await self._access_goes_with_the_job_on_conn(conn, job_uuid)
+                    if with_vm is not None:
+                        await with_vm.admit(conn)
                     # The delete decision is durable here, before workspace
                     # teardown: revoke the Job's credential leases now
                     # (connector drivers C2), so the audit names the delete.
@@ -7808,7 +8735,16 @@ class PostgresDB:
             # Its typed retaining parent must settle before checkpoint admission.
             # Delete retries strict prune using the same persistent linked selector.
             return True
-        await self.delete_checkpoint_thread(job_id, strict=True)
+        try:
+            await self.delete_checkpoint_thread(job_id, strict=True, for_delete=True)
+        except JobCheckpointPruneBlocked:
+            if not row.get("vm_cleanup_open") and with_vm is None:
+                raise
+            # The workspace step goes on with that clean-up, and says how long it
+            # takes or who must help. Delete prunes after that.
+        except (JobDeleteRefused, JobVMAuditNotReady):
+            # The proof for its VM comes with the workspace step, or never.
+            pass
         return True
 
     async def pause_job(
@@ -7819,6 +8755,11 @@ class PostgresDB:
         expected_agent_id: str | None = None,
         operator_hold: bool = False,
         paused_by: str | None = None,
+        hold_source: str = "public_pause",
+        reason: str | None = None,
+        vm_generation: str | None = None,
+        vm_updates: Mapping[str, Any] | None = None,
+        reported_by: str | None = None,
     ) -> bool:
         """Pause a running job. Clears assigned_agent_id so the agent is freed.
 
@@ -7827,6 +8768,11 @@ class PostgresDB:
         release). ``operator_hold`` is the public pause: the same write stamps
         the durable operator pause hold, so the job stays paused until an
         explicit resume lifts it (see ``shared/operator_pause_hold.py``).
+        ``hold_source`` names another cause of the same hold, and ``reason`` is
+        what the Job's page says about it until the Job runs again.
+        ``vm_updates`` go into the record of the Job's VM in the same write, and
+        only while that is the VM of ``vm_generation``. ``reported_by``: pause it
+        only while it is assigned to this agent.
 
         Args:
             job_id: Job UUID as string
@@ -7851,7 +8797,7 @@ class PostgresDB:
             values.append(expected_agent_uuid)
         hold_set = ""
         if operator_hold:
-            values.extend([str(uuid4()), "public_pause", paused_by])
+            values.extend([str(uuid4()), hold_source, paused_by])
             hold_set = (
                 "context = jsonb_set(COALESCE(context, '{}'::jsonb), "
                 f"'{{{OPERATOR_PAUSE_HOLD_CONTEXT_KEY}}}', "
@@ -7862,6 +8808,24 @@ class PostgresDB:
                 )
                 + ", true),"
             )
+        if reason is not None:
+            values.append(reason)
+            hold_set += f"error_message = ${len(values)}::text,"
+        vm_guard = ""
+        if vm_updates is not None:
+            if operator_hold:
+                raise ValueError("a hold and VM updates are two writes")
+            values.extend([json.dumps(dict(vm_updates)), vm_generation])
+            hold_set += (
+                "context = jsonb_set(context, '{vm}', "
+                f"context->'vm' || ${len(values) - 1}::jsonb),"
+            )
+            vm_guard = (
+                f" AND context->'vm'->>'provision_generation' = ${len(values)}::text"
+            )
+        if reported_by is not None:
+            values.append(UUID(reported_by))
+            vm_guard += f" AND assigned_agent_id = ${len(values)}::uuid"
 
         async with self.acquire() as conn:
             if not completion_commands_enabled:
@@ -7876,6 +8840,7 @@ class PostgresDB:
                       AND NOT EXISTS (SELECT 1 FROM srw_execution_specs execution
                           WHERE execution.work_kind='Job' AND execution.work_id=jobs.id
                             AND execution.harness_adapter <> 'srw/v1')
+                      {vm_guard}
                     """,
                     *values,
                 )
@@ -7898,6 +8863,7 @@ class PostgresDB:
                         AND execution.harness_adapter <> 'srw/v1')
                   AND execution_lane = 'pinned'
                   {owner_guard}
+                  {vm_guard}
                   AND NOT ({_completion_control_active_sql("context")})
                 """,
                     *values,
@@ -7905,7 +8871,16 @@ class PostgresDB:
 
         return result == "UPDATE 1"
 
-    async def hold_paused_job(self, job_id: str, *, paused_by: str | None) -> bool:
+    async def hold_paused_job(
+        self,
+        job_id: str,
+        *,
+        paused_by: str | None,
+        hold_source: str = "public_pause",
+        reason: str | None = None,
+        vm_generation: str | None = None,
+        vm_updates: Mapping[str, Any] | None = None,
+    ) -> bool:
         """Stamp the operator pause hold on a job a system pause already parked.
 
         An agent shutdown release, lease recovery or preemption can win the
@@ -7913,7 +8888,10 @@ class PostgresDB:
         would be redispatched. The operator's pause still applies: hold it in
         place. Queue-first lock order; a stateless unit already re-admitted is
         closed in the same transaction. False when the row is not paused or is
-        already held (the caller re-reads).
+        already held (the caller re-reads). ``hold_source``, ``reason`` and
+        ``vm_updates``: see :meth:`pause_job`. With ``vm_updates`` the new hold
+        takes the place of an earlier one: whoever set that does not know yet
+        what the new one says.
         """
 
         try:
@@ -7925,6 +8903,13 @@ class PostgresDB:
         hold = operator_pause_hold_jsonb_sql(
             hold_id_parameter="$2", source_parameter="$3", paused_by_parameter="$4"
         )
+        context = "COALESCE(context, '{}'::jsonb)"
+        guard = f"NOT {operator_pause_hold_present_sql('context')}"
+        vm_values: list[Any] = []
+        if vm_updates is not None:
+            context = "jsonb_set(context, '{vm}', context->'vm' || $6::jsonb)"
+            guard = "context->'vm'->>'provision_generation' = $7::text"
+            vm_values = [json.dumps(dict(vm_updates)), vm_generation]
         async with self.acquire() as conn:
             async with conn.transaction():
                 await conn.fetchrow(
@@ -7935,15 +8920,16 @@ class PostgresDB:
                     f"""
                     UPDATE jobs
                        SET context = jsonb_set(
-                               COALESCE(context, '{{}}'::jsonb),
+                               {context},
                                '{{{OPERATOR_PAUSE_HOLD_CONTEXT_KEY}}}',
                                {hold},
                                true
                            ),
+                           error_message = COALESCE($5::text, error_message),
                            updated_at = CURRENT_TIMESTAMP
                      WHERE id = $1::uuid
                        AND status = 'paused'
-                       AND NOT {operator_pause_hold_present_sql("context")}
+                       AND {guard}
                        AND NOT EXISTS (SELECT 1 FROM srw_execution_specs execution
                            WHERE execution.work_kind='Job' AND execution.work_id=jobs.id
                              AND execution.harness_adapter <> 'srw/v1')
@@ -7951,8 +8937,10 @@ class PostgresDB:
                     """,
                     job_uuid,
                     str(uuid4()),
-                    "public_pause",
+                    hold_source,
                     paused_by,
+                    reason,
+                    *vm_values,
                 )
                 if row is None:
                     return False
@@ -8158,8 +9146,13 @@ class PostgresDB:
         error_detail: str,
         completion_command_id: str | None = None,
         completion_finalizing_by: str | None = None,
+        answers: bool = True,
     ) -> Dict[str, Any] | None:
-        """Hold an interrupted command without granting cleanup or replay."""
+        """Hold an interrupted command without granting cleanup or replay.
+
+        ``answers``: whether the workspace answered the live probe. Without
+        that the hold says that it is not known whether it still runs.
+        """
         return await self._hold_workspace_recovery_attention(
             job_id,
             expected_workspace=expected_workspace,
@@ -8169,6 +9162,7 @@ class PostgresDB:
             completion_command_id=completion_command_id,
             completion_finalizing_by=completion_finalizing_by,
             interrupted_command=True,
+            answers=answers,
         )
 
     async def hold_retired_workspace_recovery(
@@ -8256,6 +9250,7 @@ class PostgresDB:
         requeue: bool = False,
         retired_runtime: bool = False,
         memory_growth_cap_bytes: int | None = None,
+        answers: bool = True,
     ) -> Dict[str, Any] | None:
         """Retain uncertain container work behind the existing explicit-resume fence.
 
@@ -8466,18 +9461,18 @@ class PostgresDB:
                     and attempts <= recovery_cap
                 ):
                     return None
-                # A full disk was measured through a live transport and an
-                # interrupted command passed the live probe: the Pod runs. A
-                # retired runtime, or an exhausted one the reconciler already
-                # retired, is gone. Otherwise this hold removed nothing and
-                # nobody checked the Pod.
+                # A full disk was measured through a live transport, and an
+                # interrupted command whose workspace ``answers`` passed the
+                # live probe: the Pod runs. A retired runtime, or an exhausted
+                # one the reconciler already retired, is gone. Otherwise this
+                # hold removed nothing and does not know whether the Pod runs.
                 facts = workspace_hold_facts(
                     runtime_replaced=(
                         True
                         if retired_runtime
                         or (disk_full is None and workspace.get("status") == "deleted")
                         else False
-                        if disk_full is not None or interrupted_command
+                        if disk_full is not None or (interrupted_command and answers)
                         else None
                     ),
                     binding=context.get("_workspace_binding"),
@@ -8575,10 +9570,13 @@ class PostgresDB:
                 hold = f"({hold} || jsonb_build_object('attention',$3::jsonb))"
                 # A requeue ($10) is the runnable paused shape admission picks
                 # up: no hold, and the job's error message stays as it was.
+                # The lost leases before this write are settled by it: the
+                # next run counts its own.
                 changed = await conn.fetchval(
                     f"""UPDATE jobs SET status='paused', assigned_agent_id=NULL,
                         context=jsonb_set(
-                            COALESCE(context,'{{}}'::jsonb)
+                            (COALESCE(context,'{{}}'::jsonb)
+                             - '{_LEASE_RECOVERY_CONTEXT_KEY}')
                             || CASE WHEN freeze_data IS NULL THEN '{{}}'::jsonb
                                ELSE jsonb_build_object('last_freeze_data',freeze_data) END
                             || CASE WHEN $10::boolean THEN '{{}}'::jsonb
@@ -9433,9 +10431,8 @@ class PostgresDB:
                 )
 
         updated = result == "UPDATE 1"
-        if updated and (
-            status == "completed"
-            or (status in ("failed", "cancelled") and terminal_lane != "stateless")
+        if updated and checkpoint_prune_steps.job_status_prunes_checkpoints(
+            status, terminal_lane
         ):
             # Terminal → the LangGraph checkpoint is dead; prune it. Self-gates on
             # CHECKPOINTER_BACKEND and is non-fatal — cleanup must never break a
@@ -9703,7 +10700,8 @@ class PostgresDB:
         "no checkpoint" verdict may flip the lane. sqlite-backed deployments
         keep checkpoints on the agent where this DB cannot see them, and a
         transient probe error must not turn a mid-flight job into a fresh
-        start — the agent-side brief hydration + tripwire cover those.
+        start — the agent-side brief hydration + tripwire cover those. A
+        missing table is no such error: it proves that no job here ever ran.
         """
         if os.getenv("CHECKPOINTER_BACKEND", "sqlite").strip().lower() != "postgres":
             return True
@@ -9717,6 +10715,12 @@ class PostgresDB:
                     )
                 )
         except Exception as e:
+            if getattr(e, "sqlstate", None) == "42P01" and not (
+                os.getenv("CHECKPOINT_DB_URL") or build_postgres_url("CHECKPOINT")
+            ):
+                # Agents create the table with their first job: no job on this
+                # database ran yet. A dedicated store is not visible from here.
+                return False
             logger.warning(
                 "job_has_checkpoint: probe failed for %s (%s: %s) — assuming a "
                 "checkpoint exists (resume lane)",
@@ -9725,6 +10729,47 @@ class PostgresDB:
                 e,
             )
             return True
+
+    async def job_checkpoint_in_app_db(self, job_id: str, *, conn: Any = None) -> bool:
+        """Whether this Job's conversation is proven to be in this database.
+
+        True for any row of the thread, however old. A checkpoint database
+        that is configured separately (``CHECKPOINT_*``) is not seen.
+
+        Fails CLOSED, unlike :meth:`job_has_checkpoint`: the caller is about
+        to stop the only other place that may hold the conversation, so what
+        cannot be seen here counts as missing. The table is looked up first
+        because a query on a missing table would abort the caller's
+        transaction. With ``conn`` an error is raised, since it has already
+        broken that transaction.
+        """
+        if os.getenv("CHECKPOINTER_BACKEND", "sqlite").strip().lower() != "postgres":
+            return False
+        if conn is None:
+            try:
+                async with self.acquire() as own_conn:
+                    return await self.job_checkpoint_in_app_db(job_id, conn=own_conn)
+            except Exception as e:
+                logger.warning(
+                    "job_checkpoint_in_app_db: probe failed for %s (%s: %s)",
+                    job_id,
+                    type(e).__name__,
+                    e,
+                )
+                return False
+        if await conn.fetchval("SELECT to_regclass('checkpoints') IS NULL"):
+            return False
+        return bool(
+            await conn.fetchval(
+                "SELECT EXISTS (SELECT 1 FROM checkpoints WHERE thread_id = $1)",
+                job_id,
+            )
+        )
+
+    @property
+    def _never_prunable_checkpoint_threads(self) -> set[str]:
+        """Threads whose prune the database refused for good, since the start."""
+        return self.__dict__.setdefault("_checkpoint_threads_refused_for_good", set())
 
     async def _acquire_checkpoint_prune_authority(
         self,
@@ -9839,11 +10884,27 @@ class PostgresDB:
                     return _CheckpointPruneAuthority(allowed=False, coordinated=False)
                 if unresolved:
                     if strict:
-                        raise RuntimeError(
+                        raise JobCheckpointPruneBlocked(
                             "strict checkpoint prune blocked by legacy workspace recovery"
                         )
                     return _CheckpointPruneAuthority(allowed=False, coordinated=False)
                 return _CheckpointPruneAuthority(allowed=True, coordinated=False)
+            if (
+                not strict
+                and getattr(exc, "sqlstate", None) == "23514"
+                and _RETIRED_JOB_VM_OWNER in str(exc)
+            ):
+                never_prunable = self._never_prunable_checkpoint_threads
+                if thread_id not in never_prunable:
+                    never_prunable.add(thread_id)
+                    logger.info(
+                        "%s: the checkpoint rows of %s stay, its job is gone and "
+                        "had a VM or another cleanup, so no prune is ever "
+                        "admitted; the retention sweep skips the thread from now on",
+                        source,
+                        thread_id,
+                    )
+                return _CheckpointPruneAuthority(allowed=False, coordinated=True)
             level = logging.WARNING
             logger.log(
                 level,
@@ -9909,14 +10970,17 @@ class PostgresDB:
                 )
 
         if not permit.allowed or permit.admission_id is None:
-            logger.info(
+            logger.log(
+                logging.WARNING
+                if permit.reason == "workspace_cleanup_already_admitted"
+                else logging.INFO,
                 "%s: preserving checkpoint thread %s (%s)",
                 source,
                 thread_id,
                 permit.reason or "workspace recovery unresolved",
             )
             if strict:
-                raise RuntimeError(
+                raise JobCheckpointPruneBlocked(
                     "strict checkpoint prune blocked by workspace recovery authority"
                 )
             return _CheckpointPruneAuthority(allowed=False, coordinated=True)
@@ -9947,7 +11011,7 @@ class PostgresDB:
             async with conn.transaction():
                 if not authority.coordinated:
                     result = await operation(conn)
-                    if not result.boundary_complete:
+                    if not (result.boundary_complete or result.stopped):
                         raise RuntimeError(
                             "checkpoint prune did not reach its boundary"
                         )
@@ -10018,7 +11082,7 @@ class PostgresDB:
                         "checkpoint cleanup canonical owner changed or is ambiguous"
                     )
                 result = await operation(conn)
-                if not result.boundary_complete:
+                if not (result.boundary_complete or result.stopped):
                     raise RuntimeError("checkpoint prune did not reach its boundary")
                 completed = await conn.fetchval(
                     "UPDATE vm_workspace_cleanup_admissions "
@@ -10067,6 +11131,7 @@ class PostgresDB:
         thread_id: str,
         *,
         strict: bool = False,
+        for_delete: bool = False,
     ) -> int:
         """Prune LangGraph checkpoint rows for a terminal job (thread_id=job_id).
 
@@ -10075,10 +11140,13 @@ class PostgresDB:
         across the 3 checkpoint tables. Non-fatal and table-existence tolerant so
         it is safe on a sqlite-backed deployment.
 
-        Deletes in bounded batches. A single unbounded ``DELETE ... WHERE
-        thread_id = $1`` is exactly the statement that cannot finish once
-        ``checkpoint_blobs`` is bloated — during the 2026-07-27 incident it was
-        cancelled mid-flight::
+        Deletes in short steps through :meth:`_prune_checkpoint_thread_steps`
+        with keep 0: each step deletes the thread's checkpoints, then their
+        writes, then one batch of blobs capped by stored bytes, in its own
+        short transaction with its own cleanup admission. A single unbounded
+        ``DELETE ... WHERE thread_id = $1`` is exactly the statement that
+        cannot finish once ``checkpoint_blobs`` is bloated — during the
+        2026-07-27 incident it was cancelled mid-flight::
 
             ERROR: canceling statement due to user request
             STATEMENT: DELETE FROM checkpoint_blobs WHERE thread_id = $1
@@ -10087,10 +11155,19 @@ class PostgresDB:
         scarce. Correctness never depended on it being one statement.
         knowledge-base/knowledge/issues/transient_db_error_hard_fails_job_and_destroys_vm.md (Defect 6).
 
-        ``strict=True`` is used by permanent Job deletion. It
-        raises on a real deletion failure and verifies that every surviving
+        The best-effort prune of an ordinary terminal transition runs one
+        step and never sleeps; the retention sweeper finishes the thread of an
+        ended job. ``strict=True`` is used by permanent Job deletion. It steps
+        for up to ``_STRICT_CHECKPOINT_PRUNE_BUDGET_S`` seconds, paced, and
+        never waits for the WAL archive before its first step. It raises
+        :class:`JobCheckpointPruneNotReady` when the thread needs longer,
+        raises on a real deletion failure, and verifies that every surviving
         checkpoint table is empty before its jobs-row cleanup anchor may be
-        removed. Ordinary terminal transitions retain best-effort behavior.
+        removed.
+
+        ``for_delete``: a person deletes the Job, and its VM is gone. Each step
+        asks first whether that Delete can finish (``job_delete_check``) and raises
+        what it answers. A Job that was resumed meanwhile keeps its conversation.
 
         Returns the number of rows deleted.
         """
@@ -10101,201 +11178,496 @@ class PostgresDB:
         ):
             return 0
 
-        authority = await self._acquire_checkpoint_prune_authority(
+        deadline: float | None = None
+        pacer: CheckpointPrunePacer | None = None
+        max_steps: int | None = 1
+        if strict:
+            deadline = time.monotonic() + _STRICT_CHECKPOINT_PRUNE_BUDGET_S
+            pacer = CheckpointPrunePacer(
+                await self._resolve_checkpoint_prune_rate(None)
+            )
+            max_steps = None
+        outcome = await self._prune_checkpoint_thread_steps(
             thread_id,
+            keep_n=0,
             source="terminal_checkpoint_prune",
             # Strictness changes verification/error policy, not the durable
             # destructive boundary. Either caller can resume the same prune.
             intent={"mode": "delete_thread"},
             strict=strict,
+            resume_retention_generation=False,
+            deadline=deadline,
+            max_steps=max_steps,
+            batch_bytes=checkpoint_prune_steps.DEFAULT_BATCH_BYTES,
+            pacer=pacer,
+            log_prefix="delete_checkpoint_thread",
+            for_delete=for_delete,
         )
-        if not authority.allowed:
-            if strict:
-                raise RuntimeError("strict checkpoint prune authority unavailable")
-            return 0
-
-        async def _delete(conn: Any) -> _CheckpointPruneResult:
-            total = 0
+        if not strict:
+            return outcome.deleted
+        if outcome.refused:
+            raise RuntimeError("strict checkpoint prune authority unavailable")
+        if outcome.stopped_on in ("budget", "archive", "timeouts"):
+            raise JobCheckpointPruneNotReady("checkpoint prune is still running; retry")
+        # An earlier best-effort prune may already have completed its
+        # admission. A later owner Delete still has to prove that no
+        # checkpoint rows were written after that completion.
+        async with self.acquire() as conn:
             for table in ("checkpoint_writes", "checkpoint_blobs", "checkpoints"):
                 try:
-                    # A nested transaction is a PostgreSQL savepoint. A benign
-                    # pre-checkpointer missing table can be rolled back locally
-                    # without poisoning the owner-locked outer transaction.
-                    async with conn.transaction():
-                        batch = await self._delete_thread_rows_batched(
-                            conn, table, thread_id
-                        )
-                except Exception as e:
-                    # A missing table is benign (sqlite-backed deploy, pre-migration)
-                    # and stays quiet. Anything else — timeout, cancellation, lock
-                    # contention — means space reclamation has STOPPED WORKING, and
-                    # the old DEBUG level is why that was invisible for four days.
-                    if type(e).__name__ == "UndefinedTableError":
-                        logger.debug(
-                            "delete_checkpoint_thread: %s absent for %s (%s)",
-                            table,
-                            thread_id,
-                            e,
-                        )
-                    else:
-                        logger.warning(
-                            "delete_checkpoint_thread: %s prune FAILED for thread %s "
-                            "(%s: %s) — checkpoint rows retained; if this repeats, "
-                            "the checkpointer volume will grow unbounded",
-                            table,
-                            thread_id,
-                            type(e).__name__,
-                            e,
-                        )
-                        raise
-                    continue
-                if not batch.drained:
+                    remains = await conn.fetchval(
+                        f"SELECT EXISTS (SELECT 1 FROM {table} WHERE thread_id = $1)",
+                        thread_id,
+                    )
+                except Exception as exc:
+                    if type(exc).__name__ == "UndefinedTableError":
+                        continue
+                    raise
+                if remains:
                     raise RuntimeError(
-                        "checkpoint prune batch cap left rows behind "
+                        "strict checkpoint prune left rows behind "
                         f"(table={table}, thread_id={thread_id})"
                     )
-                total += batch.deleted
-            if strict:
-                for table in ("checkpoint_writes", "checkpoint_blobs", "checkpoints"):
-                    try:
-                        async with conn.transaction():
-                            remains = await conn.fetchval(
-                                f"SELECT EXISTS (SELECT 1 FROM {table} WHERE thread_id = $1)",
-                                thread_id,
-                            )
-                    except Exception as e:
-                        if type(e).__name__ == "UndefinedTableError":
-                            continue
-                        raise
-                    if remains:
-                        raise RuntimeError(
-                            "strict checkpoint prune left rows behind "
-                            f"(table={table}, thread_id={thread_id})"
-                        )
-            return _CheckpointPruneResult(
-                deleted=total,
-                boundary_complete=True,
-            )
+        return outcome.deleted
 
-        try:
-            result = await self._run_checkpoint_prune_under_authority(
-                authority, thread_id, _delete
-            )
-        except Exception as exc:
-            if strict:
-                raise
-            logger.warning(
-                "delete_checkpoint_thread: authority lost for %s (%s: %s); "
-                "checkpoint rows retained",
-                thread_id,
-                type(exc).__name__,
-                exc,
-            )
-            return 0
-        try:
-            await self._complete_checkpoint_prune_authority(
-                authority,
-                boundary_complete=result.boundary_complete,
-            )
-        except Exception as exc:
-            if strict:
-                raise
-            logger.warning(
-                "delete_checkpoint_thread: cleanup completion verification failed "
-                "for %s after prune (%s: %s)",
-                thread_id,
-                type(exc).__name__,
-                exc,
-            )
-        if strict:
-            # An earlier best-effort prune may already have completed its
-            # admission. A later owner Delete still has to prove that no
-            # checkpoint rows were written after that completion.
-            async with self.acquire() as conn:
-                for table in ("checkpoint_writes", "checkpoint_blobs", "checkpoints"):
-                    try:
-                        remains = await conn.fetchval(
-                            f"SELECT EXISTS (SELECT 1 FROM {table} WHERE thread_id = $1)",
-                            thread_id,
-                        )
-                    except Exception as exc:
-                        if type(exc).__name__ == "UndefinedTableError":
-                            continue
-                        raise
-                    if remains:
-                        raise RuntimeError(
-                            "strict checkpoint prune left rows behind "
-                            f"(table={table}, thread_id={thread_id})"
-                        )
-        return result.deleted
+    async def _thread_job_status_prunes(self, thread_id: str) -> bool:
+        """Whether the job that owns ``thread_id`` has ended for checkpoint pruning.
 
-    async def _delete_thread_rows_batched(
-        self, conn: Any, table: str, thread_id: str
-    ) -> _CheckpointBatchDeleteResult:
-        """Delete one thread's rows from ``table`` in bounded ctid batches.
-
-        Loops until a batch deletes nothing. ``_CHECKPOINT_DELETE_MAX_BATCHES``
-        is a runaway guard, not a functional limit — hitting it logs and returns
-        what was deleted rather than spinning.
+        :func:`checkpoint_prune_steps.job_status_prunes_checkpoints` of the
+        job's status and lane. A thread id that is not a UUID, or whose job row
+        is gone, gives ``False``.
         """
+
+        try:
+            job_id = UUID(thread_id)
+        except (TypeError, ValueError, AttributeError):
+            return False
+        async with self.acquire() as conn:
+            row = await conn.fetchrow(
+                "SELECT status, execution_lane FROM jobs WHERE id = $1", job_id
+            )
+        if row is None:
+            return False
+        return checkpoint_prune_steps.job_status_prunes_checkpoints(
+            row["status"], row["execution_lane"]
+        )
+
+    async def _resolve_checkpoint_prune_rate(self, explicit: float | None) -> float:
+        """The WAL rate, in bytes per second, a checkpoint prune paces to.
+
+        A positive ``explicit`` rate; else ``WAL_RATE_SHARE`` of the server's
+        checkpoint WAL ceiling, read on its own pool connection; else
+        ``FALLBACK_WAL_RATE_BYTES_S``. Always positive: the pacer divides by it.
+        """
+
+        if explicit is not None and explicit > 0:
+            return float(explicit)
+        async with self.acquire() as conn:
+            ceiling = await checkpoint_prune_steps.checkpoint_wal_rate_ceiling(conn)
+        rate = 0.0
+        if ceiling is not None:
+            rate = checkpoint_prune_steps.WAL_RATE_SHARE * ceiling
+        if not rate > 0:
+            rate = float(checkpoint_prune_steps.FALLBACK_WAL_RATE_BYTES_S)
+        return rate
+
+    @staticmethod
+    async def _refusal_of_a_delete_on_conn(conn, job_id: str) -> Exception | None:
+        """Why a Delete whose VM is gone may not go on. Locks the Job's row."""
+        from orchestrator.services.job_delete_check import (
+            JobDeleteRefused,
+            refuse_a_delete_that_cannot_finish,
+        )
+
+        await conn.fetchrow(
+            "SELECT id FROM jobs WHERE id=$1 FOR UPDATE", UUID(str(job_id))
+        )
+        try:
+            await refuse_a_delete_that_cannot_finish(conn, job_id, vm_gone=True)
+        except (JobDeleteRefused, JobVMAuditNotReady) as exc:
+            return exc
+        return None
+
+    async def _prune_checkpoint_thread_steps(
+        self,
+        thread_id: str,
+        *,
+        keep_n: int,
+        source: str,
+        intent: Mapping[str, Any],
+        strict: bool,
+        resume_retention_generation: bool,
+        deadline: float | None,
+        max_steps: int | None,
+        batch_bytes: int,
+        pacer: CheckpointPrunePacer | None,
+        require_terminal_status: bool = False,
+        pace_deadline: float | None = None,
+        log_prefix: str = "prune_checkpoints_keep_last",
+        for_delete: bool = False,
+    ) -> CheckpointThreadPrune:
+        """Prune one checkpoint thread in short steps, one cleanup admission each.
+
+        Each step takes its admission through
+        :meth:`_acquire_checkpoint_prune_authority`, runs one
+        ``checkpoint_prune_steps.run_checkpoint_prune_step`` in the owner-locked
+        transaction of :meth:`_run_checkpoint_prune_under_authority` (which
+        completes the admission), and verifies the completion. No admission is
+        held open across two transactions: one that a timed-out step left open
+        is replayed by the next acquisition, with half the byte cap. A step
+        that succeeds puts back the statement and lock timeouts its
+        transaction had before it, so a prune inside a caller's transaction
+        leaves them as they were.
+
+        ``keep_n == 0`` deletes the whole thread. ``deadline`` and
+        ``pace_deadline`` are ``time.monotonic()`` values; ``max_steps`` counts
+        attempts, timeouts included. With a ``pacer`` the loop waits while the
+        WAL archive is behind (never before a strict caller's first step) and
+        sleeps after each step to keep to the pacer's rate, never past
+        ``pace_deadline`` (``deadline`` when it is ``None``). A strict caller
+        raises on failure, except a step timeout that is not retried, which
+        returns ``"timeouts"`` as for everyone else; it does not sleep after the
+        step that drains the thread. Only ``Exception`` is caught, so
+        cancellation propagates.
+
+        With ``require_terminal_status`` the job must have ended
+        (:meth:`_thread_job_status_prunes`) before each step, and the step's
+        transaction checks it again under ``FOR SHARE``; a job no longer ended
+        completes the step's admission with nothing deleted and stops the loop
+        with ``"status"``. A strict delete (``keep_n == 0``) checks inside the
+        drained step's transaction that the thread has no rows left.
+        ``log_prefix`` starts the loop's existing warnings. ``for_delete``: see
+        :meth:`delete_checkpoint_thread`.
+        """
+
+        started = time.monotonic()
+        if pace_deadline is None:
+            pace_deadline = deadline
+        cap = max(1, int(batch_bytes))
+        attempts = 0
+        retries_in_a_row = 0
+        retrying = False
+        archive_warned = False
         deleted = 0
-        for _ in range(_CHECKPOINT_DELETE_MAX_BATCHES):
-            result = await conn.execute(
-                f"DELETE FROM {table} WHERE ctid IN ("
-                f" SELECT ctid FROM {table} WHERE thread_id = $1 LIMIT $2)",
-                thread_id,
-                _CHECKPOINT_DELETE_BATCH,
+        blob_bytes = 0
+        steps = 0
+        prunable_bytes: int | None = None
+
+        def _outcome(
+            *,
+            drained: bool = False,
+            refused: bool = False,
+            stopped_on: str | None = None,
+        ) -> CheckpointThreadPrune:
+            return CheckpointThreadPrune(
+                deleted=deleted,
+                blob_bytes=blob_bytes,
+                steps=steps,
+                seconds=time.monotonic() - started,
+                drained=drained,
+                refused=refused,
+                stopped_on=stopped_on,
+                prunable_bytes=prunable_bytes,
             )
-            batch = 0
-            if isinstance(result, str) and result.startswith("DELETE "):
-                batch = int(result.split()[1])
-            deleted += batch
-            if batch < _CHECKPOINT_DELETE_BATCH:
-                return _CheckpointBatchDeleteResult(deleted=deleted, drained=True)
-        remains = await conn.fetchval(
-            f"SELECT EXISTS (SELECT 1 FROM {table} WHERE thread_id=$1)",
-            thread_id,
-        )
-        logger.warning(
-            "delete_checkpoint_thread: %s hit the %s-batch cap for thread %s "
-            "(%s rows deleted so far, remains=%s)",
-            table,
-            _CHECKPOINT_DELETE_MAX_BATCHES,
-            thread_id,
-            deleted,
-            bool(remains),
-        )
-        return _CheckpointBatchDeleteResult(
-            deleted=deleted,
-            drained=not bool(remains),
-        )
 
-    async def prune_checkpoints_keep_last(self, keep_n: int) -> int:
-        """Keep only the newest ``keep_n`` checkpoints per (thread_id, checkpoint_ns)
-        across ALL threads, deleting older rows — the *in-flight* defense that
-        bounds a long-running job's checkpoint storage **while it runs**. The
-        terminal prune (:meth:`delete_checkpoint_thread`) only fires once a job
-        ends, so a job that runs for hours fills the checkpointer's PVC before it
-        is ever pruned; this method, run periodically, caps every live thread.
+        def _passed(limit: float | None) -> bool:
+            return limit is not None and time.monotonic() >= limit
 
-        Safe because resume needs only the *latest* checkpoint, and LangGraph
-        writes ≤1 version per channel per super-step, so keeping the newest
-        ``keep_n`` versions per (thread, ns, channel) exactly covers the newest
-        ``keep_n`` checkpoints (no dangling blob refs). No-op unless
-        ``CHECKPOINTER_BACKEND=postgres``. Non-fatal and table-existence tolerant.
-        NOTE: like a plain DELETE this frees pages for reuse but does not shrink
-        the PVC — a full reclaim still needs ``VACUUM FULL``.
+        while True:
+            # The archive back-off runs before a paced step, but not before
+            # the retry of a timed-out step, nor before a strict caller's
+            # first step. Each reader runs on a pool connection, in its own
+            # savepoint or short transaction.
+            if pacer is not None and not retrying and not (strict and attempts == 0):
+                async with self.acquire() as conn:
+                    archive = await checkpoint_prune_steps.read_archive_state(conn)
+                while archive is not None and archive.blocks_prune:
+                    if _passed(deadline):
+                        return _outcome(stopped_on="archive")
+                    if not archive_warned:
+                        archive_warned = True
+                        logger.warning(
+                            "checkpoint prune: thread %s waits, the WAL archive is "
+                            "%d bytes behind%s",
+                            thread_id,
+                            archive.backlog_bytes,
+                            " and its last upload failed" if archive.failing else "",
+                        )
+                    wait_s = checkpoint_prune_steps.ARCHIVE_WAIT_SLICE_S
+                    if deadline is not None:
+                        wait_s = min(wait_s, deadline - time.monotonic())
+                    await pacer.wait(wait_s)
+                    async with self.acquire() as conn:
+                        archive = await checkpoint_prune_steps.read_archive_state(conn)
+            retrying = False
 
-        Returns the number of rows deleted.
+            if require_terminal_status and not await self._thread_job_status_prunes(
+                thread_id
+            ):
+                return _outcome(stopped_on="status")
+
+            authority = await self._acquire_checkpoint_prune_authority(
+                thread_id,
+                source=source,
+                intent=intent,
+                strict=strict,
+                resume_retention_generation=resume_retention_generation,
+            )
+            if not authority.allowed:
+                return _outcome(refused=True)
+            # A replayed admission of an earlier keep-last generation is
+            # completed with its own keep first.
+            step_keep = 0 if keep_n == 0 else (authority.retention_keep_n or keep_n)
+
+            step_started = time.monotonic()
+            wal_start: str | None = None
+            if pacer is not None:
+                async with self.acquire() as conn:
+                    wal_start = await checkpoint_prune_steps.read_wal_insert_lsn(conn)
+
+            attempts += 1
+            step_cap = cap
+
+            async def _step(conn: Any) -> _CheckpointPruneResult:
+                # A set_config(..., true) outlives the release of a savepoint,
+                # so inside a caller's transaction (transaction_scope) the
+                # step's timeouts would bind the rest of it. The caller's
+                # values are put back at the end; a rollback reverts them.
+                caller_timeouts = await conn.fetchrow(
+                    "SELECT current_setting('statement_timeout') AS statement_timeout, "
+                    "current_setting('lock_timeout') AS lock_timeout"
+                )
+
+                async def _restore_caller_timeouts() -> None:
+                    await conn.execute(
+                        "SELECT set_config('statement_timeout', $1, true), "
+                        "set_config('lock_timeout', $2, true)",
+                        caller_timeouts["statement_timeout"],
+                        caller_timeouts["lock_timeout"],
+                    )
+
+                if require_terminal_status:
+                    # The job may have resumed since the check above; its
+                    # first new checkpoint must not be deleted. The row lock
+                    # waits no longer than a step's lock timeout.
+                    await conn.execute(
+                        "SELECT set_config('lock_timeout', $1, true)",
+                        checkpoint_prune_steps.STEP_LOCK_TIMEOUT,
+                    )
+                    job = await conn.fetchrow(
+                        "SELECT status, execution_lane FROM jobs "
+                        "WHERE id = $1::uuid FOR SHARE",
+                        thread_id,
+                    )
+                    if job is None or not (
+                        checkpoint_prune_steps.job_status_prunes_checkpoints(
+                            job["status"], job["execution_lane"]
+                        )
+                    ):
+                        await _restore_caller_timeouts()
+                        return _CheckpointPruneResult(
+                            deleted=0, boundary_complete=False, job_not_ended=True
+                        )
+                if for_delete:
+                    refused = await self._refusal_of_a_delete_on_conn(conn, thread_id)
+                    if refused is not None:
+                        await _restore_caller_timeouts()
+                        return _CheckpointPruneResult(
+                            deleted=0, boundary_complete=False, refused=refused
+                        )
+                step = await checkpoint_prune_steps.run_checkpoint_prune_step(
+                    conn, thread_id, keep_n=step_keep, byte_cap=step_cap
+                )
+                if strict and step_keep == 0 and step.drained:
+                    for table in (
+                        "checkpoint_writes",
+                        "checkpoint_blobs",
+                        "checkpoints",
+                    ):
+                        try:
+                            async with conn.transaction():
+                                remains = await conn.fetchval(
+                                    f"SELECT EXISTS (SELECT 1 FROM {table} WHERE thread_id = $1)",
+                                    thread_id,
+                                )
+                        except Exception as e:
+                            if type(e).__name__ == "UndefinedTableError":
+                                continue
+                            raise
+                        if remains:
+                            raise RuntimeError(
+                                "strict checkpoint prune left rows behind "
+                                f"(table={table}, thread_id={thread_id})"
+                            )
+                await _restore_caller_timeouts()
+                return _CheckpointPruneResult(
+                    deleted=step.deleted, boundary_complete=True, step=step
+                )
+
+            try:
+                result = await self._run_checkpoint_prune_under_authority(
+                    authority, thread_id, _step
+                )
+            except Exception as exc:
+                timed_out = checkpoint_prune_steps.is_prune_timeout(exc)
+                if (
+                    timed_out
+                    and retries_in_a_row < 3
+                    and (max_steps is None or attempts < max_steps)
+                    and not _passed(deadline)
+                ):
+                    retries_in_a_row += 1
+                    cap = max(1, step_cap // 2)
+                    logger.warning(
+                        "checkpoint prune: a step timed out for thread %s (cap %d "
+                        "bytes; admission %s stays open and is replayed with %d "
+                        "bytes)",
+                        thread_id,
+                        step_cap,
+                        authority.admission_id,
+                        cap,
+                    )
+                    retrying = True
+                    continue
+                if strict:
+                    # A timeout out of retries leaves its admission open for
+                    # the next call to replay; the caller answers "retry".
+                    if timed_out:
+                        return _outcome(stopped_on="timeouts")
+                    raise
+                logger.warning(
+                    "%s: authority lost for %s (%s: %s)",
+                    log_prefix,
+                    thread_id,
+                    type(exc).__name__,
+                    exc,
+                )
+                return _outcome(stopped_on="timeouts" if timed_out else "error")
+            retries_in_a_row = 0
+
+            try:
+                await self._complete_checkpoint_prune_authority(
+                    authority,
+                    boundary_complete=result.boundary_complete or result.stopped,
+                )
+            except Exception as exc:
+                if strict:
+                    raise
+                logger.warning(
+                    "%s: cleanup completion verification failed for %s (%s: %s)",
+                    log_prefix,
+                    thread_id,
+                    type(exc).__name__,
+                    exc,
+                )
+
+            if result.refused is not None:
+                raise result.refused
+            if result.job_not_ended:
+                return _outcome(stopped_on="status")
+            step = result.step
+            if step is None:
+                # The admission was already completed: nothing ran.
+                return _outcome(stopped_on="no_progress")
+
+            steps += 1
+            deleted += step.deleted
+            blob_bytes += step.blob_bytes
+            if prunable_bytes is None:
+                prunable_bytes = step.prunable_bytes
+
+            drained = step.drained and step_keep == keep_n
+            if drained and strict:
+                return _outcome(drained=True)
+
+            if pacer is not None:
+                written: int | None = None
+                if wal_start is not None:
+                    async with self.acquire() as conn:
+                        written = await checkpoint_prune_steps.wal_bytes_since(
+                            conn, wal_start
+                        )
+                if written is None:
+                    written = step.blob_bytes
+                await pacer.after_step(
+                    written,
+                    time.monotonic() - step_started,
+                    max_sleep_s=(
+                        None
+                        if pace_deadline is None
+                        else pace_deadline - time.monotonic()
+                    ),
+                )
+            if drained:
+                return _outcome(drained=True)
+
+            if step.deleted == 0 and step_keep == keep_n:
+                return _outcome(stopped_on="no_progress")
+            if (max_steps is not None and attempts >= max_steps) or _passed(deadline):
+                return _outcome(stopped_on="budget")
+
+    async def run_checkpoint_retention_pass(
+        self,
+        keep_n: int,
+        *,
+        batch_bytes: int | None = None,
+        pass_budget_s: float = 300.0,
+        wal_rate_bytes_s: float | None = None,
+        stale_admission_after_s: float = 600.0,
+        keep_going: Callable[[], bool] | None = None,
+    ) -> CheckpointRetentionPass:
+        """Run one keep-last retention pass over every candidate thread.
+
+        Each thread is pruned by :meth:`_prune_checkpoint_thread_steps` in
+        steps of at most ``batch_bytes`` stored blob bytes
+        (``checkpoint_prune_steps.DEFAULT_BATCH_BYTES`` when ``None``). The
+        sorted threads share ``pass_budget_s`` in fair slices: each gets the
+        time left divided by the threads left, and always one attempt. One
+        pacer paces the whole pass at ``wal_rate_bytes_s`` when it is
+        positive, else at ``WAL_RATE_SHARE`` of the server's checkpoint WAL
+        ceiling, else at ``FALLBACK_WAL_RATE_BYTES_S``; no sleep runs past the
+        pass deadline. Once a thread stops on the WAL archive, the remaining
+        threads are recorded as stopped on it, without a step. ``keep_going``
+        is asked before each thread; when it answers false the pass stops and
+        leaves the rest to the next pass.
+
+        The threads of ended jobs (``TERMINAL_PRUNE_STATUS_SQL``) are
+        candidates too. After keep mode, in the same slice, delete mode runs on
+        them: keep 0 under the end-of-job source and intent, stopping once the
+        job is no longer ended. Its outcome is kept under
+        ``f"{thread_id}:delete"``. A thread whose job has an open admission of
+        another cleanup is left out, since its steps would be refused, and
+        counted in ``held_by_other_cleanup``. A thread the database refused for
+        good (a job that is gone and had a VM) is tried once per process.
+
+        The pass also counts the checkpoint cleanup admissions open for longer
+        than ``stale_admission_after_s``. A refused or gated pass reports a
+        rate of ``0.0``.
         """
+
         if keep_n < 1:
             # keep_n<1 would delete the latest checkpoint (the resume state). Refuse.
             logger.warning(
                 "prune_checkpoints_keep_last: refusing keep_n=%s (<1)", keep_n
             )
-            return 0
+            return CheckpointRetentionPass(
+                deleted=0,
+                threads={},
+                stale_open_admissions=0,
+                oldest_open_admission=None,
+                wal_rate_bytes_s=0.0,
+            )
         if os.getenv("CHECKPOINTER_BACKEND", "sqlite").strip().lower() != "postgres":
-            return 0
+            return CheckpointRetentionPass(
+                deleted=0,
+                threads={},
+                stale_open_admissions=0,
+                oldest_open_admission=None,
+                wal_rate_bytes_s=0.0,
+            )
+        pass_deadline = time.monotonic() + pass_budget_s
+        if batch_bytes is None:
+            batch_bytes = checkpoint_prune_steps.DEFAULT_BATCH_BYTES
         candidate_queries = (
             (
                 "SELECT thread_id FROM checkpoints "
@@ -10303,11 +11675,17 @@ class PostgresDB:
                 (keep_n,),
             ),
             (
+                # A write ahead of the oldest kept checkpoint may belong to a
+                # checkpoint that has not committed yet; the step keeps it, so
+                # it must not make the thread a candidate on every pass.
                 "SELECT DISTINCT cw.thread_id FROM checkpoint_writes cw "
                 "WHERE NOT EXISTS ("
                 " SELECT 1 FROM checkpoints c WHERE c.thread_id = cw.thread_id"
                 " AND c.checkpoint_ns = cw.checkpoint_ns"
-                " AND c.checkpoint_id = cw.checkpoint_id)",
+                " AND c.checkpoint_id = cw.checkpoint_id)"
+                " AND cw.checkpoint_id < (SELECT min(k.checkpoint_id)"
+                " FROM checkpoints k WHERE k.thread_id = cw.thread_id"
+                " AND k.checkpoint_ns = cw.checkpoint_ns)",
                 (),
             ),
             (
@@ -10317,6 +11695,10 @@ class PostgresDB:
             ),
         )
         candidate_threads: set[str] = set()
+        ended_threads: set[str] = set()
+        held_owners: set[str] = set()
+        stale_open_admissions = 0
+        oldest_open_admission: datetime | None = None
         async with self.acquire() as conn:
             for sql, params in candidate_queries:
                 try:
@@ -10327,6 +11709,24 @@ class PostgresDB:
                         "prune_checkpoints_keep_last: candidate scan skipped (%s)",
                         exc,
                     )
+            # The end-of-job prune runs one step; the pass finishes the rest
+            # of an ended job's thread.
+            try:
+                rows = await conn.fetch(
+                    "SELECT DISTINCT t.thread_id FROM ("
+                    " SELECT thread_id FROM checkpoints"
+                    " UNION SELECT thread_id FROM checkpoint_writes"
+                    " UNION SELECT thread_id FROM checkpoint_blobs) t "
+                    "JOIN jobs j ON j.id::text = t.thread_id "
+                    f"WHERE {checkpoint_prune_steps.TERMINAL_PRUNE_STATUS_SQL}"
+                )
+                ended_threads.update(str(row["thread_id"]) for row in rows)
+            except Exception as exc:
+                logger.debug(
+                    "prune_checkpoints_keep_last: candidate scan skipped (%s)",
+                    exc,
+                )
+            candidate_threads |= ended_threads
             # An interrupted generation remains work even when a relaxed new
             # policy would not select any checkpoint rows on its own.
             try:
@@ -10339,114 +11739,136 @@ class PostgresDB:
                     parsed = _parse_checkpoint_retention_source(admission["source"])
                     if parsed is not None:
                         candidate_threads.add(parsed[0])
+                stale = await conn.fetchrow(
+                    "SELECT count(*) AS open_admissions, min(admitted_at) AS oldest "
+                    "FROM vm_workspace_cleanup_admissions "
+                    "WHERE completed_at IS NULL "
+                    "AND (source LIKE $2 OR source = 'terminal_checkpoint_prune') "
+                    "AND admitted_at < clock_timestamp() - make_interval(secs => $1)",
+                    float(stale_admission_after_s),
+                    _CHECKPOINT_RETENTION_SOURCE_PREFIX + "%",
+                )
+                if stale is not None:
+                    stale_open_admissions = int(stale["open_admissions"])
+                    oldest_open_admission = stale["oldest"]
+            except Exception as exc:
+                logger.debug("checkpoint admission scan skipped (%s)", exc)
+            # Another cleanup's open admission refuses every step on its
+            # thread, so the pass leaves those threads out.
+            try:
+                owners = await conn.fetch(
+                    "SELECT DISTINCT owner_id FROM vm_workspace_cleanup_admissions "
+                    "WHERE owner_kind = 'job' AND completed_at IS NULL "
+                    "AND source NOT LIKE 'checkpoint_retention_prune:%' "
+                    "AND source <> 'terminal_checkpoint_prune'"
+                )
+                held_owners.update(str(row["owner_id"]) for row in owners)
             except Exception as exc:
                 logger.debug("checkpoint admission scan skipped (%s)", exc)
 
-        total = 0
-        # Order matters within each owner transaction: prune `checkpoints`
-        # first, then the `checkpoint_writes` rows orphaned by that delete.
-        for thread_id in sorted(candidate_threads):
-            # Complete the prior policy before applying a new generation.
-            for _generation in range(2):
-                try:
-                    source = _checkpoint_retention_source(thread_id, keep_n)
-                except (ValueError, TypeError, AttributeError):
-                    source = "checkpoint_retention_prune"
-                authority = await self._acquire_checkpoint_prune_authority(
-                    thread_id,
-                    source=source,
-                    intent={"mode": "keep_last", "keep_n": keep_n},
-                    resume_retention_generation=True,
-                )
-                if not authority.allowed:
-                    break
-                generation_keep_n = authority.retention_keep_n or keep_n
+        rate = await self._resolve_checkpoint_prune_rate(wal_rate_bytes_s)
+        pacer = CheckpointPrunePacer(rate)
 
-                statements = (
-                    (
-                        "DELETE FROM checkpoints c USING ("
-                        " SELECT checkpoint_ns,checkpoint_id,"
-                        " row_number() OVER (PARTITION BY checkpoint_ns"
-                        " ORDER BY checkpoint_id DESC) AS rn FROM checkpoints"
-                        " WHERE thread_id=$2) r"
-                        " WHERE c.thread_id=$2 AND c.checkpoint_ns=r.checkpoint_ns"
-                        " AND c.checkpoint_id=r.checkpoint_id AND r.rn > $1",
-                        (generation_keep_n, thread_id),
-                    ),
-                    (
-                        "DELETE FROM checkpoint_writes cw WHERE cw.thread_id=$1"
-                        " AND NOT EXISTS (SELECT 1 FROM checkpoints c"
-                        " WHERE c.thread_id=cw.thread_id"
-                        " AND c.checkpoint_ns=cw.checkpoint_ns"
-                        " AND c.checkpoint_id=cw.checkpoint_id)",
-                        (thread_id,),
-                    ),
-                    (
-                        "DELETE FROM checkpoint_blobs cb USING ("
-                        " SELECT checkpoint_ns,channel,version,"
-                        " row_number() OVER (PARTITION BY checkpoint_ns,channel"
-                        " ORDER BY version DESC) AS rn FROM checkpoint_blobs"
-                        " WHERE thread_id=$2) r"
-                        " WHERE cb.thread_id=$2 AND cb.checkpoint_ns=r.checkpoint_ns"
-                        " AND cb.channel=r.channel AND cb.version=r.version AND r.rn > $1",
-                        (generation_keep_n, thread_id),
-                    ),
-                )
+        candidate_threads -= self._never_prunable_checkpoint_threads
+        held = candidate_threads & held_owners
+        candidate_threads -= held
 
-                async def _prune(conn: Any) -> _CheckpointPruneResult:
-                    deleted = 0
-                    for sql, params in statements:
-                        try:
-                            async with conn.transaction():
-                                statement_result = await conn.execute(sql, *params)
-                        except Exception as exc:
-                            if type(exc).__name__ == "UndefinedTableError":
-                                logger.debug(
-                                    "prune_checkpoints_keep_last: thread %s missing "
-                                    "checkpoint table (%s)",
-                                    thread_id,
-                                    exc,
-                                )
-                                continue
-                            raise
-                        if isinstance(
-                            statement_result, str
-                        ) and statement_result.startswith("DELETE "):
-                            deleted += int(statement_result.split()[1])
-                    return _CheckpointPruneResult(
-                        deleted=deleted,
-                        boundary_complete=True,
-                    )
+        threads: dict[str, CheckpointThreadPrune] = {}
+        ordered = sorted(candidate_threads)
+        archive_stopped = False
+        archive_outcome = CheckpointThreadPrune(
+            deleted=0,
+            blob_bytes=0,
+            steps=0,
+            seconds=0.0,
+            drained=False,
+            refused=False,
+            stopped_on="archive",
+            prunable_bytes=None,
+        )
+        for index, thread_id in enumerate(ordered):
+            if archive_stopped:
+                threads[thread_id] = archive_outcome
+                if thread_id in ended_threads:
+                    threads[f"{thread_id}:delete"] = archive_outcome
+                continue
+            if keep_going is not None and not keep_going():
+                break
+            now = time.monotonic()
+            deadline = now + (pass_deadline - now) / (len(ordered) - index)
+            try:
+                source = _checkpoint_retention_source(thread_id, keep_n)
+            except (ValueError, TypeError, AttributeError):
+                source = "checkpoint_retention_prune"
+            outcome = await self._prune_checkpoint_thread_steps(
+                thread_id,
+                keep_n=keep_n,
+                source=source,
+                intent={"mode": "keep_last", "keep_n": keep_n},
+                strict=False,
+                resume_retention_generation=True,
+                deadline=deadline,
+                max_steps=None,
+                batch_bytes=batch_bytes,
+                pacer=pacer,
+                pace_deadline=pass_deadline,
+            )
+            threads[thread_id] = outcome
+            if outcome.stopped_on == "archive":
+                archive_stopped = True
+            if thread_id not in ended_threads:
+                continue
+            if archive_stopped:
+                threads[f"{thread_id}:delete"] = archive_outcome
+                continue
+            # Keep mode ran first and replayed a stuck keep-last admission;
+            # delete mode replays a stuck end-of-job admission.
+            deleted_outcome = await self._prune_checkpoint_thread_steps(
+                thread_id,
+                keep_n=0,
+                source="terminal_checkpoint_prune",
+                intent={"mode": "delete_thread"},
+                strict=False,
+                resume_retention_generation=False,
+                deadline=deadline,
+                max_steps=None,
+                batch_bytes=batch_bytes,
+                pacer=pacer,
+                require_terminal_status=True,
+                pace_deadline=pass_deadline,
+                log_prefix="delete_checkpoint_thread",
+            )
+            threads[f"{thread_id}:delete"] = deleted_outcome
+            if deleted_outcome.stopped_on == "archive":
+                archive_stopped = True
+        return CheckpointRetentionPass(
+            deleted=sum(outcome.deleted for outcome in threads.values()),
+            threads=threads,
+            stale_open_admissions=stale_open_admissions,
+            oldest_open_admission=oldest_open_admission,
+            wal_rate_bytes_s=rate,
+            held_by_other_cleanup=len(held),
+        )
 
-                try:
-                    result = await self._run_checkpoint_prune_under_authority(
-                        authority, thread_id, _prune
-                    )
-                except Exception as exc:
-                    logger.warning(
-                        "prune_checkpoints_keep_last: authority lost for %s (%s: %s)",
-                        thread_id,
-                        type(exc).__name__,
-                        exc,
-                    )
-                    break
-                total += result.deleted
-                try:
-                    await self._complete_checkpoint_prune_authority(
-                        authority,
-                        boundary_complete=result.boundary_complete,
-                    )
-                except Exception as exc:
-                    logger.warning(
-                        "prune_checkpoints_keep_last: cleanup completion verification "
-                        "failed for %s (%s: %s)",
-                        thread_id,
-                        type(exc).__name__,
-                        exc,
-                    )
-                if generation_keep_n == keep_n:
-                    break
-        return total
+    async def prune_checkpoints_keep_last(self, keep_n: int) -> int:
+        """Keep only the newest ``keep_n`` checkpoints per (thread_id, checkpoint_ns)
+        across ALL threads, deleting older rows — the *in-flight* defense that
+        bounds a long-running job's checkpoint storage **while it runs**. The
+        terminal prune (:meth:`delete_checkpoint_thread`) only fires once a job
+        ends, so a job that runs for hours fills the checkpointer's PVC before it
+        is ever pruned; this method, run periodically, caps every live thread.
+
+        Safe because resume needs only the *latest* checkpoint, and a blob
+        version goes only when it ranks past ``keep_n`` in its channel and no
+        remaining checkpoint references it. Forks are protected once committed;
+        a fork committed during the step's statement is not. No-op unless
+        ``CHECKPOINTER_BACKEND=postgres``. Non-fatal and table-existence tolerant.
+        A DELETE makes the space reusable; it does not shrink the volume.
+
+        Runs one :meth:`run_checkpoint_retention_pass` with its defaults and
+        returns the number of rows deleted.
+        """
+        return (await self.run_checkpoint_retention_pass(keep_n)).deleted
 
     async def create_job_change_record(
         self,
@@ -13132,7 +14554,8 @@ class PostgresDB:
         updates = stamp_pinned_resume_input_ids(updates)
         query = (
             "UPDATE jobs "
-            "SET context = COALESCE(context, '{}'::jsonb) || $1::jsonb, "
+            "SET context = COALESCE(context, '{}'::jsonb)"
+            f"{phase_approval_drop_sql(updates)} || $1::jsonb, "
             "    updated_at = CURRENT_TIMESTAMP "
             "WHERE id = $2"
         )
@@ -14135,6 +15558,9 @@ class PostgresDB:
                         except ValueError:
                             pass
 
+                # Messages of other agents have a table of their own.
+                peers_read = await read_by_job(conn, uuid_val, reply_key_set)
+
                 ctx = row.get("context") or {}
                 if isinstance(ctx, str):
                     ctx = json_module.loads(ctx)
@@ -14217,7 +15643,7 @@ class PostgresDB:
                         moved += 1
 
                 if moved == 0:
-                    return 0
+                    return peers_read
 
                 await conn.execute(
                     "UPDATE jobs "
@@ -14235,7 +15661,7 @@ class PostgresDB:
                     uuid_val,
                     consumed_context_keys,
                 )
-                return moved
+                return moved + peers_read
 
     async def append_verification_round(
         self, job_id: str, record: Dict[str, Any]
@@ -14547,7 +15973,9 @@ class PostgresDB:
 
         return result == "UPDATE 1"
 
-    async def shed_workspace_context(self, job_id: str, key: str) -> bool:
+    async def shed_workspace_context(
+        self, job_id: str, key: str, *, expected_status: str | None = None
+    ) -> bool:
         """Drop ``context.<key>``, stashing the old value as ``context.last_<key>``.
 
         Recovering a job whose workspace never came up: the dispatcher decides
@@ -14570,6 +15998,8 @@ class PostgresDB:
         Args:
             job_id: Job UUID as string
             key: Context key to shed ('vm' or 'workspace_container')
+            expected_status: Shed nothing when the job has another one by now.
+                The clean-up of a cancelled job reads this same record.
 
         Returns:
             True if the row was updated, False if not found or job_id is invalid
@@ -14588,6 +16018,7 @@ class PostgresDB:
             "SET context = CASE "
             "        WHEN $2::text='workspace_container' AND (context->'workspace_container' ? 'recovery_cleanup' "
             f"            OR {container_retained_projection_sql('context')}) THEN context "
+            f"        {_KEEPS_A_WANTED_VM_SQL} "
             "        WHEN COALESCE(context, '{}'::jsonb) ? $2::text "
             "        THEN (COALESCE(context, '{}'::jsonb) - $2::text) "
             "             || jsonb_build_object('last_' || $2::text, context -> $2::text) "
@@ -14603,11 +16034,58 @@ class PostgresDB:
             f" AND ($2::text <> 'workspace_container' OR {container_recovery_resume_allowed_sql('context')})"
             f" AND ($2::text <> 'workspace_container' OR NOT {container_creation_in_flight_sql('context')})"
             f" AND NOT {worker_execution_held_sql('context')}"
+            f" AND ($2::text <> 'vm' OR NOT {_VM_DELETE_COUNTS_REMOVED_NODE_SQL})"
+            f" AND ($2::text <> 'vm' OR NOT {_ENDED_JOB_VM_CLEANUP_OPEN_SQL})"
+            " AND ($3::text IS NULL OR status::text = $3::text)"
         )
-        async with self.acquire() as conn:
-            result = await conn.execute(query, uuid_val, key)
+        async with self.acquire() as conn, conn.transaction():
+            # The lock first: a purge that is admitted while this waits is then
+            # seen by the write.
+            await conn.fetchrow(
+                "SELECT id FROM jobs WHERE id=$1::uuid FOR UPDATE", uuid_val
+            )
+            result = await conn.execute(query, uuid_val, key, expected_status)
 
         return result == "UPDATE 1"
+
+    async def job_vm_delete_open(self, job_id: str) -> bool:
+        """Whether a person's Delete of this Job has begun with its VM or disk and
+        is not finished.
+        """
+        async with self.acquire() as conn:
+            return bool(
+                await conn.fetchval(
+                    f"SELECT {_JOB_VM_DELETE_OPEN_SQL} FROM jobs WHERE id=$1::uuid",
+                    UUID(job_id),
+                )
+            )
+
+    async def job_vm_delete_left(self, job_id: str) -> bool:
+        """Whether "delete VM" of this Job was not finished, and nobody can finish it."""
+        from orchestrator.services.job_delete_check import DELETE_VM_LEFT_SQL
+
+        async with self.acquire() as conn:
+            return bool(
+                await conn.fetchval(
+                    f"SELECT {DELETE_VM_LEFT_SQL} FROM jobs WHERE id=$1::uuid",
+                    UUID(job_id),
+                )
+            )
+
+    async def ended_job_vm_cleanup_open(self, job_id: str) -> bool:
+        """Whether a clean-up of this ended Job's VM or disk is still open, or one of a
+        Job that waits: a person's delete, or that of a VM it has no record of.
+
+        Then its Resume is refused, see ``_ENDED_JOB_VM_CLEANUP_OPEN_SQL``.
+        """
+        async with self.acquire() as conn:
+            return bool(
+                await conn.fetchval(
+                    f"SELECT {_ENDED_JOB_VM_CLEANUP_OPEN_SQL} FROM jobs "
+                    "WHERE id=$1::uuid",
+                    UUID(job_id),
+                )
+            )
 
     async def merge_vm_context_if_current(
         self,
@@ -14952,6 +16430,133 @@ class PostgresDB:
             )
 
         return result == "UPDATE 1"
+
+    async def mark_snapshot_expired(
+        self,
+        entity_id: str,
+        *,
+        entity_type: str,
+        cutoff: datetime,
+        expired_at: datetime,
+    ) -> bool:
+        """Claim the snapshot of ended work for removal: its record becomes
+        ``gc_deleted``, everything else in it stays.
+
+        One transaction under the row lock, so the row is judged as it is when it
+        changes: a Resume, a pin or a new capture that commits first wins. Only a
+        Job or a Session (``entity_type`` "jobs" or "threads") that ended before
+        ``cutoff`` and is not pinned can be claimed, and none whose files may not
+        be saved yet. For a Job that is ``snapshot_retention_start``, which also
+        gives the date the job API shows. A row that is ``gc_deleted`` already can
+        be claimed again, whenever it changed: the removal was interrupted, and a
+        trigger moves ``jobs.updated_at`` on every write. The record keeps the
+        status it had for :meth:`unmark_snapshots_expired`.
+
+        ``threads.last_activity`` stays: nobody was active.
+
+        Returns:
+            True if claimed; False if the row does not allow it or is gone.
+        """
+        from orchestrator.services.snapshot_retention import snapshot_retention_start
+        from shared.session_retirement import STATELESS_STOP_KEYS
+
+        try:
+            uuid_val = UUID(str(entity_id))
+        except ValueError:
+            return False
+        args: list[Any] = [
+            uuid_val,
+            cutoff,
+            json.dumps(
+                {"status": "gc_deleted", "gc_deleted_at": expired_at.isoformat()}
+            ),
+        ]
+        if entity_type == "jobs":
+            column, ended_before = "context", "$2::boolean"
+            may_go = []
+        elif entity_type == "threads":
+            column, ended_before = "metadata", "ended_at <= $2"
+            args.append(sorted(STATELESS_STOP_KEYS))
+            may_go = [
+                "status = 'ended'",
+                "metadata #> '{snapshot,pinned}' IS DISTINCT FROM 'true'::jsonb",
+                # Its End is not finished.
+                "runtime_retirement_token IS NULL",
+                "NOT (metadata ?| $4::text[])",
+                # The End does not move ended_at either when it is finished at
+                # last, and only then the Session can be resumed.
+                "NOT EXISTS (SELECT 1 "
+                "FROM managed_repository_workspace_cleanup_intents i "
+                "WHERE i.owner_kind = 'thread' AND i.owner_id = threads.id "
+                "AND i.settled_at > $2)",
+                # A capture does not move ended_at.
+                "metadata #>> '{snapshot,status}' IS DISTINCT FROM 'capturing'",
+            ]
+        else:
+            raise ValueError(f"unknown snapshot owner: {entity_type}")
+        removed = f"{column} #>> '{{snapshot,status}}' = 'gc_deleted'"
+        may_go.append(f"({ended_before} OR {removed})")
+        async with self.acquire() as conn, conn.transaction():
+            if entity_type == "jobs":
+                job = await conn.fetchrow(
+                    "SELECT status::text AS status, context, completed_at, updated_at "
+                    "FROM jobs WHERE id = $1 FOR UPDATE",
+                    uuid_val,
+                )
+                start = snapshot_retention_start(dict(job)) if job else None
+                if start is None:
+                    return False
+                args[1] = start <= cutoff
+            claimed = await conn.fetchval(
+                f"UPDATE {entity_type} SET {column} = jsonb_set("
+                f"COALESCE({column}, '{{}}'::jsonb), '{{snapshot}}', "
+                f"COALESCE({column}->'snapshot', '{{}}'::jsonb) || $3::jsonb "
+                f"|| CASE WHEN {removed} THEN '{{}}'::jsonb ELSE jsonb_build_object("
+                f"'status_before_removal', {column} #> '{{snapshot,status}}') END) "
+                f"WHERE id = $1 AND {' AND '.join(may_go)} RETURNING id",
+                *args,
+            )
+        return claimed is not None
+
+    async def unmark_snapshots_expired(
+        self,
+        entity_ids: Sequence[str],
+        *,
+        entity_type: str,
+        expired_at: datetime | None = None,
+        expired_before: datetime | None = None,
+    ) -> None:
+        """Take claims of :meth:`mark_snapshot_expired` back: the archives are
+        still there, so their records say again what they said before.
+
+        Only the claim made with exactly ``expired_at``, or those made earlier
+        than ``expired_before``. A record that changed its status since is left
+        alone. For a failed or cancelled Job the period starts again, because a
+        trigger moves ``jobs.updated_at``.
+        """
+        column = {"jobs": "context", "threads": "metadata"}[entity_type]
+        claimed_at = f"({column} #>> '{{snapshot,gc_deleted_at}}')::timestamptz"
+        ids = []
+        for entity_id in entity_ids:
+            try:
+                ids.append(UUID(str(entity_id)))
+            except ValueError:
+                continue  # A name from the store, where other things can lie.
+        async with self.acquire() as conn:
+            await conn.execute(
+                f"UPDATE {entity_type} SET {column} = jsonb_set({column}, "
+                f"'{{snapshot}}', ({column}->'snapshot') "
+                "- '{status,gc_deleted_at,status_before_removal}'::text[] "
+                "|| jsonb_strip_nulls(jsonb_build_object('status', "
+                f"{column} #> '{{snapshot,status_before_removal}}'))) "
+                "WHERE id = ANY($1::uuid[]) "
+                f"AND {column} #>> '{{snapshot,status}}' = 'gc_deleted' "
+                f"AND {column}->'snapshot' ? 'status_before_removal' "
+                f"AND ({claimed_at} = $2 OR {claimed_at} < $3)",
+                ids,
+                expired_at,
+                expired_before,
+            )
 
     async def finish_snapshot_capture(
         self,
@@ -16994,9 +18599,9 @@ class PostgresDB:
     ) -> bool:
         """Set top-level ``threads.metadata`` keys of a session's cloud
         folders (main cloud slices 3 and 6.1): ``cloud_mount_rule``,
-        ``cloud_outbox``, ``cloud_mount_delivered`` and
-        ``cloud_mount_names``, each replaced whole. Any other key is
-        refused.
+        ``cloud_outbox``, ``cloud_mount_delivered`` and ``cloud_mount_names``,
+        each replaced whole. Any other key is refused
+        (``cloud_uploads_lost`` has :meth:`change_thread_cloud_uploads_lost`).
 
         Returns True if the thread was updated, False if not found.
         """
@@ -17017,6 +18622,61 @@ class PostgresDB:
                 json_module.dumps(patch),
             )
         return result == "UPDATE 1"
+
+    async def change_thread_cloud_uploads_lost(
+        self,
+        thread_id: str,
+        change: Callable[[List[Dict[str, Any]], bool], List[Dict[str, Any]]],
+        *,
+        listed_at: Optional[int] = None,
+    ) -> Optional[Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]]:
+        """Change ``metadata.cloud_uploads_lost``, the files of a session that
+        were not uploaded: ``change`` gets its entries and returns the new ones.
+        A report of the agent and an End can meet, so it happens under the row's
+        lock and neither drops what the other wrote. The record keeps when the
+        home folder was last listed: ``change`` is also told whether a list of
+        ``listed_at`` is the newest, because they can arrive in any order.
+
+        Returns the entries before and after, None if the thread is not found.
+        """
+        import json as json_module
+
+        try:
+            uuid_val = UUID(thread_id)
+        except ValueError:
+            return None
+        async with self.acquire() as conn, conn.transaction():
+            row = await conn.fetchrow(
+                "SELECT metadata->'cloud_uploads_lost' AS record "
+                "FROM threads WHERE id = $1 FOR NO KEY UPDATE",
+                uuid_val,
+            )
+            if row is None:
+                return None
+            known = row["record"]
+            if isinstance(known, str):
+                known = json_module.loads(known)
+            known = known if isinstance(known, dict) else {}
+            folders = known.get("folders")
+            before = folders if isinstance(folders, list) else []
+            last_listed = known.get("listed_at") or 0
+            newest = listed_at is not None and listed_at >= last_listed
+            after = change(list(before), newest)
+            if after != before or (after and newest and listed_at > last_listed):
+                record = {
+                    "at": datetime.now(timezone.utc).isoformat(),
+                    "folders": after,
+                }
+                if newest or last_listed:
+                    record["listed_at"] = listed_at if newest else last_listed
+                await conn.execute(
+                    "UPDATE threads SET metadata = "
+                    "(COALESCE(metadata, '{}'::jsonb) - 'cloud_uploads_lost') "
+                    "|| $2::jsonb WHERE id = $1",
+                    uuid_val,
+                    json_module.dumps({"cloud_uploads_lost": record} if after else {}),
+                )
+        return before, after
 
     async def merge_thread_cloud_mount_status(
         self,
@@ -18446,6 +20106,7 @@ class PostgresDB:
         scope: str,
         provisioner: str,
         runtime_incarnation: str,
+        expected_record: Mapping[str, Any] | None = None,
     ) -> bool:
         """Fence one exact runtime before remote credential-process retirement.
 
@@ -18453,6 +20114,8 @@ class PostgresDB:
         ``retiring_process_zero`` before any SSH side effect, so dispatch,
         attach, and credential materialization cannot reopen the same runtime
         while a later process-zero receipt is being established.
+
+        ``expected_record``: refuse when the runtime's record is another one by now.
         """
 
         if owner_kind not in {"job", "thread"}:
@@ -18524,6 +20187,8 @@ class PostgresDB:
                     return False
                 if current_runtime != expected_runtime:
                     return False
+                if expected_record is not None and raw_runtime != expected_record:
+                    return False
                 has_receipt = bool(
                     await conn.fetchval(
                         "SELECT EXISTS (SELECT 1 "
@@ -18579,9 +20244,11 @@ class PostgresDB:
         deploy key. The provisioner records this receipt only after an exact
         endpoint retirement plus an independent zero scan, or authenticated
         cancellation evidence that preparation never issued a workspace source
-        together with exact runtime absence. A later ambiguous
-        delete response may replay only when the receipt still matches the
-        server-owned runtime generation in the same owner row.
+        together with exact runtime absence. One case rests on absence alone:
+        the vanished Pod of a Job's wake that never finished, which nobody was
+        let into (``ContainerProvisioner._close_vanished_wake_pod``). A later
+        ambiguous delete response may replay only when the receipt still
+        matches the server-owned runtime generation in the same owner row.
         """
 
         if owner_kind not in {"job", "thread"}:
@@ -18932,6 +20599,27 @@ class PostgresDB:
                     is not None
                 )
 
+    async def job_wake_pod_was_never_handed_out(
+        self, job_id: str, *, runtime_incarnation: str
+    ) -> bool:
+        """Whether this Pod was made to wake the Job and that wake never
+        finished: no agent, terminal or IDE was ever let into it."""
+
+        async with self.acquire() as conn:
+            return bool(
+                await conn.fetchval(
+                    "SELECT EXISTS (SELECT 1 FROM "
+                    "managed_repository_workspace_creation_reservations "
+                    "WHERE owner_kind = 'job' AND owner_id = $1 "
+                    "AND scope = 'workspace_container' "
+                    "AND operation_kind = 'restore' "
+                    "AND runtime_incarnation = $2 "
+                    "AND restore_work_result_kind IS DISTINCT FROM 'ready')",
+                    UUID(str(job_id)),
+                    UUID(str(runtime_incarnation)),
+                )
+            )
+
     async def managed_repository_workspace_runtime_is_different_valid(
         self,
         owner_id: str,
@@ -19140,7 +20828,7 @@ class PostgresDB:
         """A terminal Job may create only its owner-requested, supported IDE."""
 
         session = state.get("ide_session")
-        statuses = {"restoring", "expired", "failed"}
+        statuses = {"restoring", "expired", "deleted", "failed"}
         if allow_live:
             statuses.update({"active", "idle"})
         if not isinstance(session, dict) or session.get("status") not in statuses:
@@ -19841,7 +21529,8 @@ class PostgresDB:
             "r.cancel_requested_at,r.startup_protocol_version,r.startup_stage,"
             "r.startup_state,r.startup_reason_code,r.scheduled_at,"
             "r.ready_budget_seconds,r.pull_budget_seconds,r.ssh_budget_seconds,"
-            "r.startup_exit_code,"
+            "r.startup_exit_code,r.id AS reservation_id,"
+            f"j.{owner_json}->'{WORKSPACE_START_RETRY_KEY}' AS start_retry,"
             f"j.{owner_json} #>> '{{workspace_container,status}}' AS workspace_status "
             f"FROM {owner_table} j JOIN "
             "managed_repository_workspace_creation_reservations r "
@@ -19867,10 +21556,19 @@ class PostgresDB:
         async with self.acquire() as conn:
             rows = await conn.fetch(query, ids, owner_kind)
         views: dict[UUID, WorkspaceCreationView] = {}
+        retry_limit = workspace_start_retry_limit()
         for row in rows:
             view = public_workspace_creation_view(row)
-            if view is not None:
-                views[row["owner_id"]] = view
+            if view is None:
+                continue
+            if owner_kind == "job":
+                view = with_start_retries(
+                    view,
+                    _json_object_or_empty(row["start_retry"]),
+                    reservation_id=row["reservation_id"],
+                    limit=retry_limit,
+                )
+            views[row["owner_id"]] = view
         return views
 
     async def container_workspace_network_checks(
@@ -19944,6 +21642,23 @@ class PostgresDB:
                 operation_kind,
             )
         return dict(row) if row is not None else None
+
+    async def job_workspace_creation_is_being_cancelled(self, job_id: str) -> bool:
+        """Whether a cancelled creation of the job's workspace is still open.
+
+        The cancellation claims the reservation for its own reconciler, so
+        :meth:`get_managed_repository_workspace_creation_result` does not find
+        it by the claimant that made it any more.
+        """
+        async with self.acquire() as conn:
+            return await conn.fetchval(
+                "SELECT EXISTS(SELECT 1 FROM "
+                "managed_repository_workspace_creation_reservations "
+                "WHERE owner_kind = 'job' AND owner_id = $1 "
+                "AND scope = 'workspace_container' "
+                "AND cancel_requested_at IS NOT NULL AND settled_at IS NULL)",
+                UUID(str(job_id)),
+            )
 
     async def get_current_managed_repository_workspace_creation_result(
         self,
@@ -20659,6 +22374,16 @@ class PostgresDB:
                 )
                 if updated != "UPDATE 1":
                     raise RuntimeError("workspace restore work projection was lost")
+                if owner_kind == "job" and result_kind == "ready":
+                    # A volume loss is accepted for one wake: this one. Its own
+                    # write: the one above may change only the projection.
+                    await conn.execute(
+                        "UPDATE jobs SET context = "
+                        "context #- '{workspace_restore,volume_loss_accepted}' "
+                        "WHERE id = $1 "
+                        "AND context->'workspace_restore' ? 'volume_loss_accepted'",
+                        owner_uuid,
+                    )
                 return True
 
     async def claim_current_managed_repository_ide_restore_work(
@@ -22180,7 +23905,7 @@ class PostgresDB:
         claimant: str,
         claim_token: int,
     ) -> bool:
-        """Settle a cancelled generation that never accepted a Pod UID.
+        """Settle a cancelled generation that has no Pod.
 
         The caller must first remove the exact reservation-owned seed and, for
         an absorbing terminal owner only, the exact recorded PVC/Service.  No
@@ -22189,6 +23914,10 @@ class PostgresDB:
         terminal queue authority when shared resources were reclaimed, then
         publishes the narrow requested no-runtime projection and closes the
         reservation atomically.
+
+        A Job's generation may have bound a Pod its record never named: the
+        caller has removed that Pod and proven it absent. The record still
+        names the Pod before it and says what was requested, so it stays.
         """
 
         if owner_kind not in {"job", "thread"} or scope not in {
@@ -22271,6 +24000,7 @@ class PostgresDB:
                     scope,
                     reservation_generation,
                 )
+                removed_pod = reservation and reservation.get("runtime_incarnation")
                 if (
                     reservation is None
                     or reservation.get("settled_at") is not None
@@ -22284,9 +24014,12 @@ class PostgresDB:
                             reservation["expires_at"],
                         )
                     )
-                    or reservation.get("runtime_incarnation") is not None
-                    or reservation.get("pod_uid") is not None
-                    or str(reservation.get("phase") or "") != "mutating"
+                    or str(reservation.get("phase") or "")
+                    != ("mutating" if removed_pod is None else "runtime_bound")
+                    or (
+                        removed_pod is not None
+                        and (owner_kind, scope) != ("job", "workspace_container")
+                    )
                 ):
                     return False
 
@@ -22327,6 +24060,16 @@ class PostgresDB:
                     except RuntimeError:
                         return False
                     prior_status = str(next_runtime.get("status") or "")
+                    # A Job that ended asleep names the Pod of its sleep as
+                    # `deleted` (0592), and the terminal clean-up admitted for
+                    # that Pod waits for this creation. The clean-up of the
+                    # sleep already proved the Pod gone.
+                    ended_asleep = (
+                        owner_kind == "job"
+                        and scope == "workspace_container"
+                        and policy == "terminal_reclaim"
+                        and prior_status == "deleted"
+                    )
                     if prior_status not in {
                         "deleted",
                         "suspended",
@@ -22334,15 +24077,26 @@ class PostgresDB:
                     } or not bool(
                         await conn.fetchval(
                             "SELECT managed_repository_workspace_cleanup_projection_is_settled("
-                            "$1, $2, $3, $4, $4, $5)",
+                            "$1, $2, $3, $4, $4, $5) OR ($6 AND "
+                            "managed_repository_workspace_has_process_zero_receipt("
+                            "$1, $2, $3, $4) AND "
+                            "managed_repository_workspace_cleanup_projection_is_settled("
+                            "$1, $2, $3, $4, $4, 'suspended'))",
                             owner_kind,
                             owner_uuid,
                             scope,
                             prior_runtime,
                             prior_status,
+                            ended_asleep,
                         )
                     ):
                         return False
+                if removed_pod is not None and (
+                    raw_uid is None
+                    or prior_runtime == str(removed_pod)
+                    or prior_status != target
+                ):
+                    return False
 
                 next_runtime["status"] = target
                 next_runtime["pod_ip"] = None
@@ -22368,26 +24122,29 @@ class PostgresDB:
                     "phase = 'aborted', result_kind = 'aborted' "
                     "WHERE id = $1 AND settled_at IS NULL AND claimed_by = $2 "
                     "AND claim_token = $3 AND expires_at > now() "
-                    "AND runtime_incarnation IS NULL AND pod_uid IS NULL "
-                    "AND phase = 'mutating' AND cancel_requested_at IS NOT NULL",
+                    "AND runtime_incarnation IS NOT DISTINCT FROM $4::uuid "
+                    "AND phase = $5 AND cancel_requested_at IS NOT NULL",
                     reservation["id"],
                     claimant,
                     claim_token,
+                    removed_pod,
+                    reservation["phase"],
                 )
                 if closed != "UPDATE 1":
                     return False
-                if error_only:
-                    return True
-                updated = await conn.execute(
-                    f"UPDATE {table} SET {json_column} = $2::jsonb, "
-                    f"{timestamp_column} = CURRENT_TIMESTAMP WHERE id = $1",
-                    owner_uuid,
-                    json.dumps(next_state),
-                )
-                if updated != "UPDATE 1":
-                    raise RuntimeError(
-                        "cancelled partial workspace projection was lost"
+                if not error_only and removed_pod is None:
+                    updated = await conn.execute(
+                        f"UPDATE {table} SET {json_column} = $2::jsonb, "
+                        f"{timestamp_column} = CURRENT_TIMESTAMP WHERE id = $1",
+                        owner_uuid,
+                        json.dumps(next_state),
                     )
+                    if updated != "UPDATE 1":
+                        raise RuntimeError(
+                            "cancelled partial workspace projection was lost"
+                        )
+                if owner_kind == "job" and scope == "workspace_container":
+                    await end_wait_for_last_pod_on_conn(conn, job_id=owner_id)
                 return True
 
     async def list_pending_managed_repository_workspace_creation_reservations(
@@ -22642,7 +24399,8 @@ class PostgresDB:
 
         With ``allow_existing_terminal_intent`` the creation closes onto the
         sole cleanup intent its owner's terminal transition already admitted.
-        For a Job that owner is cancelled or failed; both intents come from
+        For a Job that owner is cancelled or failed, or has ended in any way
+        while a wake was open; the intents come from
         ``terminal_owner_transition``. The caller opts in from exact Pod
         evidence and, for a failed Job, the Job's status
         (``_cancelled_creation_may_reuse_terminal_intent``). That decision
@@ -22657,13 +24415,15 @@ class PostgresDB:
         was lost before UID publication. SQL verifies the complete old/new
         projection and current claim; ordinary creation authority stays revoked.
 
-        ``resource_location`` (a Session's ``workspace_container`` only: the
-        exact names ``ContainerProvisioner.workspace_cleanup_location`` gives)
-        is written into the new cleanup record as it is created, as a record
-        prepared directly for that Pod captures it, and only when the owner's
-        workspace record names the same namespace and no other Pod. Only the
-        give-back of a Session's restore Pod that did not start passes it;
-        without it the record is written exactly as before (no location).
+        ``resource_location`` (a ``workspace_container`` only: the exact names
+        ``ContainerProvisioner.workspace_cleanup_location`` gives) is written
+        into the new cleanup record as it is created, as a record prepared
+        directly for that Pod captures it, and only when the owner's workspace
+        record names the same namespace and no other Pod. A Job's record that
+        names no namespace yet is enough: its Pod was never published. Passed
+        for every Job, and for a Session for the give-back of a restore Pod
+        that did not start; without it the record names no location, and a
+        later Delete of the owner has nothing to compare.
         """
 
         if type(allow_existing_terminal_intent) is not bool:
@@ -22674,8 +24434,7 @@ class PostgresDB:
         }:
             return None
         if resource_location is not None and (
-            owner_kind != "thread"
-            or scope != "workspace_container"
+            scope != "workspace_container"
             or not isinstance(resource_location, dict)
             or set(resource_location)
             != {"namespace", "pod", "seedConfigMap", "pvc", "service"}
@@ -22876,6 +24635,10 @@ class PostgresDB:
                         )
                     except RuntimeError:
                         return None
+                    waking_job = (
+                        owner_kind == "job"
+                        and reservation.get("operation_kind") == "restore"
+                    )
                     if (
                         not allow_existing_terminal_intent
                         or (
@@ -22886,11 +24649,16 @@ class PostgresDB:
                         or scope != "workspace_container"
                         or owner.get("owner_status")
                         not in (
-                            ("cancelled", "failed")
-                            if owner_kind == "job"
-                            else ("ended",)
+                            ("ended",)
+                            if owner_kind != "job"
+                            else ("cancelled", "failed", "completed")
+                            if waking_job
+                            else ("cancelled", "failed")
                         )
-                        or reservation.get("operation_kind") != "create"
+                        or (
+                            reservation.get("operation_kind") != "create"
+                            and not waking_job
+                        )
                         or current_runtime != runtime
                         or raw_runtime.get("status") != "retiring_process_zero"
                         or raw_runtime.get("provisioner") != "k8s"
@@ -22942,8 +24710,12 @@ class PostgresDB:
                         raise RuntimeError("cancelled creation handoff was lost")
                     return dict(pending)
 
+                namespace = raw_runtime.get("namespace")
                 if resource_location is not None and (
-                    raw_runtime.get("namespace") != resource_location["namespace"]
+                    (
+                        namespace != resource_location["namespace"]
+                        and (owner_kind != "job" or namespace is not None)
+                    )
                     or raw_runtime.get("pod_name")
                     not in {None, resource_location["pod"]}
                 ):
@@ -23091,14 +24863,22 @@ class PostgresDB:
         Under the owner row lock, before anything is written, the intent is
         refused (``None``, nothing written, no older intent replayed) unless
         the owner is a job whose ``context.idle_release`` is that release, in
-        phase ``settling``, for this Pod and this revision, with the verified
-        snapshot's SHA-256; the job's current snapshot record
-        (``context.snapshot``) is ``available`` with that same SHA-256;
+        phase ``settling``, for this Pod and this revision; the volume claim it
+        names is still the one of the job's Pod or, when it names none, the
+        job's current snapshot record (``context.snapshot``) is ``available``
+        with the SHA-256 the release verified;
         ``workspace_idle_revision`` is still that revision; the job's status
         is the record's ``wait_status``, no agent is assigned and it still
-        waits for a person; its ready Pod is the record's; and no access
-        lease is live.  A missing owner row and a stale-predecessor call are
-        refused as well.
+        waits for a person; its ready Pod is the record's; no access lease
+        is live; none of the job's execution work is unfinished; and no child
+        that is not finished runs on the Pod (``workspace_sleep_gate``).  A
+        missing owner row and a stale-predecessor call are refused as well.
+
+        ``require_idle_owner`` is a cleanup nobody asked for (the reaper's, and
+        that settle).  When the job works or will without a person
+        (``automatic_cleanup_refuses``), somebody talks to it, or a child that
+        is not finished runs on its Pod, it is refused; only an earlier intent
+        of it is replayed.
         """
 
         if owner_kind not in {"job", "thread"} or scope not in {
@@ -23372,7 +25152,9 @@ class PostgresDB:
                         or owner["assigned_agent_id"] is not None
                     ):
                         return None
-                    # The verified snapshot is still the job's current one.
+                    # What keeps the files is still there: the claim the
+                    # record names or, without one, the verified snapshot, as
+                    # the job's current one.
                     # SnapshotService writes every capture outcome into
                     # context.snapshot under the capture's own token and
                     # keeps the last checksum when a later capture fails or
@@ -23381,16 +25163,15 @@ class PostgresDB:
                     # this settle is refused; a later capture that failed or
                     # stopped hands back "available" only while the store's
                     # archive is still the earlier one.
-                    verified_checksum = idle_release_snapshot(state).get(
-                        "checksum_sha256"
-                    )
-                    current_snapshot = state.get("snapshot")
-                    if (
-                        not isinstance(verified_checksum, str)
-                        or not verified_checksum
-                        or not isinstance(current_snapshot, dict)
-                        or current_snapshot.get("status") != "available"
-                        or current_snapshot.get("checksum_sha256") != verified_checksum
+                    if not released_files_are_kept(state) or (
+                        release.pvc_uid is not None
+                        and release.pvc_uid
+                        != await job_volume_claim_on_conn(
+                            conn,
+                            job_id=owner_uuid,
+                            runtime_incarnation=expected_runtime,
+                            context=state,
+                        )
                     ):
                         return None
                     # At least what idle_release_authority checks: the job
@@ -23416,40 +25197,30 @@ class PostgresDB:
                         owner_uuid,
                     ):
                         return None
+                    # Statements of their own after the row lock, so that a
+                    # command accepted, a control claimed or a child created
+                    # before it is seen.
+                    if await unfinished_execution_work_on_conn(
+                        conn, job_id=owner_uuid, context=state
+                    ) or await shared_child_exists_on_conn(
+                        conn, job_id=owner_uuid, context=state
+                    ):
+                        return None
 
                 if require_idle_owner and owner is not None and not stale_predecessor:
-                    status = str(owner["owner_status"])
-                    pause = state.get(OPERATOR_PAUSE_HOLD_CONTEXT_KEY)
-                    public_pause = (
-                        isinstance(pause, dict)
-                        and type(pause.get("version")) is int
-                        and pause["version"] == OPERATOR_PAUSE_HOLD_VERSION
-                        and pause.get("source") == "public_pause"
-                        and isinstance(pause.get("hold_id"), str)
-                        and bool(pause["hold_id"])
-                        and WORKER_EXECUTION_HOLD_KEY not in state
-                    )
+                    # The child and the talk in statements of their own after
+                    # the row lock: the reaper asked only when it listed the Pods.
                     if (
-                        status
-                        not in {
-                            "paused",
-                            "pending_review",
-                            "reviewing",
-                            "waiting_for_reply",
-                            "completed",
-                            "failed",
-                            "cancelled",
-                        }
-                        or (
-                            status not in {"completed", "failed", "cancelled"}
-                            and owner["assigned_agent_id"] is not None
+                        automatic_cleanup_refuses(
+                            status=str(owner["owner_status"]),
+                            assigned_agent_id=owner["assigned_agent_id"],
+                            freeze_data=owner["freeze_data"],
+                            context=state,
                         )
-                        or (
-                            status == "paused"
-                            and owner["assigned_agent_id"] is None
-                            and owner["freeze_data"] is None
-                            and not public_pause
+                        or await shared_child_exists_on_conn(
+                            conn, job_id=owner_uuid, context=state
                         )
+                        or await live_talk_holds_on_conn(conn, job_id=owner_uuid)
                     ):
                         # Only replay an exact committed intent. A stale idle
                         # selection cannot fence restore work, cancel creation,
@@ -23857,11 +25628,170 @@ class PostgresDB:
             )
         return frozenset(str(row["pvc_uid"]) for row in rows)
 
+    async def get_job_workspace_claim(
+        self, job_id: str, *, runtime_incarnation: str
+    ) -> str | None:
+        """The UID of the volume claim the job's workspace Pod
+        ``runtime_incarnation`` was made on: the one its creation recorded,
+        else the one its settled ``preserve`` cleanup recorded. None when
+        neither recorded one."""
+        return await self._workspace_claim_of_runtime(
+            "job", job_id, runtime_incarnation
+        )
+
+    async def get_thread_workspace_claim(
+        self, thread_id: str, *, runtime_incarnation: str
+    ) -> str | None:
+        """:meth:`get_job_workspace_claim`, for a Session's workspace Pod."""
+        return await self._workspace_claim_of_runtime(
+            "thread", thread_id, runtime_incarnation
+        )
+
+    async def _workspace_claim_of_runtime(
+        self, owner_kind: str, owner_id: str, runtime_incarnation: str
+    ) -> str | None:
+        try:
+            owner_uuid = UUID(str(owner_id))
+            runtime_uuid = UUID(str(runtime_incarnation))
+        except (TypeError, ValueError):
+            return None
+        async with self.acquire() as conn:
+            return await conn.fetchval(
+                "SELECT pvc_uid::text FROM ("
+                "SELECT pvc_uid, 0 AS source, reservation_generation AS generation "
+                "FROM managed_repository_workspace_creation_reservations "
+                "WHERE owner_kind = $3 AND owner_id = $1 "
+                "AND scope = 'workspace_container' AND runtime_incarnation = $2 "
+                "UNION ALL "
+                "SELECT pvc_uid, 1, intent_generation "
+                "FROM managed_repository_workspace_cleanup_intents "
+                "WHERE owner_kind = $3 AND owner_id = $1 "
+                "AND scope = 'workspace_container' AND runtime_incarnation = $2 "
+                "AND resource_policy = 'preserve' AND result_kind = 'settled'"
+                ") recorded WHERE pvc_uid IS NOT NULL "
+                "ORDER BY source, generation DESC LIMIT 1",
+                owner_uuid,
+                runtime_uuid,
+                owner_kind,
+            )
+
+    async def job_workspace_claim_is_foreign(
+        self, job_id: str, *, pvc_uid: str, made_by: str | None = None
+    ) -> bool:
+        """Whether the volume claim ``pvc_uid`` is another one than the job's,
+        although it has their name.
+
+        True when no record of the job's workspace names it. A job from before
+        creations were recorded is not judged: it has no claim on record, and
+        no creation that came as far as its Pod. A creation records its claim
+        before that, so the one that asks here does not count.
+        ``made_by`` is the creation the claim itself says it was made by: a
+        creation of this job that ended before it recorded its claim made it.
+        That holds until a later one had its Pod on a claim it recorded: from
+        then on, another claim with that mark is a restored copy.
+        A claim that says a creation made it is always judged, and one that
+        the job's creation only took over by its name is the job's once a Pod
+        of the job was made on it.
+        """
+        return await self._workspace_claim_is_foreign("job", job_id, pvc_uid, made_by)
+
+    async def thread_workspace_claim_is_foreign(
+        self, thread_id: str, *, pvc_uid: str, made_by: str | None = None
+    ) -> bool:
+        """:meth:`job_workspace_claim_is_foreign`, for a Session's workspace.
+        A claim its Resume went on with is its own: the creation recorded it."""
+        return await self._workspace_claim_is_foreign(
+            "thread", thread_id, pvc_uid, made_by
+        )
+
+    async def _workspace_claim_is_foreign(
+        self, owner_kind: str, owner_id: str, pvc_uid: str, made_by: str | None
+    ) -> bool:
+        try:
+            owner_uuid = UUID(str(owner_id))
+            claim_uuid = UUID(str(pvc_uid))
+        except (TypeError, ValueError):
+            return True
+        try:
+            creation_uuid = UUID(str(made_by))
+        except ValueError:
+            creation_uuid = None
+        async with self.acquire() as conn:
+            return await conn.fetchval(
+                "WITH creations AS (SELECT id, pvc_uid, external_effects, "
+                "runtime_incarnation, reservation_generation "
+                "FROM managed_repository_workspace_creation_reservations "
+                "WHERE owner_kind = $4 AND owner_id = $1 "
+                "AND scope = 'workspace_container'), "
+                "recorded AS (SELECT pvc_uid FROM creations "
+                "WHERE $3::uuid IS NULL OR id = $3 "
+                "OR runtime_incarnation IS NOT NULL "
+                "UNION SELECT pvc_uid "
+                "FROM managed_repository_workspace_cleanup_intents "
+                "WHERE owner_kind = $4 AND owner_id = $1 "
+                "AND scope = 'workspace_container') "
+                "SELECT ($3::uuid IS NOT NULL OR EXISTS(SELECT 1 FROM creations "
+                "WHERE external_effects ? 'pod') "
+                "OR EXISTS(SELECT 1 FROM recorded WHERE pvc_uid IS NOT NULL)) "
+                "AND NOT EXISTS(SELECT 1 FROM recorded WHERE pvc_uid = $2) "
+                "AND NOT EXISTS(SELECT 1 FROM creations maker "
+                "WHERE maker.id = $3 AND maker.pvc_uid IS NULL "
+                "AND NOT EXISTS(SELECT 1 FROM creations later "
+                "WHERE later.reservation_generation > maker.reservation_generation "
+                "AND later.runtime_incarnation IS NOT NULL "
+                "AND later.pvc_uid IS NOT NULL))",
+                owner_uuid,
+                claim_uuid,
+                creation_uuid,
+                owner_kind,
+            )
+
     async def list_pending_managed_repository_workspace_cleanup_intents(
         self,
         *,
         limit: int = 100,
         after_generation: int = 0,
+    ) -> list[dict[str, Any]]:
+        # Stateless End's Begin admits the terminal intent for the exact
+        # live runtime in the same transaction as its retirement marker.
+        # Until End has durably drained the residents, retired the shell
+        # and recorded the snapshot it needs of that runtime, the explicit
+        # owner (End, Delete or Resume retrying the marker) holds it
+        # (``session_end_cleanup_hold_sql``): deleting the Pod first would
+        # destroy the only object that can produce those proofs, and the
+        # home folder of a Session without a volume.
+        #
+        # The request that ended a job holds that job's intent while it
+        # reads the job's snapshot (``job_end_snapshot_hold_sql``):
+        # deleting the Pod first would cut the read off and lose the home
+        # folder. The clean-up's guarded reconcile reads the same
+        # predicates again under the mutation guard.
+        return await self._due_workspace_cleanup_intents(
+            f"NOT {job_end_snapshot_hold_sql('intent')} "
+            f"AND NOT {session_end_cleanup_hold_sql('intent')}",
+            limit=limit,
+            after_generation=after_generation,
+        )
+
+    async def list_session_end_held_workspace_cleanup_intents(
+        self,
+        *,
+        limit: int = 100,
+        after_generation: int = 0,
+    ) -> list[dict[str, Any]]:
+        """The cleanup intents that ending Sessions hold.
+
+        The clean-up may have one of them once the cluster reports its Pod as
+        stopped, which only the cluster can say.
+        """
+        return await self._due_workspace_cleanup_intents(
+            session_end_cleanup_hold_sql("intent"),
+            limit=limit,
+            after_generation=after_generation,
+        )
+
+    async def _due_workspace_cleanup_intents(
+        self, condition: str, *, limit: int, after_generation: int
     ) -> list[dict[str, Any]]:
         if (
             isinstance(limit, bool)
@@ -23874,40 +25804,12 @@ class PostgresDB:
         ):
             return []
         async with self.acquire() as conn:
-            # Stateless End's Begin admits the terminal intent for the exact
-            # live runtime in the same transaction as its retirement marker.
-            # Until End has durably drained the residents and retired the
-            # shell for that runtime, the explicit owner (End, Delete or
-            # Resume retrying the marker) holds it: deleting the Pod first
-            # would destroy the only object that can produce those proofs.
-            #
-            # The request that ended a job holds that job's intent while it
-            # reads the job's snapshot (``job_end_snapshot_hold_sql``):
-            # deleting the Pod first would cut the read off and lose the home
-            # folder. The clean-up's guarded reconcile reads the same
-            # predicate again under the mutation guard.
             rows = await conn.fetch(
                 "SELECT * FROM managed_repository_workspace_cleanup_intents "
                 "AS intent WHERE intent.settled_at IS NULL "
                 "AND intent.intent_generation > $1 "
                 "AND intent.next_attempt_at <= now() "
-                f"AND NOT {job_end_snapshot_hold_sql('intent')} "
-                "AND NOT EXISTS (SELECT 1 FROM threads AS owner "
-                "WHERE intent.owner_kind = 'thread' "
-                "AND intent.scope = 'workspace_container' "
-                "AND owner.id = intent.owner_id "
-                "AND owner.execution_lane = 'stateless' "
-                "AND owner.metadata #> '{_stateless_workspace_retirement_pending}'"
-                " = 'true'::jsonb "
-                "AND owner.metadata #>> "
-                "'{_stateless_claim_retirement,runtime_incarnation}' "
-                "= intent.runtime_incarnation::text "
-                "AND NOT (COALESCE(owner.metadata #> "
-                "'{_stateless_claim_retirement,residents_retired}' "
-                "= 'true'::jsonb, FALSE) "
-                "AND COALESCE(owner.metadata #> "
-                "'{_stateless_claim_retirement,remote_retired}' "
-                "= 'true'::jsonb, FALSE))) "
+                f"AND {condition} "
                 "ORDER BY intent.intent_generation LIMIT $2",
                 after_generation,
                 limit,
@@ -23983,9 +25885,10 @@ class PostgresDB:
 
         Only while the intent still carries this request's last lease
         (``held_until``): a hold another request has renewed since is left
-        alone. Afterwards the hold predicate is FALSE for this admission, so
-        the clean-up's next pass takes over a teardown the request left
-        unfinished.
+        alone, and so is a workspace kept because its files could not be
+        saved (``unsaved_workspace``). Afterwards the hold predicate is FALSE
+        for this admission, so the clean-up's next pass takes over a teardown
+        the request left unfinished.
         """
 
         try:
@@ -24007,10 +25910,16 @@ class PostgresDB:
                 "AND intent.runtime_incarnation = $2::uuid "
                 "AND intent.settled_at IS NULL "
                 "AND intent.eligible_after = $3 "
+                "AND NOT EXISTS (SELECT 1 FROM jobs AS job "
+                "WHERE job.id = intent.owner_id "
+                "AND job.context -> $4::text ->> 'runtime_incarnation' "
+                "= intent.runtime_incarnation::text "
+                "AND job.context -> $4::text -> 'let_go' IS NULL) "
                 "RETURNING intent.id",
                 owner_uuid,
                 runtime,
                 held_until,
+                UNSAVED_WORKSPACE_KEY,
             )
         return released is not None
 
@@ -24020,13 +25929,29 @@ class PostgresDB:
         None for a malformed id or an intent that does not exist.
         """
 
+        return await self._workspace_cleanup_is_held(
+            intent_id, job_end_snapshot_hold_sql("intent")
+        )
+
+    async def session_end_workspace_cleanup_is_held(
+        self, intent_id: str
+    ) -> bool | None:
+        """Whether an ending Session holds this cleanup intent; None as above."""
+
+        return await self._workspace_cleanup_is_held(
+            intent_id, session_end_cleanup_hold_sql("intent")
+        )
+
+    async def _workspace_cleanup_is_held(
+        self, intent_id: str, hold: str
+    ) -> bool | None:
         try:
             intent_uuid = UUID(str(intent_id))
         except (TypeError, ValueError):
             return None
         async with self.acquire() as conn:
             row = await conn.fetchrow(
-                f"SELECT {job_end_snapshot_hold_sql('intent')} AS held "
+                f"SELECT {hold} AS held "
                 "FROM managed_repository_workspace_cleanup_intents AS intent "
                 "WHERE intent.id = $1",
                 intent_uuid,
@@ -24363,6 +26288,10 @@ class PostgresDB:
         usable only through the settled preserve generation and an exact,
         currently claimed terminal-reclaim intent. This grants no general
         current/stale runtime authority and never treats Pod absence as proof.
+
+        That generation may belong to an earlier life of the Session: resumed
+        and ended again without a Pod, the End still names the Pod that the
+        first End retired.
         """
 
         try:
@@ -24448,28 +26377,37 @@ class PostgresDB:
                 # Reclaim may have observed an already-absent shared resource;
                 # a present one must still be the prior preserve generation's
                 # captured UID, never a new object at the deterministic name.
+                # A claim that was missing at that End, and is there again, is
+                # the one the settled suspension of the same Pod captured.
                 return bool(
                     await conn.fetchval(
                         "SELECT EXISTS (SELECT 1 FROM managed_repository_workspace_cleanup_intents p "
                         "WHERE p.owner_kind='thread' AND p.owner_id=$1 "
-                        "AND p.thread_runtime_generation=$3 AND p.scope='workspace_container' "
+                        "AND p.scope='workspace_container' "
                         "AND p.runtime_incarnation=$2::uuid AND p.pod_uid=$2::uuid "
                         "AND p.target_disposition='deleted' AND p.resource_policy='preserve' "
                         "AND NOT p.reclaim_shared_resources AND p.capture_complete "
                         "AND p.resources_captured_at IS NOT NULL AND p.phase='settled' "
                         "AND p.result_kind='settled' AND p.cleanup_completed_at IS NOT NULL "
                         "AND p.settled_at IS NOT NULL AND p.projection_transaction_id IS NOT NULL "
-                        "AND ($4::uuid IS NULL OR p.pvc_uid=$4) "
-                        "AND ($5::uuid IS NULL OR p.service_uid=$5) "
-                        "AND ($6::uuid IS NULL OR p.seed_configmap_uid=$6) "
-                        "AND p.intent_generation<$7) "
+                        "AND ($3::uuid IS NULL OR p.pvc_uid=$3 OR p.pvc_uid IS NULL "
+                        "AND EXISTS (SELECT 1 FROM managed_repository_workspace_cleanup_intents s "
+                        "WHERE s.owner_kind='thread' AND s.owner_id=$1 "
+                        "AND s.scope='workspace_container' AND s.pod_uid=$2::uuid "
+                        "AND s.runtime_incarnation=$2::uuid AND s.pvc_uid=$3 "
+                        "AND s.target_disposition='suspended' "
+                        "AND s.resource_policy='preserve' AND s.result_kind='settled' "
+                        "AND s.capture_complete "
+                        "AND s.intent_generation<p.intent_generation)) "
+                        "AND ($4::uuid IS NULL OR p.service_uid=$4) "
+                        "AND ($5::uuid IS NULL OR p.seed_configmap_uid=$5) "
+                        "AND p.intent_generation<$6) "
                         "AND EXISTS (SELECT 1 FROM managed_repository_process_zero_receipts r "
                         "WHERE r.owner_kind='thread' AND r.owner_id=$1 "
                         "AND r.scope='workspace_container' AND r.provisioner='k8s' "
                         "AND r.runtime_incarnation=$2::text)",
                         thread_uuid,
                         runtime,
-                        owner["runtime_generation"],
                         intent["pvc_uid"],
                         intent["service_uid"],
                         intent["seed_configmap_uid"],
@@ -25172,6 +27110,8 @@ class PostgresDB:
                     "replaces_uid": expected_runtime,
                 }
                 workspace[_STATELESS_RUNTIME_CREATION_KEY] = next_marker
+                # The caller found the claim: it is not missing any more.
+                workspace.pop(RESTORE_VOLUME_MISSING_KEY, None)
                 metadata["workspace_container"] = workspace
                 result = await conn.execute(
                     """
@@ -25232,6 +27172,8 @@ class PostgresDB:
                 workspace[_STATELESS_RUNTIME_CREATION_KEY] = _persisted_creation_marker(
                     marker
                 )
+                # A Pod is asked for only on a volume that is there.
+                workspace.pop(RESTORE_VOLUME_MISSING_KEY, None)
                 metadata["workspace_container"] = workspace
                 result = await conn.execute(
                     "UPDATE threads SET metadata = $2::jsonb, "
@@ -25605,19 +27547,27 @@ class PostgresDB:
         Pod's process zero, deletes it and settles its cleanup intent; the
         projection keeps no runtime. That settled deletion is both the source
         the restore names and the receipt that cleared the runtime. End of a
+        Session asleep on its volume retires the released Pod the same way and
+        keeps its claim, which the deletion names. End of a
         woken Session whose restore Pod the cluster refused writes no deletion:
         the clear the wake wrote for the released Pod stays its last record,
         and serves the same way. Anything that does not prove that exact Pod
         gone answers None: a newer or unsettled intent (other than the
         deletion of a restore Pod given back before it was ready, of any
-        generation), a reclaim, a volume, a missing process-zero receipt, or
-        a binding that names another backing.
+        generation), a reclaim, a missing process-zero receipt, or a binding
+        that names another backing than the claim the deletion kept, or, when
+        it kept none, than that Pod.
+
+        End of a Session asleep on its volume, whose claim was missing at that
+        moment, writes a deletion that names no claim. The release's settled
+        suspension of the same Pod names it: when that is the claim the
+        Session is bound to, it is the source, and the deletion the receipt.
         """
         if workspace.get("status") != "deleted":
             return None
         # The owner's latest record must itself be End's deletion of this Pod,
         # or the wake's clear of it that an End through the refusal left: End
-        # leaves no newer record, and its Pod had no volume. The deletions of
+        # leaves no newer record. The deletions of
         # restore Pods given back before they were ready are looked past, also
         # those an earlier generation asked for (Resume after an End through
         # a refused retry).
@@ -25626,7 +27576,6 @@ class PostgresDB:
         )
         if (
             latest is None
-            or latest["pvc_uid"] is not None
             or not _settled_preserved_cleanup_matches(
                 latest, runtime=expected_runtime, target="deleted"
             )
@@ -25635,9 +27584,39 @@ class PostgresDB:
             )
         ):
             return None
-        location = _restore_predecessor_location(latest, metadata)
+        source = latest
+        if latest["pvc_uid"] is None:
+            binding = metadata.get("_workspace_binding")
+            bound_claim = volume_uid_from_backing(
+                binding.get("backing_id") if isinstance(binding, dict) else None
+            )
+            if bound_claim is not None:
+                source = await conn.fetchrow(
+                    "SELECT * FROM managed_repository_workspace_cleanup_intents "
+                    "WHERE owner_kind='thread' AND owner_id=$1 "
+                    "AND scope='workspace_container' AND runtime_incarnation=$2::uuid "
+                    "AND target_disposition='suspended' AND intent_generation < $3 "
+                    "ORDER BY intent_generation DESC LIMIT 1 FOR SHARE",
+                    thread_uuid,
+                    expected_runtime,
+                    latest["intent_generation"],
+                )
+                if (
+                    source is None
+                    or not _settled_preserved_cleanup_matches(
+                        source, runtime=expected_runtime, target="suspended"
+                    )
+                    or str(source["pvc_uid"]) != bound_claim
+                ):
+                    return None
+        location = _restore_predecessor_location(source, metadata)
         if location is None:
             return None
+        if source is not latest:
+            return (
+                {**dict(source), "resource_location": location},
+                dict(latest),
+            )
         deletion = {**dict(latest), "resource_location": location}
         # Two separate objects: a caller that changes the source must not change
         # the receipt.
@@ -25686,6 +27665,116 @@ class PostgresDB:
                     expected_runtime=marker["replaces_uid"],
                 )
                 return proof[0] if proof is not None and proof[1] is not None else None
+
+    async def record_stateless_restore_volume_missing(
+        self,
+        thread_id: str,
+        *,
+        replaces_uid: str,
+        other_claim_uid: str | None = None,
+    ) -> bool:
+        """Record that a woken Session's wake stopped: its claim is gone.
+
+        Under the thread's row lock, only while no Pod was asked for in place
+        of exactly the Pod ``replaces_uid``: the woken Session is still asleep
+        for it, or its restore is armed and unattempted. Written once for that
+        Pod, and again when ``other_claim_uid``, the claim that has the name
+        now, changes; True when this call wrote it. Arming a restore, and the
+        attempt to create its Pod (the claim is there again), drop it.
+        """
+
+        try:
+            thread_uuid = UUID(str(thread_id))
+        except (TypeError, ValueError):
+            return False
+        replaces_uid = _canonical_uuid_text(
+            replaces_uid, label="released workspace runtime incarnation"
+        )
+        async with self.acquire() as conn:
+            async with conn.transaction():
+                row = await conn.fetchrow(
+                    "SELECT status::text AS status, execution_lane, "
+                    "runtime_generation, metadata, now() AS database_now "
+                    "FROM threads WHERE id = $1 FOR UPDATE",
+                    thread_uuid,
+                )
+                if row is None:
+                    return False
+                try:
+                    metadata, workspace, runtime, marker = (
+                        _stateless_runtime_creation_context(row)
+                    )
+                except RuntimeError:
+                    return False
+                recorded = workspace.get(RESTORE_VOLUME_MISSING_KEY)
+                asleep = (
+                    runtime == replaces_uid and workspace.get("status") == "suspended"
+                )
+                if (
+                    not (
+                        asleep
+                        if marker is None
+                        else _unattempted_restore_of(workspace, marker, replaces_uid)
+                    )
+                    or workspace.get("_snapshot_restore_required") is not True
+                    or isinstance(recorded, dict)
+                    and recorded.get("replaces_uid") == replaces_uid
+                    and recorded.get("other_claim_uid") == other_claim_uid
+                ):
+                    return False
+                workspace[RESTORE_VOLUME_MISSING_KEY] = {
+                    "replaces_uid": replaces_uid,
+                    "at": row["database_now"].isoformat(),
+                }
+                if other_claim_uid is not None:
+                    workspace[RESTORE_VOLUME_MISSING_KEY]["other_claim_uid"] = (
+                        other_claim_uid
+                    )
+                metadata["workspace_container"] = workspace
+                return (
+                    await conn.execute(
+                        "UPDATE threads SET metadata = $2::jsonb WHERE id = $1",
+                        thread_uuid,
+                        json.dumps(metadata),
+                    )
+                    == "UPDATE 1"
+                )
+
+    async def _restore_without_its_volume_on_conn(
+        self, conn, thread, *, released: str
+    ) -> bool:
+        """The restore of the Pod ``released`` stopped before it asked for a Pod.
+
+        Under the thread's row lock: the restore is armed and unattempted, its
+        missing volume is recorded, no creation or cleanup of the owner is
+        open, and the released Pod reached process zero.
+        """
+
+        try:
+            metadata, workspace, _, marker = _stateless_runtime_creation_context(thread)
+        except RuntimeError:
+            return False
+        binding = metadata.get("_workspace_binding")
+        missing = workspace.get(RESTORE_VOLUME_MISSING_KEY)
+        return bool(
+            marker is not None
+            and _unattempted_restore_of(workspace, marker, released)
+            and workspace.get("_snapshot_restore_required") is True
+            and isinstance(missing, dict)
+            and missing.get("replaces_uid") == released
+            and isinstance(binding, dict)
+            and volume_uid_from_backing(binding.get("backing_id")) is not None
+            and not await conn.fetchval(
+                "SELECT EXISTS (SELECT 1 FROM "
+                "managed_repository_workspace_creation_reservations "
+                "WHERE owner_kind='thread' AND owner_id=$1 "
+                "AND scope='workspace_container' AND settled_at IS NULL)",
+                thread["id"],
+            )
+            and await self._restore_owner_proofs_on_conn(
+                conn, thread["id"], runtime=released
+            )
+        )
 
     async def _refused_stateless_restore_on_conn(
         self,
@@ -26886,6 +28975,8 @@ class PostgresDB:
                     workspace["host"] = host
                 workspace.pop("error", None)
                 context["workspace_container"] = workspace
+                # This start worked: the next one has its automatic retries.
+                context.pop(WORKSPACE_START_RETRY_KEY, None)
                 context["_workspace_binding"] = {
                     "generation": str(uuid4()),
                     "kind": "remote",
@@ -29483,16 +31574,26 @@ class PostgresDB:
         """Replace a proven-empty legacy VM marker with its absence proof.
 
         The caller has just deleted the generation's VM by name, observed it,
-        its runtime and its rootdisk absent (``prove_legacy_thread_vm_absent``)
+        its runtime and its rootdisk absent (``prove_legacy_vm_absent``)
         and recorded that generation's VM process-zero receipt. Without
         ``metadata.vm`` End retires the Session as a bound VM life with no VM
         (migration 0529). False, changing nothing, unless the row is the same
         open pinned life, its marker is still that legacy shape for that
         generation, the receipt exists, and no VM ledger names the thread: any
-        of those is VM authority this proof does not cover.
+        of those is VM authority this proof does not cover. What the proof itself
+        leaves behind is not: its own finished clean-up, the controller's part of
+        that (before the proof had an admission it stood alone), and the disk that
+        the failed creation had reserved and gave up.
         """
 
-        from shared.pinned_vm_creation_retirement import legacy_failed_vm_generation
+        from orchestrator.services.vm_thread_legacy_absence import (
+            LEGACY_VM_ABSENCE_CLEANUP_SOURCE,
+        )
+        from shared.pinned_vm_creation_retirement import (
+            CREATION_SOURCES,
+            RESERVATION_ABANDONED,
+            legacy_failed_vm_generation,
+        )
 
         try:
             parsed_thread = UUID(str(thread_id))
@@ -29557,8 +31658,13 @@ class PostgresDB:
                     "OR EXISTS (SELECT 1 FROM vm_resource_thread_cleanup_authorities a "
                     "    WHERE a.thread_id=$1) "
                     "OR EXISTS (SELECT 1 FROM vm_workspace_cleanup_admissions a "
-                    "    WHERE a.owner_kind='thread' AND a.owner_id=$1)",
+                    "    WHERE a.owner_kind='thread' AND a.owner_id=$1 "
+                    "    AND NOT (a.completed_at IS NOT NULL AND (a.source=ANY($2::text[]) "
+                    "        OR a.outcome=$3 AND a.source=ANY($4::text[]))))",
                     parsed_thread,
+                    [LEGACY_VM_ABSENCE_CLEANUP_SOURCE, "controller_rootdisk_delete"],
+                    RESERVATION_ABANDONED,
+                    list(CREATION_SOURCES),
                 ):
                     return False
                 metadata["vm_legacy_absence"] = {
@@ -30024,6 +32130,20 @@ class PostgresDB:
                         thread_uuid,
                     )
                     return selected
+
+    async def list_job_tasks(self, job_id: str) -> List[Dict[str, Any]]:
+        """The list of steps the job's agent keeps for itself, oldest first."""
+        rows = await self.fetch(
+            """
+            SELECT task_number, description, status, priority, notes,
+                   created_at, completed_at
+            FROM job_tasks
+            WHERE job_id = $1::uuid
+            ORDER BY task_number
+            """,
+            job_id,
+        )
+        return [dict(row) for row in rows]
 
     async def get_job_progress(self, job_id: str) -> Dict[str, Any] | None:
         """Get the control-row basis for a job's progress/liveness answer.
@@ -30599,6 +32719,10 @@ class PostgresDB:
         dispatch cooldown (but not after a pause — paused jobs clear the agent
         before the heartbeat fires).
 
+        A heartbeat that names a deleted job is taken like any other: the
+        agent keeps the status it reports, ``current_job_id`` stays empty and
+        the named job is kept in ``metadata`` (:data:`REPORTED_JOB_METADATA_KEY`).
+
         Args:
             agent_id: Agent UUID
             status: Agent status (booting, ready, working, completed, failed)
@@ -30764,8 +32888,8 @@ class PostgresDB:
             # binds the thread to a pod that's about to disappear — see
             # the 2026-05-24 thread 352144ea regression.
             # Build the UPDATE dynamically: status / current_job_id /
-            # last_heartbeat always change; the metadata merge,
-            # last_completed_at and aux_degraded are conditional. The local
+            # last_heartbeat / metadata always change; last_completed_at and
+            # aux_degraded are conditional. The local
             # positional-arg helper keeps the $N indices correct no matter
             # which optional clauses are present (the previous hand-numbered
             # two-branch form made adding a column an index-shuffling hazard).
@@ -30787,13 +32911,14 @@ class PostgresDB:
                 f"AND {incoming_status} = 'ready' THEN 'session' "
                 f"ELSE {incoming_status} END"
             )
+            job_index = len(params)
             set_clauses = [
                 f"status = {status_expr}",
                 f"current_job_id = {_p(job_uuid)}",
                 "last_heartbeat = CURRENT_TIMESTAMP",
             ]
+            metrics_payload: Dict[str, Any] = dict(metrics or {})
             if metrics:
-                metrics_payload: Dict[str, Any] = dict(metrics)
                 # Registration alone mints this exact-process authority.
                 metrics_payload.pop("dispatch_process_generation", None)
                 graph_progress = metrics_payload.get("graph_progress")
@@ -30803,9 +32928,12 @@ class PostgresDB:
                         metrics_payload["graph_progress_seen_at"] = datetime.now(
                             timezone.utc
                         ).isoformat()
-                set_clauses.append(
-                    f"metadata = metadata || {_p(json.dumps(metrics_payload))}::jsonb"
-                )
+            metrics_payload[REPORTED_JOB_METADATA_KEY] = (
+                str(job_uuid) if job_uuid else None
+            )
+            set_clauses.append(
+                f"metadata = metadata || {_p(json.dumps(metrics_payload))}::jsonb"
+            )
             if set_completed:
                 set_clauses.append("last_completed_at = CURRENT_TIMESTAMP")
             if aux_degraded is not None:
@@ -30843,7 +32971,15 @@ class PostgresDB:
                 # Compatibility mode still pins the binding observed by this
                 # request. Strict/protected rows never take this branch.
                 query += f" AND thread_id = {_p(bound_thread_id)}"
-            result = await conn.execute(query, *params)
+            try:
+                result = await conn.execute(query, *params)
+            except asyncpg.ForeignKeyViolationError:
+                if job_uuid is None:
+                    raise
+                # The job was deleted under the agent. Its heartbeat still
+                # counts, without the reference the row can no longer hold.
+                params[job_index] = None
+                result = await conn.execute(query, *params)
 
             if result != "UPDATE 1":
                 # The agent row existed at admission. A conditional miss is
@@ -31097,7 +33233,7 @@ class PostgresDB:
         return result == "DELETE 1"
 
     async def mark_stale_agents_offline(
-        self, timeout_minutes: int = 3
+        self, timeout_minutes: int = AGENT_OFFLINE_AFTER_MINUTES
     ) -> List[Dict[str, Any]]:
         """Mark agents as offline if no heartbeat for timeout period.
 
@@ -32235,6 +34371,46 @@ class PostgresDB:
             )
             return True
 
+    async def mark_verification_skipped(self, job_id: str) -> bool:
+        """Record that a finished job never got its configured review.
+
+        One statement, so the check and the ``context`` merge see the same row:
+        no recorded round, no critic that started (one still ``created`` has
+        not), and no earlier mark. The caller has established that the job's
+        configuration asks for a review. True when the mark was written.
+        """
+        try:
+            uuid_val = UUID(job_id)
+        except (ValueError, TypeError, AttributeError):
+            return False
+
+        async with self.acquire() as conn:
+            result = await conn.execute(
+                """
+                UPDATE jobs AS p
+                   SET context = COALESCE(p.context, '{}'::jsonb)
+                                 || jsonb_build_object(
+                                        'verification_skipped',
+                                        jsonb_build_object('at', CURRENT_TIMESTAMP)
+                                    ),
+                       updated_at = CURRENT_TIMESTAMP
+                 WHERE p.id = $1
+                   AND p.context->'verification_skipped' IS NULL
+                   AND NOT (
+                         jsonb_typeof(p.context->'verification_rounds') = 'array'
+                         AND p.context->'verification_rounds' <> '[]'::jsonb
+                       ) IS TRUE
+                   AND NOT EXISTS (
+                         SELECT 1 FROM jobs c
+                          WHERE c.parent_job_id = p.id
+                            AND c.context->>'verification_target' IS NOT NULL
+                            AND c.status <> 'created'
+                       )
+                """,
+                uuid_val,
+            )
+        return result == "UPDATE 1"
+
     async def get_verification_critic_for_round(
         self, target_job_id: str, verification_round: int
     ) -> Optional[Dict[str, Any]]:
@@ -32537,6 +34713,11 @@ class PostgresDB:
             claim_context = operator_pause_hold_lift_sql("context")
             hold_guard = "AND " + operator_pause_hold_matches_sql("context", "$4")
         hold_guard += " AND NOT " + worker_execution_held_sql("context")
+        # As for a Resume through the queue: a VM that is being replaced can still
+        # say ``ready``.
+        hold_guard += (
+            " AND COALESCE(context->'vm'->>'retirement_cleanup_pending','')<>'true'"
+        )
         async with self.acquire() as conn:
             query = f"""
                     UPDATE jobs
@@ -32830,6 +35011,13 @@ class PostgresDB:
           ``wake_notified_status IS DISTINCT FROM status`` keeps it from
           re-firing what was already delivered.
 
+        A wake for a pinned session that is asleep or being retired is left
+        unclaimed: that session refuses new input until it is back
+        (``persist_input_delivery``), so each claim would only spend one of the
+        few attempts before the wake is buried. An officer's wake is claimed
+        anyway, since it becomes an officer event and needs no runtime. An
+        ``ended`` session is claimed as well: it may never come back.
+
         INDEX CONTRACT: the states are LITERAL SQL here so the partial index
         idx_jobs_wake_pending (migration 0071) applies. Rewriting any of them to
         ``wake_state = ANY($n)`` makes the predicate non-immutable at plan time
@@ -32840,7 +35028,7 @@ class PostgresDB:
         """
         async with self.acquire() as conn:
             rows = await conn.fetch(
-                """
+                f"""
                 UPDATE jobs j
                    SET wake_state = 'sending',
                        wake_claimed_at = NOW(),
@@ -32864,6 +35052,16 @@ class PostgresDB:
                                     AND status IN ('completed', 'failed',
                                                    'cancelled', 'pending_review')
                                     AND wake_notified_status IS DISTINCT FROM status)
+                               )
+                           AND NOT EXISTS (
+                                SELECT 1 FROM threads t
+                                 WHERE t.id = jobs.created_by_thread_id
+                                   AND t.execution_lane = 'pinned'
+                                   AND (t.status IN ('suspended', 'ending')
+                                        OR (t.status <> 'ended'
+                                            AND t.runtime_retirement_token
+                                                IS NOT NULL))
+                                   AND NOT ({self.OFFICER_ENABLED_SQL})
                                )
                          ORDER BY updated_at
                          FOR UPDATE SKIP LOCKED
@@ -33031,8 +35229,15 @@ class PostgresDB:
         job_id: str | None = None,
         operation: str | None = None,
         lease_seconds: int = 300,
+        expected_blob_sha: str | None = None,
+        write_mode: str | None = None,
     ) -> Dict[str, Any]:
-        """Persist and lease retry intent before the canonical git mutation."""
+        """Persist and lease retry intent before the canonical git mutation.
+
+        A caller asks now, so only an attempt in flight stands in its way: a
+        write refused earlier, or one that waits for its next repeat, is taken
+        up again at once, with this caller's version and mode.
+        """
         project_uuid = UUID(project_id)
         job_uuid = UUID(job_id) if job_id else None
         attempt_token = uuid4()
@@ -33066,11 +35271,12 @@ class PostgresDB:
                         (project_id, note_id, content, content_hash, job_id,
                          canonical_state, projection_state, retry_state,
                          attempts, attempt_token, lease_expires_at,
-                         last_attempted_at, next_retry_at, operation, updated_at)
+                         last_attempted_at, next_retry_at, operation,
+                         expected_blob_sha, write_mode, updated_at)
                     VALUES ($1, $2, $3, $4, $5, 'pending_sync', 'pending',
                             'retryable', 1, $6,
                             now() + make_interval(secs => $8::double precision),
-                            now(), now(), $7, now())
+                            now(), now(), $7, $9, $10, now())
                     ON CONFLICT (project_id, note_id, content_hash)
                         WHERE canonical_state IN ('pending_sync', 'failed')
                     DO NOTHING
@@ -33084,6 +35290,8 @@ class PostgresDB:
                     attempt_token,
                     operation,
                     float(lease_seconds),
+                    expected_blob_sha,
+                    write_mode,
                 )
                 if row is None:
                     row = await conn.fetchrow(
@@ -33092,6 +35300,10 @@ class PostgresDB:
                            SET content = $3,
                                job_id = COALESCE($5, job_id),
                                operation = COALESCE($7, operation),
+                               expected_blob_sha = $9,
+                               write_mode = $10,
+                               canonical_state = 'pending_sync',
+                               retry_state = 'retryable',
                                attempts = attempts + 1,
                                attempt_token = $6,
                                lease_expires_at = now() + make_interval(
@@ -33102,8 +35314,6 @@ class PostgresDB:
                          WHERE project_id = $1 AND note_id = $2
                            AND content_hash = $4
                            AND canonical_state IN ('pending_sync', 'failed')
-                           AND retry_state = 'retryable'
-                           AND COALESCE(next_retry_at, now()) <= now()
                            AND COALESCE(lease_expires_at, 'epoch') <= now()
                         RETURNING *
                         """,
@@ -33115,6 +35325,8 @@ class PostgresDB:
                         attempt_token,
                         operation,
                         float(lease_seconds),
+                        expected_blob_sha,
+                        write_mode,
                     )
                 if row is None:
                     row = await conn.fetchrow(
@@ -33150,7 +35362,12 @@ class PostgresDB:
         operation: str | None = None,
         retry_after_seconds: int = 60,
         attempt_token: str | None = None,
+        expected_blob_sha: str | None = None,
+        write_mode: str | None = None,
     ) -> Optional[Dict[str, Any]]:
+        """Settle one attempt. ``expected_blob_sha`` and ``write_mode`` are what
+        the attempt found when its caller named neither; a repeat is held to
+        them."""
         canonical_state = (
             "canonical" if canonical else ("failed" if permanent else "pending_sync")
         )
@@ -33177,6 +35394,8 @@ class PostgresDB:
                        branch = COALESCE($9, branch),
                        path = COALESCE($10, path),
                        operation = COALESCE(operation, $11),
+                       expected_blob_sha = COALESCE(expected_blob_sha, $14),
+                       write_mode = COALESCE(write_mode, $15),
                        updated_at = now()
                  WHERE id = $1
                    AND ($13::uuid IS NULL OR attempt_token = $13::uuid)
@@ -33195,6 +35414,8 @@ class PostgresDB:
                 operation,
                 float(retry_after_seconds),
                 UUID(attempt_token) if attempt_token else None,
+                expected_blob_sha,
+                write_mode,
             )
         return dict(row) if row else None
 
@@ -35686,6 +37907,71 @@ class PostgresDB:
             "routes": [self._message_route_row_to_dict(row) for row in route_rows],
         }
 
+    @staticmethod
+    def _officer_incarnations(post: Mapping[str, Any]) -> List[Any]:
+        """The recorded incarnations of an Officer Post's row."""
+        incarnations = post["incarnations"]
+        if isinstance(incarnations, str):
+            try:
+                incarnations = json.loads(incarnations)
+            except (TypeError, ValueError):
+                return []
+        return incarnations if isinstance(incarnations, list) else []
+
+    @staticmethod
+    async def _officer_jobs_in_flight_on_conn(
+        conn: Any, thread_uuid: UUID, incarnations: List[Any]
+    ) -> List[Dict[str, Any]]:
+        """The jobs of a post's complete lineage that still run."""
+        lineage = [thread_uuid]
+        for incarnation in incarnations:
+            if not isinstance(incarnation, dict):
+                continue
+            try:
+                incarnation_uuid = UUID(str(incarnation.get("thread_id") or ""))
+            except (TypeError, ValueError):
+                continue
+            if incarnation_uuid not in lineage:
+                lineage.append(incarnation_uuid)
+        rows = await conn.fetch(
+            """
+            SELECT id, status, context->>'officer_slot' AS slot,
+                   description
+              FROM jobs
+             WHERE created_by_thread_id = ANY($1::uuid[])
+               AND status NOT IN ('completed', 'failed', 'cancelled')
+             ORDER BY created_at, id
+            """,
+            lineage,
+        )
+        return [
+            {
+                "job_id": str(row["id"]),
+                "status": str(row["status"]),
+                "slot": row["slot"],
+                "title": str(row["description"] or "")[:200],
+            }
+            for row in rows
+        ]
+
+    async def officer_jobs_in_flight(
+        self, project_id: str, thread_id: str
+    ) -> List[Dict[str, Any]]:
+        """The jobs that :meth:`decommission_project_officer` would refuse over
+        now. None for a thread that does not hold the post. Only reads."""
+        thread_uuid = UUID(thread_id)
+        async with self.acquire() as conn:
+            post = await conn.fetchrow(
+                "SELECT thread_id, incarnations FROM project_officers "
+                "WHERE project_id = $1",
+                UUID(project_id),
+            )
+            if post is None or post["thread_id"] != thread_uuid:
+                return []
+            return await self._officer_jobs_in_flight_on_conn(
+                conn, thread_uuid, self._officer_incarnations(post)
+            )
+
     async def decommission_project_officer(
         self,
         project_id: str,
@@ -35802,14 +38088,7 @@ class PostgresDB:
                     )
                 await _fault("post_locked")
 
-                incarnations = post_row["incarnations"]
-                if isinstance(incarnations, str):
-                    try:
-                        incarnations = json.loads(incarnations)
-                    except (TypeError, ValueError):
-                        incarnations = []
-                if not isinstance(incarnations, list):
-                    incarnations = []
+                incarnations = self._officer_incarnations(post_row)
                 already_recorded = any(
                     isinstance(entry, dict)
                     and str(entry.get("thread_id") or "") == str(thread_uuid)
@@ -35947,36 +38226,9 @@ class PostgresDB:
                     )
                 await _fault("thread_locked")
 
-                lineage = [thread_uuid]
-                for incarnation in incarnations:
-                    if not isinstance(incarnation, dict):
-                        continue
-                    try:
-                        incarnation_uuid = UUID(str(incarnation.get("thread_id") or ""))
-                    except (TypeError, ValueError):
-                        continue
-                    if incarnation_uuid not in lineage:
-                        lineage.append(incarnation_uuid)
-                in_flight_rows = await conn.fetch(
-                    """
-                    SELECT id, status, context->>'officer_slot' AS slot,
-                           description
-                      FROM jobs
-                     WHERE created_by_thread_id = ANY($1::uuid[])
-                       AND status NOT IN ('completed', 'failed', 'cancelled')
-                     ORDER BY created_at, id
-                    """,
-                    lineage,
+                in_flight_jobs = await self._officer_jobs_in_flight_on_conn(
+                    conn, thread_uuid, incarnations
                 )
-                in_flight_jobs = [
-                    {
-                        "job_id": str(row["id"]),
-                        "status": str(row["status"]),
-                        "slot": row["slot"],
-                        "title": str(row["description"] or "")[:200],
-                    }
-                    for row in in_flight_rows
-                ]
                 await _fault("in_flight_checked")
                 if in_flight_jobs and not force:
                     return {
@@ -36195,6 +38447,14 @@ class PostgresDB:
                     "decommissioned_at": decommissioned_at.isoformat(),
                     "reason": reason,
                 }
+                from orchestrator.database.repositories import officer_transition
+
+                if reason == officer_transition.REASON:
+                    # Count the locked rows actually removed. The incarnation
+                    # survives a crash between the handoff and owner notice.
+                    entry["pending_notes"] = sum(
+                        wake["source"] in ("legate", "conference") for wake in wake_rows
+                    )
                 if not already_recorded:
                     await conn.execute(
                         """
@@ -36736,6 +38996,7 @@ class PostgresDB:
                                live.completion_outcome_kind,
                                claim.completion_outcome_kind_at_delete
                            ) AS completion_outcome_kind,
+                           live.freeze_data->>'task_status' AS task_status,
                            claim.claimed_at AS created_at,
                            COALESCE(live.updated_at, claim.job_deleted_at,
                                     claim.claimed_at) AS updated_at,
@@ -38253,6 +40514,10 @@ class PostgresDB:
         before the resume landed. Matching ``freeze_data->>'route_id'`` is
         the generation fence — a job re-frozen by a LATER blocking message
         never matches an old route.
+
+        A job whose text waits for the wake of its VM has nothing to repair
+        and is left out: it can stay so for good and would take the place of
+        one that waits.
         """
         async with self.acquire() as conn:
             rows = await conn.fetch(
@@ -38262,6 +40527,14 @@ class PostgresDB:
                  WHERE r.state = 'timed_out' AND r.blocking
                    AND j.status = 'waiting_for_reply'
                    AND j.freeze_data->>'route_id' = r.route_id::text
+                   AND NOT (
+                     COALESCE(j.context->>'queued_feedback', '') <> ''
+                     AND EXISTS (
+                       SELECT 1 FROM vm_idle_operations o
+                        WHERE o.owner_kind = 'job' AND o.owner_id = j.id
+                          AND o.closed_at IS NULL
+                          AND (o.wake_execution_requested
+                               OR o.post_ready_resume_requested)))
                  ORDER BY r.resolved_at
                  LIMIT $1
                 """,
@@ -38370,11 +40643,15 @@ class PostgresDB:
         way feedback behind a hold is appended, and gives the joined text this
         reason. A job queued for its workspace's wake passes it: it may wait
         long, and nothing a person wrote may be overwritten while it waits.
+
+        The error a run ended with goes away here, so a text on a ``paused`` job
+        says why it waits now. One that was written while it waited stays.
         """
         context_merge = dict(context_merge or {})
         context_merge.pop(WORKER_EXECUTION_HOLD_KEY, None)
         # Fixed literals chosen by trusted booleans — never caller SQL.
         drop_decision = " - 'completion_decision'" if void_completion_decision else ""
+        drop_approval = phase_approval_drop_sql(context_merge)
         # Accepted new execution closes its human-wait episode in this same
         # guarded statement, including after the feature is switched off.
         # Pure reprovisioning preserves the pending human decision and clock.
@@ -38458,11 +40735,22 @@ class PostgresDB:
             "WHERE a.job_id=jobs.id AND a.policy_version=4 AND NOT "
             "public.vm_job_cancel_retention_discharged(a.cleanup_admission_id))"
         )
+        # The clean-up of this end of the Job has not begun, or it was refused:
+        # the next end asks anew. A Job that goes on is not being deleted any more,
+        # so a stop from outside keeps the VM's disk again.
+        cleanup_drop = (
+            " - CASE WHEN context->'_job_terminal_vm_cleanup'->>'admission_id' IS NULL"
+            " THEN '_job_terminal_vm_cleanup' ELSE '' END #- '{vm,deleted_by_person}'"
+            " #- '{vm,stop_without_guest,deleted_by_person}'"
+        )
         context_base = "COALESCE(context, '{}'::jsonb)"
+        waited = "status::text IN ('created','paused')"
+        waits_for = "error_message"
         hold_guard = ""
         if lift_operator_pause_hold is not None:
             args += (str(lift_operator_pause_hold),)
             context_base = operator_pause_hold_lift_sql("context")
+            waits_for = error_message_without_hold_sql()
             hold_guard = " AND " + operator_pause_hold_matches_sql(
                 "context", f"${len(args)}"
             )
@@ -38487,7 +40775,7 @@ class PostgresDB:
         return await conn.fetchrow(
             f"""
             UPDATE jobs
-               SET context = ({context_base}{drop_decision}{control_drop})
+               SET context = ({context_base}{drop_decision}{drop_approval}{control_drop}{cleanup_drop})
                              || $2::jsonb
                              || CASE
                                     WHEN freeze_data IS NULL THEN '{{}}'::jsonb
@@ -38499,13 +40787,17 @@ class PostgresDB:
                    status = 'paused',
                    assigned_agent_id = NULL,
                    freeze_data = NULL,
+                   error_message = CASE WHEN {waited} THEN {waits_for} END,
+                   error_details = CASE WHEN {waited} THEN error_details END,
                    {idle_exit}
                    updated_at = CURRENT_TIMESTAMP
              WHERE id = $1{lane_guard}{lifecycle_guard}{status_guard}{route_guard}{completion_guard}{control_guard}{trip_guard}{retirement_guard}{pinned_retention_guard}{hold_guard}
-               AND (jobs.execution_lane <> 'pinned' OR NOT EXISTS (
+               AND NOT {_VM_DELETE_COUNTS_REMOVED_NODE_SQL}
+               AND NOT {_ENDED_JOB_VM_CLEANUP_OPEN_SQL}
+               AND NOT EXISTS (
                    SELECT 1 FROM vm_idle_operations idle
                    WHERE idle.owner_kind='job' AND idle.owner_id=jobs.id
-                     AND idle.closed_at IS NULL))
+                     AND idle.closed_at IS NULL)
                AND NOT EXISTS (SELECT 1 FROM srw_execution_specs execution
                    WHERE execution.work_kind='Job' AND execution.work_id=jobs.id
                      AND execution.harness_adapter <> 'srw/v1')
@@ -38618,7 +40910,13 @@ class PostgresDB:
             )
         )
 
-    async def resume_pinned_job_in_process(self, job_id: str) -> bool:
+    async def resume_pinned_job_in_process(
+        self,
+        job_id: str,
+        context_merge: Dict[str, Any] | None = None,
+        *,
+        expected_status: str,
+    ) -> bool:
         """Resume a parked pinned agent's job without re-entering dispatch.
 
         The agent is still running in-process and holds the job's lease, so
@@ -38626,7 +40924,9 @@ class PostgresDB:
         processing with the agent still assigned is a dispatch boundary to
         migration 0175's fence, so the statement re-affirms authority for the
         agent and lease the row already carries; omitting the marker makes
-        Postgres refuse the resume outright.
+        Postgres refuse the resume outright. ``context_merge`` joins the same
+        statement. False when the job left ``expected_status`` meanwhile (a
+        cancel won), or another owner has it.
         """
 
         authority_sql = pinned_dispatch_authority_jsonb_sql(
@@ -38646,14 +40946,18 @@ class PostgresDB:
                 UPDATE jobs
                    SET status = 'processing',
                        freeze_data = NULL,
+                       -- The claim can stay the same here, so a save from
+                       -- before this moment must lose its mark.
                        context = jsonb_set(
-                           COALESCE(context, '{{}}'::jsonb),
+                           (COALESCE(context, '{{}}'::jsonb) || $2::jsonb)
+                               #- '{{vm,final_save}}',
                            '{{{WORKSPACE_DISPATCH_AUTHORITY_CONTEXT_KEY}}}',
                            {authority_sql},
                            true
                        ),
                        updated_at = CURRENT_TIMESTAMP
                  WHERE id = $1::uuid
+                   AND status::text = $3::text
                    AND NOT EXISTS (SELECT 1 FROM vm_idle_operations idle
                        WHERE idle.owner_kind='job' AND idle.owner_id=jobs.id
                          AND idle.closed_at IS NULL)
@@ -38663,6 +40967,8 @@ class PostgresDB:
                 RETURNING id
                 """,
                 UUID(job_id) if isinstance(job_id, str) else job_id,
+                json.dumps(context_merge or {}),
+                expected_status,
             )
         return updated is not None
 
@@ -38750,17 +41056,24 @@ class PostgresDB:
                         append_queued_feedback_reason=append_queued_feedback_reason,
                     )
             else:
-                row = await self._queue_job_for_resume_on_conn(
-                    conn,
-                    job_uuid,
-                    context_merge,
-                    void_completion_decision=void_completion_decision,
-                    expected_status=expected_status,
-                    expected_route_id=expected_route_id,
-                    completion_control_claim_id=completion_control_claim_id,
-                    lift_operator_pause_hold=lift_operator_pause_hold,
-                    append_queued_feedback_reason=append_queued_feedback_reason,
-                )
+                async with conn.transaction():
+                    # The lock first, as in resume_pinned_job_in_process: a sleep
+                    # that commits while this waits is then seen by the write.
+                    await conn.fetchrow(
+                        "SELECT id FROM jobs WHERE id=$1::uuid FOR UPDATE",
+                        job_uuid,
+                    )
+                    row = await self._queue_job_for_resume_on_conn(
+                        conn,
+                        job_uuid,
+                        context_merge,
+                        void_completion_decision=void_completion_decision,
+                        expected_status=expected_status,
+                        expected_route_id=expected_route_id,
+                        completion_control_claim_id=completion_control_claim_id,
+                        lift_operator_pause_hold=lift_operator_pause_hold,
+                        append_queued_feedback_reason=append_queued_feedback_reason,
+                    )
             return row is not None
 
     async def acknowledge_lease_recovery_circuit(
@@ -38811,7 +41124,7 @@ class PostgresDB:
                SET context = (
                        COALESCE(context, '{{}}'::jsonb)
                        - '{_LEASE_RECOVERY_CONTEXT_KEY}'
-                       - 'completion_decision'
+                       - 'completion_decision'{phase_approval_drop_sql(context_merge)}
                    )
                    || $2::jsonb
                    || CASE WHEN freeze_data IS NULL THEN '{{}}'::jsonb
@@ -38844,6 +41157,7 @@ class PostgresDB:
                AND execution_lane = 'pinned'
                AND context->'{_LEASE_RECOVERY_CONTEXT_KEY}'->>'state' = 'tripped'
                AND context->'{_LEASE_RECOVERY_CONTEXT_KEY}'->>'generation' = $4::text
+               AND NOT {_ENDED_JOB_VM_CLEANUP_OPEN_SQL}
                {completion_guard}
                {control_guard}
             RETURNING id
@@ -38855,14 +41169,16 @@ class PostgresDB:
             generation,
             json.dumps(actor),
         )
-        async with self.acquire() as conn:
+        async with self.acquire() as conn, conn.transaction():
             if completion_commands_enabled:
-                async with conn.transaction():
-                    if await self._completion_resume_blocked_on_conn(conn, job_uuid):
-                        return False
-                    row = await conn.fetchrow(query, *args)
+                if await self._completion_resume_blocked_on_conn(conn, job_uuid):
+                    return False
             else:
-                row = await conn.fetchrow(query, *args)
+                # The lock first, as in queue_job_for_resume.
+                await conn.fetchrow(
+                    "SELECT id FROM jobs WHERE id=$1::uuid FOR UPDATE", job_uuid
+                )
+            row = await conn.fetchrow(query, *args)
         return row is not None
 
     async def queue_stateless_job_for_resume(
@@ -39207,6 +41523,7 @@ class PostgresDB:
                                 WHEN $2::text='workspace_container' AND ($4::boolean
                                     OR context->'workspace_container' ? 'recovery_cleanup'
                                     OR {container_retained_projection_sql("context")}) THEN context
+                                {_KEEPS_A_WANTED_VM_SQL}
                                 WHEN COALESCE(context, '{{}}'::jsonb) ? $2::text
                                 THEN (COALESCE(context, '{{}}'::jsonb) - $2::text)
                                      || jsonb_build_object(
@@ -39271,6 +41588,7 @@ class PostgresDB:
         lift_operator_pause_hold: str | None = None,
         retirable_attention_reasons: frozenset[str] = frozenset(),
         completion_commands_enabled: bool = False,
+        automatic_retry_limit: int | None = None,
     ) -> dict[str, Any] | None:
         """Join a Resume to the paused or created Job's workspace creation
         still in flight.
@@ -39293,7 +41611,16 @@ class PostgresDB:
         - ``start_failed``: attention for any other reason; nothing written;
         - ``not_started``: a created Job was given feedback; nothing written;
         - ``conflict``: a newer hold, a worker hold or a completion control
-          claim owns the Job; nothing written.
+          claim owns the Job; nothing written;
+        - ``retries_used``: only with ``automatic_retry_limit``; nothing
+          written.
+
+        ``automatic_retry_limit`` marks the call as SRW's own, not a
+        person's: a ``retire`` is counted in ``_workspace_start_retry`` in
+        this transaction, at most that often per start of the job. A start
+        already counted (another replica, or a pass that died before it
+        retired the Pod) answers ``retire`` again without a second count. A
+        person's ``retire`` removes the count.
         """
 
         try:
@@ -39386,23 +41713,48 @@ class PostgresDB:
                 if feedback and owner["status"] == "created":
                     return {**result, "outcome": "not_started"}
                 merge: dict[str, Any] = {}
+                drop_start_retry = False
+                if outcome == "retire":
+                    record = context.get(WORKSPACE_START_RETRY_KEY)
+                    if automatic_retry_limit is None:
+                        drop_start_retry = record is not None
+                    elif not retry_names_start(record, receipt["id"]):
+                        used = start_retries_used(record)
+                        if used >= automatic_retry_limit:
+                            return {**result, "outcome": "retries_used"}
+                        merge[WORKSPACE_START_RETRY_KEY] = {
+                            "count": used + 1,
+                            "reservation_id": str(receipt["id"]),
+                            "reason_code": receipt["startup_reason_code"],
+                            "at": datetime.now(timezone.utc).isoformat(),
+                        }
                 queued = context.get("queued_feedback")
                 if feedback:
                     if isinstance(queued, str) and queued:
-                        if feedback not in queued:
-                            merge["queued_feedback"] = f"{queued}\n\n---\n\n{feedback}"
+                        joined = joined_queued_feedback(queued, feedback)
+                        if joined != queued:
+                            merge["queued_feedback"] = joined
                     else:
                         merge["queued_feedback"] = feedback
                         merge["queued_feedback_reason"] = feedback_reason
                         merge["queued_feedback_delivery_id"] = str(uuid4())
-                if merge or hold is not None:
+                if merge or hold is not None or drop_start_retry:
                     base = (
                         operator_pause_hold_lift_sql("context")
                         if hold is not None
                         else "COALESCE(context, '{}'::jsonb)"
                     )
+                    if drop_start_retry:
+                        base = f"(({base}) - '{WORKSPACE_START_RETRY_KEY}')"
+                    hold_text = (
+                        f"error_message = {error_message_without_hold_sql()}, "
+                        if hold is not None
+                        else ""
+                    )
                     updated = await conn.fetchval(
-                        f"UPDATE jobs SET context = {base} || $2::jsonb, "
+                        "UPDATE jobs SET context = "
+                        f"{base}{phase_approval_drop_sql(merge)} || $2::jsonb, "
+                        f"{hold_text}"
                         "updated_at = CURRENT_TIMESTAMP "
                         "WHERE id=$1 AND status::text=$3 RETURNING id",
                         job_uuid,
@@ -39423,6 +41775,7 @@ class PostgresDB:
         expected_status: str,
         completion_control_claim_id: str,
         lift_operator_pause_hold: str | None = None,
+        append_queued_feedback_reason: str | None = None,
     ) -> bool:
         """Atomically shed stale workspace state and consume a control claim.
 
@@ -39461,6 +41814,7 @@ class PostgresDB:
                         SET context = CASE
                                 WHEN $2::text='workspace_container' AND (context->'workspace_container' ? 'recovery_cleanup'
                                     OR {container_retained_projection_sql("context")}) THEN context
+                            {_KEEPS_A_WANTED_VM_SQL}
                             WHEN COALESCE(context, '{{}}'::jsonb) ? $2::text
                             THEN (COALESCE(context, '{{}}'::jsonb) - $2::text)
                                  || jsonb_build_object(
@@ -39500,6 +41854,7 @@ class PostgresDB:
                         completion_commands_enabled=True,
                         completion_control_claim_id=claim_id,
                         lift_operator_pause_hold=lift_operator_pause_hold,
+                        append_queued_feedback_reason=append_queued_feedback_reason,
                     )
                     if queued is None:
                         raise _ResumeCASLostError
@@ -39799,8 +42154,9 @@ class PostgresDB:
                       j.context->'{_LEASE_RECOVERY_CONTEXT_KEY}'->>'state', ''
                   ) <> 'tripped'
                   -- An operator pause parks the same shape as a preemption;
-                  -- only an explicit resume lifts its durable hold.
-                  AND NOT {operator_pause_hold_present_sql("j.context")}
+                  -- only an explicit resume lifts its durable hold. Meanwhile the
+                  -- dispatcher only ends the replacement of its VM.
+                  AND {_NOT_HELD_OR_VM_REPLACED_SQL}
                   {completion_exclusion}
                   {control_guard}
                   -- Mode A: skip jobs whose cloud-folder baseline is still
@@ -39837,7 +42193,7 @@ class PostgresDB:
                       SELECT 1
                       FROM ancestors a2
                       JOIN jobs blocked ON blocked.id = a2.parent_job_id
-                      WHERE blocked.status IN ('paused', 'cancelled', 'failed')
+                      WHERE blocked.status IN {STOPPED_PARENT_STATUSES_SQL}
                   )
                 {page_bounds}
                 ORDER BY j.priority DESC, j.created_at ASC NULLS LAST, j.id ASC
@@ -39895,7 +42251,7 @@ class PostgresDB:
                   AND j.freeze_data IS NULL
                   -- Same boundary as the pinned lane: an operator pause is
                   -- re-admitted only after an explicit resume lifts its hold.
-                  AND NOT {operator_pause_hold_present_sql("j.context")}
+                  AND {_NOT_HELD_OR_VM_REPLACED_SQL}
                   {completion_exclusion}
                   {control_guard}
                   AND COALESCE(
@@ -39923,7 +42279,7 @@ class PostgresDB:
                       SELECT 1
                       FROM ancestors a2
                       JOIN jobs blocked ON blocked.id = a2.parent_job_id
-                      WHERE blocked.status IN ('paused', 'cancelled', 'failed')
+                      WHERE blocked.status IN {STOPPED_PARENT_STATUSES_SQL}
                   )
                 {page_bounds}
                 ORDER BY j.priority DESC, j.created_at ASC NULLS LAST, j.id ASC
@@ -40260,8 +42616,12 @@ class PostgresDB:
         protected_source: Mapping[str, Any] | None = None,
         requested_network_tier: str | None = None,
         caller_is_admin: bool = False,
+        memory_id: str | None = None,
     ) -> str:
         """Create a thread with its complete connector selection in one row.
+
+        ``memory_id`` is the memory the session is started with, already
+        resolved; it is never another one later.
 
         The ``datasource_ids`` metadata key is always present, including for an
         empty selection, so inheritance can distinguish authoritative ``[]``
@@ -40466,14 +42826,15 @@ class PostgresDB:
                     **(metadata.get("workspace_sources") or {}),
                     "network": network_choice.source,
                 }
+                await require_memory(conn, memory_id, primary_project_uuid)
                 row = await conn.fetchrow(
                     """
                     INSERT INTO threads (
                         user_id, project_id, config_name, permission_mode,
                         narration_mode, title, metadata, execution_lane,
-                        runtime_generation, ssh_handle, network_tier
+                        runtime_generation, ssh_handle, network_tier, memory_id
                     )
-                    VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, $9, $10, $11)
+                    VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, $9, $10, $11, $12)
                     RETURNING id
                     """,
                     user_id,
@@ -40487,6 +42848,7 @@ class PostgresDB:
                     created_runtime_generation,
                     mint_ssh_handle(),
                     network_choice.tier,
+                    UUID(str(memory_id)) if memory_id else None,
                 )
                 if initial_event is not None:
                     await conn.execute(
@@ -40977,6 +43339,7 @@ class PostgresDB:
         status: str | None = None,
         *,
         include_other_users: bool = False,
+        token_project_id: str | None = None,
     ) -> List[Dict[str, Any]]:
         """List SESSION threads with optional filters.
 
@@ -40992,6 +43355,12 @@ class PostgresDB:
         first overall. Two capped halves rather than one cap over the whole
         table, so a busy installation never pushes the admin's own sessions
         (the rail's Recents) out of the answer.
+
+        A session without an owner (its user was deleted) is one of the
+        others: only an admin may open it (``require_thread_owner``).
+
+        ``token_project_id`` is the project the caller's token is restricted
+        to: only sessions the token may open are listed.
         """
         conditions = ["kind = 'session'"]
         params = []
@@ -40999,8 +43368,8 @@ class PostgresDB:
 
         own_clause = others_clause = None
         if user_id:
-            own_clause = f"(user_id = ${idx} OR user_id IS NULL)"
-            others_clause = f"user_id <> ${idx}"
+            own_clause = f"user_id = ${idx}"
+            others_clause = f"user_id IS DISTINCT FROM ${idx}"
             conditions.append(own_clause)
             params.append(user_id)
             idx += 1
@@ -41011,6 +43380,10 @@ class PostgresDB:
         if status:
             conditions.append(f"status = ${idx}")
             params.append(status)
+            idx += 1
+        if token_project_id:
+            conditions.append(_session_in_project_sql("threads", f"${idx}::uuid"))
+            params.append(token_project_id)
             idx += 1
 
         where = f"WHERE {' AND '.join(conditions)}"
@@ -43160,6 +45533,48 @@ class PostgresDB:
             else after,
             "exhausted": len(rows) < bounded_limit,
         }
+
+    async def list_timed_out_job_creations(
+        self, *, reasons: Sequence[str], retry_limit: int, limit: int = 5
+    ) -> list[dict[str, Any]]:
+        """Jobs whose workspace start ran out of time and may start again by
+        itself, oldest first.
+
+        Each row is a hint: :meth:`join_resume_to_job_workspace_creation`
+        checks the job again under its lock and counts the retry.
+        """
+
+        rows = await self.fetch(
+            "SELECT r.owner_id AS job_id, r.id AS reservation_id, "
+            "r.startup_reason_code AS reason_code "
+            "FROM managed_repository_workspace_creation_reservations r "
+            "JOIN jobs j ON j.id=r.owner_id "
+            "WHERE r.owner_kind='job' AND r.scope='workspace_container' "
+            "AND r.operation_kind='create' AND r.phase='runtime_bound' "
+            "AND r.startup_protocol_version=1 AND r.settled_at IS NULL "
+            "AND r.cancel_requested_at IS NULL "
+            "AND r.runtime_incarnation IS NOT NULL "
+            "AND r.startup_state='attention' "
+            "AND r.startup_reason_code=ANY($1::text[]) "
+            "AND j.status IN ('created','paused') "
+            "AND NOT (j.context ? '_worker_execution_hold') "
+            f"AND NOT (j.context ? '{OPERATOR_PAUSE_HOLD_CONTEXT_KEY}') "
+            "AND j.context->'workspace_container'->>'_creation_reservation_id'"
+            "=r.id::text "
+            "AND NOT EXISTS (SELECT 1 FROM managed_repository_workspace_cleanup_intents c "
+            "WHERE c.owner_kind='job' AND c.owner_id=j.id "
+            "AND c.scope='workspace_container' AND c.settled_at IS NULL) "
+            f"AND (j.context->'{WORKSPACE_START_RETRY_KEY}'->>'reservation_id'"
+            "=r.id::text OR CASE WHEN "
+            f"jsonb_typeof(j.context->'{WORKSPACE_START_RETRY_KEY}'->'count')"
+            f"='number' THEN (j.context->'{WORKSPACE_START_RETRY_KEY}'->>'count')"
+            "::numeric ELSE 0 END<$2::int) "
+            "ORDER BY r.created_at, r.id LIMIT $3",
+            list(reasons),
+            int(retry_limit),
+            max(1, min(int(limit), 64)),
+        )
+        return [dict(row) for row in rows]
 
     async def list_unobserved_job_creation_receipts(self, *, limit=16):
         """Open v1 Job receipts whose lease ran out: nothing has observed them.
@@ -46027,26 +48442,6 @@ class PostgresDB:
                 != operation["thread_retirement_token"]
             ):
                 return "held"
-            if operation["thread_terminal_intent_at"] is None:
-                stamped = await conn.fetchrow(
-                    "UPDATE vm_idle_operations SET "
-                    "thread_terminal_intent_at=clock_timestamp(),"
-                    "thread_terminal_intent_generation=$2 "
-                    "WHERE id=$1 AND thread_terminal_intent_at IS NULL "
-                    "RETURNING thread_terminal_intent_at",
-                    operation["id"],
-                    thread["runtime_generation"],
-                )
-                if stamped is None:
-                    return "held"
-                mirrored = await conn.execute(
-                    "UPDATE threads SET pinned_idle_terminal_intent_at=$2 "
-                    "WHERE id=$1 AND pinned_idle_terminal_intent_at IS NULL",
-                    owner_id,
-                    stamped["thread_terminal_intent_at"],
-                )
-                if mirrored != "UPDATE 1":
-                    raise RuntimeError("pinned idle terminal intent mirror lost")
             metadata = thread["metadata"] or {}
             if isinstance(metadata, str):
                 try:
@@ -46086,6 +48481,40 @@ class PostgresDB:
                 == str(operation["provision_generation"])
                 and vm.get("rootdisk_pvc_uid") == str(operation["pvc_uid"])
             )
+            if (
+                operation["thread_terminal_intent_at"] is None
+                and operation["phase"] in {"waking", "wake_held"}
+                and vm.get("provision_generation") == str(operation["wake_generation"])
+                and not issued_successor_ready
+                and await conn.fetchval(
+                    "SELECT EXISTS(SELECT 1 FROM vm_creation_retries "
+                    "WHERE thread_wake_operation_id=$1)",
+                    operation["id"],
+                )
+            ):
+                # Not written down: that would keep this VM from getting ready, and a
+                # Delete that waits for it could never go on.
+                return "vm_is_starting"
+            if operation["thread_terminal_intent_at"] is None:
+                stamped = await conn.fetchrow(
+                    "UPDATE vm_idle_operations SET "
+                    "thread_terminal_intent_at=clock_timestamp(),"
+                    "thread_terminal_intent_generation=$2 "
+                    "WHERE id=$1 AND thread_terminal_intent_at IS NULL "
+                    "RETURNING thread_terminal_intent_at",
+                    operation["id"],
+                    thread["runtime_generation"],
+                )
+                if stamped is None:
+                    return "held"
+                mirrored = await conn.execute(
+                    "UPDATE threads SET pinned_idle_terminal_intent_at=$2 "
+                    "WHERE id=$1 AND pinned_idle_terminal_intent_at IS NULL",
+                    owner_id,
+                    stamped["thread_terminal_intent_at"],
+                )
+                if mirrored != "UPDATE 1":
+                    raise RuntimeError("pinned idle terminal intent mirror lost")
             return (
                 "ready_for_destructive_retirement"
                 if joined_permanent
@@ -46384,6 +48813,19 @@ class PostgresDB:
                         return {"state": "malformed"}
                 if not isinstance(metadata, dict):
                     return {"state": "malformed"}
+                if metadata.get("vm") and settle_status == "ended" and not permanent:
+                    from orchestrator.services.session_vm_disk_delete import (
+                        WAKE_WITHOUT_ITS_VM_SQL,
+                    )
+
+                    # Asked before too (``wait_for_the_vm_of_a_wake``). A wake can
+                    # have written its record since then.
+                    if await conn.fetchrow(WAKE_WITHOUT_ITS_VM_SQL, parsed_thread_id):
+                        return {
+                            "state": "conflict",
+                            "reason": "session_vm_is_starting",
+                            "generation": generation,
+                        }
                 # A published emptyDir Pod has no workspace-claim row, and
                 # therefore would otherwise let Begin freeze an 0185 marker
                 # whose namespace is unknowable.  Refuse before installing T;
@@ -46989,11 +49431,27 @@ class PostgresDB:
                 vm_creation_source: dict[str, Any] | None = None
                 try:
                     if vm_evidence:
+                        from shared.pinned_vm_creation_retirement import (
+                            disk_without_a_vm,
+                            legacy_failed_vm_generation,
+                        )
+
                         _canonical_uuid_text(
                             vm_context.get("provision_generation"),
                             label="VM provision generation",
                         )
-                        if vm_context.get("vm_uid") is None:
+                        if disk_without_a_vm(vm_context):
+                            # Its creation was proven to have made no VM. Without
+                            # that receipt it is no authority for the disk.
+                            if not await conn.fetchval(
+                                "SELECT public."
+                                "managed_repository_process_zero_receipt_exists("
+                                "'thread',$1,'vm','vm',$2)",
+                                parsed_thread_id,
+                                str(vm_context["provision_generation"]),
+                            ):
+                                raise RuntimeError("thread VM absence is unproven")
+                        elif vm_context.get("vm_uid") is None:
                             # A typed, immutable creation source can be
                             # retired before its VM identity is observed.
                             # Lock it after the thread row so Begin and every
@@ -47003,9 +49461,6 @@ class PostgresDB:
                             )
                             from shared.vm_creation_issuance import (
                                 canonical_configuration_digest,
-                            )
-                            from shared.pinned_vm_creation_retirement import (
-                                legacy_failed_vm_generation,
                             )
 
                             if legacy_failed_vm_generation(vm_context) is not None:
@@ -48699,6 +51154,19 @@ class PostgresDB:
                     raise RuntimeError(
                         "pinned retirement settlement lost exact authority"
                     )
+                if final_status == "ended":
+                    # Ended in its sleep, or before its wake had a VM. An open sleep
+                    # would refuse the Delete and the next Resume.
+                    await conn.execute(
+                        "UPDATE vm_idle_operations SET phase='superseded',"
+                        "reason='session_ended',closed_at=clock_timestamp(),"
+                        "last_progress_at=clock_timestamp(),retry_after=NULL,"
+                        "claimed_by=NULL,claim_expires_at=NULL "
+                        "WHERE owner_kind='thread' AND owner_id=$1 "
+                        "AND release_kind='pinned_thread' AND closed_at IS NULL "
+                        "AND phase IN ('suspended','waking','wake_held')",
+                        parsed_thread_id,
+                    )
                 if warm_release_id is not None:
                     warm_changed = await conn.execute(
                         "UPDATE thread_agent_warm_binding_protections SET "
@@ -49236,10 +51704,7 @@ class PostgresDB:
             or not isinstance(cleanups, list)
             or len(cleanups) != 1
             or source.get("startup_protocol_version") != 1
-            or source.get("startup_stage") != "readiness"
             or source.get("startup_state") != "attention"
-            or source.get("startup_reason_code") != "ssh_deadline"
-            or source.get("startup_first_ready_at") is None
             or candidate.pvc_uid is None
             or candidate.service_uid is None
         ):
@@ -49392,6 +51857,11 @@ class PostgresDB:
         )
         if creation is None or predecessor is None or cleanup is None:
             return False
+        # A start that never got ready and was given up by an End.
+        given_up = (
+            predecessor["result_kind"] == "aborted"
+            and predecessor["cancel_requested_at"] is not None
+        )
         if (
             str(creation["thread_runtime_generation"]) != retained["generation"]
             or creation["reservation_generation"] != retained["reservation_generation"]
@@ -49407,9 +51877,7 @@ class PostgresDB:
             )
             != retained["seed_configmap_uid"]
             or creation["startup_protocol_version"] != 1
-            or creation["startup_stage"] != "readiness"
             or creation["startup_state"] != "attention"
-            or creation["startup_reason_code"] != "ssh_deadline"
             or creation["scheduled_at"]
             != datetime.fromisoformat(retained["scheduled_at"])
             or creation["startup_attention_at"]
@@ -49420,24 +51888,30 @@ class PostgresDB:
             != retained["predecessor_runtime_incarnation"]
             or predecessor["reservation_generation"]
             >= creation["reservation_generation"]
-            or predecessor["result_kind"] != "settled"
+            or not (
+                given_up
+                or (
+                    predecessor["result_kind"] == "settled"
+                    and predecessor["cancel_requested_at"] is None
+                )
+            )
             or predecessor["settled_at"] is None
             or predecessor["startup_protocol_version"] not in {None, 1}
             or (
                 predecessor["startup_protocol_version"] == 1
+                and not given_up
                 and (
                     predecessor["startup_stage"] != "readiness"
                     or predecessor["startup_state"] != "starting"
                     or predecessor["startup_reason_code"] != "scheduled"
                     or predecessor["startup_attention_at"] is not None
+                    or predecessor["scheduled_at"] is None
+                    or predecessor["startup_first_ready_at"] is None
+                    or not predecessor["scheduled_at"]
+                    <= predecessor["startup_first_ready_at"]
+                    <= predecessor["settled_at"]
                 )
             )
-            or predecessor["scheduled_at"] is None
-            or predecessor["startup_first_ready_at"] is None
-            or not predecessor["scheduled_at"]
-            <= predecessor["startup_first_ready_at"]
-            <= predecessor["settled_at"]
-            or predecessor["cancel_requested_at"] is not None
             or predecessor["pvc_uid"] != creation["pvc_uid"]
             or cleanup["thread_runtime_generation"]
             != predecessor["thread_runtime_generation"]
@@ -49595,6 +52069,41 @@ class PostgresDB:
                     return None
                 return retained
 
+    async def starts_before_were_given_up(
+        self, thread_id: str, *, reservation_id: str, conn: Any = None
+    ) -> bool | None:
+        """Whether an End gave up every start before this one, on its volume.
+
+        A start that got ready is settled and leaves a binding, so nothing of
+        this Session ever ran. ``None``: there is no start before.
+        """
+        if conn is None:
+            async with self.acquire() as own:
+                return await self.starts_before_were_given_up(
+                    thread_id, reservation_id=reservation_id, conn=own
+                )
+        return await conn.fetchval(
+            "SELECT bool_and(COALESCE(r.scope='workspace_container' "
+            "AND r.operation_kind='create' AND r.result_kind='aborted' "
+            "AND r.cancel_requested_at IS NOT NULL "
+            "AND r.pvc_uid IS NOT DISTINCT FROM s.pvc_uid "
+            "AND EXISTS(SELECT 1 FROM managed_repository_workspace_cleanup_intents c "
+            "WHERE c.owner_kind='thread' AND c.owner_id=r.owner_id "
+            "AND c.scope='workspace_container' "
+            "AND c.runtime_incarnation=r.runtime_incarnation "
+            "AND c.resource_policy='preserve' AND c.result_kind='settled' "
+            "AND c.pvc_uid IS NOT DISTINCT FROM r.pvc_uid), FALSE)) "
+            "AND NOT EXISTS(SELECT 1 FROM thread_turn_commits WHERE thread_id=$1::uuid) "
+            "AND NOT EXISTS(SELECT 1 FROM threads WHERE id=$1::uuid AND "
+            "COALESCE(metadata->'_workspace_binding','{}'::jsonb) NOT IN ('{}','null')) "
+            "FROM managed_repository_workspace_creation_reservations s "
+            "JOIN managed_repository_workspace_creation_reservations r "
+            "ON r.owner_kind='thread' AND r.owner_id=s.owner_id AND r.id<>s.id "
+            "WHERE s.id=$2::uuid AND s.owner_kind='thread' AND s.owner_id=$1::uuid",
+            thread_id,
+            reservation_id,
+        )
+
     async def _initial_creation_retirement_is_current_on_conn(
         self,
         conn: Any,
@@ -49635,18 +52144,21 @@ class PostgresDB:
             "SELECT * FROM run_queue WHERE unit_id=$1::uuid FOR UPDATE", thread["id"]
         )
         if admission:
-            # A container upgrade's create (C1) keeps its lite Session's queue
-            # and presence: a served lite turn and every pre-Ready claim
-            # (released on its 425) took a token, and a served turn left its
-            # claim record and an active/awaiting_user status. Every claim runs
-            # under the queue lease, so on an unleased queue none of them can
-            # still run: the seed marker admits that history there. Any other
-            # create still needs a never-claimed queue.
-            upgrade_history = bool(
-                workspace_upgrade_seed_from(metadata) is not None
-                and queue is not None
+            # Every claim runs under the queue lease, so on an unleased queue
+            # none of them can still run. A message written before Ready is
+            # claimed and given back until its budget is spent: each claim took
+            # a token, and one that was served before the Pod's UID was
+            # published left its claim record.
+            claims_finished = bool(
+                queue is not None
                 and queue["state"] != "leased"
                 and queue["leased_by"] is None
+            )
+            # A container upgrade's create (C1) also keeps its lite Session's
+            # presence: a served lite turn left an active/awaiting_user status.
+            # Any other create has served no turn, so its status is untouched.
+            upgrade_history = (
+                claims_finished and workspace_upgrade_seed_from(metadata) is not None
             )
             if thread["status"] not in (
                 ("created", "active", "awaiting_user")
@@ -49657,7 +52169,7 @@ class PostgresDB:
                 and (
                     queue["unit_kind"] != "session_turn"
                     or queue["state"] == "leased"
-                    or (queue["lease_token"] != 0 and not upgrade_history)
+                    or (queue["lease_token"] != 0 and not claims_finished)
                 )
             ):
                 return False
@@ -49680,7 +52192,7 @@ class PostgresDB:
                 except RuntimeError:
                     return False
                 if (
-                    not upgrade_history
+                    not claims_finished
                     or active is None
                     or active[0] > queue["lease_token"]
                 ):
@@ -49726,12 +52238,11 @@ class PostgresDB:
                 str(creation[field]) if creation[field] is not None else None
             ) != initial[field]:
                 return False
-        if await conn.fetchval(
-            "SELECT EXISTS(SELECT 1 FROM managed_repository_workspace_creation_reservations "
-            "WHERE owner_kind='thread' AND owner_id=$1::uuid AND id<>$2::uuid) "
-            "OR EXISTS(SELECT 1 FROM thread_turn_commits WHERE thread_id=$1::uuid)",
-            thread["id"],
-            initial["reservation_id"],
+        if (
+            await self.starts_before_were_given_up(
+                str(thread["id"]), reservation_id=initial["reservation_id"], conn=conn
+            )
+            is False
         ):
             return False
         if admission:
@@ -49759,9 +52270,15 @@ class PostgresDB:
                     "SELECT $1::timestamptz > now()", creation["expires_at"]
                 )
                 and not await conn.fetchval(
-                    "SELECT EXISTS(SELECT 1 FROM managed_repository_workspace_cleanup_intents "
-                    "WHERE owner_kind='thread' AND owner_id=$1::uuid)",
+                    "SELECT EXISTS(SELECT 1 FROM managed_repository_workspace_cleanup_intents c "
+                    "WHERE c.owner_kind='thread' AND c.owner_id=$1::uuid "
+                    "AND (c.settled_at IS NULL OR NOT EXISTS(SELECT 1 "
+                    "FROM managed_repository_workspace_creation_reservations r "
+                    "WHERE r.owner_kind='thread' AND r.owner_id=c.owner_id "
+                    "AND r.id<>$2::uuid "
+                    "AND r.runtime_incarnation=c.runtime_incarnation)))",
                     thread["id"],
+                    initial["reservation_id"],
                 )
             )
         if (
@@ -49877,14 +52394,27 @@ class PostgresDB:
         limit: int = 25,
         after: tuple[datetime, str] | None = None,
     ) -> list[dict[str, Any]]:
-        """Nominate acknowledged non-initial End owners for full fenced replay.
+        """Nominate non-initial End owners past their residents for full fenced
+        replay.
 
         Physical cleanup has its own retry owner, but cannot finish the
-        business End (including permanent owner deletion). These are hints;
-        the End funnel revalidates every proof under its lifecycle lock.
+        business End (including permanent owner deletion), nor stop the shell
+        of an End that died before it did. These are hints; the End funnel
+        revalidates every proof under its lifecycle lock.
+
+        ``needs_shell`` and ``needs_snapshot`` say that the End still has to
+        stop the shell and to read the home folder, both over SSH: that can
+        take minutes. ``workspace_gone`` says that its Pod was deleted.
         """
         rows = await self.fetch(
-            "SELECT thread.* FROM threads AS thread JOIN run_queue AS queue "
+            "SELECT thread.*, "
+            f"{session_end_needs_snapshot_sql('thread')} AS needs_snapshot, "
+            "(thread.metadata ? '_stateless_workspace_retirement_pending' "
+            "AND retirement.marker->'remote_retired' IS DISTINCT FROM 'true'::jsonb) "
+            "AS needs_shell, "
+            "COALESCE(thread.metadata#>>'{workspace_container,status}' "
+            "IN ('deleted','released'), FALSE) AS workspace_gone "
+            "FROM threads AS thread JOIN run_queue AS queue "
             "ON queue.unit_id=thread.id AND queue.unit_kind='session_turn' "
             "AND queue.state='done' AND queue.leased_by IS NULL "
             "CROSS JOIN LATERAL (SELECT COALESCE("
@@ -49898,8 +52428,7 @@ class PostgresDB:
             "AND jsonb_typeof(retirement.marker->'runtime_incarnation')='string' "
             "AND ((thread.metadata->'_stateless_workspace_retirement_pending'='true'::jsonb "
             "AND retirement.marker->'claimant_quiesced'='true'::jsonb "
-            "AND retirement.marker->'residents_retired'='true'::jsonb "
-            "AND retirement.marker->'remote_retired'='true'::jsonb) "
+            "AND retirement.marker->'residents_retired'='true'::jsonb) "
             "OR (NOT (thread.metadata ? '_stateless_workspace_retirement_pending') "
             "AND retirement.marker->'permanent'='true'::jsonb "
             "AND retirement.marker->'cleanup_complete'='true'::jsonb)) "
@@ -50017,10 +52546,11 @@ class PostgresDB:
         replace the first-generation rule that nothing else ever existed.
 
         A woken Session's refused restore names its ``restored`` lineage: the
-        released Pod A it replaces (the binding still names A, and the restore
-        marker stays), A's settled suspension S whose restore claimed the
-        creation, and the clear D the wake wrote for A. D must still be the
-        owner's latest cleanup and none may be open, in place of that rule.
+        released Pod A it replaces (the binding still names A, or the claim A
+        was on, and the restore marker stays), A's settled suspension S whose
+        restore claimed the creation, and the clear D the wake wrote for A. D
+        must still be the owner's latest cleanup, name the claim the binding
+        names, and none may be open, in place of that rule.
         """
         from shared.session_retirement import (
             active_claim_authority,
@@ -50040,11 +52570,22 @@ class PostgresDB:
         workspace = metadata.get("workspace_container")
         binding = metadata.get("_workspace_binding")
         if restored is not None:
+            # The claim of a Session on a volume; the clear D is held against
+            # it below.
+            restored_pvc_uid = (
+                volume_uid_from_backing(binding.get("backing_id"))
+                if isinstance(binding, dict)
+                else None
+            )
             lineage_matches = bool(
                 isinstance(binding, dict)
                 and isinstance(workspace, dict)
                 and binding.get("backing_id")
-                == f"k8s-pod:{unpublished['namespace']}:{restored['replaces_uid']}"
+                == (
+                    f"k8s-pod:{unpublished['namespace']}:{restored['replaces_uid']}"
+                    if restored_pvc_uid is None
+                    else f"k8s-pvc:{unpublished['namespace']}:{restored_pvc_uid}"
+                )
                 and workspace.get("namespace") == unpublished["namespace"]
             )
         elif retained is None:
@@ -50092,15 +52633,15 @@ class PostgresDB:
             # including a container upgrade's (C1) served lite turns. A
             # Resumed Session, and a Session woken from its snapshot, has
             # served turns by definition.
-            upgrade_history = bool(
-                (
-                    retained is not None
-                    or restored is not None
-                    or workspace_upgrade_seed_from(metadata) is not None
-                )
-                and queue is not None
+            claims_finished = bool(
+                queue is not None
                 and queue["state"] != "leased"
                 and queue["leased_by"] is None
+            )
+            upgrade_history = claims_finished and (
+                retained is not None
+                or restored is not None
+                or workspace_upgrade_seed_from(metadata) is not None
             )
             if thread["status"] not in (
                 ("created", "active", "awaiting_user")
@@ -50111,7 +52652,7 @@ class PostgresDB:
                 and (
                     queue["unit_kind"] != "session_turn"
                     or queue["state"] == "leased"
-                    or (queue["lease_token"] != 0 and not upgrade_history)
+                    or (queue["lease_token"] != 0 and not claims_finished)
                 )
             ):
                 return None
@@ -50131,7 +52672,7 @@ class PostgresDB:
                 except RuntimeError:
                     return None
                 if (
-                    not upgrade_history
+                    not claims_finished
                     or active is None
                     or active[0] > queue["lease_token"]
                 ):
@@ -50213,6 +52754,8 @@ class PostgresDB:
                 )
                 or latest is None
                 or str(latest["id"]) != restored["clear_intent_id"]
+                or (None if latest["pvc_uid"] is None else str(latest["pvc_uid"]))
+                != restored_pvc_uid
                 or await conn.fetchval(
                     "SELECT EXISTS (SELECT 1 FROM "
                     "managed_repository_workspace_cleanup_intents "
@@ -50602,6 +53145,8 @@ class PostgresDB:
         initial_creation: dict[str, Any] | None = None,
         retained_startup_attention: dict[str, Any] | None = None,
         unpublished_creation: dict[str, Any] | None = None,
+        volume_missing_for: str | None = None,
+        uploads_may_refuse: bool = False,
         disposition: Literal["ended", "suspended"] = "ended",
         idle_wait_seconds: int | None = None,
     ) -> Dict[str, Any]:
@@ -50626,6 +53171,29 @@ class PostgresDB:
         "reason": ...}`` before any write unless the Session is idle in every
         sense the release needs. A later End or Delete takes a pending idle
         release over; a Delete makes it a permanent End.
+
+        A Delete also takes a pending soft End over, wherever it stopped. That
+        End may wait for good: for a cloud folder's uploads (nobody but a
+        person continues it there), for a Pod that does not answer, or for its
+        snapshot. A Pod that is gone without one settles it. An End of a
+        workspace that never started keeps its intent, and so does one the
+        clean-up works on right now: the caller refuses the Delete.
+
+        ``uploads_may_refuse``: the residents stage of this Delete can still
+        answer that files of a cloud folder are not uploaded, and the person
+        may then keep the Session. So it is an End (``permanent`` False in the
+        answer) until its residents are retired; Begin is asked again then.
+        Where it becomes a Delete, or the Session sleeps,
+        :class:`CloudFilesNotUploaded` stops it, with nothing of this Begin
+        written, if the Session's record names files that were not uploaded.
+
+        ``volume_missing_for`` names the released Pod whose files were on a
+        volume that is gone, so that no restore of it can run. An End of a
+        restore that was armed and asked for no Pod
+        (:meth:`_restore_without_its_volume_on_conn`) drops that creation and
+        retires the released Pod, as from the sleep; a Delete makes this End
+        first. A Delete after an End through a refused restore turns that
+        End's record into one of the released Pod.
         """
         if disposition not in ("ended", "suspended"):
             raise ValueError("stateless retirement disposition is unknown")
@@ -50636,6 +53204,7 @@ class PostgresDB:
             or initial_creation is not None
             or retained_startup_attention is not None
             or unpublished_creation is not None
+            or volume_missing_for is not None
             or type(idle_wait_seconds) is not int
             or idle_wait_seconds < 0
         ):
@@ -50651,6 +53220,16 @@ class PostgresDB:
             initial_creation is not None or retained_startup_attention is not None
         ):
             raise RuntimeError("one stateless End names one creation authority")
+        if volume_missing_for is not None:
+            volume_missing_for = _canonical_uuid_text(
+                volume_missing_for, label="released workspace runtime incarnation"
+            )
+            if (
+                initial_creation is not None
+                or retained_startup_attention is not None
+                or unpublished_creation is not None
+            ):
+                raise RuntimeError("one stateless End names one creation authority")
         from orchestrator.services.container_provisioner import (
             WORKSPACE_RUNTIME_INCARNATION_KEY,
         )
@@ -50849,6 +53428,35 @@ class PostgresDB:
                         "pending_permission": work["pending_permission"],
                     }
 
+                if (
+                    permanent
+                    and marker_pending
+                    and await self.finish_stateless_thread_workspace_retirement(
+                        thread_id, for_delete=True, _connection=conn
+                    )
+                ):
+                    # The clean-up finished the workspace of a soft End, maybe
+                    # without the snapshot that End still waits for. A Delete
+                    # needs none: it goes on as after a finished End.
+                    metadata = _strict_json_object(
+                        await conn.fetchval(
+                            "SELECT metadata FROM threads WHERE id = $1::uuid",
+                            thread_id,
+                        ),
+                        label="metadata",
+                    )
+                    settled = stateless_settled_retirement_authority(metadata)
+                    marker_pending = False
+
+                def _ask_for_files_not_uploaded() -> None:
+                    # The Delete takes the home folder. Raised, not answered:
+                    # nothing that this Begin wrote stays.
+                    if not uploads_may_refuse:
+                        return
+                    record = metadata.get("cloud_uploads_lost") or {}
+                    if record.get("folders"):
+                        raise CloudFilesNotUploaded(record["folders"])
+
                 if settled is not None:
                     if str(thread["status"] or "") != "ended":
                         raise RuntimeError(
@@ -50870,7 +53478,31 @@ class PostgresDB:
                         )
                     if disposition == "suspended":
                         return {"state": "busy", "reason": "not_waiting"}
-                    if permanent and settled["permanent"] is not True:
+                    upgrade = permanent and settled["permanent"] is not True
+                    if permanent and "restored" in (
+                        settled.get("unpublished_creation") or {}
+                    ):
+                        restored = settled["unpublished_creation"]["restored"]
+                        if (
+                            volume_missing_for is None
+                            or restored["replaces_uid"] != volume_missing_for
+                            or volume_uid_from_backing(settled.get("backing_id"))
+                            is None
+                        ):
+                            raise RuntimeError(
+                                "a refused restore's End has files to keep"
+                            )
+                        # Nothing is left to resume: the released Pod is
+                        # retired as after an End from its sleep.
+                        settled = {
+                            key: value
+                            for key, value in settled.items()
+                            if key != "unpublished_creation"
+                        }
+                        settled["runtime_incarnation"] = volume_missing_for
+                        upgrade = True
+                    if upgrade:
+                        _ask_for_files_not_uploaded()
                         settled = {**settled, "permanent": True}
                         metadata = dict(metadata)
                         metadata["_stateless_workspace_retirement_settled"] = settled
@@ -50926,6 +53558,9 @@ class PostgresDB:
                         "retry": True,
                     }
 
+                def _permanent_now(residents_left: bool) -> bool:
+                    return permanent and not (uploads_may_refuse and residents_left)
+
                 if marker_pending:
                     if queue is not None and str(queue["state"] or "") != "done":
                         raise RuntimeError(
@@ -50971,6 +53606,8 @@ class PostgresDB:
                             "pending stateless retirement claimant proof disagrees "
                             "with the unresolved-loss ledger"
                         )
+                    permanent_now = _permanent_now(not retirement["residents_retired"])
+                    was_permanent = retirement["permanent"] is True
                     if disposition == "ended" and pending_disposition == "suspended":
                         # End or Delete takes a pending idle release over and
                         # continues from the acknowledgements it recorded.
@@ -50982,9 +53619,27 @@ class PostgresDB:
                                 return _busy(work)
                         retirement = (
                             await self._take_over_stateless_idle_release_on_conn(
-                                conn, thread_id, metadata, permanent=permanent
+                                conn, thread_id, metadata, permanent=permanent_now
                             )
                         )
+                    elif (
+                        permanent_now
+                        and retirement["permanent"] is False
+                        # An End of a workspace that never started has no
+                        # cloud folder and no snapshot, and the reaper
+                        # finishes it.
+                        and "initial_creation" not in retirement
+                        and "retained_startup_attention" not in retirement
+                        and "unpublished_creation" not in retirement
+                    ):
+                        retirement = (
+                            await self._make_stateless_end_permanent_on_conn(
+                                conn, thread_id
+                            )
+                            or retirement
+                        )
+                    if permanent_now and not was_permanent:
+                        _ask_for_files_not_uploaded()
                     if retirement["permanent"] is False and disposition == "ended":
                         await self._terminalize_live_session_subagents_for_retirement(
                             conn,
@@ -51080,6 +53735,22 @@ class PostgresDB:
                     or workspace.get(WORKSPACE_RUNTIME_INCARNATION_KEY)
                 )
                 runtime_incarnation = workspace.get(WORKSPACE_RUNTIME_INCARNATION_KEY)
+                if volume_missing_for is not None:
+                    if permanent or not await self._restore_without_its_volume_on_conn(
+                        conn, thread, released=volume_missing_for
+                    ):
+                        raise RuntimeError(
+                            "a restore without its volume changed before its End"
+                        )
+                    # The released Pod is what this End retires; the creation
+                    # that was to replace it asked for no Pod.
+                    runtime_incarnation = volume_missing_for
+                    await conn.execute(
+                        "UPDATE threads SET metadata = "
+                        "metadata #- $2::text[] WHERE id = $1::uuid",
+                        thread_id,
+                        ["workspace_container", _STATELESS_RUNTIME_CREATION_KEY],
+                    )
                 physical_without_runtime = bool(
                     workspace_has_physical_authority and not runtime_incarnation
                 )
@@ -51299,6 +53970,11 @@ class PostgresDB:
                 # residents before either snapshot or destructive pod/PVC
                 # deletion; exact runtime absence is the only shortcut.
                 resident_cleanup_required = shell_retirement_required
+                permanent_now = _permanent_now(resident_cleanup_required)
+                # Its folders were stopped when it fell asleep: nothing new
+                # will be known, so it can go on sleeping.
+                if permanent_now or thread["status"] == "suspended":
+                    _ask_for_files_not_uploaded()
                 marker = {
                     "terminal_token": terminal_token,
                     "previous_lease_token": (
@@ -51312,12 +53988,10 @@ class PostgresDB:
                     "resident_cleanup_required": resident_cleanup_required,
                     "residents_retired": not resident_cleanup_required,
                     "remote_retired": not shell_retirement_required,
-                    "permanent": bool(permanent),
+                    "permanent": bool(permanent_now),
                     "workspace_absence_proven": bool(workspace_absence_proven),
                     "workspace_generation": binding.get("generation"),
-                    "runtime_incarnation": workspace.get(
-                        WORKSPACE_RUNTIME_INCARNATION_KEY
-                    ),
+                    "runtime_incarnation": runtime_incarnation,
                     "host_key_fingerprint": binding.get("ssh_host_key_fingerprint"),
                     "endpoint_generation": workspace.get(
                         CANVAS_WORKSPACE_GENERATION_KEY
@@ -51347,7 +54021,7 @@ class PostgresDB:
                         "ssh_host_key_fingerprint": marker["host_key_fingerprint"],
                         "recorded_at": recorded_at.isoformat(),
                     }
-                if not permanent and disposition == "ended":
+                if not permanent_now and disposition == "ended":
                     await self._terminalize_live_session_subagents_for_retirement(
                         conn,
                         parent_thread_id=thread_id,
@@ -51483,7 +54157,7 @@ class PostgresDB:
                     "resident_cleanup_required": resident_cleanup_required,
                     "resident_acknowledged": marker["residents_retired"],
                     "remote_acknowledged": marker["remote_retired"],
-                    "permanent": bool(permanent),
+                    "permanent": bool(permanent_now),
                     "workspace_absence_proven": bool(workspace_absence_proven),
                     "retry": False,
                     "queue_state": queue_state,
@@ -51517,6 +54191,7 @@ class PostgresDB:
         from orchestrator.services.workspace_access_leases import (
             read_access_state_on_conn,
         )
+        from shared.session_submission_guard import pending_humans
 
         if status != "awaiting_user":
             return "not_waiting"
@@ -51543,7 +54218,9 @@ class PostgresDB:
             or not workspace.get(_STATELESS_RUNTIME_INCARNATION_KEY)
             or workspace.get("_snapshot_restore_required") is True
             or _STATELESS_RUNTIME_CREATION_KEY in workspace
-            or not str(binding.get("backing_id") or "").startswith("k8s-pod:")
+            or not str(binding.get("backing_id") or "").startswith(
+                ("k8s-pod:", "k8s-pvc:")
+            )
         ):
             return "not_releasable"
         # Officer and conference Sessions are never released, whoever asks:
@@ -51566,6 +54243,10 @@ class PostgresDB:
             thread_id,
         ):
             return "subagents"
+        # Asleep, a pending follow-up would refuse the message that wakes the
+        # Session, and its own Resume would be refused too.
+        if await pending_humans(conn, thread_id):
+            return "follow_ups"
         access = await read_access_state_on_conn(
             conn, owner_kind="thread", owner_id=thread_id
         )
@@ -51657,6 +54338,68 @@ class PostgresDB:
         retirement = stateless_retirement_authority(state)
         if retirement is None:
             raise RuntimeError("stateless idle release takeover lost its marker")
+        return retirement
+
+    async def _make_stateless_end_permanent_on_conn(
+        self, conn: Any, thread_id: str
+    ) -> dict[str, Any] | None:
+        """A Delete takes a pending soft End over, in place, wherever it stopped.
+
+        Only the intent changes: the marker's token, the claimants it waits
+        for and its acknowledgements stay, and the Delete goes on with them.
+        The workspace cleanup that the End's transition admitted to preserve
+        the volume reclaims it now, as that transition itself promotes a
+        cleanup admitted before it. None, and nothing written, while the
+        clean-up works on it: that finishes the End.
+        """
+        from shared.session_retirement import stateless_retirement_authority
+
+        # Only tried, as in that transition: the clean-up takes the thread's
+        # row, which this transaction has, after its own lock.
+        if not await conn.fetchval(
+            "SELECT pg_try_advisory_xact_lock(hashtextextended($1, 0))",
+            _workspace_runtime_mutation_lock_name(
+                "thread", UUID(thread_id), "workspace_container"
+            ),
+        ):
+            return None
+        state = await conn.fetchval(
+            """
+            UPDATE threads
+               SET metadata = jsonb_set(
+                       metadata,
+                       '{_stateless_claim_retirement,permanent}',
+                       'true'::jsonb,
+                       false)
+             WHERE id = $1::uuid
+               AND execution_lane = 'stateless'
+               AND status = 'ended'
+               AND metadata #> '{_stateless_workspace_retirement_pending}'
+                   = 'true'::jsonb
+               AND metadata #> '{_stateless_claim_retirement,permanent}'
+                   = 'false'::jsonb
+            RETURNING metadata
+            """,
+            thread_id,
+        )
+        if state is None:
+            raise RuntimeError("stateless End takeover lost thread authority")
+        retirement = stateless_retirement_authority(state)
+        if retirement is None:
+            raise RuntimeError("stateless End takeover lost its marker")
+        await conn.execute(
+            "UPDATE managed_repository_workspace_cleanup_intents "
+            "SET resource_policy = 'terminal_reclaim', "
+            "reclaim_shared_resources = TRUE, "
+            "terminal_queue_token = $3, next_attempt_at = now() "
+            "WHERE owner_kind = 'thread' AND owner_id = $1::uuid "
+            "AND scope = 'workspace_container' "
+            "AND runtime_incarnation::text = $2 "
+            "AND target_disposition = 'deleted' AND settled_at IS NULL",
+            thread_id,
+            retirement["runtime_incarnation"],
+            retirement["terminal_token"],
+        )
         return retirement
 
     async def mark_stateless_thread_idle_release_process_stage(
@@ -51758,9 +54501,9 @@ class PostgresDB:
         a full wait passes before it can be released again, and its magic-link
         extension count restarts as every wake restarts it), without an agent;
         no message, no input and no queue change. The caller schedules the
-        ensure, which restores the workspace's files into a new Pod. True only
-        for the asleep shape of a stateless ``k8s-pod`` Session with no pending
-        retirement.
+        ensure, which brings the workspace's files back into a new Pod (from
+        its snapshot, or on its volume). True only for the asleep shape of a
+        stateless Session in a Kubernetes Pod with no pending retirement.
         """
         async with self.acquire() as conn:
             woken = await conn.fetchval(
@@ -51778,7 +54521,8 @@ class PostgresDB:
                        = 'true'::jsonb
                    AND metadata->'workspace_container'->>'_runtime_incarnation'
                        IS NOT NULL
-                   AND metadata->'_workspace_binding'->>'backing_id' LIKE 'k8s-pod:%'
+                   AND metadata->'_workspace_binding'->>'backing_id'
+                       LIKE ANY (ARRAY['k8s-pod:%', 'k8s-pvc:%'])
                 RETURNING id
                 """,
                 thread_id,
@@ -52675,13 +55419,22 @@ class PostgresDB:
         *,
         expected_retained_startup_attention: dict[str, Any] | None = None,
         expected_terminal_token: int | None = None,
+        for_delete: bool = False,
+        _connection: Any | None = None,
     ) -> bool:
-        """Replace a proven soft-retirement fence with a durable tombstone."""
+        """Replace a proven soft-retirement fence with a durable tombstone.
+
+        ``for_delete``, inside the Delete's own transaction, also accepts a
+        workspace that is gone without the snapshot its End needed; the
+        tombstone says that there is none.
+        """
         from shared.session_retirement import (
             stateless_retirement_release_authorized,
         )
 
-        async with self.acquire() as conn:
+        async with (
+            self.acquire() if _connection is None else nullcontext(_connection)
+        ) as conn:
             async with conn.transaction():
                 thread = await conn.fetchrow(
                     "SELECT id, runtime_generation, status::text AS status, execution_lane, metadata "
@@ -52835,6 +55588,7 @@ class PostgresDB:
                     isinstance(backing_id, str)
                     and backing_id.startswith("k8s-pod:")
                     and snapshot_proof is not True
+                    and not for_delete
                 ):
                     return False
                 settled = {
@@ -52967,7 +55721,11 @@ class PostgresDB:
         return True
 
     async def resume_thread(self, thread_id: str) -> bool:
-        """Resume a thread and revive only its durably pending session work."""
+        """Resume a thread and revive only its durably pending session work.
+
+        Raises ``SessionArchiveExpired`` for a stateless Session whose files
+        were only in an archive the retention clean-up has removed.
+        """
         async with self.acquire() as conn:
             async with conn.transaction():
                 from orchestrator.services.manifest_execution_retirement import (
@@ -53044,6 +55802,21 @@ class PostgresDB:
                     ):
                         return False
                     settled_backing = settled.get("backing_id")
+                    snapshot = metadata.get("snapshot")
+                    if (
+                        settled["snapshot_restore_required"] is True
+                        and str(settled_backing or "").startswith("k8s-pod:")
+                        and isinstance(snapshot, dict)
+                        and snapshot.get("status") == "gc_deleted"
+                    ):
+                        # The clean-up claims an archive under this row lock
+                        # (mark_snapshot_expired), so it cannot go after this
+                        # check. A Session on a volume needs no archive.
+                        from orchestrator.services.snapshot_retention import (
+                            SessionArchiveExpired,
+                        )
+
+                        raise SessionArchiveExpired(thread_id)
                     workspace = metadata.get("workspace_container")
                     physical_workspace = bool(
                         isinstance(workspace, dict)
@@ -53084,10 +55857,13 @@ class PostgresDB:
                             return False
                         if (
                             restore_required
-                            and str(settled_backing or "").startswith("k8s-pod:")
+                            and str(settled_backing or "").startswith(
+                                ("k8s-pod:", "k8s-pvc:")
+                            )
                             and settled["runtime_incarnation"] is not None
                         ):
-                            # End captured this Pod's strict snapshot and
+                            # End kept this Pod's files (its strict snapshot,
+                            # or the volume the Session was asleep on) and
                             # settled its deletion. Name the Pod, so that the
                             # restore takes only that settled deletion as the
                             # proof the Pod is gone.
@@ -53120,6 +55896,21 @@ class PostgresDB:
                         # deadline were an earlier restore's; this one counts
                         # its own.
                         next_workspace.pop(_RESTORE_START_TIMEOUTS_KEY, None)
+                        next_workspace.pop(RESTORE_VOLUME_MISSING_KEY, None)
+                        if (
+                            resume_replaces_uid is not None
+                            and volume_uid_from_backing(settled_backing) is not None
+                            and await self._stateless_end_restore_predecessor_on_conn(
+                                conn,
+                                thread["id"],
+                                metadata,
+                                next_workspace,
+                                expected_runtime=resume_replaces_uid,
+                            )
+                            is None
+                        ):
+                            # A restore armed now could never create its Pod.
+                            raise SavedVolumeUnproven(thread_id)
                         resume_creation_mode = (
                             "restore" if restore_required else "create"
                         )
@@ -53774,7 +56565,7 @@ class PostgresDB:
                     thread_uuid,
                 )
                 if unfinished_memory:
-                    raise RuntimeError(
+                    raise SessionMemoryEffectsPending(
                         "permanent thread delete waits for final-memory extraction"
                     )
                 # Thread row first, then its jobs. Wake claim/finish/release
@@ -54553,11 +57344,16 @@ class PostgresDB:
     async def mark_stuck_working_agents_ready(self) -> int:
         """Reset agents whose self-reported status is internally inconsistent.
 
-        An agent reporting ``status='working'`` while ``current_job_id IS NULL``
-        is in a state that no normal lifecycle transition can produce — the
-        heartbeat handler updates status and current_job_id atomically, so an
-        agent without a job should be 'ready', not 'working'. Flip the row to
+        An agent reporting ``status='working'`` without naming a job is in a
+        state that no normal lifecycle transition can produce — the heartbeat
+        handler updates status and current_job_id atomically, so an agent
+        without a job should be 'ready', not 'working'. Flip the row to
         'ready' so the dispatcher can use the slot.
+
+        An empty ``current_job_id`` alone does not say that: deleting a job
+        empties it at once, while the agent's process works on until it hears
+        of it. Such an agent answers the next job with 409, so it stays
+        'working' until its own heartbeat names no job any more.
 
         Defense in depth for ``_reset_to_idle()`` failures (heartbeat that
         never landed, exception during cleanup, agent process crash mid-
@@ -54574,7 +57370,9 @@ class PostgresDB:
                 SET status = 'ready'
                 WHERE status = 'working'
                   AND current_job_id IS NULL
-                """
+                  AND metadata->>$1::text IS NULL
+                """,
+                REPORTED_JOB_METADATA_KEY,
             )
         if result.startswith("UPDATE "):
             return int(result.split()[1])
@@ -54766,6 +57564,17 @@ class PostgresDB:
                           SELECT 1 FROM threads AS thread
                           WHERE thread.agent_id = agent.id
                       )
+                      AND NOT EXISTS (
+                          -- It was stopped with the VM of this Job, whose wake
+                          -- names it. PostgreSQL refuses to take the name away
+                          -- (guard_open_pinned_job_idle), and with it this whole
+                          -- batch.
+                          SELECT 1 FROM vm_idle_operations AS idle
+                          JOIN jobs AS job ON job.id = idle.owner_id
+                          WHERE idle.release_kind = 'pinned_job'
+                            AND idle.closed_at IS NULL
+                            AND job.assigned_agent_id = agent.id
+                      )
                     """,
                     str(retention_hours),
                 )
@@ -54794,6 +57603,13 @@ class PostgresDB:
                       AND NOT EXISTS (
                           SELECT 1 FROM threads AS thread
                           WHERE thread.agent_id = agents.id
+                      )
+                      AND NOT EXISTS (
+                          SELECT 1 FROM vm_idle_operations AS idle
+                          JOIN jobs AS job ON job.id = idle.owner_id
+                          WHERE idle.release_kind = 'pinned_job'
+                            AND idle.closed_at IS NULL
+                            AND job.assigned_agent_id = agents.id
                       )
                     """,
                     candidate_ids,
@@ -55207,6 +58023,7 @@ class PostgresDB:
         """Map a ``thread_messages`` row to the cockpit display shape."""
         return {
             "id": str(row["id"]),
+            **({"seq": str(row["seq"])} if "seq" in row else {}),
             "role": row["role"],
             "content": row["content"],
             "tool_calls": json.loads(row["tool_calls"]) if row["tool_calls"] else None,
@@ -55216,6 +58033,17 @@ class PostgresDB:
             "thinking": row["thinking"],
             "created_at": row["created_at"].isoformat() if row["created_at"] else None,
         }
+
+    # Keep timestamp cursors for paging. Expose the actual consuming turn
+    # and a lossless seq so two pages can be merged in conversation order.
+    _THREAD_HISTORY_SELECT = """
+        SELECT message.id, role, content, tool_calls,
+               COALESCE(delivery.admitted_turn_number, message.turn_number)
+                    AS turn_number,
+               metrics, tool_call_id, thinking, created_at, seq
+        FROM thread_messages AS message
+        LEFT JOIN thread_input_deliveries AS delivery ON delivery.message_id = message.id
+    """
 
     async def get_thread_messages_history(
         self,
@@ -55238,14 +58066,13 @@ class PostgresDB:
         read still used by the MCP inspection tool. For backfill / reconnect
         catch-up use ``get_thread_messages_page``.
 
-        Ordering is ``created_at ASC`` with ``turn_number, id`` tiebreakers so
-        parallel tool calls written in the same instant stay deterministic.
+        Timestamp ties use seq, including corrections picked up in one batch.
         """
         query = (
-            "SELECT id, role, content, tool_calls, turn_number, metrics, "
-            "tool_call_id, thinking, created_at FROM thread_messages "
-            "WHERE thread_id = $1 AND rewound_at IS NULL "
-            "ORDER BY created_at ASC, turn_number ASC, id ASC"
+            f"{self._THREAD_HISTORY_SELECT} "
+            "WHERE message.thread_id = $1 AND rewound_at IS NULL "
+            f"AND {INCLUDED_CORRECTION_SQL} "
+            "ORDER BY created_at ASC, seq ASC"
         )
         params: List[Any] = [thread_id]
         if limit is not None:
@@ -55319,21 +58146,25 @@ class PostgresDB:
                     "SELECT pg_advisory_xact_lock(hashtext($1))",
                     f"thread_rewind:{thread_id}",
                 )
-                swept = await conn.fetchval(
-                    """
-                    WITH swept AS (
-                        UPDATE thread_messages
-                        SET rewound_at = now()
-                        WHERE thread_id = $1
-                          AND seq >= $2
-                          AND rewound_at IS NULL
-                        RETURNING 1
-                    )
-                    SELECT COUNT(*) FROM swept
-                    """,
+                # Revalidate detached ownership after taking the same thread
+                # lock used by admission, attach and both live rewind paths.
+                if not await conn.fetchval(
+                    "SELECT 1 FROM threads WHERE id=$1 AND execution_lane='pinned' "
+                    "AND (agent_id IS NULL OR status IN ('suspended','ended')) "
+                    "AND runtime_attach_token IS NULL AND runtime_retirement_token IS NULL "
+                    "FOR UPDATE",
+                    thread_id,
+                ):
+                    raise UnsafeRewind("Session is no longer detached")
+                if await conn.fetchval(
+                    SESSION_MEMORY_REWIND_GUARD_SQL + " FOR UPDATE OF effect",
                     thread_id,
                     from_seq,
-                )
+                ):
+                    raise UnsafeRewind("Rewind waits for final-memory extraction")
+                swept = await conn.fetchval(REWIND_SWEEP_SQL, thread_id, from_seq)
+                if not swept:
+                    raise UnsafeRewind("Rewind target changed or has pending work")
                 row = await conn.fetchrow(
                     """
                     INSERT INTO thread_rewinds
@@ -55346,15 +58177,12 @@ class PostgresDB:
                     actor,
                     swept or 0,
                 )
-                surviving_turn = await conn.fetchval(
-                    """
-                    SELECT COALESCE(MAX(turn_number), 0)
-                    FROM thread_messages
-                    WHERE thread_id = $1
-                      AND rewound_at IS NULL
-                      AND role NOT IN ('summary', 'error')
-                    """,
+                surviving_turn = await conn.fetchval(SURVIVING_TURN_SQL, thread_id)
+                await conn.execute(
+                    "UPDATE threads SET conversation_revision=conversation_revision+1, "
+                    "total_turns=$2 WHERE id=$1",
                     thread_id,
+                    int(surviving_turn or 0),
                 )
                 # Keep the durable extraction cursor on the surviving
                 # transcript in this same commit. An absent row means no
@@ -55409,7 +58237,11 @@ class PostgresDB:
         rows exist beyond the window in the paging direction (older for
         ``before``, newer for ``after``).
         """
-        clauses = ["thread_id = $1", "rewound_at IS NULL"]
+        clauses = [
+            "message.thread_id = $1",
+            "rewound_at IS NULL",
+            INCLUDED_CORRECTION_SQL,
+        ]
         params: List[Any] = [thread_id]
         if before is not None:
             params.append(before)
@@ -55422,16 +58254,8 @@ class PostgresDB:
         else:
             descending = False
 
-        order = (
-            "created_at DESC, turn_number DESC, id DESC"
-            if descending
-            else "created_at ASC, turn_number ASC, id ASC"
-        )
-        query = (
-            "SELECT id, role, content, tool_calls, turn_number, metrics, "
-            "tool_call_id, thinking, created_at FROM thread_messages "
-            f"WHERE {' AND '.join(clauses)} ORDER BY {order}"
-        )
+        order = "created_at DESC, seq DESC" if descending else "created_at ASC, seq ASC"
+        query = f"{self._THREAD_HISTORY_SELECT} WHERE {' AND '.join(clauses)} ORDER BY {order}"
         if limit is not None:
             params.append(limit + 1)  # probe one extra row to detect has_more
             query += f" LIMIT ${len(params)}"
@@ -55454,18 +58278,15 @@ class PostgresDB:
         self, thread_id: str, *, conn: Any | None = None
     ) -> int:
         """Get total message count for a thread."""
+        query = (
+            "SELECT COUNT(*) FROM thread_messages AS message "
+            "WHERE thread_id = $1 AND rewound_at IS NULL "
+            f"AND {INCLUDED_CORRECTION_SQL}"
+        )
         if conn is None:
             async with self.acquire() as acquired:
-                return await acquired.fetchval(
-                    "SELECT COUNT(*) FROM thread_messages "
-                    "WHERE thread_id = $1 AND rewound_at IS NULL",
-                    thread_id,
-                )
-        return await conn.fetchval(
-            "SELECT COUNT(*) FROM thread_messages "
-            "WHERE thread_id = $1 AND rewound_at IS NULL",
-            thread_id,
-        )
+                return await acquired.fetchval(query, thread_id)
+        return await conn.fetchval(query, thread_id)
 
     async def update_thread_tokens(self, thread_id: str, tokens: int) -> None:
         """Increment total token usage for a thread."""
@@ -55556,7 +58377,7 @@ class PostgresDB:
                 SELECT id, name, tool_name, description, type, connection_url, credentials,
                        config, cli_hint, default_branch, job_id, created_by, is_global,
                        read_only, scope_mode, auto_attach, policy_revision,
-                       managed_key, created_at, updated_at
+                       managed_key, created_at, updated_at, mcp_tool_selection(id) AS tool_selection
                 FROM datasources
                 {where_clause}
                 ORDER BY created_at DESC
@@ -55735,6 +58556,7 @@ class PostgresDB:
                        d.config, d.cli_hint, d.default_branch, d.job_id,
                        d.created_by, d.is_global, d.read_only, d.scope_mode,
                        d.auto_attach, d.policy_revision, d.managed_key,
+                       mcp_tool_selection(d.id) AS tool_selection,
                        d.created_at, d.updated_at,
                        CASE
                            WHEN $3::boolean OR (
@@ -56043,7 +58865,7 @@ class PostgresDB:
                 SELECT id, name, tool_name, description, type, connection_url, credentials,
                        config, cli_hint, default_branch, job_id, created_by, is_global,
                        read_only, scope_mode, auto_attach, policy_revision,
-                       managed_key, created_at, updated_at
+                       managed_key, created_at, updated_at, mcp_tool_selection(id) AS tool_selection
                 FROM datasources
                 WHERE id = $1
                 """,
@@ -56104,6 +58926,28 @@ class PostgresDB:
                 """
             )
         return [dict(row) for row in rows]
+
+    async def list_projects_without_memory_connector(self) -> List[Dict[str, Any]]:
+        """``id``, ``name`` and ``owner_id`` (the earliest-added owner) of every
+        project whose memory connector was not made yet."""
+        async with self.acquire() as conn:
+            rows = await conn.fetch(
+                """
+                SELECT p.id, p.name,
+                       (SELECT pm.user_id FROM project_members pm
+                         WHERE pm.project_id = p.id AND pm.role = 'owner'
+                         ORDER BY pm.added_at, pm.user_id LIMIT 1) AS owner_id
+                FROM projects p
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM datasources d
+                    WHERE d.managed_key = 'project-memory:' || p.id::text)
+                ORDER BY p.id
+                """
+            )
+        return [
+            {**dict(row), "owner_id": str(row["owner_id"]) if row["owner_id"] else None}
+            for row in rows
+        ]
 
     async def get_native_project_kb_datasource_ref(
         self, project_id: str
@@ -56220,6 +59064,7 @@ class PostgresDB:
         driver_registration_id: str | None = None,
         managed_key: str | None = None,
         tool_name: str | None = None,
+        tool_selection: dict | None = None,
     ) -> Dict[str, Any] | None:
         """Create a new datasource.
 
@@ -56326,6 +59171,10 @@ class PostgresDB:
                 if row is None:
                     return None
                 datasource_uuid = row["id"]
+                if tool_selection is not None:
+                    await _write_tool_selection(
+                        conn, datasource_uuid, tool_selection, creating=True
+                    )
                 if driver_registration_id is not None:
                     # Locked against a delete or disable racing this create.
                     usable = await conn.fetchval(
@@ -56377,6 +59226,17 @@ class PostgresDB:
                         datasource_uuid,
                     )
 
+        from shared.connectors.builtin import spec_for_type
+
+        spec = spec_for_type(ds_type)
+        if spec and "mcp_client" in spec.delivery_forms:
+            row = {
+                **row,
+                "tool_selection": {
+                    **(tool_selection or {"mode": "all", "names": []}),
+                    "revision": 1,
+                },
+            }
         return _datasource_row_to_dict(row)
 
     @_writes_connector()
@@ -56394,6 +59254,7 @@ class PostgresDB:
         read_only: bool | None = None,
         authority_project_scope_id: str | None = None,
         tool_name: Any = TOOL_NAME_UNCHANGED,
+        tool_selection: dict | None = None,
     ) -> bool:
         """Update a datasource.
 
@@ -56490,6 +59351,8 @@ class PostgresDB:
             updates.append(f"tool_name = ${param_count}")
             values.append(tool_name)
 
+        if tool_selection is not None:
+            updates.append("updated_at = now()")
         if not updates:
             return False
 
@@ -56554,6 +59417,8 @@ class PostgresDB:
                             "Connector mutation exceeds the caller's project scope"
                         )
                 result = await conn.execute(query, *values)
+                if result == "UPDATE 1" and tool_selection is not None:
+                    await _write_tool_selection(conn, uuid_val, tool_selection)
                 if result == "UPDATE 1" and note_content_changed:
                     await conn.execute(
                         """
@@ -56642,6 +59507,7 @@ class PostgresDB:
         authority_is_admin: bool = False,
         authority_project_scope_id: str | None = None,
         tool_name: Any = TOOL_NAME_UNCHANGED,
+        tool_selection: dict | None = None,
     ) -> Dict[str, Any] | None:
         """Atomically update connector content, policy, and project links.
 
@@ -56905,13 +59771,15 @@ class PostgresDB:
                         datasource_uuid,
                     )
 
+                if tool_selection is not None:
+                    await _write_tool_selection(conn, datasource_uuid, tool_selection)
                 updated = await conn.fetchrow(
                     """
                     SELECT id, name, tool_name, description, type, connection_url,
                            credentials, config, job_id, cli_hint,
                            default_branch, created_by, is_global, read_only,
                            scope_mode, auto_attach, policy_revision,
-                           created_at, updated_at
+                           created_at, updated_at, mcp_tool_selection(id) AS tool_selection
                     FROM datasources
                     WHERE id = $1
                     """,
@@ -57052,6 +59920,9 @@ class PostgresDB:
                         await revoke_connector_driver_identities(
                             conn, connector_id=str(uuid_val), reason="connector_deleted"
                         )
+                        from orchestrator.services.live.store import delete_line_talks
+
+                        await delete_line_talks(conn, uuid_val)
                     result = await conn.execute(
                         "DELETE FROM datasources WHERE id = $1",
                         uuid_val,
@@ -57202,6 +60073,8 @@ class PostgresDB:
                     d.cli_hint, d.default_branch, d.read_only,
                     d.created_by, d.is_global, d.scope_mode, d.auto_attach,
                     d.policy_revision, d.created_at, d.updated_at,
+                    mcp_tool_selection(d.id) AS tool_selection,
+                    extract(epoch from statement_timestamp())::float8 + 30 AS selection_expires_at,
                     pd.read_only AS project_read_only,
                     pd.description AS _project_note
                 FROM job_datasources jd
@@ -57281,6 +60154,8 @@ class PostgresDB:
                     d.cli_hint, d.default_branch, d.read_only,
                     d.created_by, d.is_global, d.scope_mode, d.auto_attach,
                     d.policy_revision, d.created_at, d.updated_at,
+                    mcp_tool_selection(d.id) AS tool_selection,
+                    extract(epoch from statement_timestamp())::float8 + 30 AS selection_expires_at,
                     project_policy.read_only AS project_read_only,
                     project_policy.note AS _project_note,
                     CASE WHEN {native_project} IS NOT NULL THEN (
@@ -57963,6 +60838,7 @@ class PostgresDB:
 
         return [_datasource_row_to_dict(row) for row in rows]
 
+    @_writes_connector()
     async def update_project_datasource(
         self,
         project_id: str,
@@ -59034,12 +61910,15 @@ class PostgresDB:
         token_hash: str,
         token_prefix: str,
         last_four: str,
+        allow_admin_scope: bool,
     ) -> Dict[str, Any] | None:
         """Issue a successor for a PAT, name+scopes+expiry inherited.
 
         Sets ``old.superseded_by = new.id``. The old row stays valid for
         24h (cleanup loop revokes it). Returns the new row, or None if
         the old token wasn't found / belonged to another user / wrong kind.
+        Raises ``PermissionError`` and stores nothing when the old token
+        holds ``admin`` and ``allow_admin_scope`` is false.
         """
         async with self.acquire() as conn:
             async with conn.transaction():
@@ -59055,6 +61934,8 @@ class PostgresDB:
                 )
                 if not old:
                     return None
+                if not allow_admin_scope and "admin" in (old["scopes"] or []):
+                    raise PermissionError("the source token holds the admin scope")
                 new = await conn.fetchrow(
                     """
                     INSERT INTO auth_tokens (user_id, name, token_hash,
@@ -60176,6 +63057,10 @@ class PostgresDB:
         is_admin: bool = False,
     ) -> Dict[str, Any] | None:
         """Return an expert only when the principal may select it."""
+        try:
+            wanted = UUID(str(expert_id))
+        except ValueError:
+            return None  # the caller's text; a value that is no id names no expert
         proj = [UUID(str(p)) for p in (project_ids or [])]
         row = await self.fetchrow(
             """
@@ -60192,7 +63077,7 @@ class PostgresDB:
                 )
               )
             """,
-            UUID(str(expert_id)),
+            wanted,
             UUID(str(user_id)),
             proj,
             is_admin,
@@ -60835,7 +63720,8 @@ class PostgresDB:
         """Live references that block deletion (decision 15).
 
         Active threads, pending/unstarted jobs, pinned automations, and default
-        pointers must be repointed first. Finished/running jobs never block
+        pointers must be repointed first, and for a voice the live automations
+        and the experts that speak with it. Finished/running jobs never block
         because their resolved config is already frozen.
         """
         blockers: List[Dict[str, Any]] = []
@@ -60912,7 +63798,10 @@ class PostgresDB:
             }
             for d in project_defaults
         ]
-        return blockers
+        from orchestrator.services.live.voice_uses import uses_of_voice
+
+        # A voice is named elsewhere: by live automations and by rosters.
+        return blockers + await uses_of_voice(self, str(expert_id))
 
     async def delete_expert(self, expert_id: str) -> bool:
         from orchestrator.services.manifest_store import ManifestStore
@@ -61461,7 +64350,8 @@ class PostgresDB:
                 return dict(row)
 
     async def delete_system_llm_endpoint(self, endpoint_id: str) -> bool:
-        """Delete a system endpoint (cascades to model rows)."""
+        """Delete a system endpoint. The catalog rows that name it as their
+        ``provider_ref`` stay: no foreign key or trigger links them."""
         async with self.acquire() as conn:
             result = await conn.execute(
                 """
@@ -61554,13 +64444,10 @@ class PostgresDB:
                 out.append(c)
         if not out:
             raise ValueError("capabilities must be non-empty")
-        for exclusive in ("live_voice", "image_generation"):
-            if exclusive in out and len(out) > 1:
-                # A live voice model is bound by a phone-line connector only;
-                # an image model by the generate_image tool only.
-                raise ValueError(
-                    f"{exclusive} must be the only capability of a catalog row"
-                )
+        from orchestrator.schemas.model_catalog import exclusive_capability_problem
+
+        if problem := exclusive_capability_problem(out):
+            raise ValueError(problem)
         return out
 
     async def list_models(
@@ -61786,6 +64673,41 @@ class PostgresDB:
             )
         return self._row_to_model(row) if row else None
 
+    async def set_embedding_dimensions(
+        self, row: Dict[str, Any], dimensions: int, *, endpoint: Dict[str, Any] | None
+    ) -> None:
+        """Save a probe only while the model and endpoint still match the request.
+
+        A refusal belongs to this capability alone. Keep the last valid length
+        in the settings until a successful measurement replaces it.
+        """
+        async with self.acquire() as conn:
+            await conn.execute(
+                """
+                UPDATE models m
+                   SET embedding_refused = $4,
+                       params_json = CASE WHEN $4 THEN params_json ELSE
+                           jsonb_set(COALESCE(params_json, '{}'::jsonb), '{embedding}',
+                               COALESCE(params_json->'embedding', '{}'::jsonb)
+                               || jsonb_build_object('dimensions', $3::int)) END,
+                       updated_at = CURRENT_TIMESTAMP
+                 WHERE id = $1 AND updated_at IS NOT DISTINCT FROM $2
+                   AND capabilities && ARRAY['embedding', 'media_embedding']::text[]
+                   AND (provider_kind = 'system' OR EXISTS (
+                       SELECT FROM llm_endpoints e
+                        WHERE e.id::text = m.provider_ref AND e.user_id IS NULL
+                          AND e.base_url = $5 AND e.updated_at IS NOT DISTINCT FROM $6
+                        FOR SHARE
+                   ))
+                """,
+                row["id"],
+                row["updated_at"],
+                dimensions,
+                dimensions > VECTOR_SIZE,
+                endpoint["base_url"] if endpoint else None,
+                endpoint["updated_at"] if endpoint else None,
+            )
+
     async def delete_model(self, model_id: str) -> bool:
         """Hard-delete a catalog row. Callers warn on referenced rows."""
         async with self.acquire() as conn:
@@ -61844,6 +64766,7 @@ class PostgresDB:
                    AND ule.user_id IS NULL
                 WHERE m.model_id = $1
                   AND $2 = ANY(m.capabilities)
+                  AND ($2 <> 'embedding' OR NOT m.embedding_refused)
                   AND m.enabled = TRUE
                 """,
                 model_id,
@@ -61884,6 +64807,10 @@ class PostgresDB:
             for r in rows
         ]
 
+    #: A model that is only a part of voices (``shared.live_voice.row``) is no
+    #: chat, dictation or read-aloud model for anybody.
+    _NOT_ONLY_FOR_VOICES = "COALESCE(params_json #>> '{live_voice,only}', '') <> 'true'"
+
     async def list_models_by_capability_alphabetical(
         self, capability: str, *, include_restricted: bool = False
     ) -> List[Dict[str, Any]]:
@@ -61901,14 +64828,16 @@ class PostgresDB:
         restricted model is never a system default (restricted_models.md
         decision 6). A per-user fallback passes ``include_restricted=True``
         and filters with ``model_allowed`` itself, so a user a restricted row
-        is open to can still fall back to it.
+        is open to can still fall back to it. A row that is marked as a model
+        for voices only is never one.
         """
         access_clause = "" if include_restricted else "AND access = 'everyone' "
         async with self.acquire() as conn:
             rows = await conn.fetch(
                 f"SELECT {self._MODEL_FIELDS} FROM models "
                 "WHERE $1 = ANY(capabilities) AND enabled = TRUE "
-                f"{access_clause}"
+                "AND ($1 <> 'embedding' OR NOT embedding_refused) "
+                f"AND {self._NOT_ONLY_FOR_VOICES} {access_clause}"
                 "ORDER BY display_label ASC, created_at ASC",
                 capability,
             )
@@ -61931,7 +64860,8 @@ class PostgresDB:
             rows = await conn.fetch(
                 "SELECT cap, COUNT(*)::INT AS n "
                 "FROM models, unnest(capabilities) AS cap "
-                "WHERE enabled = TRUE "
+                f"WHERE enabled = TRUE AND {self._NOT_ONLY_FOR_VOICES} "
+                "AND (cap <> 'embedding' OR NOT embedding_refused) "
                 "GROUP BY cap"
             )
         counts: Dict[str, int] = {c: 0 for c in self._CATALOG_CAPABILITIES}
@@ -62000,6 +64930,24 @@ class PostgresDB:
         ``kind`` is one of 'browser', 'citation'.
         """
         row = await self.get_system_setting(self._default_llm_model_key(kind))
+        return self._pinned_model(row)
+
+    async def embedding_defaults(self) -> tuple[str | None, str | None]:
+        """Read both pins in the same PostgreSQL snapshot."""
+        text, pictures = map(
+            self._default_llm_model_key, ("embedding", "media_embedding")
+        )
+        rows = await self.fetch(
+            "SELECT key, value FROM system_settings WHERE key = ANY($1::text[])",
+            [text, pictures],
+        )
+        pins = {
+            row["key"]: self._pinned_model(self._system_setting(row)) for row in rows
+        }
+        return pins.get(text), pins.get(pictures)
+
+    @staticmethod
+    def _pinned_model(row: dict | None) -> str | None:
         if row is None:
             return None
         value = row.get("value")
@@ -62037,6 +64985,24 @@ class PostgresDB:
             extra["helm_value_hash"] = helm_value_hash
         await self.upsert_system_setting(
             key, {"model": model}, updated_by=updated_by, **extra
+        )
+
+    async def set_default_voice(
+        self,
+        kind: str,
+        expert_id: str,
+        *,
+        updated_by: str | None = None,
+        source: str | None = None,
+    ) -> None:
+        """Make a stored voice the default ``live_voice`` or
+        ``live_voice_fallback``. It takes the place of a model there; as a
+        *model* the kind has no default then."""
+        await self.upsert_system_setting(
+            self._default_llm_model_key(kind),
+            {"expert": str(expert_id)},
+            updated_by=updated_by,
+            source=source,
         )
 
     async def pin_default_llm_model_if_unset(
@@ -62100,15 +65066,19 @@ class PostgresDB:
             "rerank",
             "live_voice",
             "image_generation",
+            "media_embedding",
         }
     )
 
     # Kinds whose slot stays empty without an explicit pin (no first-enabled
     # fallback): an enabled image row spends money per call, so the agent's
     # generate_image tool appears only after an admin or the user pins one
-    # (image_generation decision D1, 2026-11-17). Mirrors
+    # (image_generation decision D1, 2026-11-17). Nor does a voice speak that
+    # nobody chose. Mirrors
     # ``orchestrator.schemas.model_catalog.PIN_ONLY_CAPABILITIES``.
-    _PIN_ONLY_CAPABILITIES = frozenset({"image_generation"})
+    _PIN_ONLY_CAPABILITIES = frozenset(
+        {"live_voice", "image_generation", "media_embedding"}
+    )
 
     async def resolve_default_for_capability(self, capability: str) -> str | None:
         """Resolve the effective default model ID for a capability.
@@ -62120,32 +65090,33 @@ class PostgresDB:
           ``enabled=false`` row is treated as absent, and the first
           enabled catalog row for the capability (sorted alphabetically by
           ``display_label``) is returned instead.
-        - For any capability not in ``_CATALOG_CAPABILITIES`` the pin is
-          returned verbatim. As of catalog v1.1 every capability is
-          catalog-backed, so this branch is currently a no-op kept for
-          forward compat.
+        - A kind that is no capability of its own (``citation``, ``browser``,
+          ``search_fallback``) is validated the same way against the
+          capability it uses, but never falls back: these slots are the
+          admin's explicit choice, so an unusable pin means ``None``.
+        - A pin of a kind the catalog does not know (``builder``) is returned
+          verbatim.
         - Returns ``None`` only when no pin exists AND no enabled catalog
           row is available.
-        - A pin-only capability (``image_generation``) never falls back: no
-          valid pin means ``None``.
+        - A pin-only capability (``image_generation``, ``live_voice``) never
+          falls back: no valid pin means ``None``.
         - A pin naming a restricted row is treated as absent, like a disabled
           one, and the fallback skips restricted rows: a restricted model is
           never a system default (restricted_models.md decision 6).
         """
         pinned = await self.get_default_llm_model(capability)
-        if capability not in self._CATALOG_CAPABILITIES:
+        needed = DEFAULT_PIN_CAPABILITY_BY_KIND.get(capability)
+        if needed is None:
             return pinned
         if pinned:
-            catalog_row = await self.resolve_catalog_model(
-                pinned, capability=capability
-            )
+            catalog_row = await self.resolve_catalog_model(pinned, capability=needed)
             if (
                 catalog_row is not None
                 and catalog_row.get("enabled")
                 and catalog_row.get("access", "everyone") != "restricted"
             ):
                 return pinned
-        if capability in self._PIN_ONLY_CAPABILITIES:
+        if needed != capability or capability in self._PIN_ONLY_CAPABILITIES:
             return None
         candidates = await self.list_models_by_capability_alphabetical(capability)
         if candidates:
@@ -63483,6 +66454,42 @@ class PostgresDB:
         async with self.acquire() as conn:
             return await effective_network_tier(conn, uuid_val, kind, default=default)
 
+    async def list_member_project_ids(self, user_id: str) -> List[UUID]:
+        """Every project a user is a member of, as ids: what an access check
+        needs. No row limit, no counts and no manifest, unlike
+        ``get_projects_for_user``; archived projects are included, because
+        their members keep access."""
+        try:
+            uuid_val = UUID(user_id)
+        except ValueError:
+            return []
+        rows = await self.fetch(
+            "SELECT project_id FROM project_members WHERE user_id = $1", uuid_val
+        )
+        return [r["project_id"] for r in rows]
+
+    async def list_projects_with_role(
+        self, user_id: str, *, every: bool = False
+    ) -> List[Dict[str, Any]]:
+        """The projects a user is a member of, as ``id, name, status, role``.
+
+        ``every``: also those the user is no member of (``role`` None), for an
+        admin. A project whose delete was decided is left out; archived ones
+        are in, because their members keep access.
+        """
+        rows = await self.fetch(
+            """
+            SELECT p.id, p.name, p.status, m.role
+            FROM projects p
+            LEFT JOIN project_members m ON m.project_id = p.id AND m.user_id = $1
+            WHERE p.deletion_requested_at IS NULL AND (m.role IS NOT NULL OR $2)
+            ORDER BY p.is_default DESC, LOWER(p.name), p.id
+            """,
+            UUID(str(user_id)),
+            every,
+        )
+        return [dict(row) for row in rows]
+
     async def get_projects_for_user(
         self, user_id: str, limit: int = 100, statuses: List[str] | None = None
     ) -> List[Dict[str, Any]]:
@@ -63492,9 +66499,8 @@ class PostgresDB:
             user_id: User UUID as string
             limit: Maximum projects to return
             statuses: Lifecycle statuses to include. ``None`` (the default)
-                applies NO filter — every existing caller, including
-                ``user_visible_project_ids``, resolves *visibility* and must
-                keep seeing archived projects. ``GET /api/projects`` is the
+                applies NO filter. A check of what the user may reach asks
+                ``list_member_project_ids`` instead. ``GET /api/projects`` is the
                 one caller that narrows, and it passes ``['active']`` unless
                 the client asked otherwise. Unknown/NULL statuses always
                 survive the filter (see ``project_status_filter_sql``). A
@@ -63550,9 +66556,9 @@ class PostgresDB:
                 *params,
             )
 
-        from orchestrator.services.manifest_projects import hydrate_project_row
+        from orchestrator.services.manifest_projects import hydrate_listed_project_row
 
-        return [await hydrate_project_row(self, row) for row in rows]
+        return [await hydrate_listed_project_row(self, row) for row in rows]
 
     async def park_project_jobs_for_archive(self, project_id: str) -> int:
         """Park every not-yet-started job in ``project_id``. Returns the count.
@@ -64046,14 +67052,61 @@ class PostgresDB:
     async def personal_memory_eligibility(self, user_id: str) -> Dict[str, Any] | None:
         return await self._personal_memory.personal_memory_eligibility(user_id)
 
-    async def get_user_memory(self, user_id: str) -> Dict[str, Any] | None:
-        return await self._personal_memory.get_user_memory(user_id)
+    # -- Named memories (features/memory_connector.md §4.1) --
 
-    async def write_user_memory(self, user_id: str, **fields: Any) -> bool:
-        return await self._personal_memory.write_user_memory(user_id, **fields)
+    async def get_memory(self, memory_id: str) -> Dict[str, Any] | None:
+        return await self._agent_memories.get_memory(memory_id)
 
-    async def set_user_memory_paused(self, user_id: str, paused: bool) -> bool:
-        return await self._personal_memory.set_user_memory_paused(user_id, paused)
+    async def find_memory(self, project_id: str, ref: str) -> Dict[str, Any] | None:
+        return await self._agent_memories.find_memory(project_id, ref)
+
+    async def list_memories(self, project_id: str) -> List[Dict[str, Any]]:
+        return await self._agent_memories.list_memories(project_id)
+
+    async def memory_users(self, memory_id: str) -> Dict[str, List[str]]:
+        return await self._agent_memories.memory_users(memory_id)
+
+    async def create_memory(
+        self, memory_id: str, **fields: Any
+    ) -> Dict[str, Any] | None:
+        return await self._agent_memories.create_memory(memory_id, **fields)
+
+    async def rename_memory(self, memory_id: str, name: str) -> Dict[str, Any] | None:
+        return await self._agent_memories.rename_memory(memory_id, name)
+
+    async def delete_memory(self, memory_id: str) -> bool:
+        return await self._agent_memories.delete_memory(memory_id)
+
+    async def write_memory(self, memory_id: str, **fields: Any) -> bool:
+        return await self._agent_memories.write_memory(memory_id, **fields)
+
+    async def get_own_memory(self, user_id: str) -> Dict[str, Any] | None:
+        return await self._agent_memories.get_own_memory(user_id)
+
+    async def ensure_own_memory(
+        self, user_id: str, project_id: str, path: str
+    ) -> Dict[str, Any] | None:
+        return await self._agent_memories.ensure_own_memory(user_id, project_id, path)
+
+    async def get_memory_paused(self, user_id: str) -> bool:
+        return await self._agent_memories.get_memory_paused(user_id)
+
+    async def set_memory_paused(self, user_id: str, paused: bool) -> bool:
+        return await self._agent_memories.set_memory_paused(user_id, paused)
+
+    async def clear_file_of_deleted_memory(self, memory_id: str) -> None:
+        await self._agent_memories.clear_file_of_deleted_memory(memory_id)
+
+    async def claim_deleted_memory(self) -> Dict[str, Any] | None:
+        return await self._agent_memories.claim_deleted_memory()
+
+    async def deleted_memory_file_is_gone(self, memory_id: str, claimed: Any) -> None:
+        await self._agent_memories.deleted_memory_file_is_gone(memory_id, claimed)
+
+    async def copy_older_memory_rows(self) -> int:
+        return await self._agent_memories.copy_older_memory_rows()
+
+    # -- A session's grant and the project's switch (personal_memory.md §4.2) --
 
     async def get_session_memory_grant(
         self, thread_id: str
@@ -66083,6 +69136,38 @@ class PostgresDB:
                     )
         return dict(row)
 
+    async def job_repository_records(self, job_id: str) -> Dict[str, Any]:
+        """What is open for a repository of this Job's own.
+
+        ``open``: its name in the records that ``trg_managed_job_repository_cleanup``
+        asks about. ``owners``: the Git users in those. ``marker``: what its
+        description in Git has to say. ``unnamed``: the row of the Job does not name
+        one. Git did not answer when the Job was made, or the server stopped before
+        it wrote the name.
+        """
+        async with self.acquire() as conn:
+            unnamed = await conn.fetchval(
+                "SELECT repo_name IS NULL FROM jobs WHERE id=$1", UUID(str(job_id))
+            )
+            rows = await conn.fetch(
+                "SELECT 0 AS kind,generation,repo_name,repository_owner,"
+                "NULL AS marker FROM managed_repository_authorities "
+                "WHERE authority_kind='job' AND authority_id=$1 "
+                "AND status IN ('provisioning','active','revoking') UNION ALL "
+                "SELECT 1,generation,repo_name,repository_owner,intent_marker::text "
+                "FROM managed_repository_creation_intents "
+                "WHERE authority_kind='job' AND authority_id=$1 "
+                "AND status IN ('pending','created','deleting') "
+                "ORDER BY kind,generation DESC",
+                UUID(str(job_id)),
+            )
+        return {
+            "unnamed": unnamed is True,
+            "open": rows[0]["repo_name"] if rows else None,
+            "owners": sorted({row["repository_owner"] for row in rows}),
+            "marker": next((row["marker"] for row in rows if row["marker"]), None),
+        }
+
     async def finish_managed_repository_creation_cleanup(self, intent_id: str) -> bool:
         async with self.acquire() as conn:
             result = await conn.execute(
@@ -67915,6 +71000,36 @@ class PostgresDB:
             )
         return row is not None
 
+    async def release_inbound_email(self, email_message_id: str) -> None:
+        """Give the claim of :meth:`claim_inbound_email` back after a refusal.
+
+        Only for a mail whose reply was refused before anything was written; a
+        later poll can then claim and route it. The refusal is noted in a row of
+        its own (see :meth:`inbound_email_was_refused`), which no claim meets.
+        A later clean-up of this table must keep the rows of mails that are
+        still unread.
+        """
+        async with self.acquire() as conn, conn.transaction():
+            await conn.execute(
+                "DELETE FROM processed_inbound_emails WHERE email_message_id = $1",
+                email_message_id,
+            )
+            await conn.execute(
+                "INSERT INTO processed_inbound_emails (email_message_id) "
+                "VALUES ('refused:' || $1::text) "
+                "ON CONFLICT (email_message_id) DO NOTHING",
+                email_message_id,
+            )
+
+    async def inbound_email_was_refused(self, email_message_id: str) -> bool:
+        """Whether a job ever refused this mail, also before a restart."""
+        async with self.acquire() as conn:
+            return await conn.fetchval(
+                "SELECT EXISTS (SELECT 1 FROM processed_inbound_emails "
+                "WHERE email_message_id = 'refused:' || $1::text)",
+                email_message_id,
+            )
+
     async def get_thread_email_message_id(
         self, job_id: str, thread_id: str
     ) -> str | None:
@@ -67939,15 +71054,17 @@ class PostgresDB:
     async def get_job_by_short_id(self, short_id: str) -> Dict[str, Any] | None:
         """Look up a job by the first 8 characters of its UUID.
 
-        Used by the IMAP poller to resolve job from + sub-address.
+        Used by the IMAP poller to resolve job from + sub-address. The value
+        comes from an address anyone can write, so anything but those eight
+        hex characters matches no job.
         """
-        if not short_id or len(short_id) < 4:
+        if not re.fullmatch(r"[0-9a-fA-F]{8}", short_id or ""):
             return None
 
         async with self.acquire() as conn:
             row = await conn.fetchrow(
-                "SELECT * FROM jobs WHERE id::text LIKE $1 || '%' LIMIT 1",
-                short_id,
+                "SELECT * FROM jobs WHERE left(id::text, 8) = $1 LIMIT 1",
+                short_id.lower(),
             )
         return dict(row) if row else None
 
@@ -69028,12 +72145,14 @@ class PostgresDB:
         status: str = "all",
         source_kind: Optional[str] = None,
         source_id: Optional[str] = None,
+        project_id: Optional[str] = None,
     ) -> Tuple[List[Dict[str, Any]], Optional[str]]:
         """Keyset page, newest first. ``before`` is ``"{created_at_iso}|{id}"``
         from a previous page; returns ``(rows, next_before)`` with the cursor
         set only when a ``limit + 1`` probe row proved there is more. A
         ``source_kind``/``source_id`` pair narrows to one source (the officer
-        card's "pages about this officer")."""
+        card's "pages about this officer"), ``project_id`` to the rows about
+        that project's work alone."""
         status_clause = self._NOTIFICATION_STATUS_CLAUSES.get(status)
         if status_clause is None:
             raise ValueError(f"unknown notification status filter {status!r}")
@@ -69047,6 +72166,9 @@ class PostgresDB:
             where.append(f"source_kind = ${len(params)}::text")
             params.append(str(source_id))
             where.append(f"source_id = ${len(params)}::text")
+        if project_id is not None:
+            params.append(UUID(str(project_id)))
+            where.append(_notification_in_project_sql(f"${len(params)}::uuid"))
         if before:
             ts_text, _, id_text = before.partition("|")
             params.append(datetime.fromisoformat(ts_text))
@@ -69074,12 +72196,35 @@ class PostgresDB:
             next_before = f"{last['created_at'].isoformat()}|{last['id']}"
         return page, next_before
 
+    async def notification_in_project(
+        self, notification_id: str, project_id: str
+    ) -> bool:
+        """Whether everything the row is about belongs to the project."""
+        async with self.acquire() as conn:
+            return bool(
+                await conn.fetchval(
+                    "SELECT 1 FROM notifications WHERE id = $1::uuid AND "
+                    + _notification_in_project_sql("$2::uuid"),
+                    UUID(str(notification_id)),
+                    UUID(str(project_id)),
+                )
+            )
+
     async def get_notification_counts(
-        self, *, recipient_kind: str, recipient_id: str
+        self,
+        *,
+        recipient_kind: str,
+        recipient_id: str,
+        project_id: Optional[str] = None,
     ) -> Dict[str, Any]:
+        params: List[Any] = [recipient_kind, UUID(str(recipient_id))]
+        in_project = ""
+        if project_id is not None:
+            params.append(UUID(str(project_id)))
+            in_project = " AND " + _notification_in_project_sql("$3::uuid")
         async with self.acquire() as conn:
             rows = await conn.fetch(
-                """
+                f"""
                 -- feature:unified-notifications
                 SELECT category,
                        count(*) FILTER (WHERE seen_at IS NULL)     AS unseen,
@@ -69087,11 +72232,10 @@ class PostgresDB:
                        count(*) FILTER (WHERE resolved_at IS NULL) AS pending
                   FROM notifications
                  WHERE recipient_kind = $1 AND recipient_id = $2
-                   AND archived_at IS NULL
+                   AND archived_at IS NULL{in_project}
                  GROUP BY category
                 """,
-                recipient_kind,
-                UUID(str(recipient_id)),
+                *params,
             )
         counts: Dict[str, Any] = {
             "unseen": 0,
@@ -69110,25 +72254,36 @@ class PostgresDB:
         return counts
 
     async def mark_notifications_seen(
-        self, *, recipient_kind: str, recipient_id: str, ids: List[str]
+        self,
+        *,
+        recipient_kind: str,
+        recipient_id: str,
+        ids: List[str],
+        project_id: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         """Stamp ``seen_at`` once; never regresses an earlier stamp."""
         if not ids:
             return []
-        uuids = [UUID(str(i)) for i in ids]
+        params: List[Any] = [
+            recipient_kind,
+            UUID(str(recipient_id)),
+            [UUID(str(i)) for i in ids],
+        ]
+        in_project = ""
+        if project_id is not None:
+            params.append(UUID(str(project_id)))
+            in_project = " AND " + _notification_in_project_sql("$4::uuid")
         async with self.acquire() as conn:
             rows = await conn.fetch(
-                """
+                f"""
                 -- feature:unified-notifications
                 UPDATE notifications
                    SET seen_at = now()
                  WHERE recipient_kind = $1 AND recipient_id = $2
-                   AND id = ANY($3::uuid[]) AND seen_at IS NULL
+                   AND id = ANY($3::uuid[]) AND seen_at IS NULL{in_project}
                 RETURNING id, seen_at
                 """,
-                recipient_kind,
-                UUID(str(recipient_id)),
-                uuids,
+                *params,
             )
         return [dict(r) for r in rows]
 
@@ -70692,6 +73847,18 @@ class PostgresDB:
     # column carries a pointer (e.g. "env:OPENCLOUD_KEYCLOAK_CLIENT_SECRET")
     # that the reader resolves against its own secret store.
 
+    def _system_setting(self, row: Optional[asyncpg.Record]) -> Dict[str, Any]:
+        """A ``system_settings`` row with its value parsed. A value Python cannot
+        read is ``None``, never ``{}``: that would say "nobody set anything"."""
+        d = self._row_to_dict(row) or {}
+        raw_value = d.get("value")
+        if isinstance(raw_value, str):
+            try:
+                d["value"] = json.loads(raw_value)
+            except (ValueError, TypeError):
+                d["value"] = None
+        return d
+
     async def get_system_setting(self, key: str) -> Dict[str, Any] | None:
         """Return the full system_settings row for ``key`` or None."""
         async with self.acquire() as conn:
@@ -70703,16 +73870,7 @@ class PostgresDB:
                 """,
                 key,
             )
-        if row is None:
-            return None
-        d = self._row_to_dict(row) or {}
-        raw_value = d.get("value")
-        if isinstance(raw_value, str):
-            try:
-                d["value"] = json.loads(raw_value)
-            except (ValueError, TypeError):
-                d["value"] = {}
-        return d
+        return None if row is None else self._system_setting(row)
 
     async def upsert_system_setting(
         self,
@@ -70767,14 +73925,47 @@ class PostgresDB:
                 source,
                 helm_value_hash,
             )
-        d = self._row_to_dict(row) or {}
-        raw_value = d.get("value")
-        if isinstance(raw_value, str):
-            try:
-                d["value"] = json.loads(raw_value)
-            except (ValueError, TypeError):
-                d["value"] = {}
-        return d
+        return self._system_setting(row)
+
+    async def merge_system_setting(
+        self,
+        key: str,
+        updates: Dict[str, Any],
+        *,
+        damaged_value: Dict[str, Any],
+        updated_by: str,
+    ) -> Dict[str, Any]:
+        """Merge ``updates`` into the stored object, in one statement.
+
+        Two saves at once, each with its own key, therefore both survive; an
+        :meth:`upsert_system_setting` of what the caller read before would drop
+        one of them. A stored value that is no JSON object is replaced by
+        ``damaged_value`` first. Returns the post-write row.
+        """
+        async with self.acquire() as conn:
+            row = await conn.fetchrow(
+                """
+                INSERT INTO system_settings
+                    (key, value, updated_at, updated_by, source, source_updated_at)
+                VALUES ($1, $2::jsonb, CURRENT_TIMESTAMP, $4, 'ui',
+                        CURRENT_TIMESTAMP)
+                ON CONFLICT (key) DO UPDATE SET
+                    value = CASE WHEN jsonb_typeof(system_settings.value) = 'object'
+                                 THEN system_settings.value
+                                 ELSE $3::jsonb END || EXCLUDED.value,
+                    updated_at = CURRENT_TIMESTAMP,
+                    updated_by = EXCLUDED.updated_by,
+                    source = EXCLUDED.source,
+                    source_updated_at = CURRENT_TIMESTAMP
+                RETURNING key, value, credentials_ref, updated_at, updated_by,
+                          source, helm_value_hash, source_updated_at
+                """,
+                key,
+                json.dumps(updates),
+                json.dumps(damaged_value),
+                updated_by,
+            )
+        return self._system_setting(row)
 
     async def delete_system_setting(self, key: str) -> bool:
         """Remove a system_settings row. Returns True if a row was deleted."""
@@ -70833,6 +74024,7 @@ class PostgresDB:
         next_run_at: datetime | None = None,
         trigger_connector_id: str | None = None,
         job_shape: Dict[str, Any] | None = None,
+        memory_id: str | None = None,
     ) -> Dict[str, Any]:
         """Insert an automation row. Caller pre-computes ``next_run_at`` for
         cron triggers (via croniter against the row's timezone) so the
@@ -70842,10 +74034,12 @@ class PostgresDB:
         connector ``trigger_connector_id``; ``job_shape`` carries the job's
         connectors and workspace (live_session_jobs.md §4.4).
 
-        v0 only stores cron rows from the API; ``event_filter`` is accepted
-        here so the v0.5 event dispatcher can land without a schema change.
+        A ``manual`` trigger has no schedule (no ``cron_expr``, no
+        ``next_run_at``): it runs when it is started. ``event_filter`` is
+        accepted here so an event dispatcher can land without a schema change.
         """
-        async with self.acquire() as conn:
+        async with self.acquire() as conn, conn.transaction():
+            await require_memory(conn, memory_id, project_id)
             row = await conn.fetchrow(
                 """
                 INSERT INTO automations (
@@ -70854,7 +74048,7 @@ class PostgresDB:
                     event_filter, enabled,
                     expert, expert_id, prompt, config_override, autonomy, priority,
                     max_chain_depth, max_fires_per_day,
-                    next_run_at, trigger_connector_id, job_shape
+                    next_run_at, trigger_connector_id, job_shape, memory_id
                 )
                 VALUES (
                     $1, $2, $3, $4, $5,
@@ -70862,7 +74056,7 @@ class PostgresDB:
                     $9::jsonb, $10,
                     $11, $12, $13, $14::jsonb, $15, $16,
                     $17, $18,
-                    $19, $20, $21::jsonb
+                    $19, $20, $21::jsonb, $22
                 )
                 RETURNING *
                 """,
@@ -70887,6 +74081,7 @@ class PostgresDB:
                 next_run_at,
                 UUID(trigger_connector_id) if trigger_connector_id else None,
                 json.dumps(job_shape or {}),
+                UUID(str(memory_id)) if memory_id else None,
             )
         return self._automation_row_to_dict(row)
 
@@ -70934,6 +74129,9 @@ class PostgresDB:
         {
             "name",
             "description",
+            # cron <-> manual only; the router decides (a live automation
+            # stays live, an officer's wake check stays scheduled).
+            "trigger_type",
             "cron_expr",
             "timezone",
             "catchup_window_seconds",
@@ -70949,6 +74147,7 @@ class PostgresDB:
             "next_run_at",
             "job_shape",
             "trigger_connector_id",
+            "memory_id",
         }
     )
 
@@ -70978,7 +74177,7 @@ class PostgresDB:
             if key in ("config_override", "job_shape"):
                 params.append(json.dumps(value or {}))
                 sets.append(f"{key} = ${len(params)}::jsonb")
-            elif key in ("expert_id", "trigger_connector_id"):
+            elif key in ("expert_id", "trigger_connector_id", "memory_id"):
                 params.append(UUID(str(value)) if value else None)
                 sets.append(f"{key} = ${len(params)}")
             else:
@@ -70987,7 +74186,16 @@ class PostgresDB:
 
         sets.append("updated_at = now()")
         params.append(UUID(automation_id))
-        async with self.acquire() as conn:
+        async with self.acquire() as conn, conn.transaction():
+            if fields.get("memory_id"):
+                await require_memory(
+                    conn,
+                    fields["memory_id"],
+                    await conn.fetchval(
+                        "SELECT project_id FROM automations WHERE id = $1",
+                        UUID(automation_id),
+                    ),
+                )
             row = await conn.fetchrow(
                 f"UPDATE automations SET {', '.join(sets)} WHERE id = ${len(params)} RETURNING *",
                 *params,
@@ -71012,20 +74220,35 @@ class PostgresDB:
         *,
         limit: int = 50,
     ) -> List[Dict[str, Any]]:
-        """Return jobs spawned by this automation, newest first. Joins on the
-        ``context->>'automation_id'`` tag the dispatcher writes at fire time.
+        """Return the jobs this automation fired, newest first.
+
+        A job is the automation's by the ``automation_id`` column the server
+        writes when a cron, on-demand or officer fire creates it. Jobs from
+        before that column, and a live automation's jobs (admitted through
+        the job funnel), carry only the ``context->>'automation_id'`` tag,
+        so the tag is still read for rows without the column.
+
+        ``outcome`` is what the job ended with when its expert declares
+        outcomes (an officer's wake check: ``wake`` or ``no_wake``).
         """
+        try:
+            automation_uuid = UUID(str(automation_id))
+        except (ValueError, AttributeError, TypeError):
+            return []
         async with self.acquire() as conn:
             rows = await conn.fetch(
                 """
                 SELECT id, status, description, priority, created_at, updated_at,
-                       config_name, project_id, parent_job_id
+                       config_name, project_id, parent_job_id, origin,
+                       freeze_data->>'outcome' AS outcome
                 FROM jobs
-                WHERE context->>'automation_id' = $1
+                WHERE automation_id = $1
+                   OR (automation_id IS NULL AND context->>'automation_id' = $2)
                 ORDER BY created_at DESC
-                LIMIT $2
+                LIMIT $3
                 """,
-                automation_id,
+                automation_uuid,
+                str(automation_uuid),
                 limit,
             )
         return [dict(r) for r in rows]
@@ -71961,50 +75184,116 @@ class PostgresDB:
             )
         return self._automation_row_to_dict(row) if row else None
 
+    async def count_automation_fire(
+        self,
+        automation_id: str,
+        *,
+        require_enabled: bool,
+        conn: Any = None,
+    ) -> str:
+        """Count one fire against the automation's ``max_fires_per_day``.
+
+        One rule for every fire that is not the scheduler's own (a live
+        session, Run now, an officer's worker start): the fire is counted
+        before its job is created, and refused when the day's budget is
+        spent. The scheduler counts in ``advance_automation_after_fire`` and
+        switches the automation off at the cap.
+
+        Returns ``"counted"``, ``"at_cap"``, ``"paused"`` (only with
+        ``require_enabled``: the automation is switched off) or ``"missing"``.
+        With ``conn`` the count is part of the caller's transaction.
+        """
+        sql = """
+            WITH target AS (
+                SELECT id, enabled,
+                       (fires_today_date IS DISTINCT FROM CURRENT_DATE
+                        OR fires_today_count < max_fires_per_day) AS under_cap
+                FROM automations
+                WHERE id = $1
+                FOR UPDATE
+            ), counted AS (
+                UPDATE automations AS automation
+                SET fires_today_count = CASE
+                        WHEN automation.fires_today_date = CURRENT_DATE
+                            THEN automation.fires_today_count + 1
+                        ELSE 1
+                    END,
+                    fires_today_date = CURRENT_DATE,
+                    last_dispatched_at = now(),
+                    updated_at = now()
+                FROM target
+                WHERE automation.id = target.id
+                  AND target.under_cap
+                  AND (target.enabled OR NOT $2::boolean)
+                RETURNING automation.id
+            )
+            SELECT target.enabled, target.under_cap,
+                   EXISTS (SELECT 1 FROM counted) AS counted
+            FROM target
+        """
+        args = (UUID(str(automation_id)), require_enabled)
+        if conn is not None:
+            row = await conn.fetchrow(sql, *args)
+        else:
+            async with self.acquire() as own:
+                row = await own.fetchrow(sql, *args)
+        if row is None:
+            return "missing"
+        if row["counted"]:
+            return "counted"
+        if require_enabled and not row["enabled"]:
+            return "paused"
+        return "at_cap"
+
+    async def record_automation_fire(
+        self,
+        automation_id: str,
+        *,
+        job_id: str | None,
+        status: str | None = None,
+        conn: Any = None,
+    ) -> None:
+        """What became of a counted fire: the job it created, or why it
+        created none (``status``, shown as the automation's last status).
+
+        With ``conn`` the record is part of the caller's transaction; a
+        record that names a job must then share the transaction that
+        inserted the job (``automations.last_job_id`` references ``jobs``).
+        """
+        sql = """
+            UPDATE automations
+            SET last_fired_at = now(),
+                last_job_id = COALESCE($2, last_job_id),
+                last_status = $3,
+                run_count = run_count + CASE WHEN $2::uuid IS NULL THEN 0 ELSE 1 END,
+                updated_at = now()
+            WHERE id = $1
+        """
+        args = (
+            UUID(str(automation_id)),
+            UUID(str(job_id)) if job_id else None,
+            status,
+        )
+        if conn is not None:
+            await conn.execute(sql, *args)
+            return
+        async with self.acquire() as own:
+            await own.execute(sql, *args)
+
     async def claim_live_automation_fire(self, automation_id: str) -> bool:
         """Count one live fire against ``max_fires_per_day``; False when the
-        day's budget is spent (the session is then rejected)."""
-        async with self.acquire() as conn:
-            return bool(
-                await conn.fetchval(
-                    """
-                    UPDATE automations
-                    SET fires_today_count = CASE
-                            WHEN fires_today_date = CURRENT_DATE
-                                THEN fires_today_count + 1
-                            ELSE 1
-                        END,
-                        fires_today_date = CURRENT_DATE,
-                        last_dispatched_at = now(),
-                        updated_at = now()
-                    WHERE id = $1 AND enabled
-                      AND (fires_today_date IS DISTINCT FROM CURRENT_DATE
-                           OR fires_today_count < max_fires_per_day)
-                    RETURNING id
-                    """,
-                    UUID(automation_id),
-                )
-            )
+        day's budget is spent or the automation is switched off (the session
+        is then rejected)."""
+        return (
+            await self.count_automation_fire(automation_id, require_enabled=True)
+            == "counted"
+        )
 
     async def record_live_automation_fire(
         self, automation_id: str, *, job_id: str | None, status: str | None
     ) -> None:
         """A live fire's outcome: the job it created, or why it did not."""
-        async with self.acquire() as conn:
-            await conn.execute(
-                """
-                UPDATE automations
-                SET last_fired_at = now(),
-                    last_job_id = COALESCE($2, last_job_id),
-                    last_status = $3,
-                    run_count = run_count + CASE WHEN $2::uuid IS NULL THEN 0 ELSE 1 END,
-                    updated_at = now()
-                WHERE id = $1
-                """,
-                UUID(automation_id),
-                UUID(job_id) if job_id else None,
-                status,
-            )
+        await self.record_automation_fire(automation_id, job_id=job_id, status=status)
 
     async def auto_disable_automation(
         self,
@@ -72038,19 +75327,11 @@ class PostgresDB:
         """Normalize an asyncpg ``Record`` into a JSON-serializable dict.
 
         Decodes JSONB columns to dicts; everything else passes through.
-        Returns None on a None row so callers can chain ``or None``.
+        Returns None on a None row so callers can chain ``or None``. One
+        decoder for every reader of the table: the officer loop's statements
+        (``repositories.officers``) return rows of the same shape.
         """
-        if row is None:
-            return None
-        out = dict(row)
-        for jsonb_field in ("config_override", "event_filter", "job_shape"):
-            value = out.get(jsonb_field)
-            if isinstance(value, str):
-                try:
-                    out[jsonb_field] = json.loads(value)
-                except (TypeError, ValueError):
-                    pass
-        return out
+        return officers_store.decode_automation_row(row)
 
     # =========================================================================
     # SYNC WRAPPERS (for scripts and other sync contexts)

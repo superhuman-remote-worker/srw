@@ -1,0 +1,43 @@
+// Text and icon fonts, served by the Cockpit itself: an installation without
+// internet still shows its icons, and no visitor's address goes to a font host.
+@use '@fontsource/cinzel/500' as cinzel-500;
+@use '@fontsource/cinzel/600' as cinzel-600;
+@use '@fontsource/cinzel/700' as cinzel-700;
+@use '@fontsource/cormorant-garamond/500' as cormorant-500;
+@use '@fontsource/cormorant-garamond/600' as cormorant-600;
+@use '@fontsource/cormorant-garamond/700' as cormorant-700;
+@use '@fontsource/inter/400' as inter-400;
+@use '@fontsource/inter/500' as inter-500;
+@use '@fontsource/inter/600' as inter-600;
+@use '@fontsource/inter/700' as inter-700;
+@use '@fontsource/jetbrains-mono/400' as mono-400;
+@use '@fontsource/jetbrains-mono/500' as mono-500;
+@use '@fontsource/jetbrains-mono/600' as mono-600;
+
+// The package's own sheet names the family "… Variable". The file with only the
+// FILL axis is a quarter of the size of the full one; no style sets the others.
+@font-face {
+  font-family: 'Material Symbols Outlined';
+  font-style: normal;
+  font-weight: 100 700;
+  font-display: block;
+  src: url('@fontsource-variable/material-symbols-outlined/files/material-symbols-outlined-latin-fill-normal.woff2')
+    format('woff2');
+}
+
+// For icons written as a plain <span>; <app-icon> carries the same rules itself.
+.material-symbols-outlined {
+  display: inline-block;
+  font-family: 'Material Symbols Outlined';
+  font-size: 24px;
+  font-style: normal;
+  font-weight: normal;
+  font-feature-settings: 'liga';
+  -webkit-font-smoothing: antialiased;
+  line-height: 1;
+  letter-spacing: normal;
+  text-transform: none;
+  white-space: nowrap;
+  overflow-wrap: normal;
+  direction: ltr;
+}

@@ -338,20 +338,7 @@ async def resume_pending_creation(
                         conn, job, generation, retry=_execution_binding(value)
                     )
                     if value["state"] == "attention":
-                        now = await conn.fetchval(
-                            "SELECT extract(epoch FROM clock_timestamp())::double precision"
-                        )
-                        value.update(
-                            state="queued",
-                            revision=value["revision"] + 1,
-                            attempt=0,
-                            next_probe_at=now,
-                            claim_token=None,
-                            claim_expires_at=None,
-                            outage_started_at=None,
-                            reason=None,
-                        )
-                        await preflight._write(conn, job_uuid, value)
+                        await preflight.requeue_on_conn(conn, job_uuid, value)
                     await preflight.retry._resume_on_conn(
                         conn,
                         job,

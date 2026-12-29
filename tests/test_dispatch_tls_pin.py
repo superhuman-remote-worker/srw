@@ -509,7 +509,7 @@ class TestUnreadablePinIsRefused:
         assert ma.ModelUnavailable([entry]).message() == (
             "The certificate pinned for the model endpoint 'corrupt-pin' can't "
             "be read. Trust its certificate again or remove the pin in "
-            "Admin → Models."
+            "Settings → Models."
         )
         assert entry.as_dict() == {
             "slot": "llm",
@@ -940,7 +940,7 @@ class TestJobPath:
         assert raised.value.message(where=ma.WHERE_JOB) == (
             "The certificate pinned for the model endpoint 'corrupt-pin' can't "
             "be read. Trust its certificate again or remove the pin in "
-            "Admin → Models."
+            "Settings → Models."
         )
         errors = _errors(caplog)
         assert any("corrupt-pin" in m and JOB["id"] in m for m in errors)

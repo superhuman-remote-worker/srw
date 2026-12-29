@@ -455,7 +455,7 @@ class TestClaimAndDelivery:
     async def test_lost_claim_skips_delivery_and_consumes_the_agent(
         self, no_dispatcher_error
     ):
-        j1, j2 = _job("j1"), _job("j2")
+        j1, j2 = _job("j1", status="paused"), _job("j2", status="paused")
         a1, a2 = {"id": "a1", "metadata": {}}, {"id": "a2", "metadata": "{}"}
         store = FakeStore(pinned=[j1, j2], agents=[a1, a2], claims={"j1": False})
         delivery = FakeDelivery()
@@ -558,6 +558,7 @@ class TestClaimAndDelivery:
 
         delivery.dispatch.assert_awaited_once_with(job, agent)
         delivery.resume.assert_not_awaited()
+        assert store.called("job_has_checkpoint") == []
 
     @pytest.mark.asyncio
     async def test_repository_preflight_failure_holds_the_job_before_claim(

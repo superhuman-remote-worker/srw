@@ -21,6 +21,80 @@ os.environ.setdefault("MCP_TRANSPORT", "stdio")
 from mcp_server import server as _mcp_server_mod  # noqa: E402
 
 
+@pytest.mark.asyncio
+async def test_knowledge_conflict_names_the_existing_note_without_its_text(monkeypatch):
+    from fastmcp import Client
+
+    def taken(request):
+        return httpx.Response(
+            409,
+            json={
+                "detail": {
+                    "code": "id_exists",
+                    "message": "There is a note 'soup' already",
+                    "note": {
+                        "id": "soup",
+                        "title": "Herbs",
+                        "version": "mint",
+                        "body": "Chop.",
+                    },
+                }
+            },
+        )
+
+    server = _mcp_server_mod
+    async with (
+        server.AsyncCockpitClient(
+            "http://srw", transport=httpx.MockTransport(taken)
+        ) as client,
+        Client(server.mcp) as mcp,
+    ):
+        monkeypatch.setattr(server, "_get_client", lambda: client)
+        result = await mcp.call_tool(
+            "update_knowledge_note",
+            {"project_id": "garden", "note_id": "soup", "add_tags": ["warm"]},
+            raise_on_error=False,
+        )
+        assert result.is_error
+        text = result.content[0].text
+        for expected in ("id_exists", "already", "Herbs", "mint", "get_knowledge_note"):
+            assert expected in text
+        assert "Chop." not in text
+
+
+@pytest.mark.asyncio
+async def test_knowledge_tools_report_plain_refusals_and_lost_answers(monkeypatch):
+    from fastmcp import Client
+
+    def respond(request):
+        if request.method == "GET":
+            return httpx.Response(403, json={"detail": "Missing knowledge scope"})
+        raise httpx.ReadTimeout("Lost answer")
+
+    server = _mcp_server_mod
+    async with (
+        server.AsyncCockpitClient(
+            "http://srw", transport=httpx.MockTransport(respond)
+        ) as client,
+        Client(server.mcp) as mcp,
+    ):
+        monkeypatch.setattr(server, "_get_client", lambda: client)
+        for tool, args, expected in (
+            ("list_knowledge_notes", {}, "Missing knowledge scope"),
+            (
+                "update_knowledge_note",
+                {"note_id": "soup", "status": "active"},
+                "may have been written",
+            ),
+            ("reindex_knowledge", {}, "get_knowledge_summary"),
+        ):
+            result = await mcp.call_tool(
+                tool, {"project_id": "garden", **args}, raise_on_error=False
+            )
+            assert result.is_error
+            assert expected in result.content[0].text
+
+
 def test_ambiguous_mutation_is_not_labeled_as_confirmed_failure():
     error = _mcp_server_mod.MutationOutcomeUnknown("POST", "/api/jobs")
 
@@ -684,7 +758,7 @@ class TestAsyncCockpitClientPersistentThreads:
             url = mock.call_args[0][0]
             params = mock.call_args[1]["params"]
             assert url == "/api/persistent/threads/tid-1"
-            assert params["permanent"] is False
+            assert params["permanent"] is False and params["force"] is False
             assert result["status"] == "ended"
 
     @pytest.mark.asyncio
@@ -695,10 +769,12 @@ class TestAsyncCockpitClientPersistentThreads:
         with patch.object(
             client._client, "delete", AsyncMock(return_value=resp)
         ) as mock:
-            result = await client.end_persistent_thread("tid-1", permanent=True)
+            result = await client.end_persistent_thread(
+                "tid-1", permanent=True, force=True
+            )
 
             params = mock.call_args[1]["params"]
-            assert params["permanent"] is True
+            assert params["permanent"] is True and params["force"] is True
             assert result["status"] == "deleted"
 
     @pytest.mark.asyncio
@@ -916,6 +992,33 @@ async def test_update_datasource_tool_reports_new_policy_revision():
 
 
 @pytest.mark.asyncio
+async def test_update_datasource_tool_says_that_a_new_host_needs_the_secret():
+    import httpx
+
+    request = httpx.Request("PUT", "http://api/api/datasources/connector-1")
+    detail = {
+        "code": "connector_secret_required",
+        "message": "Enter the credential again",
+        "field": "/credentials/token",
+    }
+    refusal = httpx.HTTPStatusError(
+        "Client error '400 Bad Request'",
+        request=request,
+        response=httpx.Response(400, json={"detail": detail}, request=request),
+    )
+    mock_client = AsyncMock()
+    mock_client.update_datasource.side_effect = refusal
+
+    with patch.object(_mcp_server_mod, "_get_client", return_value=mock_client):
+        result = await _mcp_server_mod.update_datasource(
+            "connector-1", connection_url="https://other.example.org"
+        )
+
+    assert "Enter the credential again (connector_secret_required)" in result
+    assert "connector connector-1" in result
+
+
+@pytest.mark.asyncio
 async def test_update_datasource_tool_reports_each_notice():
     """An edit that dropped a stored variable no connector may set says so,
     one line per notice, as the cockpit does."""
@@ -941,40 +1044,17 @@ async def test_update_datasource_tool_reports_each_notice():
 
 
 @pytest.mark.asyncio
-async def test_reindex_summary_reports_skipped_duplicates():
-    """Final review, Important 2b. The reindexer counts notes it declined to
-    index because another path already holds the id; the summary omitted the
-    number, so a partially-indexed vault read as a clean run — the notes are
-    simply absent from search with nothing saying why."""
-    mock_client = AsyncMock()
-    mock_client.reindex_knowledge.return_value = {
-        "status": "ok",
-        "indexed_commit": "abcdef1234567890",
-        "full": False,
-        "upserted": 12,
-        "deleted": 1,
-        "skipped": 3,
-        "skipped_duplicates": 2,
-        "errors": 0,
-    }
-
-    with patch.object(_mcp_server_mod, "_get_client", return_value=mock_client):
-        result = await _mcp_server_mod.reindex_knowledge("project-1")
-
-    assert "skipped: 3" in result
-    assert "skipped_duplicates: 2" in result
-    assert "errors: 0" in result
-
-
-@pytest.mark.asyncio
-async def test_reindex_summary_defaults_skipped_duplicates_for_older_payloads():
-    mock_client = AsyncMock()
-    mock_client.reindex_knowledge.return_value = {"status": "ok"}
-
-    with patch.object(_mcp_server_mod, "_get_client", return_value=mock_client):
-        result = await _mcp_server_mod.reindex_knowledge("project-1")
-
-    assert "skipped_duplicates: 0" in result
+@pytest.mark.parametrize("full", [True, False])
+async def test_reindex_reports_scheduling(full):
+    client = AsyncMock()
+    client.reindex_knowledge.return_value = {"status": "scheduled"}
+    with patch.object(_mcp_server_mod, "_get_client", return_value=client):
+        result = await _mcp_server_mod.reindex_knowledge("project-1", full=full)
+    client.reindex_knowledge.assert_awaited_once_with("project-1", full=full)
+    assert ("Full" if full else "Incremental") in result
+    assert "scheduled" in result
+    assert "get_knowledge_summary" in result
+    assert "skipped" not in result
 
 
 @pytest.mark.asyncio
@@ -1177,7 +1257,7 @@ class TestMcpPersistentThreadTools:
         result = await end_persistent_thread("tid-1")
 
         mock_client.end_persistent_thread.assert_awaited_once_with(
-            "tid-1", permanent=False
+            "tid-1", permanent=False, force=False
         )
         assert "ended" in result
         assert "end_thread" in result
@@ -1191,10 +1271,51 @@ class TestMcpPersistentThreadTools:
         result = await end_persistent_thread("tid-1", permanent=True)
 
         mock_client.end_persistent_thread.assert_awaited_once_with(
-            "tid-1", permanent=True
+            "tid-1", permanent=True, force=False
         )
         assert "deleted" in result
         assert "delete_thread" in result
+
+    @pytest.mark.asyncio
+    async def test_end_persistent_thread_without_its_uploads(self, mock_client):
+        """A folder that never uploads does not keep the session for ever, and
+        the agent reads what was lost."""
+        mock_client.end_persistent_thread.return_value = {
+            "status": "deleted",
+            "lost_uploads": [{"folder": "docs", "count": 1, "files": ["a.txt"]}],
+        }
+
+        result = await _mcp_server_mod.end_persistent_thread(
+            "tid-1", permanent=True, force=True
+        )
+
+        mock_client.end_persistent_thread.assert_awaited_once_with(
+            "tid-1", permanent=True, force=True
+        )
+        assert "a.txt" in result
+
+    @pytest.mark.asyncio
+    async def test_a_refused_delete_says_how_files_put_aside_are_kept(
+        self, mock_client
+    ):
+        """The agent reads what the Cockpit asks a person."""
+        from orchestrator.services.thread_retirement import cloud_uploads_pending
+
+        place = "~/unsent-cloud-files/old-20261225T010000Z"
+        put_aside = {"folder": "old", "count": 1, "files": ["a"], "kept_in": place}
+        detail = cloud_uploads_pending([], record=[put_aside]).detail
+        request = httpx.Request("DELETE", "http://test/api/persistent/threads/tid-1")
+        mock_client.end_persistent_thread.side_effect = httpx.HTTPStatusError(
+            "conflict",
+            request=request,
+            response=httpx.Response(409, json={"detail": detail}, request=request),
+        )
+
+        result = await _mcp_server_mod.end_persistent_thread("tid-1", permanent=True)
+
+        assert place in result and "To keep them, resume the session" in result
+        assert "again in a moment" not in result
+        assert "~/unsent-cloud-files" in _mcp_server_mod.end_persistent_thread.__doc__
 
     @pytest.mark.asyncio
     async def test_end_persistent_thread_error(self, mock_client):

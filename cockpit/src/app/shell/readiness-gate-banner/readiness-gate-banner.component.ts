@@ -8,7 +8,7 @@ import {UserService} from '../../core/services/user.service';
  * the onboarding checklist when the runtime isn't ready:
  *
  *   1. At least one provider key or endpoint configured.
- *   2. At least one chat / embedding / auxiliary / rerank catalog row.
+ *   2. An enabled model for each required role, possibly the same model.
  *   3. A default model pinned for each required capability.
  *   4. A DB-backed application expert selected for workers and sessions.
  *
@@ -32,30 +32,31 @@ import {UserService} from '../../core/services/user.service';
         <div class="banner-header">
           <strong>System not ready.</strong>
           @if (isAdmin()) {
-            <span>Finish these steps to enable jobs and sessions:</span>
+            <span>Finish setup to enable jobs and sessions.</span>
           } @else {
             <span>Ask an administrator to finish setup before launching jobs or sessions.</span>
           }
         </div>
         @if (isAdmin()) {
           <ol class="banner-steps">
-            <li [class.done]="hasProvider()">
-              @if (hasProvider()) {
-                ✓
+            <li [class.done]="hasProvider() && !needsChatModel()">
+              @if (hasProvider() && !needsChatModel()) {
+                ✓ <span>Provider or endpoint configured</span>
               } @else {
-                <a routerLink="/admin/models" class="banner-link">Configure a provider key or endpoint</a>
-              }
-              @if (hasProvider()) {
-                <span>Provider configured</span>
+                <a routerLink="/admin/subscriptions" class="banner-link">Connect an AI subscription</a>
+                or <a routerLink="/admin/models" class="banner-link">set up a provider key or endpoint</a>
               }
             </li>
             <li [class.done]="hasAllCapabilities()">
               @if (hasAllCapabilities()) {
-                ✓ <span>Models added for chat, embedding, auxiliary, rerank</span>
+                ✓ <span>Required models added</span>
               } @else {
                 <a routerLink="/admin/models" [queryParams]="{tab: 'catalog'}" class="banner-link">
-                  Add models for: {{ missingCapabilitiesText() }}
+                  Add a model for {{ missingCapabilitiesText() }}
                 </a>
+                @if (needsChatModel()) {
+                  <span>One model with tool calling can cover both chat and auxiliary.</span>
+                }
               }
             </li>
             <li [class.done]="hasAllDefaults()">
@@ -63,10 +64,10 @@ import {UserService} from '../../core/services/user.service';
                 ✓ <span>Required defaults pinned</span>
               } @else if (missingDefaultsText()) {
                 <a routerLink="/admin/models" [queryParams]="{tab: 'defaults'}" class="banner-link">
-                  Pin defaults for required models: {{ missingDefaultsText() }}
+                  Pin defaults for {{ missingDefaultsText() }}
                 </a>
               } @else {
-                <span>(Required defaults can be pinned once each capability has a model.)</span>
+                <span>SRW picks a default automatically when you add a model for a required role.</span>
               }
             </li>
             <li [class.done]="hasAllExpertDefaults()">
@@ -74,7 +75,7 @@ import {UserService} from '../../core/services/user.service';
                 ✓ <span>Application expert defaults selected</span>
               } @else {
                 <a routerLink="/admin/grants" class="banner-link">
-                  Select application experts for: {{ missingExpertDefaultsText() }}
+                  Select application experts for {{ missingExpertDefaultsText() }}
                 </a>
               }
             </li>
@@ -134,6 +135,10 @@ export class ReadinessGateBannerComponent implements OnInit {
   readonly hasProvider = computed(() => {
     return this.readiness.readiness().missing_providers.length === 0;
   });
+
+  readonly needsChatModel = computed(() =>
+    this.readiness.readiness().missing_capabilities.some(cap => cap === 'chat' || cap === 'auxiliary'),
+  );
 
   readonly hasAllCapabilities = computed(() => {
     return this.readiness.readiness().missing_capabilities.length === 0;

@@ -201,6 +201,13 @@ class JobCreate(BaseModel):
             "name someone else's session."
         ),
     )
+    wake_on_complete: StrictBool | None = Field(
+        None,
+        description=(
+            "Whether the session that starts this job (thread_id) gets a message "
+            "when it ends. Left out: yes. Of no effect without a session."
+        ),
+    )
     parent_job_id: str | None = Field(
         None, description="Parent job UUID for verification/follow-up jobs"
     )
@@ -233,6 +240,40 @@ class JobCreate(BaseModel):
             "execution.session; refused without one."
         ),
     )
+    voice: str | InlineExpertSelection | None = Field(
+        None,
+        description=(
+            "The voice a live job speaks with: the id or the name of a stored "
+            "voice (an expert with driver: live), or one written out here as "
+            '{"inline": ExpertSpec}. It takes the place of the engine and '
+            "the prompt in the live entry of the job's expert, both together; the "
+            "expert keeps its persona, facts and greeting. Omit it for the "
+            "expert's own voice, then the model of the line. Refused without "
+            "live_session, and by name when the caller may not use it, its "
+            "model is off or not open to them, or it does not fit the line."
+        ),
+    )
+    voice_prompt: str | None = Field(
+        None,
+        description=(
+            "What the voice should know for this live job, added after the persona "
+            "and the facts of the expert. The agent behind the voice reads it too. "
+            "Plain text. Refused without live_session."
+        ),
+    )
+
+    @field_validator("voice", "voice_prompt")
+    @classmethod
+    def _spoken_fields(cls, value: Any) -> Any:
+        """A form's empty field is no choice; the text is plain, like a persona."""
+        if not isinstance(value, str):
+            return value
+        # Not at the top: this module is imported without the runtime.
+        from shared.runtime.live.live_block import validate_voice_text
+
+        validate_voice_text(value, "voice_prompt")
+        return value.strip() or None
+
     phases: StrictBool | None = Field(
         None,
         description=(
@@ -257,6 +298,35 @@ class JobCreate(BaseModel):
             "and its project's network. Anyone may choose a narrower network "
             "than the default; only an administrator may choose a wider one. "
             "A network the installation has no policy for is refused."
+        ),
+    )
+    memory: str | None = Field(
+        None,
+        min_length=1,
+        max_length=200,
+        description=(
+            "The memory to start with, by name or ID (GET "
+            "/api/projects/{id}/memories): the agent goes on as whoever that "
+            "memory belongs to, reads it and writes it down there. It "
+            "attaches the project's memory connector on top of the other "
+            "connectors, and stays the same for the life of the job. Omit it "
+            "for nobody in particular. Only a person can name one: a job that "
+            "an agent starts has none. An agent can plan its own next run "
+            "(`as_me` of POST /api/scheduled-jobs)."
+        ),
+    )
+
+    idempotency_key: str | None = Field(
+        None,
+        min_length=1,
+        max_length=128,
+        description=(
+            "Makes the request safe to repeat. The first request with a key "
+            "creates the job; the same caller sending the same body with the "
+            "same key again gets that job instead of a second one, also while "
+            "the first request still runs or after its answer was lost. The "
+            "same key with another body is refused with 409 "
+            "(idempotency_key_reused)."
         ),
     )
 
@@ -318,8 +388,12 @@ PUBLIC_JOB_CREATE_FIELDS = (
     "workspace",
     "execution_lane",
     "live_session",
+    "voice",
+    "voice_prompt",
     "phases",
     "network_tier",
+    "memory",
+    "idempotency_key",
 )
 
 

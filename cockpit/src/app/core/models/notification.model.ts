@@ -20,10 +20,15 @@ export type NotificationCategory =
   | 'incident'
   | 'officer_question'
   | 'officer_runtime'
+  | 'officer_woken'
+  | 'officer_still_running'
+  | 'officer_failing'
+  | 'officer_wake_failing'
   | 'agent_message'
   | 'session_wake'
   | 'loop_event'
   | 'automation_disabled'
+  | 'scheduled_job'
   | 'user_registered'
   | 'chat_executors_unavailable'
   | 'session_permission'
@@ -41,9 +46,14 @@ export const KNOWN_CATEGORIES: readonly string[] = [
   'agent_message',
   'officer_question',
   'officer_runtime',
+  'officer_woken',
+  'officer_still_running',
+  'officer_failing',
+  'officer_wake_failing',
   'session_wake',
   'loop_event',
   'automation_disabled',
+  'scheduled_job',
   'user_registered',
   'chat_executors_unavailable',
 ];

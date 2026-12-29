@@ -157,9 +157,9 @@ describe('resolvedToolRows', () => {
     // The regression this replaces: `state` was derived from `settable` first,
     // so `on` + `settable: false` rendered as `unavailable` — a block glyph
     // over tools the agent is actively holding, with the "you cannot change
-    // this" sentence recoloured into "this is off". `product_help` and
-    // `session_task` are unconditional persistent-session floors, so this hit
-    // EVERY session, and every connector category joins them the moment a
+    // this" sentence recoloured into "this is off". `product_help`
+    // is an unconditional persistent-session floor, so this hit EVERY
+    // session, and every connector category joins it the moment a
     // datasource is attached.
     const [row] = resolvedToolRows(
       {
@@ -181,14 +181,14 @@ describe('resolvedToolRows', () => {
   it('a locked row keeps the server state even when the user set is empty', () => {
     const rows = resolvedToolRows(
       {
-        session_task: cat({state: 'on', settable: false, reason: 'runtime', tools: ['task_add']}),
+        product_help: cat({state: 'on', settable: false, reason: 'runtime', tools: ['read_product_guide']}),
         knowledge: cat({state: 'unavailable', settable: false, reason: 'bound none'}),
       },
       ALL_TOOL_CATEGORIES,
-      new Set(['session_task', 'knowledge']),
+      new Set(['product_help', 'knowledge']),
     );
     const byKey = Object.fromEntries(rows.map((r) => [r.key, r.state]));
-    expect(byKey['session_task']).toBe('on');
+    expect(byKey['product_help']).toBe('on');
     expect(byKey['knowledge']).toBe('unavailable');
   });
 
@@ -401,7 +401,7 @@ describe('lockedOnAdditions', () => {
   it('offers nothing when the policy is `true` — an unprovable claim is not an affordance', () => {
     // A `true` policy expands server-side and the client cannot know whether
     // the expansion is empty. For the locked categories that take `true` it IS
-    // empty — product_help, session_task and the connector categories are
+    // empty — product_help and the connector categories are
     // wholly grant:"code" — so an Add button there is a 400 wearing a costume.
     expect(
       lockedOnAdditions(

@@ -9,15 +9,16 @@ enforces.
 Layer order is the contract and is not reordered here:
 ``session_base`` -> account/system fallback (:func:`resolve_session_account_defaults`)
 -> DB expert (``metadata.expert_id``) -> project-expert link override -> thread
-``config_override`` -> credential injection. Sessions RE-RESOLVE on every
-(re)attach; there is no freeze.
+``config_override`` -> credential injection. A session with an execution
+snapshot gets that frozen config on every (re)attach; only a session from before
+snapshots re-resolves the layers.
 
 Properties moved unchanged:
 
-* **Fail closed on grants, fail open on everything else.** ``GrantDenied``
-  escapes the generic ``except`` deliberately — an unvetted override is never
-  delivered — while any other resolve failure logs and returns ``None`` so the
-  agent falls back to ``config_name``. The ``status`` dict carries
+* **An unvetted override is never delivered.** ``GrantDenied`` escapes the
+  generic ``except`` deliberately, while any other resolve failure logs and
+  returns ``None`` with the state ``error``, which the attach refuses. The
+  ``status`` dict carries
   ``disabled`` / ``ok`` / ``denied`` / ``error`` and, on denial, the violation
   list the drift collector reads instead of re-merging.
 * **The grant strip runs INSIDE ``resolve_config``.** :func:`acknowledged_grant_strip`
@@ -71,6 +72,7 @@ from orchestrator.services.config_resolver import (
     inject_blob_credentials,
     resolve_config,
 )
+from orchestrator.services.dispatch_credentials import catalog_model_limits
 from orchestrator.services.grant_enforcement import (
     GrantDenied,
     strip_acknowledged_grants,
@@ -95,8 +97,10 @@ from orchestrator.services.manifest_execution_snapshot import (
     read_execution,
     srw_snapshot_config,
 )
+from orchestrator.services.transient_errors import is_outage
 from orchestrator.services.workspace_tier_policy import thread_workspace_backend
-from shared.runtime.core.loader import canonical_config_name
+from shared.runtime.core.loader import MemoryConfig, canonical_config_name
+from shared.runtime.core.model_availability import apply_memory_availability
 from shared.runtime.core.model_access import model_allowed
 
 logger = logging.getLogger(__name__)
@@ -529,7 +533,15 @@ async def resolve_session_config(
     imported. ``config_override`` carries authorized transient workspace and
     connector-tool bindings, not a replacement for frozen model/prompt settings.
     """
-    execution = await read_execution(dependencies.store, "Session", str(thread["id"]))
+    try:
+        execution = await read_execution(
+            dependencies.store, "Session", str(thread["id"])
+        )
+    except Exception:
+        # A record that could not be read is not a session without one.
+        if status is not None:
+            status["state"] = "error"
+        raise
     if execution is not None:
         try:
             resolved, policy = srw_snapshot_config(execution)
@@ -734,6 +746,9 @@ async def resolve_session_config(
                 grant_strip=_grant_strip,
                 db_refs=roster_refs,
                 skill_refs=skill_refs,
+                model_limits=await catalog_model_limits(
+                    base_defaults, project_overrides, expert_row=expert_row
+                ),
             )
         except SkillsResolutionError as exc:
             # A declared skill this person cannot get (expert_skills.md D3).
@@ -835,13 +850,11 @@ async def resolve_session_config(
                 unavailable_models=[e.as_dict() for e in unavailable.entries],
             )
         raise
-    except Exception:
-        logger.exception(
-            "Session resolve failed for thread %s; falling back to config_name",
-            thread.get("id"),
-        )
+    except Exception as exc:
+        logger.exception("Session resolve failed for thread %s", thread.get("id"))
         if status is not None:
-            status["state"] = "error"
+            # The error itself ends here: say whether trying again can help.
+            status.update(state="error", outage=is_outage(exc))
         return None
 
 
@@ -902,8 +915,8 @@ async def session_grant_violations(
 ) -> list[str]:
     """Pre-flight the capability grants for a session's resolved config.
 
-    Returns the violation messages (``[]`` = allowed, or enforcement off /
-    non-grant resolve error → fail-open, same as the attach path), running the
+    Returns the violation messages (``[]`` = allowed, enforcement off, or a
+    non-grant resolve error, which the attach itself refuses), running the
     SAME PDP as attach (``resolve_session_config`` → ``_enforce_dispatch_grants``)
     but discarding the resolved blob. Lets the provisioning paths
     (``provision_or_assign`` and ``routers/sessions._do_prepare``) reject a
@@ -962,13 +975,12 @@ async def session_endpoint_violations(
     """Pre-flight the model-role transports for a session's resolved config.
 
     Returns per-role reasons (``[]`` = every configured role has a usable
-    transport, or experts off / resolve error → fail-open, same as the attach
-    path). Runs the SAME resolve+inject as attach (``resolve_session_config``,
+    transport, experts are off, or the resolve failed, which the attach itself
+    refuses). Runs the SAME resolve+inject as attach (``resolve_session_config``,
     which credential-injects the delivery blob) and then checks each configured
     role (primary llm, auxiliary, embedding, rerank) against the loader's raise
-    conditions (``shared.runtime.core.transport_resolution``). The reranker
-    binds RERANK_BASE_URL when the ``rerank`` catalog slot delivered one and
-    otherwise rides the embedding endpoint, so both transports are checked.
+    conditions (``shared.runtime.core.transport_resolution``). A configured
+    rerank role needs its own transport even with a working embedding role.
 
     Lets ``provision_or_assign`` / ``routers/sessions._do_prepare`` reject a
     never-startable session up front — emitting ``session.lifecycle: failed``
@@ -993,8 +1005,7 @@ async def session_endpoint_violations(
     except ModelUnavailable as unavailable:
         return [unavailable.message(where=WHERE_SESSION)]
     except Exception:
-        # Resolve failure → agent falls back to config_name (fail-open), same as
-        # session_grant_violations.
+        # The attach itself refuses what cannot be resolved.
         return []
     if not delivered:
         return []  # experts disabled → no injection → nothing to validate
@@ -1014,6 +1025,12 @@ async def session_endpoint_violations(
     combined_env.update({k: v for k, v in env_keys.items() if v is not None})
 
     violations: list[str] = []
+    if (agent_blob.get("memory") or {}).get("required"):
+        # Refuse before provisioning instead of waiting for a failed attach.
+        try:
+            apply_memory_availability(MemoryConfig(required=True), env_keys)
+        except ValueError as exc:
+            violations.append(str(exc))
     for role in ("llm", "auxiliary"):
         section = agent_blob.get(role)
         if isinstance(section, dict):
@@ -1023,7 +1040,10 @@ async def session_endpoint_violations(
     emb_reason = embedding_role_violation(env_keys)
     if emb_reason:
         violations.append(emb_reason)
-    rerank_reason = rerank_role_violation(env_keys)
+    reranker = (agent_blob.get("memory") or {}).get("reranker") or {}
+    rerank_reason = rerank_role_violation(
+        env_keys, base_url=reranker.get("base_url"), api_key=reranker.get("api_key")
+    )
     if rerank_reason:
         violations.append(rerank_reason)
     return violations

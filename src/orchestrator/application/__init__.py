@@ -22,6 +22,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+from collections.abc import Callable
 
 from fastapi import FastAPI
 
@@ -65,6 +66,11 @@ from orchestrator.services.infrastructure_metering.bootstrap import (
     InfrastructureMeteringBootstrap,
 )
 from orchestrator.services.job_dispatcher import JobDispatchState
+from orchestrator.services.kb_changes import FeedMemory
+from orchestrator.services.kb_files import FileBudget
+from orchestrator.services.kb_embedder import KbEmbedder
+from orchestrator.services.kb_picture_embedder import KbPictureEmbedder
+from shared.commit_turns import CommitTurns
 from orchestrator.services.kb_task_registry import KbDatasourceTaskRegistry
 from orchestrator.services.keycloak_admin import KeycloakGroupSync
 from orchestrator.services.knowledge_projection import KnowledgeGraphHandle
@@ -201,6 +207,11 @@ def build_application_resources(
         ),
         job_dispatch_state=JobDispatchState(),
         kb_datasource_tasks=KbDatasourceTaskRegistry(),
+        kb_embedder=KbEmbedder(),
+        kb_picture_embedder=KbPictureEmbedder(),
+        kb_write_turns=CommitTurns(),
+        kb_feeds=FeedMemory(),
+        kb_file_budget=FileBudget(),
         cloud_task_registry=CloudTaskRegistry(),
         project_repair_state=ProjectRepairState(),
         stateless_workspace_ensure_registry=StatelessWorkspaceEnsureRegistry(),
@@ -300,6 +311,30 @@ def catalogue_config_dir():
     return catalogue_composition.get_config_dir()
 
 
+def _with_token_sign_in(build: Callable[[], dict]) -> Callable[[], dict]:
+    """Say in the API document how a client signs in.
+
+    The routes read the user themselves instead of declaring a FastAPI security
+    dependency, so the generated document names no scheme, and the interactive
+    reference had no Authorize button. The empty alternative keeps a token
+    optional: some routes need none, and a signed-in browser sends its cookie.
+    """
+
+    def openapi() -> dict:
+        document = build()
+        document.setdefault("components", {}).setdefault("securitySchemes", {})[
+            "accessToken"
+        ] = {
+            "type": "http",
+            "scheme": "bearer",
+            "description": "A personal access token (`ak_…`) from Settings → API Keys.",
+        }
+        document["security"] = [{"accessToken": []}, {}]
+        return document
+
+    return openapi
+
+
 def create_app(*, settings: DeploymentSettings | None = None) -> FastAPI:
     """Build one orchestrator application."""
 
@@ -328,7 +363,14 @@ def create_app(*, settings: DeploymentSettings | None = None) -> FastAPI:
             "The orchestrator API behind the Cockpit. Authenticate with "
             "`Authorization: Bearer ak_…` (a personal access token from "
             "Settings → API Keys). Guide: "
-            "https://docs.superhuman-remote-worker.com/api/"
+            "https://docs.superhuman-remote-worker.com/api/\n\n"
+            "To send calls from the interactive reference, choose "
+            "**Authorize** and paste a token. Without one, a call that "
+            "changes something answers `403 CSRF check failed` while you are "
+            "signed in to the Cockpit, and `401` while you are not. While you "
+            "are signed in, calls run as you, with all your rights, whatever "
+            "the token's scopes are. To see what a token may do, open the "
+            "reference in a private window."
         ),
         version=installation.server_version()["release_version"],
         docs_url="/api/docs",
@@ -337,6 +379,7 @@ def create_app(*, settings: DeploymentSettings | None = None) -> FastAPI:
         lifespan=lifecycle.lifespan,
         default_response_class=http.CustomJSONResponse,
     )
+    app.openapi = _with_token_sign_in(app.openapi)
     app.state.resources = resources
     routes.bind_router_dependencies(app, resources)
     http.install(app)

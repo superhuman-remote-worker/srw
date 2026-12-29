@@ -6,6 +6,9 @@ The live SMTP round-trip is out of scope here (dev SMTP bridge handles
 that during smoke). These tests exercise the syntactic guard alone.
 """
 
+import asyncio
+import logging
+import time
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -150,3 +153,80 @@ class TestSendRefusesUndeliverable:
             )
         assert ok is False
         send_mock.assert_not_awaited()
+
+
+# =============================================================================
+# A mail server that does not answer
+# =============================================================================
+
+
+class TestSendTimeout:
+    """The end of a job waits for its e-mail, so a send has a time limit. The
+    server here is a real socket: a cancelled ``aiosmtplib`` send still says
+    QUIT and waits for the answer, which a mock would hide."""
+
+    async def _send(self, monkeypatch, *, seconds, answers):
+        async def serve(reader, writer):
+            try:
+                for answer in answers:
+                    writer.write(answer)
+                    await writer.drain()
+                    if not await reader.readline():
+                        return
+                await reader.read()  # never answers again
+            finally:
+                writer.close()
+
+        server = await asyncio.start_server(serve, "127.0.0.1", 0)
+        monkeypatch.setenv("SMTP_HOST", "127.0.0.1")
+        monkeypatch.setenv("SMTP_PORT", str(server.sockets[0].getsockname()[1]))
+        monkeypatch.setenv("SMTP_USE_TLS", "false")
+        if seconds is not None:
+            monkeypatch.setenv("SMTP_TIMEOUT_SECONDS", seconds)
+        try:
+            started = time.monotonic()
+            sent = await email_mod.EmailService()._send(
+                to="person@example.com", subject="s", body_text="b", body_html="b"
+            )
+            return sent, time.monotonic() - started
+        finally:
+            server.close()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "answers",
+        [
+            pytest.param([], id="no-greeting"),
+            pytest.param([b"220 ready\r\n", b"250 ok\r\n"], id="stops-in-the-middle"),
+        ],
+    )
+    async def test_a_silent_server_does_not_hold_the_caller(
+        self, monkeypatch, caplog, answers
+    ):
+        with caplog.at_level(logging.WARNING, logger=email_mod.logger.name):
+            sent, seconds = await self._send(
+                monkeypatch, seconds="0.3", answers=answers
+            )
+
+        assert sent is False
+        assert 0.25 < seconds < 3
+        assert "did not take it within 0.3 s (SMTP_TIMEOUT_SECONDS)" in caplog.text
+
+    @pytest.mark.asyncio
+    async def test_a_refusal_is_still_logged_as_an_error(self, monkeypatch, caplog):
+        sent, seconds = await self._send(
+            monkeypatch, seconds=None, answers=[b"554 no\r\n"]
+        )
+
+        assert sent is False and seconds < 3
+        assert "Failed to send email" in caplog.text
+
+    @pytest.mark.parametrize(
+        ("value", "seconds"), [(None, 20.0), ("0", 0.0), ("45", 45.0)]
+    )
+    def test_the_setting(self, monkeypatch, value, seconds):
+        monkeypatch.delenv("SMTP_TIMEOUT_SECONDS", raising=False)
+        if value is not None:
+            monkeypatch.setenv("SMTP_TIMEOUT_SECONDS", value)
+
+        assert email_mod.EmailService().timeout_seconds == seconds

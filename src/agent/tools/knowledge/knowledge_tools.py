@@ -14,12 +14,23 @@ See knowledge-base/knowledge/features/project_knowledge_base.md for full archite
 
 import asyncio
 import hashlib
+import json
 import logging
 import os
 import re
 import uuid
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, List, Literal, NamedTuple, Optional, Sequence, Union
+from typing import (
+    Annotated,
+    Any,
+    Dict,
+    List,
+    Literal,
+    NamedTuple,
+    Optional,
+    Sequence,
+    Union,
+)
 
 import httpx
 import yaml
@@ -48,13 +59,16 @@ from shared.runtime.services.knowledge_graph import (
     slugify,
 )
 from shared.runtime.services.knowledge_related import HUB_LINKS, MAX_HOPS
+from shared.runtime.services.knowledge_store import shown_note_type
 from agent.core.redaction_write_guard import (
     adds_redaction_marker,
     redaction_marker_refusal,
 )
 from agent.services.knowledge.bindings import KnowledgeBinding, split_note_handle
 from agent.tools.context import ToolContext
+from agent.tools.knowledge import files as kb_files
 from agent.tools.network_access import offline_network, runs_on
+from agent.tools.vocabulary import KEEP_ORDER
 from shared.runtime.knowledge.chunker import embedding_version_for_service
 from shared.runtime.knowledge.gardener import (
     Finding,
@@ -68,9 +82,21 @@ from shared.runtime.knowledge.gardener import (
     parse_note_md,
     render_index_md,
 )
+from shared.runtime.knowledge.note_changes import (
+    NoteChange,
+    derive_description as _derive_description,
+    free_fields,
+    merge_relationships as _merge_relationships,
+    relationship_lines,
+    reserved_fields_in,
+    split_relationships as _split_relationships,
+)
+from shared.runtime.knowledge.note_header import HeaderError, edit_header
 
 from shared.tool_catalog.definitions import (
     KNOWLEDGE_TOOLS_METADATA as KNOWLEDGE_TOOLS_METADATA,
+    READ_FILE_SENTENCE,
+    SEARCH_FILES_SENTENCE,
 )
 
 logger = logging.getLogger(__name__)
@@ -501,68 +527,16 @@ def _dropped_tag_notice(dropped: List[str]) -> str:
     )
 
 
-def _apply_ready_frontmatter(
-    note: Dict[str, Any],
-    ready: Optional[bool],
-    existing: Optional[Dict[str, Any]] = None,
-) -> None:
-    """Carry ``ready_at`` into the OKF file this write is about to materialise.
+def _apply_ready_frontmatter(note: Dict[str, Any], ready: Optional[bool]) -> None:
+    """Put ``ready_at`` into the file of a new note that is released at once.
 
     The file is canonical, so the authorization has to live there too — a
     rebuild from files that dropped it would silently park every ready ticket
-    in the vault. Present-and-set means armed, absent means "this file says
-    nothing", which is what ``upsert_kb_note`` COALESCEs against the stored
-    value; a rebuilt row with neither fails closed, which is the right
-    direction for a dispatch authorization.
-
-    The timestamp comes from this process while the index row gets ``NOW()``
-    from Postgres. They differ by under a millisecond, and the only comparison
-    that reads them is against a job's ``created_at`` a tick or more later.
+    in the vault. For an existing note the orchestrator keeps the field in step
+    with the tag (``apply_note_change``).
     """
     if ready is True:
         note["ready_at"] = datetime.now(timezone.utc).isoformat()
-    elif ready is False:
-        note.pop("ready_at", None)
-    elif existing and existing.get("ready_at"):
-        prior = existing["ready_at"]
-        note["ready_at"] = (
-            prior.isoformat() if isinstance(prior, datetime) else str(prior)
-        )
-
-
-def _carry_timestamps(note: Dict[str, Any], existing: Dict[str, Any]) -> None:
-    """Keep the note's birth date and stamp this write's time, in the file.
-
-    ``kb_write`` puts ``created:``/``modified:`` into the frontmatter because
-    the row is rebuilt from the file, and ``created_at`` is deliberately
-    absent from ``upsert_kb_note``'s ``ON CONFLICT DO UPDATE`` list — a row
-    that ever lands NULL there can never be repaired by a later sweep, and
-    sorts every agent-filed ticket to the bottom of its backlog band forever
-    (project_backlog.py's ``created_at ASC NULLS LAST``). Every ``kb_update``
-    rewrites the whole file from scratch, so without this the first update
-    strips both lines back off — potentially before any sweep has read them,
-    since an inline index is allowed to defer.
-
-    ``created`` is carried from the existing note verbatim, never
-    regenerated: an edit is not a birth. It is serialised via ``isoformat()``
-    when the source gives one (a tz-aware ``datetime`` off the pgvector row,
-    a ``neo4j.time.DateTime`` off the graph), so the emitted scalar is
-    something ``note_fields``' YAML parse resolves back to a timestamp
-    instead of a repr. A note with no known creation time gains no line —
-    absent stays absent, which is what ``upsert_kb_note`` COALESCEs against.
-
-    ``modified`` is always stamped. kb_update is a mutation tool and its
-    caller asserted a change, so the cost — the materialisation endpoint's
-    blob-SHA ``skipped/unchanged`` short-circuit can no longer fire for an
-    update, and a semantically-null update commits — is accepted rather than
-    diffing before/after inside a fail-closed write path.
-    """
-    created = existing.get("created")
-    if created:
-        note["created"] = (
-            created.isoformat() if hasattr(created, "isoformat") else str(created)
-        )
-    note["modified"] = datetime.now(timezone.utc).isoformat()
 
 
 def _describe_update(
@@ -573,21 +547,29 @@ def _describe_update(
     confidence: Optional[str],
     add_links: Optional[List[dict]],
     tag_change: _TagResolution,
+    superseded_by: Optional[str] = None,
+    properties: Optional[Dict[str, Any]] = None,
+    description: Optional[str] = None,
 ) -> List[str]:
-    """The human-readable change list both kb_update paths report.
+    """The human-readable change list ``kb_update`` reports.
 
-    Shared so the two backends cannot describe the same edit differently. The
-    readiness line is called out by name rather than folded into a tag count:
-    arming a ticket is the act that lets a job be spawned, and it should never
-    read as "+1 tag(s)".
+    The readiness line is called out by name rather than folded into a tag
+    count: arming a ticket is the act that lets a job be spawned, and it should
+    never read as "+1 tag(s)".
     """
     changes: List[str] = []
     if content is not None:
         changes.append("content replaced")
     if append is not None:
         changes.append("content appended")
+    if description is not None and description.strip():
+        changes.append("description replaced")
     if status:
         changes.append(f"status → {status}")
+    if superseded_by:
+        changes.append(f"superseded by {superseded_by}")
+    elif superseded_by is not None:
+        changes.append("superseded_by removed")
     if confidence:
         changes.append(f"confidence → {confidence}")
     if tag_change.changed:
@@ -598,6 +580,8 @@ def _describe_update(
         changes.append("dispatch authorization withdrawn")
     if add_links:
         changes.append(f"+{len(add_links)} link(s)")
+    for name, value in (properties or {}).items():
+        changes.append(f"{name} removed" if value is None else f"{name} set")
     return changes
 
 
@@ -886,24 +870,6 @@ def _resolve_note_scope(
 # =============================================================================
 
 
-def _derive_description(content: str) -> str:
-    """One-sentence description from a note body (OKF progressive disclosure).
-
-    Skips heading lines; takes the first sentence of the first prose line,
-    capped at 200 chars. Slice 1 has no ``description`` input on most write
-    paths, but every OKF note's frontmatter should still carry one — the whole
-    economy of ``index.md`` files runs on it (§7).
-    """
-    for line in (content or "").splitlines():
-        line = line.strip()
-        if not line or line.startswith("#"):
-            continue
-        match = re.match(r"(.+?[.!?])(\s|$)", line)
-        desc = match.group(1) if match else line
-        return desc[:200].strip()
-    return ""
-
-
 def _yaml_quote(value: str) -> str:
     """Quote a free-text YAML scalar on one line, collapsing newlines.
 
@@ -929,18 +895,28 @@ def _render_note_md(note: Dict[str, Any]) -> str:
     (squash-merge erases git authorship). Optional fields are omitted when
     absent. Shared by ``kb_write``/``kb_update`` materialisation and ``kb_export``.
 
+    A ``type`` of ``None`` leaves the line out: the file named no type before
+    and the rewrite must not make one up.
+
     Expected keys (all optional except ``id``/``type``): ``id``, ``type``,
     ``title``, ``description``, ``content``, ``tags``, ``keywords``,
     ``confidence``, ``status``, ``priority``, ``ready_at``, ``author``,
     ``job``, ``branch``, ``created``, ``modified``, ``superseded_by``,
     ``relationships`` ([{type, target}]), ``related`` (note ids, written as a
-    ``related:`` list of wikilinks; only ``kb_lint`` sets it).
+    ``related:`` list of wikilinks; only ``kb_lint`` sets it), ``properties``
+    (header fields of the author's own).
+
+    Only a new note is rendered. A change to an existing one is applied to its
+    file (``NoteChange``), which may hold fields this function does not know.
     """
     note_id = note.get("id", "unknown")
     content = note.get("content", "") or ""
     description = note.get("description") or _derive_description(content)
 
-    fm: List[str] = ["---", f"id: {note_id}", f"type: {note.get('type', 'unknown')}"]
+    fm: List[str] = ["---", f"id: {note_id}"]
+    note_type = note.get("type", "unknown")
+    if note_type is not None:
+        fm.append(f"type: {note_type}")
     if description:
         fm.append(f"description: {_yaml_quote(description)}")
     if note.get("tags"):
@@ -996,122 +972,14 @@ def _render_note_md(note: Dict[str, Any]) -> str:
     # Relationships as standard markdown links, grouped by type (§7).
     rels = note.get("relationships") or []
     if rels:
-        body.extend(["", "## Relationships"])
-        by_type: Dict[str, List[str]] = {}
-        for r in rels:
-            rt = r.get("type", "REFERENCES")
-            by_type.setdefault(rt, []).append(r.get("target", "?"))
-        for rel_type, targets in by_type.items():
-            links = ", ".join(f"[{t}]({t}.md)" for t in targets)
-            body.append(f"**{rel_type}:** {links}")
+        body.extend(["", *relationship_lines(rels)])
 
-    return "\n".join(fm) + "\n".join(body) + "\n"
+    text = "\n".join(fm) + "\n".join(body) + "\n"
+    return edit_header(text, set=note.get("properties") or {})
 
 
-# What `_render_note_md` adds around the authored body, recognised on the way
-# back. The reindexer stores the whole file body as the row's ``content`` — the
-# ``# Title`` line and the ``## Relationships`` block included — so a note read
-# back from the row is not the content its author wrote.
-_RELATIONSHIPS_HEADING = "## Relationships"
-_REL_LINE_RE = re.compile(r"\*\*([^*\n]+):\*\* (.+)")
-_REL_LINKS_RE = re.compile(
-    r"\[[^\]\n]*\]\([^)\n]+?\.md\)(?:, \[[^\]\n]*\]\([^)\n]+?\.md\))*"
-)
-_REL_TARGET_RE = re.compile(r"\[[^\]\n]*\]\(([^)\n]+?)\.md\)")
 _TITLE_LINE_RE = re.compile(r"#\s+(.+)")
-
-
-def _relationship_line(line: str) -> Optional[List[Dict[str, str]]]:
-    """The links on one ``**TYPE:** [t](t.md), ...`` line, or None if it is not one."""
-    match = _REL_LINE_RE.fullmatch(line.strip())
-    if not match or not _REL_LINKS_RE.fullmatch(match.group(2)):
-        return None
-    rel_type = match.group(1).strip()
-    return [
-        {"type": rel_type, "target": target}
-        for target in _REL_TARGET_RE.findall(match.group(2))
-    ]
-
-
-def _split_relationships(content: str) -> tuple[str, List[Dict[str, str]]]:
-    """Separate the generated ``## Relationships`` block(s) from a note body.
-
-    Re-rendering a body that still carried its block appended a second one,
-    with ``append`` text landing between the two. Only a block in exactly the
-    generated shape is taken: the heading, then one or more link lines, ending
-    at a blank line, another heading or the end of the note. A section an
-    author wrote under that heading in their own words stays where it is.
-
-    Returns the body without the block(s), and their links in order. A body
-    without one comes back unchanged.
-    """
-    lines = (content or "").split("\n")
-    kept: List[str] = []
-    links: List[Dict[str, str]] = []
-    i = 0
-    while i < len(lines):
-        if lines[i].strip() == _RELATIONSHIPS_HEADING:
-            j = i + 1
-            found: List[Dict[str, str]] = []
-            while j < len(lines):
-                parsed = _relationship_line(lines[j])
-                if parsed is None:
-                    break
-                found.extend(parsed)
-                j += 1
-            ends_cleanly = (
-                j == len(lines)
-                or not lines[j].strip()
-                or lines[j].lstrip().startswith("#")
-            )
-            if found and ends_cleanly:
-                links.extend(found)
-                # Close the gap the block leaves to a single blank line.
-                while kept and not kept[-1].strip():
-                    kept.pop()
-                while j < len(lines) and not lines[j].strip():
-                    j += 1
-                if kept and j < len(lines):
-                    kept.append("")
-                i = j
-                continue
-        kept.append(lines[i])
-        i += 1
-    if not links:
-        return content or "", []
-    return "\n".join(kept), links
-
-
-def _merge_relationships(
-    *groups: Optional[Sequence[Dict[str, Any]]],
-) -> List[Dict[str, Any]]:
-    """Concatenate relationship lists, dropping repeats of the same (type, target)."""
-    merged: List[Dict[str, Any]] = []
-    seen: set = set()
-    for group in groups:
-        for rel in group or []:
-            if not isinstance(rel, dict) or not rel.get("target"):
-                continue
-            key = (str(rel.get("type") or "REFERENCES"), str(rel["target"]))
-            if key in seen:
-                continue
-            seen.add(key)
-            merged.append(rel)
-    return merged
-
-
-def _carried_description(stored: Optional[str], stored_content: str) -> Optional[str]:
-    """The description a rewrite keeps, or None to derive it from the new body.
-
-    The row holds whatever the file said, and the renderer fills a missing
-    description with the body's first sentence, so ``stored`` is either the
-    author's own or that derivation. Keep the author's. A derived one follows
-    the body, or replacing the content would freeze the old first sentence as
-    the description.
-    """
-    if not stored or stored == _derive_description(stored_content):
-        return None
-    return stored
+_SLUG_RE = re.compile(r"[\w.-]+")
 
 
 def _authored_body(content: Optional[str], titles: Sequence[Optional[str]]) -> str:
@@ -1130,6 +998,11 @@ def _authored_body(content: Optional[str], titles: Sequence[Optional[str]]) -> s
     return body
 
 
+def _writing_job(context: ToolContext) -> Optional[str]:
+    """A session also carries its thread id in the legacy job slot."""
+    return None if context.thread_id else context.job_id
+
+
 def _note_provenance(context: ToolContext) -> Dict[str, Optional[str]]:
     """Resolve in-note provenance (author role, job, git branch) from context."""
     author: Optional[str] = None
@@ -1146,7 +1019,7 @@ def _note_provenance(context: ToolContext) -> Dict[str, Optional[str]]:
         branch = context.workspace_manager.git_manager.current_branch()
     except Exception:
         branch = None
-    return {"author": author, "job": context.job_id, "branch": branch}
+    return {"author": author, "job": _writing_job(context), "branch": branch}
 
 
 # =============================================================================
@@ -1182,6 +1055,86 @@ _MATERIALIZE_TIMEOUT_SECONDS = 30.0
 _MATERIALIZE_LOG = "kb-materialize:"
 
 
+#: A note with one of these statuses is history: no search shows it.
+_RETIRED_STATUSES = frozenset({"archived", "superseded"})
+
+
+def _is_retired(note: Dict[str, Any]) -> bool:
+    return str(note.get("status") or "").lower() in _RETIRED_STATUSES
+
+
+def _type_line(note: Dict[str, Any]) -> str:
+    """``kb_read``'s type, which says when the file names none SRW knows."""
+    derived = note.get("derived_type")
+    if derived:
+        written = (note.get("properties") or {}).get("type")
+        says = f"says '{written}'" if written else "names no type"
+        return f"{derived} (derived from its tag or folder; the file {says})"
+    return str(note.get("type", "unknown"))
+
+
+def _properties_error(properties: Optional[Dict[str, Any]]) -> Optional[str]:
+    """Why ``properties`` cannot be written, or None."""
+    names = reserved_fields_in(properties)
+    if names:
+        return (
+            f"Error: nothing was written. {', '.join(names)}: SRW gives these "
+            "fields a meaning, so they cannot be set through properties. Use the "
+            "parameter of that name if there is one."
+        )
+    try:
+        edit_header("", set=properties or {})
+    except HeaderError as error:
+        return f"Error: nothing was written. The properties are not valid: {error}"
+    return None
+
+
+# How much of a note's own header fields kb_read shows, each and together.
+_FIELD_CHARS = 200
+_FIELDS_CHARS = 2000
+
+
+def _other_fields_line(note: Dict[str, Any]) -> str:
+    """The header fields ``kb_read`` has no line of its own for."""
+    header = note.get("properties")
+    if not isinstance(header, dict):
+        return ""
+    fields = {name: header[name] for name in ("aliases", "related") if header.get(name)}
+    fields |= free_fields(
+        header, note_type=str(note.get("type")), status=str(note.get("status"))
+    )
+    parts = []
+    for name, value in fields.items():
+        if name in {"confidence", "keywords", "job", "branch"}:
+            continue
+        text = (
+            value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
+        )
+        text = " ".join(text.split())
+        if len(text) > _FIELD_CHARS:
+            text = f"{text[:_FIELD_CHARS]}…"
+        parts.append(f"{name}: {text}")
+    line = "; ".join(parts)
+    if len(line) > _FIELDS_CHARS:
+        line = f"{line[:_FIELDS_CHARS]}…"
+    return f"**Other fields:** {line}" if line else ""
+
+
+def _title_taken(handle: str, existing: Dict[str, Any], *, fallback_title: str) -> str:
+    """``kb_write``'s answer when its title already names another note."""
+    shown_type = shown_note_type(existing.get("type"), existing.get("derived_type"))
+    details = ", ".join(
+        str(part) for part in (shown_type, existing.get("status")) if part
+    )
+    details = f" ({details})" if details else ""
+    return (
+        f"Error: nothing was written. The note '{handle}'{details} already has "
+        f'this title ("{existing.get("title") or fallback_title}") and other '
+        f'content. To change it, use kb_update(note="{handle}", append=... or '
+        f"content=...). For a separate note, choose another title."
+    )
+
+
 def _post_vault_file(
     project_id: str,
     slug: str,
@@ -1190,6 +1143,8 @@ def _post_vault_file(
     retrieval_messages: Optional[List[str]] = None,
     expected_blob_sha: Optional[str] = None,
     mode: Optional[str] = None,
+    *,
+    session_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """POST one rendered note to the orchestrator's materialisation endpoint.
 
@@ -1209,16 +1164,7 @@ def _post_vault_file(
     stored value alone" (``KnowledgeStore.upsert_kb_note``'s COALESCE
     sentinel). Sending ``[]`` would instead blank an earlier write's messages.
     """
-    base_url = os.getenv("ORCHESTRATOR_URL", "http://localhost:8085").rstrip("/")
-    url = f"{base_url}/api/projects/{project_id}/knowledge/materialize"
-    headers: Dict[str, str] = {}
-    internal_key = os.getenv("MCP_INTERNAL_KEY", "")
-    if internal_key:
-        headers["X-Internal-Key"] = internal_key
-
     payload: Dict[str, Any] = {"slug": slug, "content": content}
-    if job_id:
-        payload["job_id"] = str(job_id)
     if retrieval_messages:
         payload["retrieval_messages"] = list(retrieval_messages)
     if expected_blob_sha:
@@ -1227,10 +1173,48 @@ def _post_vault_file(
         payload["expected_blob_sha"] = str(expected_blob_sha)
     if mode:
         # "create" makes the endpoint refuse an existing note instead of
-        # overwriting it; "update" refuses a missing one instead of
-        # re-creating it. Either way an existing note is written where it
-        # lives, which may be a subfolder of the vault.
+        # overwriting it.
         payload["mode"] = mode
+    return _post_materialize(project_id, payload, job_id, session_id)
+
+
+def _post_vault_change(
+    project_id: str,
+    slug: str,
+    change: NoteChange,
+    job_id: Optional[str],
+    expected_blob_sha: Optional[str] = None,
+    *,
+    session_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """POST what is to change in an existing note; answers like ``_post_vault_file``.
+
+    The endpoint applies it to the note's file as it is by then.
+    ``expected_blob_sha`` is the version the author of a new text has read.
+    """
+    payload: Dict[str, Any] = {"slug": slug, "change": change.to_json()}
+    if expected_blob_sha:
+        payload["expected_blob_sha"] = str(expected_blob_sha)
+    return _post_materialize(project_id, payload, job_id, session_id)
+
+
+def _post_materialize(
+    project_id: str,
+    payload: Dict[str, Any],
+    job_id: Optional[str],
+    session_id: Optional[str],
+) -> Dict[str, Any]:
+    """The request behind the two functions above. Never raises."""
+    if session_id:
+        payload["session_id"] = str(session_id)
+    elif job_id:
+        payload["job_id"] = str(job_id)
+    base_url = os.getenv("ORCHESTRATOR_URL", "http://localhost:8085").rstrip("/")
+    url = f"{base_url}/api/projects/{project_id}/knowledge/materialize"
+    headers: Dict[str, str] = {}
+    internal_key = os.getenv("MCP_INTERNAL_KEY", "")
+    if internal_key:
+        headers["X-Internal-Key"] = internal_key
 
     try:
         with httpx.Client(
@@ -1262,11 +1246,10 @@ def _materialize_note(
     project_id: Optional[str] = None,
     mode: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Commit a note to the project's KB repo, where the note lives.
+    """Commit a new note to the project's KB repo as ``knowledge/<slug>.md``.
 
-    A new note becomes ``knowledge/<slug>.md``; an existing one is rewritten
-    in place, which may be a subfolder. ``mode`` is ``"create"`` or
-    ``"update"`` (see ``_post_vault_file``).
+    ``mode`` is ``"create"`` (see ``_post_vault_file``); a change to an
+    existing note goes through ``_post_vault_change``.
 
     Renders ``note`` with the same serializer the file has always used, stamps
     in-note provenance (author/job/branch — squash-merge erases git
@@ -1309,7 +1292,7 @@ def _materialize_note(
             if value:
                 enriched[key] = value
         content = _render_note_md(enriched)
-        job_id = context.job_id
+        job_id = _writing_job(context)
     except Exception as e:  # noqa: BLE001 — a serializer bug must not fail kb_write
         logger.error(
             "%s could not render note '%s' for project %s: %r — NOT "
@@ -1327,6 +1310,7 @@ def _materialize_note(
         slug,
         content,
         job_id,
+        session_id=context.thread_id,
         retrieval_messages=retrieval_messages,
         expected_blob_sha=expected_blob_sha,
         mode=mode,
@@ -1447,16 +1431,35 @@ def _canonical_materialization_error(
     )
 
 
+def _old_description_notice(
+    note: Dict[str, Any], new_text: Optional[str], description: Optional[str]
+) -> str:
+    """Reminder that the lists of notes still show the sentence of the old text.
+
+    Only for a sentence somebody wrote: one that was taken from the text
+    follows a new text by itself (``apply_note_change``).
+    """
+    shown = str(note.get("description") or "").strip()
+    if not new_text or description or not shown:
+        return ""
+    if shown == _derive_description(note.get("content") or ""):
+        return ""
+    return (
+        f'\nLists of notes still describe it as: "{shown}". If that is no longer '
+        "right, call kb_update again with a new description."
+    )
+
+
 def _index_state_suffix(result: Dict[str, Any]) -> str:
     """How the tool reports whether the note is searchable yet.
 
-    The orchestrator indexes inline with the commit, but defers a note that is
-    too large or arrives while a rebuild holds the KB lock. Saying "created"
-    without saying which happened is how the old docstring came to promise
-    immediate searchability it could not deliver.
+    The orchestrator stores the text with the commit, so the note is found by
+    its words; ``embedding=pending`` says that the search by meaning finds it
+    a little later. ``deferred`` is a note whose text could not be stored.
     """
     if result.get("indexed"):
-        return "[canonical=canonical, indexed=yes]"
+        waits = ", embedding=pending" if result.get("embedding") == "pending" else ""
+        return f"[canonical=canonical, indexed=yes{waits}]"
     reason = result.get("index_reason") or "pending"
     return f"[canonical=canonical, indexed=deferred:{reason}]"
 
@@ -1698,22 +1701,44 @@ def create_kb_tools(
 
     _has_bound_scopes = bool(_explicit_bindings(context))
 
+    # Which version of a note this runtime knows; see ToolContext.kb_versions.
+    _known = getattr(context, "kb_versions", None)
+    known_versions: Dict[tuple[str, str], Optional[str]] = (
+        _known if isinstance(_known, dict) else {}
+    )
+
     def _read_from_binding(
         binding: KnowledgeBinding, note_id: str
     ) -> Optional[Dict[str, Any]]:
-        """Read one note through the backend appropriate to its KB kind.
+        """Read one note, from the index first.
 
-        Native KBs try the graph first and fall through to the index (H1):
-        a vault-imported note exists only in Postgres, an agent-written one
-        may exist only in Neo4j, and neither store is authoritative for the
-        other. A note present in either resolves.
+        The index follows the files, whoever wrote them. The graph only holds
+        what agents wrote, and an older text of it once somebody else changed
+        the note: an agent that read it there would write that old text back.
+        It adds the relationships, and stands in for a note whose first index
+        is still due.
         """
-        if binding.is_native and kg is not None:
-            data = kg.read_note(str(binding.kb_id), note_id)
-            if data:
-                return data
-            logger.debug("kb_read: %s not in graph, trying index", note_id)
-        return _run_async(ks.get_note_by_slug(binding.kb_id, note_id))
+        data = _run_async(ks.get_note_by_slug(binding.kb_id, note_id))
+        if not binding.is_native or kg is None:
+            return data
+        try:
+            graph = kg.read_note(str(binding.kb_id), note_id)
+        except Exception as exc:
+            if not data:
+                raise
+            logger.warning("kb_read: no relationships for %s: %s", note_id, exc)
+            return data
+        if not isinstance(data, dict):
+            return graph
+        if isinstance(graph, dict):
+            for name in (
+                "relationships",
+                "pending_relationships",
+                "incoming_relationships",
+            ):
+                if graph.get(name):
+                    data = {**data, name: graph[name]}
+        return data
 
     def _matching_notes(
         bindings: List[KnowledgeBinding], note_id: str
@@ -1910,180 +1935,6 @@ def create_kb_tools(
     # Write Tools
     # =========================================================================
 
-    def _update_existing_kgless(
-        note: str,
-        content: Optional[str],
-        append: Optional[str],
-        status: Optional[str],
-        confidence: Optional[str],
-        add_tags: Optional[List[str]],
-        add_links: Optional[List[dict]],
-        priority: Optional[int] = None,
-        remove_tags: Optional[List[str]] = None,
-        set_tags: Optional[List[str]] = None,
-        project_id: Optional[str] = None,
-    ) -> str:
-        """Neo4j-less update: read the row from the store, apply the mutation in
-        Python (the graph does this in Cypher), write the OKF file back.
-
-        Same return contract and status/confidence validation as the Neo4j path.
-        With no graph to hold them, a note's links live only in the file's
-        generated ``## Relationships`` block. They are read back from that
-        block (types included), kept across a content replacement as the graph
-        path keeps its edges, and rendered once with ``add_links`` merged in.
-
-        ``project_id`` names the knowledge base to read and rewrite in; omitted,
-        it is the session's default writable native scope. It must be threaded
-        wherever the scope is derived below: a read from one knowledge base and
-        a write into another silently mutates the wrong note (B5).
-        """
-        project_id = project_id or _get_project_id(context)
-        if not project_id:
-            return _write_scope_error(context)
-
-        if status is not None and status not in NOTE_STATUSES:
-            return f"Error: Invalid status: {status}"
-        if confidence is not None and confidence not in CONFIDENCE_LEVELS:
-            return f"Error: Invalid confidence: {confidence}"
-
-        try:
-            existing = _run_async(ks.get_note_by_slug(uuid.UUID(project_id), note))
-            if not existing:
-                return f"Error: Note '{note}' not found in project."
-            refusal = _marker_refusal(existing, content, append, note)
-            if refusal:
-                return refusal
-
-            if (existing.get("type") or "") == "charter":
-                denied = _charter_write_denied(context, project_id)
-                if denied:
-                    return denied
-
-            machine_tags_authorized = False
-            if _machine_tag_mutation_requested(
-                existing.get("tags"),
-                add=add_tags,
-                remove=remove_tags,
-                replace=set_tags,
-            ):
-                authorization = _has_officer_authority(context, project_id)
-                if not authorization:
-                    return authorization.tool_message()
-                machine_tags_authorized = True
-
-            # The row's content is the whole file body, links block included.
-            # Lift the block out so it is rendered once, at the end, with the
-            # new links merged in — re-rendering it as body text appended a
-            # second block and put `append` text between the two.
-            stored_content = existing.get("content") or ""
-            stored_body, stored_links = _split_relationships(stored_content)
-            if content is not None:
-                composed = content
-            elif append is not None:
-                composed = stored_body.rstrip("\n") + "\n\n" + append
-            else:
-                composed = stored_body
-            new_content, inline_links = _split_relationships(composed)
-
-            new_status = status or existing.get("status") or "active"
-            new_confidence = (
-                confidence if confidence is not None else existing.get("confidence")
-            )
-            # None means "leave unchanged" — never fall back to
-            # DEFAULT_PRIORITY_RANK here, or every status/tag/content-only
-            # edit would silently reset an existing ticket's priority to
-            # normal (Global constraint).
-            new_priority = (
-                priority
-                if priority is not None
-                else existing.get("priority", DEFAULT_PRIORITY_RANK)
-            )
-            new_type = existing.get("type") or "learning"
-            new_title = existing.get("title") or note
-
-            tag_change = _resolve_tags(
-                existing.get("tags"),
-                add=add_tags,
-                remove=remove_tags,
-                replace=set_tags,
-                officer_authority=machine_tags_authorized,
-            )
-            merged_tags = tag_change.tags
-
-            # The OKF file is the only write: the materialisation endpoint
-            # commits it and owns the searchable row it indexes from that
-            # commit (Slice A). Everything the row needs has to be in these
-            # bytes, or in the POST that carries them.
-            updated_note = {
-                "id": note,
-                "type": new_type,
-                "title": new_title,
-                "description": _carried_description(
-                    existing.get("description"), stored_content
-                ),
-                "content": new_content,
-                "tags": merged_tags,
-                "keywords": existing.get("keywords", []),
-                "confidence": new_confidence,
-                "status": new_status,
-                "relationships": _merge_relationships(
-                    stored_links, inline_links, add_links
-                ),
-            }
-            if new_type in _TICKET_TYPES:
-                updated_note["priority"] = new_priority
-            _apply_ready_frontmatter(updated_note, tag_change.ready, existing)
-            _carry_timestamps(updated_note, existing)
-            materialization = _materialize_note(
-                context,
-                note,
-                updated_note,
-                # None means "leave the stored value alone". get_note_by_slug
-                # does not read the column, so this tier never has messages of
-                # its own to forward. None is the better-typed way to say
-                # that, but it is NOT what protects the stored value: the
-                # protection is `_post_vault_file`'s `if retrieval_messages:`
-                # guard, which drops [] from the payload exactly as it drops
-                # None. Simplify that guard away and BOTH become blanking
-                # writes (see test_omits_retrieval_messages_entirely_...).
-                existing.get("retrieval_messages"),
-                # Compare-and-swap on the blob this row was indexed from
-                # (kb_gardening G3): a concurrent rewrite or removal of the
-                # note makes this write fail loudly instead of silently
-                # winning — or silently re-creating a deleted file.
-                expected_blob_sha=existing.get("blob_sha"),
-                project_id=project_id,
-                mode="update",
-            )
-            if not _canonical_materialization_succeeded(materialization):
-                return _canonical_materialization_error(
-                    note,
-                    materialization,
-                    target=_binding_for_project_id(context, project_id),
-                    alternatives=_native_bindings(context),
-                    # kb_update/kb_delete have no `kb=` argument; they retarget
-                    # by qualifying the handle (`alias:slug`).
-                    surface="update",
-                )
-
-            changes = _describe_update(
-                content=content,
-                append=append,
-                status=status,
-                confidence=confidence,
-                add_links=add_links,
-                tag_change=tag_change,
-            )
-            return (
-                f"Updated **{_updated_handle(project_id, note)}**: "
-                f"{', '.join(changes)}"
-                f"{_dropped_tag_notice(tag_change.dropped)}"
-                f" {_index_state_suffix(materialization)}"
-            )
-        except Exception as e:
-            logger.error(f"kb_update failed: {e}")
-            return f"Error updating note: {e}"
-
     def _update_existing(
         note: str,
         content: Optional[str] = None,
@@ -2096,36 +1947,27 @@ def create_kb_tools(
         remove_tags: Optional[List[str]] = None,
         set_tags: Optional[List[str]] = None,
         project_id: Optional[str] = None,
+        superseded_by: Optional[str] = None,
+        properties: Optional[Dict[str, Any]] = None,
+        description: Optional[str] = None,
+        must_have_read: bool = False,
+        only_version: Optional[str] = None,
     ) -> str:
-        """Update canonical git first, then the optional Neo4j projection.
+        """Change one note in its file, then the optional Neo4j copy.
 
-        The searchable row is not written here: the materialisation endpoint
-        indexes it from the commit this makes (Slice A). Neo4j is the only
-        projection left for the tool to drive, and it degrades best-effort.
+        Only the change is sent. The orchestrator applies it to the file as it
+        is by then, so header fields nobody here knows stay, and so does what
+        others wrote since. The one thing that can overwrite others is a new
+        text (``content``): it goes with the version its author read, and
+        ``must_have_read`` refuses it for a note this runtime never read.
+        Without that the version the index holds now is sent. ``only_version``
+        holds any change to one version, for a caller who judged that one.
 
-        ``project_id`` names the knowledge base to read and rewrite in; omitted,
-        it is the session's default writable native scope, which is what
-        ``kb_update`` passes. ``kb_write`` delegates here with an explicit
-        target (``kb=``), and every scope derivation below has to honour it —
-        reading the note from one knowledge base and committing the rewrite
-        into another would silently mutate a same-slug note in the wrong place
-        and report success (B5).
+        ``project_id`` names the knowledge base to read and change in; omitted,
+        it is the session's default writable native scope. Every step below has
+        to use it: checking a note in one knowledge base and changing its
+        namesake in another would report success about the wrong note (B5).
         """
-        if kg is None:
-            return _update_existing_kgless(
-                note,
-                content,
-                append,
-                status,
-                confidence,
-                add_tags,
-                add_links,
-                priority=priority,
-                remove_tags=remove_tags,
-                set_tags=set_tags,
-                project_id=project_id,
-            )
-
         project_id = project_id or _get_project_id(context)
         if not project_id:
             return _write_scope_error(context)
@@ -2136,32 +1978,12 @@ def create_kb_tools(
             return f"Error: Invalid confidence: {confidence}"
 
         try:
-            try:
+            existing = _run_async(ks.get_note_by_slug(uuid.UUID(project_id), note))
+            if not isinstance(existing, dict) and kg is not None:
+                # Written by an agent, its first index still due.
                 existing = kg.read_note(project_id, note)
-            except Exception as exc:
-                logger.warning("kb_update type pre-read failed: %s", exc)
-                return (
-                    "Error: could not verify the note type before update; "
-                    "refusing the write. No changes were made."
-                )
             if not isinstance(existing, dict):
-                # The reindexer never writes Neo4j, so a note that reached the
-                # vault by git (every hand-written note) has no graph copy.
-                # The index row is the note then; update it the way the
-                # graph-less tier does instead of calling it missing (G15).
-                return _update_existing_kgless(
-                    note,
-                    content,
-                    append,
-                    status,
-                    confidence,
-                    add_tags,
-                    add_links,
-                    priority=priority,
-                    remove_tags=remove_tags,
-                    set_tags=set_tags,
-                    project_id=project_id,
-                )
+                return f"Error: Note '{note}' not found in project."
             refusal = _marker_refusal(existing, content, append, note)
             if refusal:
                 return refusal
@@ -2169,6 +1991,18 @@ def create_kb_tools(
                 denied = _charter_write_denied(context, project_id)
                 if denied:
                     return denied
+
+            key = (project_id, note)
+            version = existing.get("blob_sha")
+            if content is not None and must_have_read:
+                if key not in known_versions:
+                    return (
+                        f"Error: nothing was changed. `content` replaces the whole "
+                        f"text of '{note}', and you have not read that text yet. "
+                        f'Read it with kb_read(note="{_updated_handle(*key)}") first, '
+                        "or use `append` to add something."
+                    )
+                version = known_versions[key]
 
             prior_tags = existing.get("tags")
             machine_tags_authorized = False
@@ -2189,159 +2023,89 @@ def create_kb_tools(
                 replace=set_tags,
                 officer_authority=machine_tags_authorized,
             )
-            _prior_normalized = normalize_tags(prior_tags)
-            # The graph holds the authored body and its edges. Split any
-            # generated links block out anyway (a body pasted back from
-            # kb_read carries one), so the file gets exactly one, at the end.
-            stored_body, stored_links = _split_relationships(
-                existing.get("content") or ""
-            )
-            if content is not None:
-                composed = content
-            elif append is not None:
-                composed = stored_body.rstrip("\n") + "\n\n" + append
+            before = normalize_tags(prior_tags)
+            if set_tags is not None:
+                tags_add = [t for t in tag_change.tags if t not in before]
+                tags_remove = [t for t in before if t not in tag_change.tags]
             else:
-                composed = stored_body
-            new_content, inline_links = _split_relationships(composed)
-            new_type = existing.get("type") or "learning"
-            new_status = status or existing.get("status") or "active"
-            new_confidence = (
-                confidence if confidence is not None else existing.get("confidence")
-            )
+                dropped = set(tag_change.dropped)
+                tags_add = [t for t in normalize_tags(add_tags) if t not in dropped]
+                tags_remove = [
+                    t
+                    for t in normalize_tags(remove_tags)
+                    if t not in dropped and t not in tags_add
+                ]
 
-            prior_row: Optional[Dict[str, Any]] = None
-            new_priority: Optional[int] = None
-            # The graph is the read source on this tier, but the row carries
-            # the compare-and-swap token (blob_sha) — read it for every
-            # rewrite, not only the ticket-priority case it used to serve.
-            try:
-                prior_row = _run_async(ks.get_note_by_slug(uuid.UUID(project_id), note))
-            except Exception as exc:
-                if new_type in _TICKET_TYPES:
-                    return (
-                        "Error: could not read the ticket's current READY/priority "
-                        f"state before canonical update ({exc.__class__.__name__})."
-                    )
-                prior_row = None
-            if new_type in _TICKET_TYPES:
-                new_priority = (
-                    priority
-                    if priority is not None
-                    else (prior_row or {}).get("priority", DEFAULT_PRIORITY_RANK)
-                )
+            fields: Dict[str, Any] = dict(properties or {})
+            if status is not None:
+                fields["status"] = status
+            if confidence is not None:
+                fields["confidence"] = confidence
+            if superseded_by is not None:
+                fields["superseded_by"] = superseded_by or None
+            if description is not None and description.strip():
+                fields["description"] = " ".join(description.split())
+            if priority is not None and existing.get("type") in _TICKET_TYPES:
+                fields["priority"] = PRIORITY_WORDS[priority]
 
-            prior_fields = prior_row if isinstance(prior_row, dict) else {}
-            # The graph only holds edges whose target note exists (create_note
-            # MATCHes it), so a link written ahead of its target lives in the
-            # file alone. Merge the row's links block too, or this rewrite
-            # drops it.
-            _, file_links = _split_relationships(prior_fields.get("content") or "")
-            relationships = _merge_relationships(
-                existing.get("relationships"),
-                file_links,
-                stored_links,
-                inline_links,
-                add_links,
-            )
-            desired = {
-                "id": note,
-                "type": new_type,
-                "title": existing.get("title") or note,
-                # The graph has no description; the row holds the file's.
-                "description": _carried_description(
-                    prior_fields.get("description"), prior_fields.get("content") or ""
-                ),
-                "content": new_content,
-                "tags": tag_change.tags,
-                "keywords": existing.get("keywords") or [],
-                "confidence": new_confidence,
-                "status": new_status,
-                "superseded_by": existing.get("superseded_by"),
-                "relationships": relationships,
-            }
-            if new_type in _TICKET_TYPES:
-                desired["priority"] = new_priority
-            _apply_ready_frontmatter(desired, tag_change.ready, prior_row)
-            _carry_timestamps(desired, existing)
-            materialization = _materialize_note(
-                context,
+            materialization = _post_vault_change(
+                project_id,
                 note,
-                desired,
-                # Carried across the rewrite: the markdown has nowhere to put
-                # them, and None is the "leave the stored value alone"
-                # sentinel the endpoint COALESCEs against. Passing [] here
-                # would NOT blank them — `_post_vault_file`'s
-                # `if retrieval_messages:` guard omits an empty list from the
-                # payload exactly as it omits None. That guard is where the
-                # protection lives; None is only the better-typed way to say
-                # "no opinion" (see test_omits_retrieval_messages_entirely_...).
-                existing.get("retrieval_messages"),
-                expected_blob_sha=(prior_row or {}).get("blob_sha"),
-                project_id=project_id,
-                mode="update",
+                NoteChange(
+                    content=content,
+                    append=append,
+                    links=tuple(add_links or ()),
+                    fields=fields,
+                    tags_add=tuple(tags_add),
+                    tags_remove=tuple(tags_remove),
+                    release_again=tag_change.ready is True,
+                ),
+                _writing_job(context),
+                session_id=context.thread_id,
+                expected_blob_sha=(
+                    only_version or (version if content is not None else None)
+                ),
             )
             if not _canonical_materialization_succeeded(materialization):
+                logger.error(
+                    "%s change of note '%s' (project %s) was NOT made (%s)",
+                    _MATERIALIZE_LOG,
+                    note,
+                    project_id,
+                    materialization.get("reason") or "unknown",
+                )
                 return _canonical_materialization_error(
                     note,
                     materialization,
                     target=_binding_for_project_id(context, project_id),
                     alternatives=_native_bindings(context),
-                    # As in `_update_existing_kgless`: the retarget mechanism on
-                    # this surface is the qualified handle, not `kb=`.
+                    # kb_update/kb_delete have no `kb=` argument; they retarget
+                    # by qualifying the handle (`alias:slug`).
                     surface="update",
                 )
+            if content is not None or key in known_versions:
+                # The author knows the text as it is now: it wrote all of it,
+                # or added to what it had read.
+                known_versions[key] = materialization.get("version")
 
-            # Neo4j is an optional derived graph, not the dispatch/search
-            # projection repaired by the canonical Git reindexer. Preserve its
-            # best-effort degradation contract without letting it falsify the
-            # durable Git/pgvector convergence ledger.
-            graph_error: Optional[Exception] = None
-            # Every link the file now holds that is not an edge yet: the new
-            # ones, and any the graph never made (its target did not exist
-            # then, or the note predates pending links). The graph makes the
-            # edge where the target exists and keeps the rest pending.
-            graph_edges = {
-                (str(rel.get("type") or "REFERENCES"), str(rel.get("target")))
-                for rel in existing.get("relationships") or []
-                if isinstance(rel, dict)
-            }
-            links_to_project = [
-                rel
-                for rel in relationships
-                if (str(rel.get("type") or "REFERENCES"), str(rel["target"]))
-                not in graph_edges
-            ]
-            try:
-                updated = kg.update_note(
-                    project_id=project_id,
-                    note_id=note,
-                    content=new_content,
-                    append=None,
-                    status=new_status,
-                    confidence=new_confidence,
-                    add_tags=[
-                        tag for tag in tag_change.tags if tag not in _prior_normalized
-                    ],
-                    add_links=links_to_project,
-                    remove_tags=[
-                        tag for tag in _prior_normalized if tag not in tag_change.tags
-                    ],
-                )
-                if not updated:
-                    raise RuntimeError("graph note disappeared during projection")
-            except Exception as exc:
-                graph_error = exc
-                logger.warning(
-                    "optional knowledge graph projection failed for %s: %s",
+            if kg is not None:
+                graph_error = _project_update_into_graph(
+                    project_id,
                     note,
-                    exc,
+                    existing,
+                    content=content,
+                    append=append,
+                    status=status,
+                    confidence=confidence,
+                    tag_change=tag_change,
+                    add_links=add_links,
                 )
-            if graph_error is not None:
-                return (
-                    f"Error: '{note}' is canonical, but its optional graph "
-                    f"projection failed ({graph_error}); the mutation was not "
-                    f"reported as Updated. {_index_state_suffix(materialization)}"
-                )
+                if graph_error is not None:
+                    return (
+                        f"Error: '{note}' is canonical, but its optional graph "
+                        f"projection failed ({graph_error}); the mutation was not "
+                        f"reported as Updated. {_index_state_suffix(materialization)}"
+                    )
 
             changes = _describe_update(
                 content=content,
@@ -2350,18 +2114,76 @@ def create_kb_tools(
                 confidence=confidence,
                 add_links=add_links,
                 tag_change=tag_change,
+                superseded_by=superseded_by,
+                properties=properties,
+                description=description,
             )
-
             return (
                 f"Updated **{_updated_handle(project_id, note)}**: "
                 f"{', '.join(changes)}"
                 f"{_dropped_tag_notice(tag_change.dropped)}"
                 f" {_index_state_suffix(materialization)}"
+                f"{_old_description_notice(existing, content or append, description)}"
             )
-
         except Exception as e:
             logger.error(f"kb_update failed: {e}")
             return f"Error updating note: {e}"
+
+    def _project_update_into_graph(
+        project_id: str,
+        note: str,
+        row: Dict[str, Any],
+        *,
+        content: Optional[str],
+        append: Optional[str],
+        status: Optional[str],
+        confidence: Optional[str],
+        tag_change: _TagResolution,
+        add_links: Optional[List[dict]],
+    ) -> Optional[Exception]:
+        """Repeat a change in the note's graph copy, if it has one.
+
+        Notes that reached the vault through Git have none; that is no error.
+        Every link the file holds that is no edge yet goes along: the new ones,
+        and any the graph never made because its target did not exist then.
+        """
+        assert kg is not None
+        try:
+            graph = kg.read_note(project_id, note)
+            if not isinstance(graph, dict):
+                return None
+            body, inline_links = _split_relationships(content or "")
+            _, file_links = _split_relationships(row.get("content") or "")
+            edges = {
+                (str(rel.get("type") or "REFERENCES"), str(rel.get("target")))
+                for rel in graph.get("relationships") or []
+                if isinstance(rel, dict)
+            }
+            graph_tags = normalize_tags(graph.get("tags"))
+            updated = kg.update_note(
+                project_id=project_id,
+                note_id=note,
+                content=body if content is not None else None,
+                append=append,
+                status=status,
+                confidence=confidence,
+                add_tags=[t for t in tag_change.tags if t not in graph_tags],
+                add_links=[
+                    rel
+                    for rel in _merge_relationships(file_links, inline_links, add_links)
+                    if (str(rel.get("type") or "REFERENCES"), str(rel["target"]))
+                    not in edges
+                ],
+                remove_tags=[t for t in graph_tags if t not in tag_change.tags],
+            )
+            if not updated:
+                raise RuntimeError("graph note disappeared during projection")
+        except Exception as exc:
+            logger.warning(
+                "optional knowledge graph projection failed for %s: %s", note, exc
+            )
+            return exc
+        return None
 
     @tool
     def kb_write(
@@ -2371,27 +2193,32 @@ def create_kb_tools(
         description: Optional[str] = None,
         tags: Optional[List[str]] = None,
         keywords: Optional[List[str]] = None,
-        confidence: Optional[NoteConfidenceValue] = None,
+        confidence: Optional[Annotated[NoteConfidenceValue, KEEP_ORDER]] = None,
         priority: PriorityValue = "normal",
         links: Optional[List[dict]] = None,
         retrieval_messages: Optional[List[str]] = None,
         kb: Optional[str] = None,
+        properties: Optional[Dict[str, Any]] = None,
     ) -> str:
         """Create a new knowledge note in the project knowledge base.
 
-        Write-through: creates the note in Neo4j (source of truth) AND
-        materializes the note as an OKF markdown file at
-        ``knowledge/<slug>.md`` in the project's knowledge repository —
-        committed server-side, so it needs neither a workspace nor git.
+        The note becomes a markdown file at ``knowledge/<slug>.md`` in the
+        project's knowledge repository — committed server-side, so it needs
+        neither a workspace nor git.
 
-        The note is committed to the knowledge repository and, in the normal
-        case, indexed before this call returns — so kb_search and kb_read find
-        it immediately. A large note, or one written while the knowledge base
-        is rebuilding, reports ``indexed=deferred:<reason>`` and becomes
-        searchable on the next sweep.
+        The note is committed to the knowledge repository and stored before
+        this call returns: kb_read finds it immediately, kb_search by its
+        words. ``embedding=pending`` means that a search by meaning finds it a
+        little later.
+
+        One title names one note. If a note with this title already exists and
+        its content differs, nothing is written and the answer names that note:
+        change it with kb_update, or give a separate note a title of its own.
+        An archived or superseded note does not block its title.
 
         Args:
-            title: Note title (generates the slug ID, e.g. "chose-jwt-over-oauth")
+            title: Note title (generates the slug ID, e.g. "chose-jwt-over-oauth").
+                Must differ from the titles of the notes that already exist
             type: Note type — one of: goal, plan, decision, learning, code,
                 source, question, state, retrospective, datasource, feature,
                 issue, idea, charter, report. 'charter' is the project's
@@ -2414,10 +2241,14 @@ def create_kb_tools(
                                (e.g. ["What auth approach should I use?", "Why JWT over OAuth?"])
             kb: Target knowledge base alias (native only). Default: the
                 session's primary project knowledge base.
+            properties: Header fields of your own, e.g. {"due": "2027-06-12"}
 
         Returns:
             Confirmation with the note's slug ID, or error message
         """
+        properties_error = _properties_error(properties)
+        if properties_error:
+            return properties_error
         target, target_error = _resolve_write_target(context, kb)
         if target_error:
             return target_error
@@ -2448,8 +2279,8 @@ def create_kb_tools(
                 return denied
             # One ACTIVE charter per project (centurion.md §5) — enforced here,
             # not by a DB constraint, so a duplicate charter file can never
-            # wedge the reindexer. A same-title rewrite would otherwise fork a
-            # content-hashed twin slug below, silently splitting the charter.
+            # wedge the reindexer. The title check below would not catch a
+            # second charter under another title.
             try:
                 _existing_charter = _run_async(
                     ks.get_charter_note(uuid.UUID(project_id))
@@ -2471,43 +2302,50 @@ def create_kb_tools(
 
         # Exact-duplicate short-circuit (Step 1 hardening, docs §11.1): a
         # same-slug write with identical content is a pure no-op for every
-        # writer — skip the gate and the create. This kills the run-8 twin-file
-        # duplication for bare loop agents the verdict gate never reaches.
-        # `read_note` returns the note dict (or None); a non-dict means no match.
+        # writer — skip the gate and the create.
         #
         # "Identical" is compared on the authored body. Without Neo4j the
         # existing note comes from the row, whose content is the whole file
         # body — the `# Title` line and links block the renderer added
-        # included — so a raw compare never matched there, and every rewrite
-        # of the same note forked a hash-suffixed twin.
+        # included — so a raw compare never matched there.
+        #
+        # The index is asked first: it follows the files, so it knows the
+        # notes a human wrote through git and the status a server-side lane
+        # set. The graph knows neither, but it has a note whose first index
+        # was deferred.
         candidate_slug = slugify(title)
         existing = None
-        if kg is not None:
+        try:
+            existing = _run_async(
+                ks.get_note_by_slug(uuid.UUID(project_id), candidate_slug)
+            )
+        except Exception as exc:
+            if kg is None:
+                raise
+            # The graph can still answer, and the create below cannot
+            # overwrite (the endpoint refuses mode="create" on an existing
+            # note).
+            logger.warning(
+                "kb_write: index lookup of %r failed (%s) — relying on the "
+                "graph and the endpoint's create check",
+                candidate_slug,
+                exc,
+            )
+        if not isinstance(existing, dict) and kg is not None:
             existing = kg.read_note(project_id, candidate_slug)
-        if not isinstance(existing, dict):
-            # Graph-less tier, or a note Neo4j never saw: every hand-written
-            # note reaches the vault by git, and the reindexer never writes
-            # the graph. Treating a graph miss as "no such note" made this
-            # create overwrite the human's file (G15).
-            try:
-                existing = _run_async(
-                    ks.get_note_by_slug(uuid.UUID(project_id), candidate_slug)
-                )
-            except Exception as exc:
-                if kg is None:
-                    raise
-                # The graph answered; the create below still cannot overwrite
-                # (the endpoint refuses mode="create" on an existing note).
-                logger.warning(
-                    "kb_write: index lookup of %r failed (%s) — relying on the "
-                    "endpoint's create check",
-                    candidate_slug,
-                    exc,
-                )
-                existing = None
+        existing_slug = candidate_slug
+        if isinstance(existing, dict) and _is_retired(existing):
+            # The title's own id belongs to a retired note, so an earlier
+            # rewrite of this title lives under a suffixed id. That one is the
+            # note this title names now.
+            twin = _run_async(
+                ks.find_note_in_force_by_title(uuid.UUID(project_id), candidate_slug)
+            )
+            if isinstance(twin, dict):
+                existing, existing_slug = twin, str(twin["id"])
         prior_content = existing.get("content") if isinstance(existing, dict) else ""
         if adds_redaction_marker(prior_content, content):
-            return redaction_marker_refusal(f"note '{candidate_slug}'", "kb_write")
+            return redaction_marker_refusal(f"note '{existing_slug}'", "kb_write")
         same_body_titles = (
             title,
             existing.get("title") if isinstance(existing, dict) else None,
@@ -2515,6 +2353,16 @@ def create_kb_tools(
         if isinstance(existing, dict) and _authored_body(
             content, same_body_titles
         ) == _authored_body(existing.get("content"), same_body_titles):
+            if _is_retired(existing):
+                # Nothing to write, but "already exists" alone would hide that
+                # no search shows this note.
+                return (
+                    f"Note '{_qualified(target, existing_slug)}' already exists "
+                    f"with identical content, but it is {existing['status']} — "
+                    f"no change written. If it holds again, bring it back with "
+                    f'kb_update(note="{_qualified(target, existing_slug)}", '
+                    f'status="active").'
+                )
             # "Nothing to write" is not "nothing to do". A note whose first
             # write deferred its index (oversized, KB lock held, embedding
             # provider down) sits here canonical-but-unsearchable, and
@@ -2527,9 +2375,7 @@ def create_kb_tools(
             # truth or run the repair.
             try:
                 already_indexed = bool(
-                    _run_async(
-                        ks.note_is_indexed(uuid.UUID(project_id), candidate_slug)
-                    )
+                    _run_async(ks.note_is_indexed(uuid.UUID(project_id), existing_slug))
                 )
             except Exception as e:
                 # A probe must never turn a no-op into a write. Assume healthy
@@ -2537,13 +2383,13 @@ def create_kb_tools(
                 logger.warning(
                     "kb_write: index-state probe failed for %r (%s) — assuming "
                     "indexed and short-circuiting as before",
-                    candidate_slug,
+                    existing_slug,
                     e,
                 )
                 already_indexed = True
             if already_indexed:
                 return (
-                    f"Note '{_qualified(target, candidate_slug)}' already exists "
+                    f"Note '{_qualified(target, existing_slug)}' already exists "
                     f"with identical content — no change written. "
                     f"{_index_state_suffix({'indexed': True})}"
                 )
@@ -2557,7 +2403,7 @@ def create_kb_tools(
             # scope, and under a non-default `kb=` it would read and overwrite
             # a same-slug note in the wrong knowledge base and report success.
             return _update_existing(
-                candidate_slug, content=content, project_id=project_id
+                existing_slug, content=content, project_id=project_id
             )
 
         # Ingestion verdict gate (slice 2 PR2) — only when the curator wired a
@@ -2605,6 +2451,19 @@ def create_kb_tools(
                     f"knowledge verdict gate failed (non-fatal, writing ungated): {e}"
                 )
 
+        # One title, one note in force. A second one under a suffixed id would
+        # compete with the first in every search and nothing would link them,
+        # so the author decides: change that note, or use another title. Only a
+        # SUPERSEDE verdict that retires the note itself goes on.
+        if (
+            isinstance(existing, dict)
+            and not _is_retired(existing)
+            and existing_slug not in {t.note_id for t in supersede_targets}
+        ):
+            return _title_taken(
+                _qualified(target, existing_slug), existing, fallback_title=title
+            )
+
         try:
             if type not in NOTE_TYPES:
                 raise ValueError(
@@ -2618,6 +2477,7 @@ def create_kb_tools(
             if not candidate_slug:
                 slug = f"note-{_content_hash(content)[:8]}"
             elif isinstance(existing, dict):
+                # Retired, or about to be: its file keeps the plain id.
                 slug = f"{candidate_slug}-{_content_hash(content)[:6]}"
             else:
                 slug = candidate_slug
@@ -2656,6 +2516,7 @@ def create_kb_tools(
                 "created": stamped_at,
                 "modified": stamped_at,
                 "relationships": links or [],
+                "properties": properties,
             }
             if type in _TICKET_TYPES:
                 new_note["priority"] = rank
@@ -2676,6 +2537,7 @@ def create_kb_tools(
                     alternatives=_native_bindings(context),
                     surface="write",
                 )
+            known_versions[(project_id, slug)] = materialization.get("version")
 
             graph_error: Optional[Exception] = None
             if kg is not None:
@@ -2688,7 +2550,7 @@ def create_kb_tools(
                         tags=tags,
                         keywords=keywords,
                         confidence=confidence,
-                        job_id=context.job_id,
+                        job_id=_writing_job(context),
                         phase=context.config.get("current_phase"),
                         retrieval_messages=retrieval_messages,
                         links=links,
@@ -2709,7 +2571,9 @@ def create_kb_tools(
                 )
 
             # Verdict SUPERSEDE: retire the stale note(s) the candidate replaces,
-            # pointing them at the new note (status=superseded + SUPERSEDED_BY).
+            # pointing them at the new note. The pointer goes into the retired
+            # note only: a link from the new, active note would keep the old
+            # one from ever being purged.
             if supersede_targets:
                 retired = []
                 retire_failures = []
@@ -2718,6 +2582,7 @@ def create_kb_tools(
                         retire_result = _update_existing(
                             t.note_id,
                             status="superseded",
+                            superseded_by=slug,
                             add_links=[{"target": slug, "type": "SUPERSEDED_BY"}],
                             # The stale note lives in the knowledge base the
                             # candidate was written to; retiring the default's
@@ -2769,31 +2634,32 @@ def create_kb_tools(
         note: str,
         content: Optional[str] = None,
         append: Optional[str] = None,
-        status: Optional[NoteStatusValue] = None,
-        confidence: Optional[NoteConfidenceValue] = None,
-        priority: Optional[PriorityValue] = None,
+        status: Optional[Annotated[NoteStatusValue, KEEP_ORDER]] = None,
+        confidence: Optional[Annotated[NoteConfidenceValue, KEEP_ORDER]] = None,
+        priority: Optional[Annotated[PriorityValue, KEEP_ORDER]] = None,
         add_tags: Optional[List[str]] = None,
         add_links: Optional[List[dict]] = None,
         remove_tags: Optional[List[str]] = None,
         set_tags: Optional[List[str]] = None,
+        superseded_by: Optional[str] = None,
+        properties: Optional[Dict[str, Any]] = None,
+        description: Optional[str] = None,
     ) -> str:
         """Update an existing knowledge note.
 
-        Write-through: rewrites the note's OKF markdown file at
-        ``knowledge/<slug>.md`` in the project's knowledge repository —
-        committed server-side, so it needs neither a workspace nor git — and
-        updates Neo4j where a graph is configured.
+        Only what you name changes; the rest of the note's file stays as it
+        is. The change is committed server-side, so it needs neither a
+        workspace nor git.
 
-        The rewrite is committed and, in the normal case, re-indexed before
-        this call returns — so kb_search and kb_read see the edit
-        immediately. A large note, or one updated while the knowledge base is
-        rebuilding, reports ``indexed=deferred:<reason>`` and picks the edit
-        up on the next sweep.
+        The change is committed and stored before this call returns, so
+        kb_read and kb_search see it immediately; ``embedding=pending`` means
+        that a search by meaning follows a little later.
 
         Args:
             note: Note slug ID (e.g. "chose-jwt-over-oauth"), or a qualified
                 `alias:slug` handle to target another native knowledge base
-            content: Replace the entire content (mutually exclusive with append)
+            content: Replace the entire content (mutually exclusive with append).
+                Read the note with kb_read first
             append: Append text to existing content (mutually exclusive with content)
             status: New status — active, resolved, superseded, or archived
             confidence: New confidence level — high, medium, or low
@@ -2805,15 +2671,38 @@ def create_kb_tools(
                 one removed, or it matches two work pools at once.
             set_tags: Replace the tag list entirely (wins over add_tags /
                 remove_tags when given).
+            superseded_by: Slug of the note that replaces this one; give it
+                together with status="superseded". An empty string removes it.
+            properties: Header fields of your own, e.g. {"due": "2027-06-12"}.
+                null removes one; fields you do not name stay.
+            description: The note in one sentence, as lists of notes show it.
+                Give a new one when the change makes the old one wrong
 
         Returns:
             Confirmation or error message
         """
+        if content is not None and append:
+            return (
+                "Error: content replaces the whole text and append adds to it — "
+                "give one of them."
+            )
+        if content is not None:
+            append = None
+        properties_error = _properties_error(properties)
+        if properties_error:
+            return properties_error
         if set_tags is not None and (add_tags or remove_tags):
             return (
                 "Error: set_tags replaces the whole tag list — do not combine "
                 "it with add_tags/remove_tags in one call."
             )
+        if superseded_by:
+            _, superseded_by = split_note_handle(superseded_by)
+            if not _SLUG_RE.fullmatch(superseded_by):
+                return (
+                    "Error: superseded_by takes one note slug, e.g. "
+                    f"'chose-paseto'; got '{superseded_by}'."
+                )
         # A qualified handle picks the knowledge base this edit lands in.
         # `writable` marks the DEFAULT native, not the only writable one (B5):
         # gating on it here meant a session with two native knowledge bases
@@ -2855,6 +2744,10 @@ def create_kb_tools(
             add_links=add_links,
             remove_tags=remove_tags,
             set_tags=set_tags,
+            superseded_by=superseded_by,
+            properties=properties,
+            description=description,
+            must_have_read=True,
         )
 
     @tool
@@ -2970,6 +2863,7 @@ def create_kb_tools(
             remove_tags=None,
             set_tags=None,
             project_id=project_id,
+            only_version=existing.get("blob_sha"),
         )
         if result.startswith("Error"):
             return result
@@ -3000,6 +2894,8 @@ def create_kb_tools(
             Full note content with metadata, tags, and relationships
         """
         bindings, note_slug, _scoped, error = _resolve_note_scope(context, note, kb)
+        if note_slug.startswith("knowledge/") and not note_slug.lower().endswith(".md"):
+            return kb_files.read(context, bindings, note_slug)
         if error:
             return error
 
@@ -3013,13 +2909,15 @@ def create_kb_tools(
             if len(matches) > 1:
                 return _ambiguous_note(note_slug, matches)
             binding, data = matches[0]
+            if binding.is_native:
+                known_versions[(str(binding.kb_id), note_slug)] = data.get("blob_sha")
 
             # Format output
             lines = [
                 f"# {data.get('title', note_slug)}",
                 "",
                 f"**ID:** {data.get('id', note_slug)}",
-                f"**Type:** {data.get('type', 'unknown')}",
+                f"**Type:** {_type_line(data)}",
                 f"**Status:** {data.get('status', 'unknown')}",
             ]
             if _has_bound_scopes:
@@ -3033,6 +2931,9 @@ def create_kb_tools(
                 if snapshot_marker:
                     lines.append(snapshot_marker)
 
+            if data.get("superseded_by"):
+                successor = _qualified(binding, data["superseded_by"])
+                lines.append(f"**Superseded by:** {successor}")
             if data.get("confidence"):
                 lines.append(f"**Confidence:** {data['confidence']}")
             if data.get("tags"):
@@ -3047,6 +2948,9 @@ def create_kb_tools(
                 lines.append(f"**Created:** {data['created']}")
             if data.get("modified"):
                 lines.append(f"**Modified:** {data['modified']}")
+            other_fields = _other_fields_line(data)
+            if other_fields:
+                lines.append(other_fields)
 
             lines.extend(["", "---", "", data.get("content", "(no content)")])
 
@@ -3084,16 +2988,19 @@ def create_kb_tools(
 
     @tool
     def kb_list(
-        type: Optional[NoteTypeValue] = None,
+        type: Optional[Annotated[NoteTypeValue, KEEP_ORDER]] = None,
         tag: Optional[str] = None,
-        status: Optional[NoteStatusValue] = None,
+        status: Optional[Annotated[NoteStatusValue, KEEP_ORDER]] = None,
         job_id: Optional[str] = None,
         kb: Optional[str] = None,
+        properties: Optional[Dict[str, Any]] = None,
     ) -> str:
         """List knowledge notes with optional filters.
 
         Args:
-            type: Filter by note type (goal, plan, decision, learning, code, source, question, state, retrospective)
+            type: Filter by note type (goal, plan, decision, learning, code, source, question, state, retrospective).
+                A note whose file names no type is found by the one its tag or
+                folder suggests and marked "derived": it is no backlog ticket.
             tag: Filter by tag name
             status: Filter by status (active, resolved, superseded, archived). Default: all
             job_id: Filter by the job that LAST WROTE the note (UUID) — not
@@ -3101,6 +3008,7 @@ def create_kb_tools(
                 is stamped by every canonical write, so a note another job
                 later edited answers to the editor's id, not the author's.
             kb: Optional selected knowledge-base alias or UUID
+            properties: Filter by header fields, e.g. {"due": "2027-06-12"}
 
         Returns:
             Formatted list of matching notes
@@ -3112,34 +3020,23 @@ def create_kb_tools(
         try:
             notes: List[tuple[KnowledgeBinding, Dict[str, Any]]] = []
             for binding in bindings:
-                if binding.is_native and kg is not None:
-                    found = kg.list_notes(
-                        project_id=str(binding.kb_id),
+                found = _run_async(
+                    ks.list_notes(
+                        kb_id=binding.kb_id,
                         note_type=type,
                         tag=tag,
                         status=status,
                         job_id=job_id,
+                        properties=properties,
                     )
-                    # Same H1 fallback as _read_from_binding: a native KB
-                    # whose notes were imported by the reindex sweep lives
-                    # only in Postgres, so an empty graph result isn't
-                    # necessarily an empty KB. No merge of both stores'
-                    # results here — a KB lives in one world today; a future
-                    # merge would need de-dup by `id`.
-                    if not found:
-                        found = _run_async(
-                            ks.list_notes(
-                                kb_id=binding.kb_id,
-                                note_type=type,
-                                tag=tag,
-                                status=status,
-                                job_id=job_id,
-                            )
-                        )
-                else:
-                    found = _run_async(
-                        ks.list_notes(
-                            kb_id=binding.kb_id,
+                )
+                if not found and binding.is_native and kg is not None:
+                    # Notes agents wrote whose first index is still due.
+                    found = (
+                        []
+                        if properties
+                        else kg.list_notes(
+                            project_id=str(binding.kb_id),
                             note_type=type,
                             tag=tag,
                             status=status,
@@ -3156,13 +3053,14 @@ def create_kb_tools(
                     filters.append(f"tag={tag}")
                 if status:
                     filters.append(f"status={status}")
+                filters.extend(f"{k}={v}" for k, v in (properties or {}).items())
                 filter_str = f" (filters: {', '.join(filters)})" if filters else ""
                 base = f"No knowledge notes found{filter_str}."
                 notice = _index_readiness_notice(bindings)
                 return f"{base}\n\n{notice}" if notice else base
 
             lines: List[str] = []
-            if type is None and tag is None and status is None and job_id is None:
+            if not (type or tag or status or job_id or properties):
                 for binding in bindings:
                     try:
                         vocab = _run_async(ks.tag_vocabulary(binding.kb_id))
@@ -3204,7 +3102,8 @@ def create_kb_tools(
                 lines.append(
                     f"{status_icon} {source}**{handle}** — "
                     f"{n.get('title', '(untitled)')} "
-                    f"({n.get('type', '?')}{confidence}{priority_tag})"
+                    f"({shown_note_type(n.get('type', '?'), n.get('derived_type'))}"
+                    f"{confidence}{priority_tag})"
                 )
 
             snapshot_marker = _external_snapshot_marker(bindings)
@@ -3280,8 +3179,8 @@ def create_kb_tools(
 
         # Filter to the live pipeline stamp so mixed-model/chunker vectors can't
         # drift into the result set. Resolved from the same EmbeddingService that
-        # embeds the query, so it matches what the reindexer stamped; fall back to
-        # no filter if the service can't report a model (never over-filter blind).
+        # embeds the query. If the store cannot resolve the stamp either, it
+        # falls back to matching words.
         try:
             current_version = embedding_version_for_service(ks.embedding_service)
         except Exception:
@@ -3299,6 +3198,9 @@ def create_kb_tools(
             if tag_terms:
                 search_kwargs["tags"] = tag_terms
 
+            file_results = kb_files.start_search(
+                context, bindings, query, exact_terms, tag_terms
+            )
             results = _run_async(ks.search_chunks(**search_kwargs))
             search_notice = getattr(results, "notice", "")
             if not isinstance(search_notice, str):
@@ -3311,8 +3213,9 @@ def create_kb_tools(
                     else f"No knowledge notes match '{query}'."
                 )
                 notice = _index_readiness_notice(bindings)
-                return "\n\n".join(
-                    part for part in (base, search_notice, notice) if part
+                return (
+                    "\n\n".join(part for part in (base, search_notice, notice) if part)
+                    + file_results()
                 )
 
             header = (
@@ -3337,7 +3240,7 @@ def create_kb_tools(
                 lines.extend([search_notice, ""])
 
             for i, note in enumerate(results, 1):
-                meta_parts = [note.note_type]
+                meta_parts = [shown_note_type(note.note_type, note.derived_type)]
                 if note.confidence:
                     meta_parts.append(note.confidence)
                 meta = ", ".join(meta_parts)
@@ -3417,7 +3320,7 @@ def create_kb_tools(
             if snapshot_marker:
                 lines.append(snapshot_marker)
 
-            return "\n".join(lines)
+            return "\n".join(lines) + file_results()
 
         except Exception as e:
             logger.error(f"kb_search failed: {e}")
@@ -3454,15 +3357,6 @@ def create_kb_tools(
                     pattern,
                     regex=regex,
                     max_matches=max(1, min(int(max_matches), 500)),
-                    # Body-only, deliberately (final review, Important 1). The
-                    # store's title branch makes a title-only hit a *candidate*:
-                    # it counts toward `total` and occupies a LIMIT slot, but
-                    # `grep_notes` extracts lines from `content` alone, so it
-                    # renders nothing. Left on, kb_grep printed "No lines match"
-                    # for content that IS present and offered "raise
-                    # max_matches" for notes that can never render a line.
-                    # Titles are `kb_search(exact=)`'s job; grep is a body tool.
-                    include_titles=False,
                 )
             )
         except ValueError as e:
@@ -3566,7 +3460,8 @@ def create_kb_tools(
             ]
             for r in related.notes:
                 entry = (
-                    f"{source}**{_qualified(binding, r.id)}** — {r.title} ({r.type})"
+                    f"{source}**{_qualified(binding, r.id)}** — {r.title} "
+                    f"({shown_note_type(r.type, r.derived_type)})"
                 )
                 if r.distance == 1:
                     direction = directions.get(r.direction or "", r.direction or "?")
@@ -4192,6 +4087,10 @@ def create_kb_tools(
     # =========================================================================
     # Return all tools
     # =========================================================================
+
+    if kb_files.available(context, _read_bindings(context)):
+        kb_read.description += "\n\n" + READ_FILE_SENTENCE
+        kb_search.description += "\n\n" + SEARCH_FILES_SENTENCE
 
     return [
         kb_write,

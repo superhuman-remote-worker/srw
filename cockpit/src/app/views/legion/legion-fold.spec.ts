@@ -85,12 +85,15 @@ describe('framesPerRow', () => {
 
 describe('frameHeight', () => {
   it.each([
-    [true, 1, 102],
-    [true, 2, 126],
-    [true, 3, 150],
-    [false, 1, 72],
-    [false, 2, 96],
-    [false, 3, 120],
+    [1, 1, 102],
+    [5, 1, 102],
+    [6, 1, 126],
+    [11, 0, 120],
+    [1, 2, 126],
+    [1, 3, 150],
+    [0, 1, 72],
+    [0, 2, 96],
+    [0, 3, 120],
   ])('officer %s with %i dot rows is %i px (seams_8 E28)', (officer, rows, px) => {
     expect(frameHeight(officer, rows)).toBe(px);
   });
@@ -271,7 +274,7 @@ describe('foldLegion on the full view', () => {
     ]);
     // Four rows of frames (nine dots and +5: two dot rows; the wide frame's
     // list is not measured) and three gaps.
-    expect(layout.heightPx).toBe(4 * frameHeight(true, 2) + 3 * FIELD_GAP_PX);
+    expect(layout.heightPx).toBe(4 * frameHeight(1, 2) + 3 * FIELD_GAP_PX);
   });
 
   it('ignores wide frames on the landing', () => {

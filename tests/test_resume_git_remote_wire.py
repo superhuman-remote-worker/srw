@@ -116,7 +116,7 @@ async def test_worker_ready_endpoints_advertise_resolved_resume(monkeypatch):
     assert dual_response.capabilities["resolved_config_resume"] is True
     # SRW's own harness declares the full set of harness capabilities, so the
     # orchestrator's capability checks never refuse it.
-    for capability in ("jobs", "pause", "steer"):
+    for capability in ("jobs", "pause", "steer", "phase_boundary_approval"):
         assert primary_response.capabilities[capability] is True
         assert dual_response.capabilities[capability] is True
     assert dual_response.capabilities["sessions"] is True

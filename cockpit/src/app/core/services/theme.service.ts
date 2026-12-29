@@ -90,6 +90,7 @@ export class ThemeService {
     // chrome. One effect keeps the color in sync on theme and accent changes.
     effect(() => {
       this.applyBodyClass(this.resolved());
+      this.applyColorScheme(this.resolved());
       this.applyAccentClass(this.accent());
       this.applyBrowserThemeColor();
     });
@@ -169,6 +170,12 @@ export class ThemeService {
     });
     toRemove.forEach((c) => body.classList.remove(c));
     body.classList.add(`theme-${theme}`);
+  }
+
+  /** The browser's own parts (scrollbars, date fields, select popups) follow the theme. */
+  private applyColorScheme(theme: ResolvedTheme): void {
+    if (!this.isBrowser) return;
+    document.documentElement.style.colorScheme = theme === 'senate' ? 'dark' : 'light';
   }
 
   private applyBrowserThemeColor(): void {

@@ -232,6 +232,15 @@ spec:
                 name: {{ include "srw.fullname" . }}-orchestrator
                 port:
                   number: 8085
+          {{- if include "srw.voiceAudioSocket" . }}
+          - path: /live-audio
+            pathType: Exact
+            backend:
+              service:
+                name: {{ include "srw.voiceGatewayAudioName" . }}
+                port:
+                  number: 18442
+          {{- end }}
 {{- if and .Values.keycloak.enabled .Values.keycloak.internal }}
 ---
 apiVersion: networking.k8s.io/v1

@@ -151,6 +151,9 @@ export interface JobSummary {
   created_at: string;
   audit_count?: number | null;
   snapshot_status?: string | null;
+  /** Until when the saved files of a finished job are kept; null while the job
+   *  is not finished (they are kept) and without saved files. */
+  snapshot_kept_until?: string | null;
   /** The project-folder diff's review state: `pending` while it waits for
    *  review (the outbox re-sync waits for it), null without one. */
   diff_status?: 'pending' | 'accepted' | 'rejected' | null;
@@ -178,6 +181,13 @@ export interface JobSummary {
   pending_approval?: boolean;
   /** Newest open request id, for the inbox deep-link (`/inbox?sudo=<id>`). */
   pending_approval_request_id?: string | null;
+  /** Who or what holds a paused job; null when nobody does, absent from an
+   *  older server. `pausedWait` reads it, and the two below. */
+  held_by?: string | null;
+  /** The stopped job above this one that it waits for. */
+  held_by_job_id?: string | null;
+  /** Why the job stopped at a point of its own, e.g. `project_archived`. */
+  freeze_type?: string | null;
   /** Where the job came from: user|session|automation|loop|officer|subjob|lifecycle|bench. */
   origin?: string;
   /**

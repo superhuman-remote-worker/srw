@@ -36,7 +36,7 @@ import os
 import time
 from dataclasses import dataclass
 from functools import partial
-from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Sequence, Tuple
 
 from agent.api.lease_context import LeaseHandle, LeaseLostError
 from agent.api.orchestrator_client import (
@@ -65,11 +65,16 @@ from agent.api.session_workspace import (
     protected_workspace_identity,
     protected_workspace_marker,
     protected_mount_payload,
+    read_workspace_when_reachable,
     remote_cloud_mounts,
 )
 from shared.runtime.core.loader import (
     normalize_delegation_block,
     normalize_llm_tiers,
+)
+from shared.runtime.core.model_availability import (
+    MEMORY_EMBEDDING_ENV_KEYS,
+    VECTOR_AVAILABILITY_ENV_KEYS,
 )
 from shared.runtime.core.tool_policy import normalize_tool_policy
 from shared.runtime_actor import RuntimeActorContext
@@ -146,6 +151,28 @@ def session_subagent_advertisement(
     )
 
 
+def session_memory_grant(
+    pushed: Any, workspace_responses: Sequence[Any], *, from_workspace: bool
+) -> Optional[Dict[str, Any]]:
+    """Which memories the session has (memory_connector.md §4.4).
+
+    The claim bundle and the pushed attach body carry the grant. A pinned Pod
+    that attaches itself gets neither and reads it from the workspace response
+    it fetched (newest first), like the advertisements above."""
+
+    if not isinstance(pushed, dict) and from_workspace:
+        pushed = next(
+            (
+                response[PERSONAL_MEMORY_GRANT_KEY]
+                for response in workspace_responses
+                if isinstance(response, dict)
+                and isinstance(response.get(PERSONAL_MEMORY_GRANT_KEY), dict)
+            ),
+            None,
+        )
+    return dict(pushed) if isinstance(pushed, dict) else None
+
+
 def session_backend_is_lite(config: Optional[Dict[str, Any]]) -> bool:
     """True if a resolved session config / override selects a lite tier
     (``virtual``/``none``).
@@ -207,23 +234,14 @@ def apply_datasource_enrichment_to_resolved(
     if ds_tool_categories:
         agent_tools = agent_dict.get("tools")
         agent_tools = dict(agent_tools) if isinstance(agent_tools, dict) else {}
-        agent_tools.update(ds_tool_categories)
+        from shared.datasource_policy import narrow_mail_tools
+
+        agent_tools.update(
+            narrow_mail_tools(
+                ds_tool_categories, {"email": agent_dict.get("_expert_email_tools")}
+            )
+        )
         agent_dict["tools"] = agent_tools
-
-
-MEMORY_EMBEDDING_ENV_KEYS = (
-    "EMBEDDING_PROVIDER",
-    "EMBEDDING_MODEL",
-    "EMBEDDING_SERVED_MODEL",
-    "EMBEDDING_BASE_URL",
-    "EMBEDDING_API_KEY",
-    "EMBEDDING_TLS_PINNED_CERT",
-    "RERANK_MODEL",
-    "RERANK_SERVED_MODEL",
-    "RERANK_BASE_URL",
-    "RERANK_API_KEY",
-    "RERANK_TLS_PINNED_CERT",
-)
 
 
 def apply_session_embedding_env(env_keys: Optional[Dict[str, Any]]) -> None:
@@ -245,7 +263,8 @@ def apply_session_embedding_env(env_keys: Optional[Dict[str, Any]]) -> None:
     """
     from shared.runtime.core.transport_resolution import clear_served_model_env
 
-    for k in MEMORY_EMBEDDING_ENV_KEYS:
+    keys = MEMORY_EMBEDDING_ENV_KEYS + VECTOR_AVAILABILITY_ENV_KEYS
+    for k in keys:
         os.environ.pop(k, None)
     # Every served model string, not only the memory ones: each belongs to
     # the dispatch block that named it, and this pod may have run another.
@@ -256,7 +275,7 @@ def apply_session_embedding_env(env_keys: Optional[Dict[str, Any]]) -> None:
     # KB path: already a complete pop-first attach-time snapshot.
     _embedding_module.apply_kb_embedding_env(env_keys)
     if env_keys:
-        for k in MEMORY_EMBEDDING_ENV_KEYS:
+        for k in keys:
             value = env_keys.get(k)
             if value is not None:
                 os.environ[k] = str(value)
@@ -279,22 +298,33 @@ def apply_session_whisper_env(env_keys: Optional[Dict[str, Any]]) -> None:
     rule as the embedding profile: a pod serves one tenant after another, so
     every ``WHISPER_*`` name is popped before this attach's block is applied.
     """
+    _replace_session_env("WHISPER", env_keys)
+
+
+def apply_session_vision_env(env_keys: Optional[Dict[str, Any]]) -> None:
+    """The same for ``VISION_*``: the model that describes images and pages to a
+    text-only chat model (``agent.services.vision_helper``)."""
+    _replace_session_env("VISION", env_keys)
+
+
+def _replace_session_env(prefix: str, env_keys: Optional[Dict[str, Any]]) -> None:
     from shared.runtime.core.transport_resolution import (
         DISPATCH_ENV_KEY_NAMES,
         exportable_env_keys,
     )
 
     for name in DISPATCH_ENV_KEY_NAMES:
-        if name.startswith("WHISPER_"):
+        if name.startswith(f"{prefix}_"):
             os.environ.pop(name, None)
     exportable, _dropped = exportable_env_keys(env_keys)
-    applied = sorted(name for name in exportable if name.startswith("WHISPER_"))
+    applied = sorted(name for name in exportable if name.startswith(f"{prefix}_"))
     for name in applied:
         os.environ[name] = exportable[name]
     if applied:
         logger.info(
-            "Speech-to-text override applied: model=%s",
-            os.environ.get("WHISPER_MODEL"),
+            "%s override applied: model=%s",
+            prefix,
+            os.environ.get(f"{prefix}_MODEL"),
         )
 
 
@@ -605,10 +635,23 @@ class SessionAttachCoordinator:
         )
         return ending
 
-    async def _read_workspace(self, thread_id: str) -> Any:
-        """One workspace read of this attach, fenced by the ending refusal."""
+    async def _read_workspace(
+        self, thread_id: str, *, unreachable_timeout: float | None = None
+    ) -> Any:
+        """One workspace read of this attach, fenced by the ending refusal.
+
+        With ``unreachable_timeout`` it waits that long for an orchestrator
+        that does not answer instead of reading nothing.
+        """
 
         try:
+            if unreachable_timeout is not None:
+                return await read_workspace_when_reachable(
+                    self._client,
+                    thread_id,
+                    deadline=time.monotonic() + unreachable_timeout,
+                    **self._ending_fence(),
+                )
             return await self._client.get_thread_workspace(
                 thread_id, **self._ending_fence()
             )
@@ -617,6 +660,44 @@ class SessionAttachCoordinator:
             if outcome is ending:
                 raise
             raise outcome from ending
+
+    def _report_files_put_aside(self, thread_id: str, *, tell: bool) -> None:
+        """Have the orchestrator keep which files of detached cloud folders this
+        attach found in the home folder, in the background; with ``tell`` the
+        open page hears of it when that is news. What cannot be kept now, the
+        next attach or End finds again. Never raises."""
+        session = self._session
+        put_aside = getattr(session, "cloud_files_put_aside", None)
+        client = self._client
+        if not isinstance(put_aside, dict) or client is None:
+            return
+        mounted = not getattr(session, "cloud_mount_error", None)
+
+        async def send() -> None:
+            try:
+                known = await client.report_cloud_files_put_aside(
+                    str(thread_id), put_aside=put_aside, mounted=mounted
+                )
+            except Exception:
+                known = None
+            if known is None:
+                folders = put_aside["folders"]
+                known = {"changed": bool(folders), "folders": folders}
+                if folders:
+                    self._logger.warning(
+                        "The orchestrator did not keep where the files of a "
+                        "detached cloud folder are (thread=%s)",
+                        thread_id,
+                    )
+            if known["changed"] and tell and self._session is session:
+                self._ports.broadcast(
+                    "cloud_mount.files_put_aside",
+                    {"folders": known["folders"], "mounted": mounted},
+                )
+
+        task = asyncio.create_task(send(), name="cloud-files-put-aside-report")
+        self._report_tasks.add(task)
+        task.add_done_callback(self._report_tasks.discard)
 
     async def _report_sidecar_mounts(
         self, watcher: Any, report: list[dict[str, Any]]
@@ -763,6 +844,7 @@ class SessionAttachCoordinator:
                 self._client,
                 thread_id,
                 session_runtime_generation=self._identity.session_generation,
+                raise_on_unreachable=True,
                 **kwargs,
                 **self._ending_fence(),
             )
@@ -1222,7 +1304,11 @@ class SessionAttachCoordinator:
         subagent_workspace_responses: List[Any] = []
         if _rc is None and _co is None and self._client and self._identity.thread_id:
             try:
-                _peek = await self._read_workspace(self._identity.thread_id)
+                # This answer names the tier: without it a VM or a lite session
+                # would go on as a sandbox one that has no workspace.
+                _peek = await self._read_workspace(
+                    self._identity.thread_id, unreachable_timeout=120
+                )
                 if isinstance(_peek, dict):
                     peek_delivery = protected_workspace_delivery(_peek)
                     # A valid engaging response is intentionally coordinate- and
@@ -1347,8 +1433,7 @@ class SessionAttachCoordinator:
         # Apply config overrides, project_ids, and datasources from thread metadata
         if not config_override:
             config_override = (workspace_override or {}).get("config_override")
-        if resolved_config is None:
-            resolved_config = (workspace_override or {}).get("resolved_config")
+        polled_config = (workspace_override or {}).get("resolved_config")
         if not project_ids:
             project_ids = (workspace_override or {}).get("project_ids") or []
         cloud_mount_cfg = (
@@ -1448,6 +1533,12 @@ class SessionAttachCoordinator:
                         "protected-cloud workspace revalidation failed"
                     )
 
+        # The last read has the newest checked configuration. Without its answer
+        # the one an earlier read of this attach brought counts, never the flat
+        # copy alone: that one still has what the check struck out.
+        if resolved_config is None:
+            resolved_config = polled_config or _rc
+
         # config_override is final here (request > workspace_override > ws_info)
         # and caller-authored on every one of those routes. Strip loader-owned
         # keys ONCE, before the deep-merge onto config.extra further down: a
@@ -1505,6 +1596,9 @@ class SessionAttachCoordinator:
             ds_tool_categories = datasource_tool_categories(datasources)
             config_override = dict(config_override or {})
             tools_override = dict(config_override.get("tools", {}))
+            from shared.datasource_policy import narrow_mail_tools
+
+            ds_tool_categories = narrow_mail_tools(ds_tool_categories, tools_override)
             tools_override.update(ds_tool_categories)
             if tools_override:
                 config_override["tools"] = tools_override
@@ -1715,6 +1809,7 @@ class SessionAttachCoordinator:
         )
         apply_session_embedding_env(_env_keys_src)
         apply_session_whisper_env(_env_keys_src)
+        apply_session_vision_env(_env_keys_src)
 
         knowledge_bindings = connector_registry().knowledge_bindings(
             connector_deliveries,
@@ -1780,10 +1875,10 @@ class SessionAttachCoordinator:
             runtime_actor=runtime_actor_context,
             # Decided once by the orchestrator (personal_memory.md §4.2); only
             # a human session's credential can use it.
-            personal_memory_grant=(
-                dict(personal_memory_grant)
-                if isinstance(personal_memory_grant, dict)
-                else None
+            personal_memory_grant=session_memory_grant(
+                personal_memory_grant,
+                tuple(reversed(subagent_workspace_responses)),
+                from_workspace=not self._ports.stateless_mode(),
             ),
             _datasource_clients=datasource_clients,
             # Raw payload kept as the live-change diff baseline (Slice B).
@@ -2227,6 +2322,7 @@ class SessionAttachCoordinator:
                 "cloud_mount.error",
                 {"message": self._session.cloud_mount_error, "degraded": True},
             )
+        self._report_files_put_aside(thread_id, tell=True)
         # The watcher stays on the session when a protected session runs
         # without its cloud (decision 42): its state is reported all the same.
         sidecar_mounts = (
@@ -2388,6 +2484,8 @@ class SessionAttachCoordinator:
 
         failed_session = self._session
         if failed_session is not None:
+            # They were moved whether or not the attach came up.
+            self._report_files_put_aside(thread_id, tell=False)
             tool_context = getattr(failed_session, "tool_context", None)
             if tool_context is not None:
                 tool_context.citation_event_callback = None

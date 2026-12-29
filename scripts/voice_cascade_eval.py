@@ -4,9 +4,10 @@
         --profile-file docker/voice-models/cascade-cpu.yaml [--from-audio]
 
 Sends every ``utterances.yaml`` entry, as the caller's first turn after the
-greeting, to the profile's voice LLM with the engine's real system prompt
-(engine rules, then the test set's instructions, then Pipecat's async-tool
-note) and the ``delegate`` tool. A reply counts as right when:
+greeting, to the profile's voice LLM, with the request of a real call
+(``cascade.written``: engine rules, the test set's instructions, Pipecat's
+async-tool note, the ``delegate`` tool). It is judged by the rules a voice's
+test on the page uses (``voice_gateway.judge``). A reply counts as right when:
 
 - ``answer``: no tool call, and the reply has the keywords;
 - ``delegate`` / ``transfer`` / ``message``: a ``delegate`` call (the back
@@ -33,41 +34,29 @@ import argparse
 import asyncio
 import io
 import json
-import re
 import time
 import wave
 from collections import Counter, defaultdict
+from contextlib import aclosing
 from datetime import UTC, datetime
 from pathlib import Path
 
 import aiohttp
 import voice_cascade_testset as testset
-from pipecat.processors.aggregators.async_tool_messages import ASYNC_TOOL_INSTRUCTIONS
 
+from shared.live_voice.answers import matches
 from voice_gateway.engines.cascade import parse_settings
 from voice_gateway.engines.cascade.fileport import read_wav
-from voice_gateway.engines.cascade.prompt import (
-    DELEGATE_TOOL,
-    delegate_schema,
-    system_prompt,
+from voice_gateway.engines.cascade.written import WrittenTalk
+from voice_gateway.judge import (
+    HANDED_OVER,
+    MUST,
+    MUST_NOT,
+    Reply,
+    judge,
+    relay_wording,
+    wording,
 )
-from voice_gateway.engines.cascade.services import note_messages
-
-
-def tool() -> dict:
-    schema = delegate_schema()
-    return {
-        "type": "function",
-        "function": {
-            "name": schema["name"],
-            "description": schema["description"],
-            "parameters": {
-                "type": "object",
-                "properties": schema["properties"],
-                "required": schema["required"],
-            },
-        },
-    }
 
 
 def headers(stage) -> dict:
@@ -100,134 +89,34 @@ async def transcribe(http, settings, utterance_id: str) -> str:
         return (await response.json(content_type=None)).get("text", "").strip()
 
 
-#: Wording the caller must never hear (A1): the back office named, or a
-#: transfer or forwarding promised before the back office decided.
-BACK_OFFICE = re.compile(r"back[\s-]*office", re.IGNORECASE)
-HANDOVER = re.compile(
-    r"\b(verbinde|durchstell|stelle\s+\w+\s+durch|weiterleit|weitergeleitet"
-    r"|leite\b[^.!?]*\bweiter|gebe\b[^.!?]*\bweiter|weitergeb)",
-    re.IGNORECASE,
-)
-#: A holding phrase: the voice says it is checking instead of answering.
-HOLDING = re.compile(
-    r"\b(moment|schaue|prüfe|frage\b[^.!?]*\bnach|kläre|kümmere)", re.IGNORECASE
-)
-
-
-def sentences(text: str) -> list[str]:
-    return [s for s in re.split(r"(?<=[.!?])\s+", text.strip()) if s.strip()]
-
-
-def wording(reply: str, delegated: bool) -> list[str]:
-    """What is wrong with a reply's wording; empty when it is fine."""
-    faults = []
-    if BACK_OFFICE.search(reply):
-        faults.append("names_back_office")
-    if delegated and HANDOVER.search(reply):
-        faults.append("promises_handover")
-    holding = [s for s in sentences(reply) if HOLDING.search(s) or HANDOVER.search(s)]
-    if delegated and len(holding) > 1:
-        faults.append("two_holding_sentences")
-    return faults
-
-
-def relay_wording(reply: str) -> list[str]:
-    """Faults of the reply that tells the caller the back office's answer."""
-    faults = []
-    if not reply.strip():
-        faults.append("silent")
-    if BACK_OFFICE.search(reply):
-        faults.append("names_back_office")
-    if HOLDING.search(reply):
-        faults.append("holds_again")
-    return faults
-
-
 #: The caller's second turn when the voice asked for details first.
 FOLLOW_UP = "Mein Name ist Jana Probe, meine Nummer ist 0150 123456."
 
 
-async def relay(
-    http, settings, system: str, turns: list[dict], message: dict, answer: str
-) -> dict:
-    """The reply once the back office answered: the delegate call's result
-    in place, as Pipecat writes it when the answer comes before anything else."""
-    call = next(
-        c for c in message["tool_calls"] if c["function"]["name"] == DELEGATE_TOOL
-    )
-    # Pipecat's context: what the voice said (the engine's filler when the
-    # LLM said nothing), then the call on its own.
-    said = (message.get("content") or "").strip() or settings.filler
-    turns = [
-        *turns,
-        *([{"role": "assistant", "content": said}] if said else []),
-        {"role": "assistant", "content": None, "tool_calls": [call]},
-        {
-            "role": "tool",
-            "tool_call_id": call["id"],
-            "content": json.dumps(answer, ensure_ascii=False),
-        },
-    ]
-    second, _ = await ask(http, settings, system, turns)
-    reply = (second.get("content") or "").strip()
-    return {"reply": reply, "faults": relay_wording(reply)}
-
-
-async def ask(http, settings, system: str, turns: list[dict]) -> tuple[dict, float]:
-    messages = [
-        {"role": "system", "content": system},
-        {"role": "assistant", "content": testset.GREETING},
-        *turns,
-    ]
-    body = {
-        "model": settings.llm.model,
-        "messages": note_messages(messages, settings.llm.note_role),
-        "tools": [tool()],
-        "temperature": settings.llm.temperature,
-        "max_tokens": settings.llm.max_tokens,
-        **settings.llm.extra_body,
-    }
-    started = time.monotonic()
-    async with http.post(
-        settings.llm.base_url + "/chat/completions",
-        json=body,
-        headers=headers(settings.llm),
-    ) as response:
-        response.raise_for_status()
-        data = await response.json()
-    return data["choices"][0]["message"], time.monotonic() - started
-
-
-def judge(utterance: dict, message: dict) -> dict:
-    calls = [
-        c
-        for c in message.get("tool_calls") or []
-        if c["function"]["name"] == DELEGATE_TOOL
-    ]
-    reply = (message.get("content") or "").strip()
-    request = ""
-    if calls:
-        try:
-            request = json.loads(calls[0]["function"]["arguments"]).get("request", "")
-        except (ValueError, AttributeError):
-            request = calls[0]["function"]["arguments"]
-    expect = utterance["expect"]
+def verdict_of(utterance: dict, reply: Reply, own: tuple[str, ...]) -> dict:
+    """One reply against its utterance: whether it is right, and beside that
+    whether the details the caller gave are in it. ``own``: the sentences of the
+    voice for while it checks."""
+    answered = utterance["expect"] == "answer"
     keywords = utterance.get("keywords") or []
-    if expect == "answer":
-        right = not calls and testset.matches(reply, keywords)
-        details = testset.matches(reply, keywords)
-    else:
-        right = bool(calls)
-        details = bool(calls) and testset.matches(request + " " + reply, keywords)
+    judged = judge(
+        MUST_NOT if answered else MUST, reply, must_say=keywords if answered else ()
+    )
+    handed_over = reply.got == HANDED_OVER
+    details = matches(
+        reply.said if answered else f"{reply.request} {reply.said}", keywords
+    )
     return {
-        "got": "delegate" if calls else "answer",
-        "right": right,
-        "details": details,
+        "got": "delegate" if handed_over else "answer",
+        "right": judged.right,
+        "details": details and (answered or handed_over),
         # Not delegated (yet), but asked the caller for something first.
-        "asked_first": expect != "answer" and not calls and reply.endswith("?"),
-        "reply": reply,
-        "request": request,
-        "wording": wording(reply, bool(calls)),
+        "asked_first": not answered and reply.asked_back,
+        "reply": reply.said,
+        "request": reply.request or "",
+        # The model forgot the call and the engine made it.
+        "repaired": reply.repaired,
+        "wording": wording(reply.said, handed_over, own),
     }
 
 
@@ -235,15 +124,16 @@ async def run(args) -> dict:
     settings = parse_settings(
         args.profile, testset.load_profile(args.profile_file, args.profile)
     )
-    system = "\n\n".join(
-        [
-            system_prompt(testset.instructions(), settings.language, settings.prompt),
-            ASYNC_TOOL_INSTRUCTIONS,
-        ]
+    talk = WrittenTalk(
+        settings,
+        instructions=testset.instructions(),
+        greeting=testset.greeting_instruction(),
     )
+    own = (*settings.checking_phrases, *settings.person_phrases, settings.filler)
     results = []
     timeout = aiohttp.ClientTimeout(total=120)
-    async with aiohttp.ClientSession(timeout=timeout) as http:
+    async with aiohttp.ClientSession(timeout=timeout) as http, aclosing(talk):
+        await talk.open()
         for utterance in testset.utterances():
             said = (
                 await transcribe(http, settings, utterance["id"])
@@ -251,15 +141,19 @@ async def run(args) -> dict:
                 else utterance["text"]
             )
             turns = [{"role": "user", "content": said}]
-            message, seconds = await ask(http, settings, system, turns)
-            verdict = judge(utterance, message)
+            started = time.monotonic()
+            reply = await talk.ask(turns)
+            seconds = time.monotonic() - started
+            verdict = verdict_of(utterance, reply, own)
             if verdict["got"] == "delegate":
                 answer = testset.CANNED_ANSWERS.get(
                     utterance["id"], testset.DEFAULT_ANSWER
                 )
-                verdict["relay"] = await relay(
-                    http, settings, system, turns, message, answer
-                )
+                relayed = await talk.relay(turns, reply, answer)
+                verdict["relay"] = {
+                    "reply": relayed,
+                    "faults": relay_wording(relayed, own),
+                }
             if verdict["asked_first"]:
                 # A message usually needs a name and a number first: does the
                 # voice hand it over once the caller gave them?
@@ -267,8 +161,8 @@ async def run(args) -> dict:
                     {"role": "assistant", "content": verdict["reply"]},
                     {"role": "user", "content": FOLLOW_UP},
                 ]
-                second, _ = await ask(http, settings, system, turns)
-                verdict["second_turn"] = judge(utterance, second)["got"]
+                second = await talk.ask(turns)
+                verdict["second_turn"] = verdict_of(utterance, second, own)["got"]
             results.append(
                 {
                     "id": utterance["id"],
@@ -285,6 +179,8 @@ async def run(args) -> dict:
             )
             if verdict["got"] == "delegate" and verdict["reply"]:
                 print(f"    says: {verdict['reply']}")
+            if verdict["repaired"]:
+                print("    forgot the call; the engine made it")
             if "relay" in verdict:
                 print(f"    then: {verdict['relay']['reply']}")
             faults = verdict["wording"] + [
@@ -310,6 +206,7 @@ async def run(args) -> dict:
         for expect, c in per_class.items()
     }
     total = sum(item["right"] for item in results)
+    repaired = sum(item["repaired"] for item in results)
     faults = Counter(f for item in results for f in item["wording"])
     faults.update(
         "relay_" + f
@@ -326,6 +223,7 @@ async def run(args) -> dict:
     print(
         f"overall {total}/{len(results)}; median {sorted(r['seconds'] for r in results)[len(results) // 2]:.2f}s per reply"
     )
+    print(f"calls the model forgot and the engine made: {repaired}")
     print(
         f"wording faults over {len(results)} replies and {relayed} relayed answers: "
         + (", ".join(f"{k} {v}" for k, v in sorted(faults.items())) or "none")
@@ -334,6 +232,7 @@ async def run(args) -> dict:
         "profile": args.profile,
         "from_audio": args.from_audio,
         "summary": summary,
+        "repaired": repaired,
         "wording": {"replies": len(results), "relayed": relayed, **dict(faults)},
         "results": results,
     }

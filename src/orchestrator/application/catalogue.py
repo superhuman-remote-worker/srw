@@ -21,6 +21,7 @@ from orchestrator.application import (
     controls as controls_composition,
     jobs as jobs_composition,
     preparation as preparation_composition,
+    projects as projects_composition,
     sessions as sessions_composition,
     workflows as workflows_composition,
 )
@@ -83,6 +84,10 @@ def provider_catalog_dependencies(
             discovery=discovery_service,
             probe=llm_endpoint_probe.probe_endpoint_models,
             subscriptions=subscription_discovery,
+            page_talks=resources.settings.live_audio_socket_enabled,
+            knowledge_index=projects_composition.knowledge_index_dependencies(
+                resources
+            ),
         ),
         require_admin=functools.partial(access_composition.require_admin, resources),
     )
@@ -107,6 +112,7 @@ def model_catalog_dependencies(
             settings_for_family=loader.bundled_settings_for_family,
             family_detector=family_matcher.detect_family,
             reasoning_capability=loader.reasoning_capability,
+            usage_ledger=resources.usage_ledger,
         ),
         require_admin=functools.partial(access_composition.require_admin, resources),
         require_approved_user=approved_user,
@@ -159,6 +165,7 @@ def config_catalog_dependencies(
 def manifest_dependencies(
     resources: ApplicationResources,
 ) -> manifest_routes.ManifestDependencies:
+    from orchestrator.application.projects import project_provisioning_dependencies
     from orchestrator.services.manifest_resources import ManifestResourceService
     from orchestrator.services.manifests import ManifestService
 
@@ -166,7 +173,7 @@ def manifest_dependencies(
         return await auth.require_approved_user(request, resources.postgres_db)
 
     async def admit_manifest(prepared, resource, user, *, request=None):
-        from orchestrator.services.manifest_execution import job_network
+        from orchestrator.services.manifest_execution import job_memory, job_network
 
         return await manifest_execution_service(resources).admit(
             prepared,
@@ -174,6 +181,7 @@ def manifest_dependencies(
             user,
             request=request,
             network_tier=job_network(prepared),
+            memory=job_memory(prepared),
         )
 
     async def activate_project(prepared, user, *, request=None, validate_only):
@@ -215,6 +223,7 @@ def manifest_dependencies(
         require_approved_user=approved_user,
         resources=ManifestResourceService(
             resources.postgres_db,
+            provisioning=project_provisioning_dependencies(resources),
             admit_job=admit_manifest,
             project_activation=activate_project,
             delete_project=delete_project,

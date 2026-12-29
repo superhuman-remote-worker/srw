@@ -4,7 +4,7 @@ import {AppIconComponent} from '../../ui/icon';
 import {AppButtonComponent} from '../../ui/button';
 import {AppBadgeComponent, type BadgeTone} from '../../ui/badge';
 import {CloudRootService, isWebPage} from '../../core/services/cloud-root.service';
-import {CloudRootStatus} from '../../core/models/api.model';
+import {CloudRootState, CloudRootStatus} from '../../core/models/api.model';
 
 const FAILURES = new Set([
   'wrong_account',
@@ -19,6 +19,25 @@ const FAILURES = new Set([
   'error',
 ]);
 const UNSUPPORTED = new Set(['provider_unsupported', 'grant_mode_off', 'no_personal_project']);
+
+/** Nothing to show where the deployment has no main cloud. */
+export function cloudRootVisible(status: CloudRootStatus): boolean {
+  return !(status.state === 'unsupported' && status.reason === 'no_main_cloud');
+}
+
+export function cloudRootTone(state: CloudRootState | undefined): BadgeTone {
+  switch (state) {
+    case 'connected':
+      return 'success';
+    case 'connecting':
+      return 'info';
+    case 'failed':
+    case 'revoked':
+      return 'warning';
+    default:
+      return 'neutral';
+  }
+}
 
 /** The line under "My cloud" for a state: who it is connected as, why a
  *  connection failed or was revoked, or why there is none to make. */
@@ -164,10 +183,9 @@ export class CloudRootCardComponent implements OnInit {
 
   readonly status = this.cloudRoot.status;
 
-  /** Nothing to show where the deployment has no main cloud. */
   readonly visible = computed(() => {
     const s = this.status();
-    return !!s && !(s.state === 'unsupported' && s.reason === 'no_main_cloud');
+    return !!s && cloudRootVisible(s);
   });
 
   readonly detail = computed(() => {
@@ -175,19 +193,7 @@ export class CloudRootCardComponent implements OnInit {
     return s ? cloudRootDetail(s) : null;
   });
 
-  readonly stateTone = computed<BadgeTone>(() => {
-    switch (this.status()?.state) {
-      case 'connected':
-        return 'success';
-      case 'connecting':
-        return 'info';
-      case 'failed':
-      case 'revoked':
-        return 'warning';
-      default:
-        return 'neutral';
-    }
-  });
+  readonly stateTone = computed(() => cloudRootTone(this.status()?.state));
 
   ngOnInit(): void {
     this.cloudRoot.load();

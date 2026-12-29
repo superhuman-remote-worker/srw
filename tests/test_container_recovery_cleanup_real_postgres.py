@@ -15,6 +15,7 @@ from kubernetes import client
 from kubernetes.client.exceptions import ApiException
 from fastapi import HTTPException
 
+from orchestrator.schemas.job_controls import JobResumeRequest
 from orchestrator.services.completion import handle_pod_workspace_recovery
 from orchestrator.services.completion_finalizer import (
     CompletionFinalizer,
@@ -183,6 +184,7 @@ async def test_cleanup_settles_exact_uid_preserves_pvc_then_explicit_resume(
             cleanup_service=p,
             trigger_dispatch=dispatch,
             probe=AsyncMock(return_value=False),
+            workspace_has_ended=AsyncMock(return_value=True),
             completion_command_id=runner.command_id,
             completion_finalizing_by=runner.owner,
         )
@@ -454,6 +456,7 @@ async def test_effect_journal_restart_replays_pending_cleanup_not_pure_hold(db):
             delete_workspace=AsyncMock(side_effect=AssertionError("untyped delete")),
             trigger_dispatch=dispatch,
             probe=AsyncMock(return_value=False),
+            workspace_has_ended=AsyncMock(return_value=True),
             completion_command_id=current_runner.command_id,
             completion_finalizing_by=current_runner.owner,
         )
@@ -607,6 +610,7 @@ async def test_cancel_supersedes_pending_recovery_completion_without_reentering_
             delete_workspace=AsyncMock(side_effect=AssertionError("untyped cleanup")),
             trigger_dispatch=Mock(side_effect=AssertionError("automatic replay")),
             probe=AsyncMock(return_value=False),
+            workspace_has_ended=AsyncMock(return_value=True),
             completion_command_id=runner.command_id,
             completion_finalizing_by=runner.owner,
         )
@@ -818,7 +822,10 @@ async def test_public_resume_of_an_asleep_workspace_says_it_is_restored(
     )
 
     result = await operations.resume_job_internal(
-        owner.id, user={"id": str(uuid4())}, job=released
+        owner.id,
+        user={"id": str(uuid4())},
+        job=released,
+        request=JobResumeRequest(feedback="Use a shorter text."),
     )
 
     assert result["status"] == "queued"
@@ -873,7 +880,10 @@ async def test_resume_keeps_a_workspace_whose_release_is_settling(
     )
 
     result = await operations.resume_job_internal(
-        owner.id, user={"id": str(uuid4())}, job=settling
+        owner.id,
+        user={"id": str(uuid4())},
+        job=settling,
+        request=JobResumeRequest(feedback="Use a shorter text."),
     )
 
     assert result["status"] == "queued"

@@ -482,7 +482,7 @@ connectors:
     # GPT-Live answers the SIP call; the pod accepts it when SRW hands the
     # session over, holds the session's sideband, journals it and serves the
     # job's voice subagent. Needs servicePods.enabled and a live_voice
-    # catalog model (llm.seed: an OpenAI endpoint plus a gpt-live-1 row with
+    # catalog model (llm.seed: an OpenAI endpoint plus a gpt-live-1.2 row with
     # capabilities [live_voice], or a profile of SRW's own voice gateway on
     # the customer's phone system: voiceGateway). CI stamps tag and digest.
     gptLiveSip:
@@ -615,10 +615,38 @@ orchestrator:
   # restores running at the same time share it, so the limit must be larger
   # than s3.snapshotMaxSizeGb times the number that run at once. When the
   # volume grows past the limit, the kubelet evicts the orchestrator Pod.
-  # Empty (the default): the larger of 32Gi and three times
-  # s3.snapshotMaxSizeGb. A value set here is used as given.
+  # Empty (the default): the larger of 32Gi and five times
+  # s3.snapshotMaxSizeGb, which has room for two saves of ended jobs
+  # (jobFinalSave) and three other snapshots at once. A value set here is
+  # used as given. The limit reserves no space on the node.
   snapshotTmp:
     sizeLimit: ""
+  # -- Save the files of an ended job on a volume (workspace.pvcEnabled)
+  # before the volume is deleted. When a job completes, fails or is
+  # cancelled, its volume goes only after its home folder is in the snapshot
+  # store. Where that did not happen during the end, the orchestrator does it
+  # from a small Pod on the volume (workspace-save-<job>), for two jobs at a
+  # time. A save that fails is tried again, after 1 minute at first and after
+  # at most 6 hours (24 hours when only an operator can help: the files do
+  # not fit into s3.snapshotMaxSizeGb, or the workspace image cannot be
+  # pulled), and the volume stays until one works. Deleting the job deletes
+  # the volume without a save. Without a configured snapshot store there is
+  # nowhere to save to, and the volume is deleted when the job ends.
+  #
+  # The first start with this version also saves and then deletes the
+  # volumes that jobs which ended earlier still have. A save takes one or two
+  # minutes, so 1000 of them take about half a day to a day (estimated, not
+  # measured); a job that has just ended does not wait for them. The store
+  # needs room for the archives of all of them, and it keeps each only for
+  # s3.snapshotRetentionDays days ("0": for ever): after that the files are
+  # gone.
+  #
+  # Off: nothing is saved later. A job that ends while its Pod runs is still
+  # saved and its volume deleted; the volumes of the others stay until this is
+  # on again or the job is deleted. Volumes that stay count against
+  # workspace.resourceQuota.
+  jobFinalSave:
+    enabled: true
   # -- Health probes of the orchestrator. Each probe calls GET /api/health.
   # The liveness probe restarts the orchestrator after failureThreshold
   # failures in a row, which stops every running job, so it waits about a
@@ -643,12 +671,24 @@ orchestrator:
   # Session on the stateless lane has waited for its person that long, its
   # home folder is saved to the snapshot store and checked, and its Pod is
   # released. The workspace is restored when the job continues, or when the
-  # Session gets a message or an SSH connection. An open IDE or SSH
-  # connection keeps a workspace from being released. A workspace with a
-  # volume, a pinned Session and a workspace larger than s3.snapshotMaxSizeGb
-  # are never released this way. Off: no new release is begun; a release
-  # that has already begun is finished, or cancelled if it had not stopped
-  # anything yet, and workspaces already released still come back.
+  # Session gets a message or an SSH connection. For a workspace on a volume
+  # (workspace.pvcEnabled) nothing is copied: only its Pod goes, and the
+  # volume stays. An open IDE or SSH connection keeps a workspace from being
+  # released. So does unfinished work of a job, with completionCommandsEnabled
+  # on or off: its last report is not finished or is parked, an action on it
+  # still runs, or a worker still has it. A pinned Session, a Session with
+  # follow-ups that still wait to be sent, and a workspace without a volume
+  # that is larger than s3.snapshotMaxSizeGb are never released this way.
+  # Off: no new release is begun. A Session's release that has already begun
+  # is finished, or cancelled if it had not stopped anything yet; a job's is
+  # closed at the job's next wake. Workspaces already released still come
+  # back.
+  # While it is on, workspace.idlePodReleaseSeconds leaves the waiting jobs on
+  # a volume to it. A job whose release is refused again and again keeps its
+  # Pod then, also after that time; the orchestrator logs the reason ("Idle
+  # release of job <id>: ..."). Only a job that this release
+  # cannot take at all keeps the timer: its Pod is not ready, was made by an
+  # older version, or the job runs in a VM now.
   # When the cluster refuses the Pod of a Session that is being woken (for
   # example because a ResourceQuota is used up), the Session stays awake and
   # shown as starting, and the Pod is asked for again after a pause that
@@ -657,11 +697,8 @@ orchestrator:
   # permanently only after a Resume, once the cluster accepts its Pod again.
   # A Session resumed while the cluster still refuses its Pod can be neither
   # ended nor deleted until the cluster accepts the Pod.
-  # A workspace released this way has no volume and comes back without one,
-  # also after workspace.pvcEnabled was turned on (see the comment there).
-  # Do not turn it on together with completionCommandsEnabled: a completion
-  # command does not yet wait for, or wake, a workspace that is being
-  # released.
+  # A workspace released without a volume comes back without one, also after
+  # workspace.pvcEnabled was turned on (see the comment there).
   containerIdleRelease:
     enabled: false
     # -- Minutes a waiting job's or Session's workspace stays warm after the
@@ -731,6 +768,13 @@ orchestrator:
       cpu: "500m"
   # -- Auto-assign jobs to idle agents
   autoAssignEnabled: "true"
+  # -- How many messages an hour the same two running agents may exchange
+  # (message_peer), both directions together, and no text twice. It stops two
+  # agents that answer each other without end. 0: no such brake.
+  peerMessagesPerHour: 20
+  # -- Largest knowledge file to write or move, in MB (1 to 100).
+  # Every version of a file stays in the repository at full size.
+  knowledgeFileMaxMb: 25
   # -- The job dispatcher's own safeguards against a stall.
   dispatcher:
     # -- Log an error when the dispatcher has made no scheduling pass for
@@ -779,6 +823,10 @@ orchestrator:
   # (SESSION_SUBAGENT_FANOUT_LANES unset) is off, so a run outside this chart
   # stays opt-in.
   sessionSubagentFanoutLanes: "stateless,pinned"
+
+  # Admission only. Reads, queued delivery and recovery stay active on rollback.
+  # Use "queue" before enabling steering on a newly upgraded executor pool.
+  sessionComposer: "off"
   # -- Extra exact Git host or host:port endpoints trusted for external OKF KB
   # datasources, comma-separated. github.com, gitlab.com, bitbucket.org and
   # codeberg.org are always trusted. While gitea.enabled, the chart also
@@ -839,6 +887,11 @@ orchestrator:
   kbExternalReindexConcurrency: 2
   # -- Seconds between leader-gated native/external OKF freshness sweeps.
   kbReindexSweepSeconds: 900
+  # -- Days the files uploaded for a job are kept when no job uses them, for
+  # example because the job was never created or was deleted. A daily sweep
+  # deletes older ones. The files of a job that still exists are never deleted.
+  # 0 keeps every upload.
+  uploadRetentionDays: 7
   # -- Per-store asyncpg connection pool sizing for the orchestrator's own
   # pools (control-plane app DB, pgvector, audit trail). The orchestrator does
   # NOT envFrom the shared ConfigMap, so these are wired as explicit env in
@@ -1298,12 +1351,22 @@ agent:
     # this gate is turned off again.
     rewind:
       idleConversationEnabled: false
+    # -- Tell every administrator that chat is unavailable once a chat message
+    # has waited this many seconds while no executor works on anything. At
+    # least 60; a lower value counts as 60.
+    chatStallAlarmSeconds: 300
+    # -- Log a warning in the orchestrator once a chat message has waited this
+    # many seconds for an executor, also while the pool is only busy. Must be
+    # above 0.
+    sessionQueuedAgeAlarmSeconds: 60
     # -- Rolling-update shape for the executor Deployment. maxUnavailable 0:
     # a replacement pod boots and starts claiming before any old pod is asked
     # to drain; ReplicaSet scale-down then removes idle pods first via the
     # pod-deletion-cost the orchestrator stamps. The Deployment is also opted
     # OUT of Stakater Reloader (config is re-resolved per claim), so only an
-    # image change rolls the pool.
+    # image change, a changed pod setting, or a changed setting the executor
+    # reads at start rolls the pool (helm/README.md, "Settings that restart
+    # the stateless executors").
     rollingUpdate:
       maxUnavailable: 0
       maxSurge: "25%"
@@ -1400,7 +1463,7 @@ cockpit:
   # `GET /api/models`, which is the authoritative source (system endpoints
   # seeded via `llm.seed.systemEndpoints` + user endpoints). Empty catalogs
   # render a role-aware empty-state banner pointing operators to
-  # Admin → Providers. See https://docs.superhuman-remote-worker.com/models/.
+  # Settings → Models → Providers. See https://docs.superhuman-remote-worker.com/models/.
 
 # =============================================================================
 # Dynamic Canvas
@@ -1968,6 +2031,9 @@ secrets:
   #    never into this Secret (agents read it whole). Empty = generated once
   #    and kept. See helm/README.md "Bundled Postgres roles".
   create: false
+  # -- Only with create, for disposable trials. Fill missing bundled service
+  # credentials, the session signing key and a separate workspace SSH pair.
+  generateMissing: false
   values: {}
   # -- Separate existing secret for VM SSH key (optional)
   existingVmSshKeySecret: ""
@@ -1977,12 +2043,12 @@ secrets:
 # =============================================================================
 # Certificates the platform trusts on top of the public roots, for a service
 # whose certificate comes from a private or self-signed CA: typically an
-# on-premises model API added under Admin → Models. Mounted into the
+# on-premises model API added under Settings → Models. Mounted into the
 # orchestrator, every agent pod and every container workspace (whose
 # entrypoint adds it to the system store). Certificate verification is never
 # switched off; without this, such an endpoint fails its TLS handshake.
 # For one self-signed certificate that cannot be verified for its address, trust
-# it per endpoint in Admin → Models instead (see docs/models.md).
+# it per endpoint in Settings → Models instead (see docs/models.md).
 trust:
   # -- PEM, one or more certificates (-----BEGIN CERTIFICATE----- …). The chart
   # puts it into the ConfigMap <fullname>-trust-ca.
@@ -2042,6 +2108,20 @@ headscale:
 checkpointer:
   # -- Worker checkpointer backend: "postgres" (shared, cross-pod — default) or "sqlite" (pod-local, legacy)
   backend: "postgres"
+  # -- The orchestrator's sweep that keeps job checkpoint storage bounded while jobs run.
+  retention:
+    # -- Checkpoints kept per job thread. Resume needs only the newest one.
+    keep: 3
+    # -- Seconds from the end of one sweep to the start of the next.
+    intervalSeconds: 600
+    # -- Longest one sweep runs, in seconds. The next sweep continues where it stopped.
+    passBudgetSeconds: 300
+    # -- Most stored checkpoint bytes one delete transaction removes.
+    batchBytes: 33554432
+    # -- WAL bytes per second the sweep aims to stay under. 0 means half of what the
+    #    database's max_wal_size, checkpoint_completion_target and checkpoint_timeout
+    #    allow before a checkpoint is forced.
+    walRateBytesPerSecond: 0
 
 # LLM-outage / cooldown resilience.
 # This single ceiling is read by BOTH the orchestrator (give-up: fail a job
@@ -2249,6 +2329,10 @@ databases:
     wal:
       # -- bzip2 | gzip | lz4 | snappy | xz | zstd
       compression: "gzip"
+      # -- WAL segments archived at once. Unset archives one at a time (the
+      #    plugin's default). Raise it when the archive falls behind a
+      #    write-heavy database.
+      maxParallel: null
     data:
       # -- bzip2 | gzip | lz4 | snappy. NOT xz or zstd -- those are WAL-only
       #    and the CRD rejects them here.
@@ -2930,8 +3014,7 @@ databases:
     #    list, get, update and delete all run there. Postgres also needs no
     #    extra license: Neo4j Community is GPLv3 and Enterprise is commercial.
     #    Turn it on only for what has no Postgres equivalent: the typed graph
-    #    edges behind kb_contradictions, kb_provenance and kb_unanswered, and
-    #    the project knowledge export (which answers 503 without Neo4j).
+    #    edges behind kb_contradictions, kb_provenance and kb_unanswered.
     #    When on, NEO4J_URL plus NEO4J_USERNAME/NEO4J_PASSWORD from the Secret
     #    reach both the agents and the orchestrator. The "Default Neo4j"
     #    datasource is seeded from them only by `python -m orchestrator.init`,
@@ -3622,6 +3705,9 @@ workspace:
     # reloader.enabled (on by default), Reloader restarts the orchestrator so
     # the new start picks it up. With Reloader off, restart it by hand.
     enabled: true
+    # -- Override both built-in container pull policies. Empty follows the
+    # Kubernetes default for each image reference.
+    pullPolicy: ""
     # -- Sizes of the two built-in container templates. cpu and memory are the
     # maximum; requests is what Kubernetes reserves on the node. A Job that
     # names no workspace gets container-full (see workspace.defaults), so these
@@ -3653,6 +3739,11 @@ workspace:
   # WorkspaceTemplate in Catalog/shared; empty means the built-in
   # (container-full, vm-full), or the plain backend when builtinTemplates is
   # off. A Project's own defaults win over these.
+  # `sessions: virtual` is where a Session starts when nothing needs more: a
+  # Session whose Expert has shell tools (the Assistant has), or whose cloud
+  # folders only a Container can serve, starts on a Container, when its user
+  # may use one. A Project that sets its Sessions to Virtual keeps the ones
+  # with a shell on Virtual.
   defaults:
     jobs: container
     sessions: virtual
@@ -3673,6 +3764,22 @@ workspace:
   # to this budget. orchestrator.containerStartupStageAuthority.enabled frees
   # the slot after one observation.
   imagePullTimeoutSeconds: 600
+  # -- How often a Job's workspace that ran out of time while starting (its
+  # image pull, its readiness or the SSH check) is started again without a
+  # person, on the same storage. Counted per start of the Job; after that the
+  # Job waits until someone resumes or cancels it. 0 waits for a person at
+  # once. Needs orchestrator.containerStartupStageAuthority.enabled, which
+  # records these deadlines.
+  startRetries: 2
+  # -- How many days a finished Job's workspace is kept when its files could
+  # not be saved to the snapshot store. SRW tries again after 5 and 30
+  # minutes, 2 and 8 hours, then once a day, and deletes the workspace once it
+  # is saved. After this many days it is deleted unsaved. 0 keeps it until the
+  # Job is deleted. A kept workspace goes on using its CPU, memory and disk,
+  # so a store that stays broken fills the cluster. Without a snapshot store
+  # nothing is kept. Of a Job on a volume the volume is kept instead, without a
+  # limit in days (orchestrator.jobFinalSave).
+  unsavedKeepDays: 7
   # -- Access mode for the shared workspace PVC. Production uses
   # ReadWriteMany (Longhorn). Single-node clusters with RWO-only storage
   # (k3s local-path) can override to "ReadWriteOnce".
@@ -3690,8 +3797,10 @@ workspace:
   #
   # Reclaim is asymmetric, and that is the part to internalize before flipping
   # this on:
-  #   * job PVCs are reclaimed on terminal status (completed/failed/cancelled)
-  #     and retained across idle reap / suspend / restore;
+  #   * job PVCs are reclaimed on terminal status (completed/failed/cancelled),
+  #     once the files on them are in the snapshot store
+  #     (orchestrator.jobFinalSave), and retained across idle release /
+  #     suspend / restore;
   #   * session PVCs are reclaimed ONLY when the `threads` row is hard-deleted.
   #     An `ended` thread is still resumable (sessions end on an idle timeout
   #     routinely), so its two claims outlive its pods. Turning this on makes
@@ -3707,32 +3816,42 @@ workspace:
   # lifecycle's give-up removed its old one) keeps the storage it was saved
   # with, whatever this value says now:
   #   * turning it off does not move workspaces that have a volume into the
-  #     snapshot store: they keep their claims until the job ends or the
-  #     Session is deleted, and idle release never releases them. The
-  #     workspace ResourceQuota (resourceQuota) is rendered only while this
-  #     value is true, so those claims are no longer capped;
+  #     snapshot store: they keep their claims until the job has ended and
+  #     its files are saved, or the Session is deleted. Idle release releases
+  #     only the Pod of such a workspace. The workspace ResourceQuota
+  #     (resourceQuota) is rendered only while this value is true, so those
+  #     claims are no longer capped;
   #   * turning it on does not give workspaces without a volume one: they
   #     come back without one, from the snapshot store if idle release or an
   #     End saved them there, and with an empty home if their Pod died.
   # A workspace with a volume that comes back while this value is false gets
   # its claim back. What happens when that claim cannot be used depends on
   # how the workspace comes back:
-  #   * a Session resumed after an End that came after its first start, or
+  #   * a Session resumed after an End that came while its workspace ran, or
   #     re-created after its Pod died, and a job given a new Pod after
   #     idlePodReleaseSeconds or the lifecycle's give-up removed its old one:
-  #     the claim is taken back by name and must still have the storage class
-  #     in ephemeralStorageClass, or the workspace is not started. If the claim
-  #     is gone, a new, empty one is made (pvcSize, or the size its
-  #     WorkspaceTemplate sets), and the orchestrator logs a WARNING;
-  #   * a workspace restored from a suspension, a held job that is recovered
-  #     after its Pod died, and a Session that was ended before its first
-  #     start had finished: the exact claim it was saved with is required,
-  #     whatever its storage class. If that claim is gone or was replaced (a
-  #     claim restored from a backup has a new UID and counts as replaced),
-  #     the workspace does not come back: a restore stays waiting, a held
-  #     job's Resume answers 409, a Session ended during its first start
-  #     answers 503 on Resume, and no new claim is made. To clear it, cancel
-  #     the job, or delete the Session permanently and start a new one.
+  #     the claim is taken back by name (also one restored from a backup) and
+  #     must still have the storage class in ephemeralStorageClass, or the
+  #     workspace is not started. If the claim is gone, the Session's Resume
+  #     answers 409; in the other cases a new, empty one is made (pvcSize, or
+  #     the size its WorkspaceTemplate sets), and the orchestrator logs a
+  #     WARNING;
+  #   * a workspace restored from a suspension (also of a Session that was
+  #     ended while it was asleep), a held job that is recovered after its Pod
+  #     died, and a Session that was ended before its first start had
+  #     finished: the exact claim it was saved with is required, whatever its
+  #     storage class. If that claim is gone or was replaced (a claim restored
+  #     from a backup has a new UID and counts as replaced), the workspace
+  #     does not come back and no new claim is made: a wake stays waiting and
+  #     the Session or the job says that its storage is gone or was replaced.
+  #     Resume of an ended Session then answers 409, and that of a Session
+  #     ended during its first start 503. Resume of the held job goes on from
+  #     its Git repository when a person asks for it and the claim is gone,
+  #     and answers 409 while another claim has the name. Otherwise cancel
+  #     the job, or end or delete the Session and start a new one; after a
+  #     restore from a backup copy the files out of the restored claim first.
+  #     While another claim has the name, deleting the Session answers 409: an
+  #     operator removes that claim first.
   # Pinned Sessions (Sessions with their own agent Pod instead of the
   # stateless executors, see agent.stateless) are the exception for now:
   # this value decides for them each time a Pod is made. While it is false,
@@ -3768,7 +3887,9 @@ workspace:
   # for this long gives up its workspace Pod; its PVC keeps the files, and the
   # next resume or dispatch recreates the Pod on the same claim. 0 disables.
   # Needs orchestrator.workspaceCleanupReconciliationEnabled, like every
-  # automatic workspace cleanup.
+  # automatic workspace cleanup. While orchestrator.containerIdleRelease is
+  # on, that release takes these jobs, and this one only those it cannot take
+  # (see there).
   idlePodReleaseSeconds: 86400
   # -- Capacity guard for PVC-backed workspaces (Phase 3a). Renders a
   # namespaced ResourceQuota keyed on `ephemeralStorageClass` that caps BOTH the
@@ -4183,8 +4304,8 @@ codexProxy:
 #   (agent.pool.buffer and minAgents of at least the number of lines, with
 #   maxAgents above them plus what jobs and chat use): reservedJobSlots does
 #   not hold a slot for a new job, and a chat session can take a warm agent.
-#   Without one, the caller hears the line's no-job fallback until an agent
-#   starts.
+#   Without one, the caller's questions wait until an agent has started. The
+#   voice says so meanwhile, and gives them up after 90 seconds.
 # * Model servers (STT, voice LLM, TTS) are not part of the chart: a profile
 #   names OpenAI-compatible URLs, like any catalog endpoint.
 voiceGateway:
@@ -4197,8 +4318,8 @@ voiceGateway:
     digest: ""
     pullPolicy: IfNotPresent
   # -- A Secret with `api-key` (the gateway's Bearer key, which the seeded
-  # live_voice endpoint carries) and `asterisk-password` (ARI and the audio
-  # connection). Empty: the chart generates both once and keeps them
+  # live_voice endpoint carries) and, with phone lines, `asterisk-password`
+  # (ARI and the audio connection). Empty: the chart generates both once and keeps them
   # (resource-policy keep). Name one to manage them in Vault/ESO.
   existingSecret: ""
   # -- The phone lines (https://docs.superhuman-remote-worker.com/voice-gateway/). Per line:
@@ -4227,23 +4348,66 @@ voiceGateway:
   # -- The engines a line's catalog model can name, passed to the gateway as
   # they are (keys as the gateway reads them; src/voice_gateway). Each
   # profile is one live_voice catalog row (its name is the model id). The
-  # cascade engine names OpenAI-compatible STT, LLM and TTS stages; the image
-  # carries Silero VAD v6.2.3 at /opt/srw-voice/models/silero_vad-v6.2.3.onnx.
+  # cascade engine has three stages, stt, llm and tts. Each names its server
+  # and, with `api`, the format it speaks: OpenAI's when it is left out, or
+  # `elevenlabs` for stt and tts (docs/voice-gateway.md, "Stages and their
+  # formats"). The image carries Silero VAD v6.2.3 at
+  # /opt/srw-voice/models/silero_vad-v6.2.3.onnx.
   # A stage's key is a file: mount it with profileSecrets.
   #   cascade-cpu:
   #     engine: cascade
+  #     description: "Runs on our own servers."   # for people who pick a voice
   #     language: de
   #     stt: {base_url: "http://stt.voice.svc:8000/v1", model: Systran/faster-whisper-small}
   #     llm: {base_url: "http://llm.voice.svc:8080/v1", model: gemma-4-12b-it}
   #     tts: {base_url: "http://tts.voice.svc:8000/v1", model: de_DE-mls-medium, voice: "10"}
   #     turn: {vad_model_file: /opt/srw-voice/models/silero_vad-v6.2.3.onnx}
+  #   cascade-hosted-voice:   # as above, but the voice is ElevenLabs'
+  #     engine: cascade
+  #     language: de
+  #     stt: {base_url: "http://stt.voice.svc:8000/v1", model: Systran/faster-whisper-small}
+  #     llm: {base_url: "http://llm.voice.svc:8080/v1", model: gemma-4-12b-it}
+  #     tts:
+  #       api: elevenlabs
+  #       base_url: https://api.elevenlabs.io/v1
+  #       model: eleven_v4_turbo
+  #       voice: "<voice id>"
+  #       api_key_file: /run/srw-voice/profiles/elevenlabs
+  #     turn: {vad_model_file: /opt/srw-voice/models/silero_vad-v6.2.3.onnx}
   #   echo:
   #     engine: echo        # plays the caller back: a line test without models
   profiles: {}
+  # -- The operator's part of a voice a user put together: SRW pushes it to the
+  # gateway for one talk (docs/voice-gateway.md, "A voice of its own for a
+  # talk"), and these settings belong to this machine, not to the voice.
+  pipelineDefaults:
+    turn:
+      vad_model_file: /opt/srw-voice/models/silero_vad-v6.2.3.onnx
   # -- Secret keys mounted as files for profiles (a hosted stage's API key):
   # each {name, secretName, key} lands at /run/srw-voice/profiles/<name>,
   # which the profile names as its api_key_file.
   profileSecrets: []
+  # -- Talks and calls at once in this gateway; empty: no limit. One more is
+  # refused as busy before a job starts. A profile's stage has its own limit
+  # for its model server: max_talks.
+  maxSessions: null
+  # -- Another way in beside the phone: an audio socket a page, a wall display
+  # or a device talks over (https://docs.superhuman-remote-worker.com/voice-gateway/).
+  # A gateway may serve it alone, without lines and without Asterisk.
+  audioSocket:
+    enabled: false
+    # -- The address a page opens. Empty: the Cockpit's host with the path
+    # /live-audio, which the chart's Ingress routes to the gateway.
+    publicUrl: ""
+    # -- Origins (https://host[:port]) of other sites whose pages may connect.
+    # The Cockpit's own is always allowed.
+    allowedOrigins: []
+    # -- What may reach the socket's port in the cluster (18442). Both empty:
+    # any pod, or in the single-origin profile only that profile's gateway.
+    # Name the ingress controller's labels to narrow it.
+    networkPolicy:
+      edgeNamespaceSelector: {}
+      edgePodSelector: {}
   # -- An Asterisk of your own instead of the addon (asterisk.enabled false):
   # its ARI base URL. It needs the asterisk.ari user and app, the
   # `asterisk-password`, and its media connection pointed at this release's
@@ -4272,6 +4436,12 @@ voiceGateway:
     # minute costs on the usage ledger; default 0, a local engine) and voice
     # (the voice an expert that names none gets).
     models: {}
+    # -- Also one row per model behind the cascade profiles (id <model>-voice),
+    # each at its own server with the key its profile uses: with them a user puts
+    # a voice of three models together, or starts from an installed one
+    # (docs/voice-gateway.md). They are marked "only for voices", so nobody is
+    # offered them anywhere else.
+    stages: true
   resources:
     requests:
       cpu: "250m"
@@ -4401,14 +4571,14 @@ reloader:
 llm:
   # NOTE: builder/browser/citation/vision/embedding model IDs and base URLs
   # are admin-curated catalog rows now (system_api_keys + llm_endpoints
-  # tables, plus default-model pins via Admin → Providers → Defaults).
+  # tables, plus default-model pins via Settings → Models → Defaults).
   # The orchestrator resolves them at runtime through the model registry.
   # See https://docs.superhuman-remote-worker.com/models/.
   #
   # Removed in chunk 7 of models_yaml_removal:
   #   visionModel, embeddingModel, embeddingBaseUrl, codexBaseUrl,
   #   builderProvider
-  # Pin replacement defaults via Admin → Models → Defaults.
+  # Pin replacement defaults via Settings → Models → Defaults.
   keyCooldownSeconds: "3600"
 
   # Codex raw-response diagnostic. When "1"/"true", the codex lane dumps each
@@ -4428,11 +4598,12 @@ llm:
   # to bring the stack up empty and configure models in the Cockpit
   # (Settings → Administration → Models).
   #
-  # Jobs and sessions are refused (503) until the chat, auxiliary, embedding
-  # and rerank capabilities each have an enabled model and a default pin, and
-  # the embedding model must return 4096-dimensional vectors. The smallest
-  # seed that satisfies that is one OpenRouter key plus three catalog rows —
-  # see the systemModels and defaults examples below and docs/models.md.
+  # Jobs and sessions are refused (503) until the chat and auxiliary
+  # capabilities each have an enabled model and a default pin. One model can
+  # serve both. An embedding model (1 to 4,096 numbers) adds search by
+  # meaning, and embedding plus rerank add memory recall. One OpenRouter key
+  # and three catalog rows cover all four. See the systemModels and defaults
+  # examples below and docs/models.md.
   #
   # The Job is a post-upgrade hook that waits on the orchestrator's health
   # endpoint, so it also renders only while `orchestrator.replicas` is above
@@ -4445,8 +4616,7 @@ llm:
     # -- Enable the seed Job. Missing/false leaves system tables untouched.
     enabled: false
 
-    # -- How long the research-provider seed hook (post-install/post-upgrade,
-    # always rendered while the orchestrator has replicas) waits for the
+    # -- How long both the research-provider and model seed hooks wait for the
     # orchestrator's health endpoint before failing the release. 300 s suits a
     # warm cluster; a fresh single-node install that pulls every image and
     # walks Keycloak -> Gitea -> orchestrator needs 900+ (probe 1, 2026-09-04
@@ -4461,6 +4631,7 @@ llm:
     #
     # systemApiKeys:
     #   openrouter:                       # the one-key setup, see docs/models.md
+    #     required: true                  # wait for the key instead of skipping it
     #     secretName: "srw-llm-seed"
     #     key: "openrouter_api_key"
     #   anthropic:                        # optional extra chat provider
@@ -4488,19 +4659,36 @@ llm:
     #
     # Each model may carry a free-form `params:` mapping that lands in the
     # catalog row's params_json — inference parameters, a `pricing_id` for
-    # self-hosted models, anything Admin → Models would let you type.
+    # self-hosted models, `max_request_images` / `max_request_image_bytes` for
+    # a server that takes fewer images per request (config/README.md),
+    # `request_fields` that go out with every request and the row's own
+    # `rate_usd_per_million_tokens` (docs/models.md), anything
+    # Settings → Models would let you type.
     #
     # `capability` on each model is optional and defaults to `chat`. Set it
     # to `embedding`, `rerank`, `vision`, `auxiliary`, or `whisper` to route
-    # the row to the matching slot in Admin → Models → Defaults. A single
+    # the row to the matching slot in Settings → Models → Defaults. A single
     # endpoint can back multiple capabilities (e.g., a vLLM host serving chat,
-    # a 4096-dim embedding model and a reranker) by listing the same
+    # an embedding model and a reranker) by listing the same
     # `apiKeyRef` once and adding one model row per physical model — a single
     # row can claim multiple capabilities via `capabilities: [...]` (see
-    # below). An embedding row must return 4096-dimensional vectors; a rerank
-    # row needs the Cohere-shaped `POST <baseUrl>/rerank` route. OpenRouter
-    # itself is better seeded as a provider key (systemApiKeys +
-    # systemModels below): chat then uses SRW's OpenRouter client, which
+    # below). Use capabilities: [embedding, media_embedding] for one model
+    # for notes and pictures, or capability: media_embedding for pictures
+    # alone. Only an explicit defaults.media_embedding enables picture search.
+    # The request format applies to pictures, questions and stored text.
+    # Use content (default) for llama.cpp and OpenRouter. For EmbeddingGemma 2
+    # on llama.cpp, these are the defaults after measuring the length.
+    # params: {embedding: {api: content, dimensions: 768, recipe: gemma, min_score: 0.65}}
+    # Use messages for Qwen3-VL-Embedding-2B on vLLM.
+    # params: {embedding: {api: messages, recipe: qwen3-vl, min_score: 0.36}}
+    # Omit min_score for the model default, or use null to keep all scores.
+    # Files-only searches by meaning ignore this cutoff.
+    # An embedding model returns up to 4,096 numbers. If the model
+    # may be offline during installation, set its length on the row, e.g.
+    # `params: {embedding: {dimensions: 768}}`. A rerank row needs the
+    # Cohere-shaped `POST <baseUrl>/rerank` route. Seed OpenRouter as a
+    # provider key (systemApiKeys + systemModels below). Chat then uses
+    # SRW's OpenRouter client, which
     # sends OpenRouter's reasoning settings and rotates comma-separated keys.
     #
     # systemEndpoints:
@@ -4561,7 +4749,7 @@ llm:
     #
     # OpenRouter model ids carry the `openrouter/` routing prefix
     # (`openrouter/<vendor>/<model>`); SRW strips it before calling
-    # OpenRouter. Admin → Models adds the prefix for you, the seed does not.
+    # OpenRouter. Settings → Models adds the prefix for you, the seed does not.
     #
     # A model id names ONE catalog row across every provider (and every
     # endpoint above): the seed skips an entry whose id another provider
@@ -4575,11 +4763,10 @@ llm:
     #     servedModelId: "claude-opus-5-5"         # what Anthropic is sent
     #
     # The one-key setup (docs/models.md): one OpenRouter key serves all four
-    # required capabilities. Any chat model with tool calling works for chat +
-    # auxiliary; the embedding model must return 4096-dim vectors (Qwen3
-    # Embedding 8B does; OpenAI's text-embedding-3-large returns 3072 and
-    # cannot be used). OpenAI, Anthropic and Groq keys can serve chat, but
-    # none of them offers a 4096-dim embedding or a /rerank route.
+    # capabilities. Any chat model with tool calling works for chat +
+    # auxiliary. OpenAI can also serve embeddings. For rerank, use a
+    # provider with a /rerank route. During an upgrade, update all agents
+    # before switching to a shorter embedding model.
     #
     # systemModels:
     #   - provider: "openrouter"
@@ -4615,11 +4802,18 @@ llm:
     #     reasoningLevel: low
     #     params:                                   # -> models.params_json
     #       reasoning_effort: low
+    #   - provider: "openai"                        # one model, sold a second way
+    #     id: "gpt-6.2-sol-ultrafast"
+    #     servedModelId: "gpt-6.2-sol"
+    #     capabilities: [chat, auxiliary]
+    #     params:
+    #       request_fields: {service_tier: ultrafast}
+    #       rate_usd_per_million_tokens: {input: 10, output: 60}
     systemModels: []
 
     # -- Optional: default-model pins, one per workload kind. Each entry
     # writes the system_settings row `llm.default_<kind>_model` — the same
-    # rows Admin → Models → Defaults edits — so a rebuilt cluster comes up
+    # rows Settings → Models → Defaults edits — so a rebuilt cluster comes up
     # with its defaults chosen instead of waiting for an admin to click
     # through them. Same insert-only contract as everything above: a kind
     # that already has a pin (set by an admin, or claimed by the boot-time
@@ -4637,12 +4831,15 @@ llm:
     #   chat, browser, citation        -> chat
     #   auxiliary                      -> auxiliary
     #   embedding / rerank / vision / whisper / tts -> the same-named capability
+    #   media_embedding               -> media_embedding (Picture search)
     #   search, search_fallback        -> search
     #   fetch                          -> fetch
+    #   live_voice, live_voice_fallback -> live_voice (the primary voice, and the
+    #                                     backup voice that goes on when one fails)
     # The readiness gate needs chat, auxiliary, embedding and rerank pinned
     # before jobs and sessions can start. You rarely need to declare them:
     # when one of those four has enabled catalog rows but no pin, the Job
-    # (and the orchestrator at startup, and Admin → Models on every catalog
+    # (and the orchestrator at startup, and Settings → Models on every catalog
     # write) pins the row dispatch would fall back to anyway — the first by
     # display label, i.e. the only one when you seed one model per
     # capability. Declare a kind here to choose among several.
@@ -4651,6 +4848,7 @@ llm:
     #   chat: "openrouter/anthropic/claude-sonnet-5.5"
     #   auxiliary: "openrouter/anthropic/claude-sonnet-5.5"
     #   embedding: "openrouter/qwen/qwen3-embedding-8b"
+    #   media_embedding: "picture-model"  # optional, no automatic choice
     #   rerank: "openrouter/qwen/qwen3-reranker-8b"
     #   vision: "claude-opus-5-5"       # optional; by default unset uses chat
     defaults: {}
@@ -4663,7 +4861,7 @@ llm:
     # EVERY helm upgrade: a row that differs from the declared value is
     # rewritten, and an admin's edit is reverted (logged as such in the Job).
     # The Job records the reconciled entries in the system_settings row
-    # `helm.reconcile`; Admin → Models shows a "Helm" badge on those rows and
+    # `helm.reconcile`; Settings → Models shows a "Helm" badge on those rows and
     # warns before an edit. Remove the flag and upgrade to release a row back
     # to the UI. An endpoint whose declared credential does not resolve keeps
     # its stored key and only has its URL re-applied.
@@ -4683,7 +4881,7 @@ llm:
     # -- Who may use a catalog model: any model entry (systemModels[] or
     # systemEndpoints[].models[]) may say `access: restricted`, or
     # `access: everyone` (the default). A restricted model is open only to the
-    # users and projects an admin lists for it in Admin → Models → Access;
+    # users and projects an admin lists for it in Settings → Models → Catalog → Access;
     # Helm never names them, so the list survives every upgrade. A new row
     # takes the value when it is inserted; an existing row only when its entry
     # has `reconcile: true` (then switching it back in the UI is reverted on
@@ -4691,7 +4889,7 @@ llm:
     # alone). Refused, logged and recorded under `refused` in the
     # `helm.reconcile` row — never a failed upgrade: an invalid value (the
     # whole entry is skipped, so a typo never adds the model open to
-    # everyone), `restricted` on an embedding- or rerank-only row, and
+    # everyone), `restricted` on a row only for embedding, picture search or rerank, and
     # `restricted` on a row a system default names (a restricted model can't
     # be a default; the rest of the entry still applies).
     #
@@ -4717,7 +4915,7 @@ llm:
 # vector store (VECTOR_POSTGRES_*) for storage and SRW's EMBEDDING_* service
 # for embeddings — no separate citation DB, role, or embedding config.
 # `llmUrl` / `llmModel` / `reasoningLevel` for the verifier are passed via job
-# `config_override` at dispatch (default set in Admin → Models).
+# `config_override` at dispatch (default set in Settings → Models).
 
 # =============================================================================
 # Personal memory
@@ -4743,6 +4941,10 @@ email:
     useTls: "true"
     trustSelfSigned: "true"
     from: ""
+    # Longest time, in whole seconds, that sending one e-mail may take. The
+    # end of a Job waits for its e-mail. An e-mail that is not taken in time
+    # is logged and not sent again. 0: no limit.
+    timeoutSeconds: 20
   imap:
     host: ""
     port: "1143"
@@ -4762,12 +4964,20 @@ notifications:
 # =============================================================================
 s3:
   endpoint: ""
+  # Each installation needs a bucket of its own: the clean-up takes the archive
+  # of a Job it has no record of for a deleted Job's, and removes it.
   bucket: "srw-snapshots"
   region: "us-east-1"
   # Largest compressed snapshot archive, in GiB, as a whole number. The
   # orchestrator uses at most 100. The orchestrator's snapshot temp volume is
   # sized from it unless orchestrator.snapshotTmp.sizeLimit is set.
   snapshotMaxSizeGb: "10"
+  # Days the archive of an ended Job is kept, counted from the Job's end, as a
+  # whole number up to 3650. The default until an admin saves a number in the
+  # Cockpit, which then counts. "0" keeps the archives for ever; in earlier
+  # versions it removed them at the next clean-up. The archive of a Job that is
+  # not finished is kept whatever its age, and those of ended Sessions for ever
+  # until an admin sets a period for them.
   snapshotRetentionDays: "90"
   # Fail-closed policy (opt-in). Default false = the orchestrator logs one loud
   # startup warning if either object-store seam is unconfigured, then runs
@@ -5103,8 +5313,11 @@ vmController:
   persistentRootdisk:
     enabled: false
     # Orphan backstop for disks whose entity row the orchestrator no longer
-    # knows (a DB reset). OFF by default: the controller has no DB, so it
-    # cannot tell a leaked disk from a long-suspended session's workspace.
+    # knows (a DB reset). OFF by default. The controller has no DB, so it asks
+    # the orchestrator before each delete. The disk of a Job goes only when the
+    # Job has ended and its files were saved. The disk of a session stays until
+    # the session is deleted, also when it has ended or sleeps. A refused disk
+    # stays, with one line in the controller's log.
     gc:
       enabled: false
       orphanHours: 72

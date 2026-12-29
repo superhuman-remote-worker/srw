@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"regexp"
 	"sync"
 	"time"
 )
@@ -41,6 +42,9 @@ type lease struct {
 	connectorID string
 	access      string
 	expires     time.Time
+	revision    int64
+	selected    map[string]bool // nil means All, empty means zero
+	deadline    time.Time
 }
 
 // grant is an exchanged credential, or why the exchange refused it.
@@ -84,6 +88,7 @@ func (a *httpAuthority) post(ctx context.Context, path string, body map[string]s
 	}
 	request.Header.Set("Authorization", "Bearer "+a.identity)
 	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set("X-SRW-MCP-Selection", "1")
 	response, err := a.client.Do(request)
 	if err != nil {
 		return 0, nil, errUnavailable
@@ -94,6 +99,44 @@ func (a *httpAuthority) post(ctx context.Context, path string, body map[string]s
 		answer = map[string]any{}
 	}
 	return response.StatusCode, answer, nil
+}
+
+var originalName = regexp.MustCompile("^[a-zA-Z0-9_.-]{1,128}$")
+
+func (l *lease) setSelection(value any) bool {
+	fields, ok := value.(map[string]any)
+	if !ok || len(fields) != 3 {
+		return false
+	}
+	revision, ok := fields["revision"].(float64)
+	if !ok || revision < 1 || revision >= 1<<53 || float64(int64(revision)) != revision {
+		return false
+	}
+	l.revision = int64(revision)
+	names, ok := fields["names"].([]any)
+	if !ok || len(names) > 4096 {
+		return false
+	}
+	switch fields["mode"] {
+	case "all":
+		l.selected = nil
+		return len(names) == 0
+	case "selected":
+		l.selected = make(map[string]bool, len(names))
+		for _, raw := range names {
+			name, ok := raw.(string)
+			if !ok || !originalName.MatchString(name) || l.selected[name] {
+				return false
+			}
+			l.selected[name] = true
+		}
+		return true
+	}
+	return false
+}
+
+func (l lease) permits(cfg *config, name string) bool {
+	return l.access != "Catalog" && (l.selected == nil || l.selected[name]) && cfg.allowed(name, l.access)
 }
 
 func (a *httpAuthority) introspect(ctx context.Context, token string) (lease, error) {
@@ -121,7 +164,7 @@ func (a *httpAuthority) introspect(ctx context.Context, token string) (lease, er
 	if text, ok := answer["expires_at"].(string); ok {
 		found.expires, _ = time.Parse(time.RFC3339Nano, text)
 	}
-	if found.id == "" || found.connectorID == "" {
+	if found.id == "" || found.connectorID == "" || found.expires.IsZero() || !found.setSelection(answer["tool_selection"]) {
 		return lease{}, errUnavailable
 	}
 	return found, nil
@@ -158,6 +201,7 @@ type authCache struct {
 	mu        sync.Mutex
 	leases    map[[32]byte]cachedLease
 	grants    map[string]cachedGrant
+	latest    int64 // one connector per front
 }
 
 type cachedLease struct {
@@ -188,7 +232,12 @@ func (c *authCache) lease(ctx context.Context, token string) (lease, error) {
 	cached, ok := c.leases[key]
 	c.mu.Unlock()
 	if ok && now.Before(cached.until) {
-		return cached.lease, nil
+		c.mu.Lock()
+		stale := cached.lease.active && cached.lease.revision < c.latest
+		c.mu.Unlock()
+		if !stale {
+			return cached.lease, nil
+		}
 	}
 	return c.introspect(ctx, token)
 }
@@ -214,9 +263,17 @@ func (c *authCache) introspect(ctx context.Context, token string) (lease, error)
 		}
 	}
 	c.mu.Lock()
+	defer c.mu.Unlock()
+	now = c.now()
+	if found.active {
+		if !now.Before(until) || found.revision < c.latest {
+			return lease{}, errUnavailable
+		}
+		found.deadline = until
+		c.latest = found.revision
+	}
 	c.prune(now)
 	c.leases[key] = cachedLease{lease: found, until: until}
-	c.mu.Unlock()
 	return found, nil
 }
 

@@ -143,3 +143,36 @@ describe('SettingsService — the legion switch', () => {
     http.expectOne((r) => r.method === 'GET').flush({legion_view: false});
   });
 });
+
+describe('SettingsService — the time zone', () => {
+  const url = `${environment.apiUrl}/settings/preferences`;
+  const here = Intl.DateTimeFormat().resolvedOptions().timeZone;
+  let service: SettingsService;
+  let http: HttpTestingController;
+
+  beforeEach(() => {
+    TestBed.resetTestingModule();
+    TestBed.configureTestingModule({providers: [provideHttpClient(), provideHttpClientTesting()]});
+    service = TestBed.inject(SettingsService);
+    http = TestBed.inject(HttpTestingController);
+  });
+  afterEach(() => http.verify());
+
+  it("fills an account without one from the browser, at start-up only", () => {
+    expect(service.timezone()).toBe(here);
+    service.loadPreferences({fillTimezone: true});
+    http.expectOne(url).flush({language: 'en'});
+    const saved = http.expectOne({url, method: 'PATCH'});
+    expect(saved.request.body).toEqual({timezone: here});
+    saved.flush({status: 'ok'});
+    expect(service.preferences()).toEqual({language: 'en', timezone: here});
+    service.loadPreferences();
+    http.expectOne(url).flush({});
+  });
+
+  it('leaves the one a person has', () => {
+    service.loadPreferences({fillTimezone: true});
+    http.expectOne(url).flush({timezone: 'Asia/Tokyo'});
+    expect(service.timezone()).toBe('Asia/Tokyo');
+  });
+});

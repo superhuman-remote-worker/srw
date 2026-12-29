@@ -36,8 +36,7 @@ orchestrator = [
   "database/migrations/*/*.sql",
   "database/queries/*.sql",
   "database/queries/**/*.sql",
-  "config/*.yaml",
-  "config/prompts/*.md",
+  "services/live/examples/*.yaml",
 ]
 mcp_server = ["templates/*.html"]
 voice_gateway = ["config.example.yaml", "requirements.txt", "asterisk/addon.example.yaml"]
@@ -270,15 +269,24 @@ source_modules = [
     "orchestrator.services.connector_drivers",
     "orchestrator.services.datasource_config",
     "orchestrator.services.datasources",
+    "orchestrator.services.kb_changes",
+    "orchestrator.services.kb_files",
+    "orchestrator.services.kb_note_operations",
+    "orchestrator.services.kb_note_plan",
+    "orchestrator.services.kb_history",
+    "orchestrator.services.kb_note_commands",
+    "orchestrator.services.kb_note_requests",
     "orchestrator.services.kb_task_registry",
     "orchestrator.services.knowledge_index",
     "orchestrator.services.knowledge_projection",
     "orchestrator.services.knowledge_operations",
+    "orchestrator.services.knowledge_bases",
     "orchestrator.services.citations",
     "orchestrator.services.projects",
     "orchestrator.services.project_provisioning",
     "orchestrator.routers.datasources",
     "orchestrator.routers.knowledge",
+    "orchestrator.routers.knowledge_bases",
     "orchestrator.routers.citations",
     "orchestrator.routers.media",
     "orchestrator.routers.projects",
@@ -602,6 +610,16 @@ ignore_imports = [
     "orchestrator.operator_cli.stateless_wake_acceptance -> orchestrator.application",
     "orchestrator.operator_cli.stateless_wake_acceptance -> orchestrator.application.controls",
     "orchestrator.operator_cli.stateless_wake_acceptance -> orchestrator.application.transport",
+]
+
+[[tool.importlinter.contracts]]
+name = "The voice contract uses the standard library only"
+# The voice gateway's image carries shared.live_voice and nothing else of shared.
+type = "forbidden"
+source_modules = ["shared.live_voice"]
+forbidden_modules = [
+  "agent", "orchestrator", "mcp_server", "vm_controller", "voice_gateway",
+  "aiohttp", "httpx", "jsonschema", "pydantic", "yaml",
 ]
 
 [[tool.importlinter.contracts]]

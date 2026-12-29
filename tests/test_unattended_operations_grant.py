@@ -78,6 +78,46 @@ def deps(db):
     )
 
 
+class TestRetiredOfficerScheduling:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("operation", ["start", "resume", "convert"])
+    async def test_retired_scheduling_cannot_restart_work(
+        self, router_auth, db, deps, operation
+    ):
+        from orchestrator.routers import project_loops as loops
+
+        db.user_can_run_unattended_operations.return_value = True
+        db.get_active_project_loop.return_value = dict(
+            _loop_row(), scheduling="officer", status="paused"
+        )
+        db.get_officer_thread_for_project.return_value = {"id": "still-linked"}
+        with pytest.raises(HTTPException) as exc:
+            if operation == "start":
+                await loops.start_project_loop(
+                    MagicMock(),
+                    PROJECT_ID,
+                    loops.ProjectLoopStart(scheduling="officer"),
+                    dependencies=deps,
+                )
+            elif operation == "resume":
+                await loops.resume_project_loop(
+                    MagicMock(), PROJECT_ID, dependencies=deps
+                )
+            else:
+                await loops.convert_project_loop_scheduling(
+                    MagicMock(),
+                    PROJECT_ID,
+                    loops.ProjectLoopScheduling(scheduling="officer"),
+                    dependencies=deps,
+                )
+        assert exc.value.status_code == 410
+        assert "Officers" in str(exc.value.detail)
+        db.get_officer_thread_for_project.assert_not_awaited()
+        db.update_project_loop.assert_not_awaited()
+        deps.spawn_loop_stage.assert_not_awaited()
+        deps.resume_project_loop.assert_not_awaited()
+
+
 class TestGatedVerbs:
     """Start, resume and convert-to-officer put unattended work in motion."""
 
@@ -208,6 +248,46 @@ class TestHaltingIsNeverGated:
 
         assert out["id"] == LOOP_ID
         db.user_can_run_unattended_operations.assert_not_awaited()
+
+
+class TestTheErrorOfALoop:
+    """A loop keeps the error of its last job. The project page shows it, and
+    the agent's loop tools give it to a model."""
+
+    RAW = "push to https://oauth2:9f86d081884c7d65@git.local/r failed"
+    SHOWN = "push to https://[REDACTED]@git.local/r failed"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "route",
+        ["get", "get-ended", "pause", "pause-again", "resume", "resume-again", "stop"],
+    )
+    async def test_it_is_shown_without_a_credential(self, router_auth, db, deps, route):
+        verb, _, state = route.partition("-")
+        status = "running" if route in ("get", "pause", "resume-again") else "paused"
+        row = _loop_row(status=status, last_error=self.RAW, goal="Use token: abc")
+        db.user_can_run_unattended_operations.return_value = True
+        db.get_active_project_loop.return_value = None if state == "ended" else row
+        db.list_project_loops = AsyncMock(return_value=[row])
+        db.update_project_loop.return_value = row
+        deps.resume_project_loop.return_value = row
+
+        answer = await getattr(router_auth, f"{verb}_project_loop")(
+            MagicMock(), PROJECT_ID, dependencies=deps
+        )
+
+        assert answer == {**row, "last_error": self.SHOWN}
+        assert row["last_error"] == self.RAW, "the stored value stays as it is"
+
+    @pytest.mark.asyncio
+    async def test_a_loop_without_an_error_is_shown_as_it_is(
+        self, router_auth, db, deps
+    ):
+        row = db.get_active_project_loop.return_value = _loop_row(last_error=None)
+
+        assert row == await router_auth.get_project_loop(
+            MagicMock(), PROJECT_ID, dependencies=deps
+        )
 
 
 class TestAdminBypass:

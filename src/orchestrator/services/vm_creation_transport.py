@@ -6,7 +6,11 @@ from copy import deepcopy
 import httpx
 
 from shared.vm_creation_issuance import canonical_configuration_digest
-from shared.vm_creation_retry import canonical_request_digest
+from shared.vm_creation_retry import (
+    DISK_REFUSALS,
+    PREVIOUS_VM_WAIT,
+    canonical_request_digest,
+)
 from shared.vm_disk_size import quantity_bytes, resolved_disk_size
 from shared.vm_lifecycle_auth import (
     AUTH_FIELD,
@@ -200,9 +204,17 @@ async def replay_vm_creation(client, row: Mapping, *, secret: bytes) -> dict:
                     raise ValueError("creation identity unproven")
             return {"outcome": "adopted"}
         if status == "creation_attention":
-            return {"outcome": "blocked", "reason": "creation_evidence_unproven"}
+            return {
+                "outcome": "blocked",
+                "reason": reason
+                if reason in DISK_REFUSALS
+                else "creation_evidence_unproven",
+            }
         if status == "creation_pending":
             if reason == "capacity_wait":
+                # The controller adds the name of an older VM it waits for.
+                if result.get("waits_for_vm"):
+                    reason = PREVIOUS_VM_WAIT
                 return {"outcome": "capacity_wait", "reason": reason}
             if reason in {
                 "golden_wait",

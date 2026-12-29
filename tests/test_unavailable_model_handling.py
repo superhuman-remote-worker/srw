@@ -694,6 +694,46 @@ class TestAccountDefaultFallback:
             "Defaults."
         )
 
+    @pytest.mark.parametrize(
+        "slot, source, used, text",
+        [
+            (
+                "auxiliary",
+                "account.default_auxiliary_model",
+                "gemma",
+                "Your default auxiliary model `old` is no longer available, so "
+                "this session uses `gemma`.",
+            ),
+            (
+                "auxiliary",
+                "system.default_auxiliary_model",
+                "gemma",
+                "The system's default auxiliary model `old` is not available to "
+                "you, so this session uses `gemma`.",
+            ),
+            (
+                "auxiliary",
+                "system.default_auxiliary_model",
+                None,
+                "The system's default auxiliary model `old` is not available to you.",
+            ),
+            (
+                "llm",
+                "system.default_chat_model",
+                "gemma",
+                "The system's default model `old` is not available to you, so "
+                "this session uses `gemma`.",
+            ),
+        ],
+    )
+    def test_the_notice_names_the_setting_that_was_skipped(
+        self, slot, source, used, text
+    ):
+        notice = {"slot": slot, "skipped": "old", "used": used, "source": source}
+        assert ma.render_fallback_notice(notice) == (
+            f"{text} Choose a new default in Settings → Defaults."
+        )
+
     @pytest.mark.asyncio
     async def test_a_valid_preference_still_wins(self, registry):
         from orchestrator.services import session_config_resolution as scr

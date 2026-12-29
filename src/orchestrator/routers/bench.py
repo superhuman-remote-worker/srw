@@ -12,6 +12,7 @@ from uuid import UUID
 from fastapi import APIRouter, HTTPException, Query, Request, status
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from orchestrator.database.audit_store import AuditReadError
 from orchestrator.schemas.job_create import JobCreate
 from orchestrator.security.access import mcp_scope_project_id, require_project_member
 from orchestrator.security.auth import require_approved_user
@@ -27,6 +28,8 @@ from orchestrator.services.bench import (
     create_bench_run,
 )
 from orchestrator.services.default_experts import ExpertSelectionError
+from orchestrator.services.job_audit import AUDIT_READ_FAILED
+from shared.hidden_credentials import hide_transport_credentials
 
 
 class BenchTaskSpec(BaseModel):
@@ -291,11 +294,13 @@ async def create_run(request: Request, body: BenchRunCreate) -> dict[str, Any]:
             except ExpertSelectionError as exc:
                 raise HTTPException(status_code=422, detail=str(exc)) from exc
 
-    return await create_bench_run(
-        dependencies.store,
-        name=body.name,
-        created_by=str(caller["id"]),
-        spec=payload,
+    return hide_transport_credentials(
+        await create_bench_run(
+            dependencies.store,
+            name=body.name,
+            created_by=str(caller["id"]),
+            spec=payload,
+        )
     )
 
 
@@ -308,9 +313,11 @@ async def list_runs(
 
     dependencies = _request_dependencies(request)
     caller = await require_approved_user(request, dependencies.store.db)
-    return await dependencies.store.list_runs(
-        created_by=None if caller.get("is_admin") else str(caller["id"]),
-        limit=limit,
+    return hide_transport_credentials(
+        await dependencies.store.list_runs(
+            created_by=None if caller.get("is_admin") else str(caller["id"]),
+            limit=limit,
+        )
     )
 
 
@@ -320,7 +327,9 @@ async def get_run(request: Request, run_id: str) -> dict[str, Any]:
 
     dependencies = _request_dependencies(request)
     caller = await require_approved_user(request, dependencies.store.db)
-    return await _visible_run_or_404(dependencies.store, run_id, caller)
+    return hide_transport_credentials(
+        await _visible_run_or_404(dependencies.store, run_id, caller)
+    )
 
 
 @router.get("/runs/{run_id}/report")
@@ -334,13 +343,16 @@ async def get_report(request: Request, run_id: str) -> dict[str, Any]:
         raise HTTPException(status_code=503, detail="Audit store not available")
     if dependencies.forge is None or dependencies.resolve_job_repo is None:
         raise RuntimeError("Bench reporting dependencies are not configured")
-    return await compute_bench_report(
-        dependencies.store.db,
-        run,
-        audit_reader=dependencies.audit_reader,
-        gitea_client=dependencies.forge,
-        resolve_job_repo=dependencies.resolve_job_repo,
-    )
+    try:
+        return await compute_bench_report(
+            dependencies.store.db,
+            run,
+            audit_reader=dependencies.audit_reader,
+            gitea_client=dependencies.forge,
+            resolve_job_repo=dependencies.resolve_job_repo,
+        )
+    except AuditReadError as exc:
+        raise HTTPException(status_code=503, detail=AUDIT_READ_FAILED) from exc
 
 
 @router.post("/runs/{run_id}/cancel")

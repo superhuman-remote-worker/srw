@@ -8,6 +8,7 @@ import pytest
 os.environ.setdefault("VECTOR_DB_URL", "postgresql://test@localhost/test")
 
 from orchestrator.services import gitea as gitea_mod  # noqa: E402
+from shared.commit_turns import CommitTurns
 
 
 @pytest.mark.asyncio
@@ -23,6 +24,7 @@ async def test_probe_pr_merged_uses_status_code_never_body(
     status_code, misleading_body, expected
 ):
     gc = gitea_mod.GiteaClient.__new__(gitea_mod.GiteaClient)
+    gc._turns = CommitTurns()
     gc._initialized = True
     gc._url = "http://gitea"
     gc._user = "srw"
@@ -41,6 +43,7 @@ async def test_probe_pr_merged_uses_status_code_never_body(
 @pytest.mark.asyncio
 async def test_list_pull_requests_requests_all_states_and_normalizes_refs():
     gc = gitea_mod.GiteaClient.__new__(gitea_mod.GiteaClient)
+    gc._turns = CommitTurns()
     gc._initialized = True
     gc._url = "http://gitea"
     gc._user = "srw"
@@ -81,6 +84,7 @@ async def test_list_pull_requests_requests_all_states_and_normalizes_refs():
 @pytest.mark.asyncio
 async def test_change_files_posts_batch_create_payload():
     gc = gitea_mod.GiteaClient.__new__(gitea_mod.GiteaClient)  # bypass __init__
+    gc._turns = CommitTurns()
     gc._initialized = True
     gc._url = "http://gitea"
     gc._user = "srw"
@@ -129,6 +133,7 @@ async def test_get_commits_uses_repo_commits_endpoint():
     every check. The listing endpoint is `/commits`, which accepts branches.
     """
     gc = gitea_mod.GiteaClient.__new__(gitea_mod.GiteaClient)  # bypass __init__
+    gc._turns = CommitTurns()
     gc._initialized = True
     gc._url = "http://gitea"
     gc._user = "srw"
@@ -161,6 +166,7 @@ async def test_get_commits_uses_repo_commits_endpoint():
         {
             "sha": "abc123",
             "message": "feat: thing",
+            "parents": [],
             "author": "dev",
             "date": "2026-07-03T00:00:00Z",
         }
@@ -170,6 +176,7 @@ async def test_get_commits_uses_repo_commits_endpoint():
 def _client_with_history(commits_newest_first, page_limit=50):
     """A GiteaClient whose get_commits pages over the given history."""
     gc = gitea_mod.GiteaClient.__new__(gitea_mod.GiteaClient)  # bypass __init__
+    gc._turns = CommitTurns()
     gc._initialized = True
     gc._url = "http://gitea"
     gc._user = "srw"
@@ -255,8 +262,48 @@ async def test_commits_between_unfound_base_returns_all_truncated():
 @pytest.mark.asyncio
 async def test_commits_between_head_listing_failure_returns_none():
     gc = gitea_mod.GiteaClient.__new__(gitea_mod.GiteaClient)
+    gc._turns = CommitTurns()
     gc._initialized = True
     gc.get_commits = AsyncMock(return_value=None)
     gc.get_branch_head_sha = AsyncMock(return_value=None)
 
     assert await gc.get_commits_between("repo", "a" * 40, "gone-branch") is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("raw", [True, False])
+async def test_commit_streams_large_files_in_small_blocks(raw):
+    import base64
+
+    import httpx
+
+    data = b"\xff" * (25 * 1024 * 1024)
+    content = base64.b64encode(data).decode()
+
+    class Receiver(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request):
+            assert request.headers["Content-Type"] == "application/json"
+            size = 0
+            async for block in request.stream:
+                assert len(block) <= 64 * 1024
+                size += len(block)
+            assert len(content) < size < len(content) + 256
+            return httpx.Response(201, json={"commit": {"sha": "next"}})
+
+    client = gitea_mod.GiteaClient()
+    client._initialized, client._url = True, "http://gitea"
+    async with httpx.AsyncClient(transport=Receiver()) as http:
+        client._client = http
+        result = await client.commit_files(
+            "vault",
+            "main",
+            [
+                {
+                    "operation": "create",
+                    "path": "knowledge/garden",
+                    **({"content": data} if raw else {"content_b64": content}),
+                }
+            ],
+            "Garden",
+        )
+    assert result.status == "committed" and result.commit_sha == "next"

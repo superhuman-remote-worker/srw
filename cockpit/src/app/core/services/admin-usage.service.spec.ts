@@ -1,6 +1,6 @@
 import {describe, expect, it, vi} from 'vitest';
 import {Injector, runInInjectionContext} from '@angular/core';
-import {HttpClient} from '@angular/common/http';
+import {HttpClient, HttpErrorResponse} from '@angular/common/http';
 import {of, Subject, throwError} from 'rxjs';
 import {AdminUsageService} from './admin-usage.service';
 import {VIEW_AS_OVERRIDE} from '../interceptors/view-as.interceptor';
@@ -48,6 +48,29 @@ describe('AdminUsageService', () => {
       available: false,
     });
     expect(service.loading()).toBe(false);
+  });
+
+  it('reads what one session used from the start of the ledger, and null on a failure', () => {
+    const http = {get: vi.fn().mockReturnValueOnce(of({by_category: [], available: true})).mockReturnValue(throwError(() => new Error('boom')))};
+    const service = createService(http);
+    const seen: unknown[] = [];
+    service.sessionUsage('t-1').subscribe((r) => seen.push(r));
+    service.sessionUsage('t-1').subscribe((r) => seen.push(r));
+    expect(seen).toEqual([{by_category: [], available: true}, null]);
+    const {params} = http.get.mock.calls[0][1];
+    expect([params.get('ref_id'), params.get('from_date'), params.has('days')]).toEqual(['t-1', '2020-01-01', false]);
+  });
+
+  it('takes a 404 of v2 as switched off and stops asking; any other failure is asked again', () => {
+    const http = {get: vi.fn().mockReturnValue(throwError(() => new HttpErrorResponse({status: 503})))};
+    const service = createService(http);
+    service.loadUsageV2();
+    expect(service.v2Off()).toBe(false);
+    http.get.mockReturnValue(throwError(() => new HttpErrorResponse({status: 404})));
+    service.loadUsageV2();
+    expect(service.v2Off()).toBe(true);
+    service.loadUsageV2();
+    expect(http.get).toHaveBeenCalledTimes(2);
   });
 
   it('loads the decimal-safe v2 row contract without changing legacy state', () => {

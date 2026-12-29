@@ -84,6 +84,264 @@ class TestInstructionsClobber:
         assert ws.read_file("instructions.md") == "TEMPLATE"
 
 
+class TestExpertInstructions:
+    """The instructions of an expert stored as a row are the job's brief.
+
+    The full path: the orchestrator's resolver writes the blob, the worker
+    rebuilds its config from it and serves instructions.md.
+    """
+
+    PHASE_TOOLS = ["next_phase_todos", "todo_complete"]
+    TEMPLATED = ["bughunter", "curator", "designer", "developer", "engineer"]
+
+    def _workspace(self, tmp_path, *, phases=True, **resolve):
+        from orchestrator.services.config_resolver import resolve_config
+        from shared.runtime.core.loader import load_config_from_resolved
+
+        resolve.setdefault("request_override", {"phases": phases})
+        config = load_config_from_resolved(resolve_config(**resolve))
+        ws = WorkspaceManager(job_id="t", backend=FilesystemTestBackend(tmp_path))
+        agent = _bare_agent(ws, config=config)
+        tools = ["read_file", "write_file", *(self.PHASE_TOOLS if phases else [])]
+        agent._deploy_instruction_files(tools)
+        return ws
+
+    def _served(self, tmp_path, **resolve):
+        return self._workspace(tmp_path, **resolve).read_file("instructions.md")
+
+    @staticmethod
+    def _bundled(expert):
+        from shared.runtime.core.loader import get_project_root
+
+        path = get_project_root() / f"config/experts/{expert}/instructions.md"
+        return path.read_text(encoding="utf-8")
+
+    @staticmethod
+    def _row(text, **extra):
+        return {
+            "expert_type": "worker",
+            "config": {"llm": {"model": "deepseek-flash"}},
+            "prompts": {"instructions": text},
+            **extra,
+        }
+
+    @pytest.mark.parametrize("phases", [True, False])
+    @pytest.mark.parametrize(
+        "text",
+        [
+            'Write {"id": {{ 7 * 7 }}} and {# keep #} as typed.',
+            # Someone else's template language, quoted in a person's own text.
+            "Write loops as {% for host in hosts %}{{ host }}{% endfor %}.",
+        ],
+    )
+    def test_stored_instructions_are_served_verbatim(self, tmp_path, phases, text):
+        served = self._served(
+            tmp_path,
+            phases=phases,
+            base_config_name="worker_base",
+            expert_row=self._row(text),
+            expert_type="worker",
+        )
+
+        assert served == text
+
+    def test_edited_copy_of_a_bundled_expert_serves_the_edit(self, tmp_path):
+        served = self._served(
+            tmp_path,
+            base_config_name="worker_base",
+            expert_row=self._row("MY OWN METHOD", harness_asset_name="developer"),
+            expert_type="worker",
+        )
+
+        assert served == "MY OWN METHOD"
+
+    @pytest.mark.parametrize("phases", [True, False])
+    @pytest.mark.parametrize("expert", TEMPLATED)
+    @pytest.mark.parametrize("added", ["", "Always answer in {braces}.\n"])
+    def test_a_copy_of_a_bundled_expert_reads_like_the_original(
+        self, tmp_path, expert, phases, added
+    ):
+        """A copy stores the bundled file with its template blocks. They are
+        resolved as for the bundled expert, also once a line was added."""
+        text = self._bundled(expert)
+        assert "{%" in text
+
+        copy = self._served(
+            tmp_path / "copy",
+            phases=phases,
+            base_config_name="worker_base",
+            expert_row=self._row(text + added, harness_asset_name=expert),
+            expert_type="worker",
+        )
+        original = self._served(
+            tmp_path / "original", phases=phases, base_config_name=expert
+        )
+
+        assert copy == original + added
+        assert "{%" not in copy
+
+    @pytest.mark.parametrize("asset", ["developer", None])
+    def test_a_copy_older_than_the_bundled_file_keeps_its_own_text(
+        self, tmp_path, asset
+    ):
+        """Without an asset (a copy from before copies named theirs) the text
+        on disk is the framework's default."""
+        phased = "{% if has_tool('next_phase_todos') %}PHASED{% else %}PLAIN{% endif %}"
+        text = f"# An older method\n\n{phased}\n"
+
+        served = {
+            phases: self._served(
+                tmp_path / str(phases),
+                phases=phases,
+                base_config_name="worker_base",
+                expert_row=self._row(text, harness_asset_name=asset),
+                expert_type="worker",
+            )
+            for phases in (True, False)
+        }
+
+        assert served == {
+            True: "# An older method\n\nPHASED\n",
+            False: "# An older method\n\nPLAIN\n",
+        }
+
+    @pytest.mark.parametrize("asset", ["developer", None])
+    def test_custom_instructions_of_a_new_job_read_like_the_expert(
+        self, tmp_path, asset
+    ):
+        """New Job prefills the bundled text and sends the edit as an inline
+        expert."""
+        from orchestrator.schemas.inline_expert import InlineExpertSelection
+        from orchestrator.services.inline_expert import admit_inline_expert
+
+        config = {"prompts": {"instructions": self._bundled("developer") + "\nMINE\n"}}
+        if asset:
+            config["asset_name"] = asset
+        selection = InlineExpertSelection.model_validate(
+            {"inline": {"runtime": {"adapter": "srw/v1", "config": config}}}
+        )
+        row = admit_inline_expert(selection.inline, role="worker", trusted_image="img")
+
+        served = self._served(
+            tmp_path / "inline",
+            phases=False,
+            base_config_name="worker_base",
+            expert_row=row,
+            expert_type="worker",
+        )
+
+        original = self._served(
+            tmp_path / "original", phases=False, base_config_name="developer"
+        )
+        assert served == original + "\nMINE\n"
+
+    @pytest.mark.parametrize(
+        "broken",
+        [
+            "{% if has_shell %}no end",
+            "{{ has_tool.__code__.co_consts }}{% if has_shell %}x{% endif %}",
+        ],
+    )
+    def test_a_broken_template_is_served_as_stored(self, tmp_path, caplog, broken):
+        text = self._bundled("developer") + broken
+
+        with caplog.at_level("WARNING"):
+            ws = self._workspace(
+                tmp_path,
+                base_config_name="worker_base",
+                expert_row=self._row(text, harness_asset_name="developer"),
+                expert_type="worker",
+            )
+            assert ws.read_file("instructions.md") == text
+            assert ws.read_file("instructions.md") == text
+
+        warnings = [
+            r
+            for r in caplog.records
+            if "stored instructions as stored" in r.getMessage()
+        ]
+        assert [r.levelname for r in warnings] == ["WARNING"]
+
+    def test_blank_stored_instructions_keep_the_default(self, tmp_path):
+        served = self._served(
+            tmp_path,
+            base_config_name="worker_base",
+            expert_row=self._row("  \n"),
+            expert_type="worker",
+        )
+
+        assert served.lstrip().startswith("#")
+
+
+class TestProjectFolderCopyDirectory:
+    """Git carries no empty directory, so the copy of an empty cloud folder
+    is missing from the clone while the task brief names its path."""
+
+    ENTRY = {
+        "kind": "cloud_folder_checkout",
+        "path": "projects/hand_book/",
+        "folder": "Hand Book",
+        "edits": "reviewed",
+    }
+    EMPTY = {"state": "ready", "project_slug": "hand_book", "seeded": 0}
+
+    def _deploy(self, tmp_path, metadata):
+        ws = WorkspaceManager(job_id="t", backend=FilesystemTestBackend(tmp_path))
+        agent = _bare_agent(ws)
+        agent.config.extra["_resolved_instructions"] = {"instructions": "I"}
+        agent._job_metadata = {"description": "d", **metadata}
+        agent._deploy_instruction_files([])
+        return ws
+
+    def test_the_directory_of_an_empty_copy_exists(self, tmp_path):
+        ws = self._deploy(
+            tmp_path,
+            {"cloud_connectors": [self.ENTRY], "cloud_baseline": self.EMPTY},
+        )
+
+        assert (tmp_path / "projects/hand_book").is_dir()
+        assert list((tmp_path / "projects/hand_book").iterdir()) == []
+        brief = ws.read_file("task_brief.md")
+        assert "`projects/hand_book/` in this workspace is a copy" in brief
+        assert "The directory is empty: the cloud folder was empty." in brief
+
+    def test_the_seeds_path_wins_and_copied_files_stay(self, tmp_path):
+        (tmp_path / "projects/renamed").mkdir(parents=True)
+        (tmp_path / "projects/renamed/a.md").write_text("a")
+
+        self._deploy(
+            tmp_path,
+            {
+                "cloud_connectors": [self.ENTRY],
+                "cloud_baseline": {
+                    "state": "ready",
+                    "project_slug": "renamed",
+                    "seeded": 1,
+                },
+            },
+        )
+
+        assert (tmp_path / "projects/renamed/a.md").read_text() == "a"
+        assert not (tmp_path / "projects/hand_book").exists()
+
+    @pytest.mark.parametrize(
+        "metadata",
+        [
+            {},
+            {"cloud_connectors": [{"kind": "cloud_outbox"}]},
+            # A copy that failed is no empty folder: the brief says so.
+            {
+                "cloud_connectors": [ENTRY],
+                "cloud_baseline": {"state": "failed", "error": "boom"},
+            },
+        ],
+    )
+    def test_no_directory_without_a_finished_copy(self, tmp_path, metadata):
+        self._deploy(tmp_path, metadata)
+
+        assert not (tmp_path / "projects").exists()
+
+
 class TestBoundSkillCapabilityRendering:
     """Bound skills must see the post-backend, actually loaded tool palette."""
 

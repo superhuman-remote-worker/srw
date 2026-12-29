@@ -2,6 +2,7 @@
 
 from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, model_validator
+from shared.mcp_selection import checked_selection
 from shared.runtime.core.datasource_catalog import DATASOURCE_TYPE_IDS
 
 #: A connector's ``tool_name``: lower case, a letter first, single ``-`` or
@@ -77,7 +78,7 @@ class DatasourceCreate(BaseModel):
             "The creator's read-only tag: agents get no write tools for this "
             "connector, for everyone who uses it (defaults to true on "
             "publish; kb is always read-only; a remote MCP connector still "
-            "gets every tool its server lists). The credential still decides "
+            "uses the owner’s tool selection). The credential still decides "
             "what is really allowed."
         ),
     )
@@ -96,8 +97,15 @@ class DatasourceCreate(BaseModel):
         ),
     )
 
+    tool_selection: dict[str, Any] | None = Field(
+        None,
+        description="MCP only. All or selected original names. Supply revision on edits.",
+    )
+
     @model_validator(mode="after")
     def validate_availability_policy(self) -> "DatasourceCreate":
+        if "tool_selection" in self.model_fields_set:
+            self.tool_selection = checked_selection(self.tool_selection, creating=True)
         if "project_ids" in self.model_fields_set and self.project_ids is None:
             raise ValueError("project_ids may be omitted or an array, not null")
         if self.scope_mode == "projects" and not self.project_ids:
@@ -121,7 +129,15 @@ class DatasourceUpdate(BaseModel):
     )
     description: str | None = Field(None, description="New description")
     connection_url: str | None = Field(None, description="New connection string")
-    credentials: dict[str, Any] | None = Field(None, description="New auth details")
+    credentials: dict[str, Any] | None = Field(
+        None,
+        description=(
+            "New auth details. Left out or empty = the stored ones are kept, "
+            "unless the address moves to another host (scheme, host or port): "
+            "then they are required, or the update is refused with "
+            "connector_secret_required"
+        ),
+    )
     cli_hint: str | None = Field(None, description="New CLI hint")
     default_branch: str | None = Field(None, description="New default branch")
     config: dict[str, Any] | None = Field(
@@ -145,7 +161,7 @@ class DatasourceUpdate(BaseModel):
         description=(
             "The creator's read-only tag: agents get no write tools for this "
             "connector, for everyone who uses it (kb: always true; a remote "
-            "MCP connector still gets every tool its server lists)"
+            "MCP connector still uses the owner’s tool selection)"
         ),
     )
     scope_mode: Literal["all", "projects"] | None = Field(
@@ -161,8 +177,15 @@ class DatasourceUpdate(BaseModel):
         None, ge=1, description="Optimistic concurrency token for policy edits"
     )
 
+    tool_selection: dict[str, Any] | None = Field(
+        None,
+        description="MCP only. All or selected original names. Supply revision on edits.",
+    )
+
     @model_validator(mode="after")
     def validate_availability_policy(self) -> "DatasourceUpdate":
+        if "tool_selection" in self.model_fields_set:
+            self.tool_selection = checked_selection(self.tool_selection, creating=False)
         policy_fields = {"scope_mode", "project_ids", "auto_attach"}
         changed = policy_fields.intersection(self.model_fields_set)
         for field_name in changed | ({"policy_revision"} & self.model_fields_set):
@@ -173,6 +196,11 @@ class DatasourceUpdate(BaseModel):
         return self
 
 
+class McpCatalogRequest(DatasourceUpdate):
+    type: str
+    datasource_id: str | None = None
+
+
 class DatasourceTestRequest(BaseModel):
     """Optional body of ``POST /api/datasources/{id}/test``.
 
@@ -180,7 +208,8 @@ class DatasourceTestRequest(BaseModel):
     ``ssh_key`` connector, the endpoint being typed (``connection_url`` and
     ``config``) is what Test reaches. For an MCP server, the URL and the
     ``credentials`` being typed (its transport and auth, a token included)
-    are. Either is validated like an update and never stored. Other connector
+    are; a URL on another host than the saved one needs the credentials too.
+    Either is validated like an update and never stored. Other connector
     types ignore it and test the saved row.
     """
 

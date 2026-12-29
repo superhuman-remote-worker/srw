@@ -6,6 +6,7 @@ import asyncio
 from datetime import datetime
 from email.utils import format_datetime
 from email.utils import parsedate_to_datetime
+from operator import attrgetter
 from pathlib import PurePosixPath
 import json
 import logging
@@ -2124,7 +2125,9 @@ async def internal_set_main_canvas(
             )
     except CanvasFileError as exc:
         _raise_file_error(exc)
-    mutation = await _get_canvas_service(db).set(
+    service = _get_canvas_service(db)
+    previous = await service.get(thread_id)
+    mutation = await service.set(
         thread_id,
         CanvasSetInput(
             source=WorkspaceFileSource(path=file.path, workspace_generation=generation),
@@ -2154,6 +2157,13 @@ async def internal_set_main_canvas(
         content_origin="workspace",
     )
     extra_headers = {"X-Canvas-Mutation-Changed": "true"}
+    # A repeated set still publishes a new revision; the agent learns from this
+    # header that the user sees nothing new.
+    shown = attrgetter(
+        "source", "source_version", "renderer", "editable", "title", "alt_text"
+    )
+    if previous is not None and shown(previous) == shown(mutation.record):
+        extra_headers["X-Canvas-Unchanged"] = "true"
     # What the strict renderer will remove, for the agent's tool result only:
     # a header, because the body is the hashed public state (part 3).
     removed = strict_removed_tags(file.data, file.renderer)

@@ -26,6 +26,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Literal
+from uuid import UUID
 
 WORKSPACE_DISK_FULL_REASON = "workspace_disk_full"
 
@@ -273,6 +274,46 @@ def volume_kept_from_backing(backing_id: Any) -> bool | None:
     if backing_id.startswith("k8s-pod:"):
         return False
     return None
+
+
+def volume_from_backing(backing_id: Any) -> tuple[str, str] | None:
+    """The namespace and the UID of the claim a Kubernetes workspace's home
+    directory is on.
+
+    Only for ``k8s-pvc:<namespace>:<uid>`` with a canonical UUID; None for a
+    home without a volume and for anything that does not name one exactly.
+    """
+    if not isinstance(backing_id, str):
+        return None
+    kind, _, claim = backing_id.partition(":")
+    namespace, _, uid = claim.partition(":")
+    if kind != "k8s-pvc" or not namespace:
+        return None
+    try:
+        return (namespace, uid) if str(UUID(uid)) == uid else None
+    except ValueError:
+        return None
+
+
+#: The key of a Session's ``workspace_container`` record under which a wake
+#: says that it did not find the volume the files are on:
+#: ``{"replaces_uid", "at"[, "other_claim_uid"]}``, for one released Pod
+#: (written by the orchestrator's
+#: ``PostgresDB.record_stateless_restore_volume_missing``).
+RESTORE_VOLUME_MISSING_KEY = "restore_volume_missing"
+
+
+class SavedVolumeUnproven(Exception):
+    """No record proves that a Session's files are on the claim it is bound to.
+
+    Raised by the orchestrator's ``PostgresDB.resume_thread``.
+    """
+
+
+def volume_uid_from_backing(backing_id: Any) -> str | None:
+    """The UID of that claim (:func:`volume_from_backing`), or None."""
+    volume = volume_from_backing(backing_id)
+    return None if volume is None else volume[1]
 
 
 def workspace_hold_facts(

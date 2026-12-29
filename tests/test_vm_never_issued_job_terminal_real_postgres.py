@@ -21,7 +21,7 @@ from orchestrator.services.managed_repository_authority import (
     revoke_managed_repository_authority,
     revoke_and_delete_managed_repository,
 )
-from orchestrator.services import thread_retirement
+from orchestrator.services import job_delete_check, thread_retirement
 from orchestrator.services.vm_creation_retry_store import VMCreationRetryStore
 from orchestrator.services.vm_provisioner import (
     VMProvisioner,
@@ -389,6 +389,98 @@ async def test_final_delete_retains_never_issued_vm_source_and_terminal_receipt(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("lane", "status", "marker", "accepted"),
+    [
+        ("stateless", "cancelled", "_stateless_cancel_cleanup_pending", True),
+        ("stateless", "cancelled", "_stateless_delete_pending", True),
+        ("stateless", "failed", "_stateless_delete_pending", True),
+        ("stateless", "cancelled", None, False),
+        ("stateless", "failed", None, False),
+        ("stateless", "paused", "_stateless_delete_pending", False),
+        ("pinned", "cancelled", None, True),
+        ("pinned", "failed", None, True),
+        ("pinned", "created", None, False),
+        ("pinned", "completed", None, False),
+    ],
+)
+async def test_which_ended_job_never_asked_for_its_first_vm(
+    db, monkeypatch, lane, status, marker, accepted
+):
+    """The creation is settled in each of them. A Job that has not ended can still
+    ask for its VM, and one of the shared pool may still be on its way to an end."""
+    retry, _recovery, _ = await never_issued_cancel(db, monkeypatch)
+    async with db.acquire() as conn, conn.transaction():
+        await conn.execute("SET LOCAL session_replication_role=replica")
+        await conn.execute(
+            "UPDATE jobs SET execution_lane=$2,status=$3,context=(context"
+            "-'_stateless_cancel_cleanup_pending'-'_stateless_delete_pending')"
+            "||CASE WHEN $4::text IS NULL THEN '{}'::jsonb "
+            "ELSE jsonb_build_object($4::text,TRUE) END WHERE id=$1",
+            retry["job_id"],
+            lane,
+            status,
+            marker,
+        )
+
+    assert (
+        await db.fetchval(
+            "SELECT job_vm_creation_never_issued_source($1,$2)",
+            retry["job_id"],
+            str(retry["provision_generation"]),
+        )
+        is accepted
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("record", "accepted"),
+    [
+        ("failed", True),
+        ("waiting_golden", False),
+        ("provisioning", False),
+        ("ready", False),
+    ],
+)
+async def test_a_first_vm_that_was_given_up_was_never_asked_for(
+    db, monkeypatch, record, accepted
+):
+    """Everything else is as while it waited: nothing was sent, and no name is known."""
+    retry, _recovery, _ = await never_issued_cancel(db, monkeypatch)
+    async with db.acquire() as conn, conn.transaction():
+        await conn.execute("SET LOCAL session_replication_role=replica")
+        await conn.execute(
+            "UPDATE jobs SET context=jsonb_set(context,'{vm,status}',"
+            "to_jsonb($2::text)) WHERE id=$1",
+            retry["job_id"],
+            record,
+        )
+
+    assert (
+        await db.fetchval(
+            "SELECT job_vm_creation_never_issued_source($1,$2)",
+            retry["job_id"],
+            str(retry["provision_generation"]),
+        )
+        is accepted
+    )
+
+
+async def delete_is_refused(db, monkeypatch, owner):
+    """The Delete stops before it takes anything. Then leave that question out: the
+    audit of the row must refuse it too."""
+    before = dict(await db.fetchrow("SELECT * FROM jobs WHERE id=$1", owner))
+    with pytest.raises(job_delete_check.JobDeleteRefused) as refused:
+        await db.prepare_stateless_job_for_delete(str(owner))
+    assert refused.value.code == "job_vm_delete_needs_update"
+    assert dict(await db.fetchrow("SELECT * FROM jobs WHERE id=$1", owner)) == before
+    monkeypatch.setattr(
+        job_delete_check, "refuse_a_delete_that_cannot_finish", AsyncMock()
+    )
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("late_delivery", ["worker_bundle", "execution_attempt"])
 async def test_late_delivery_after_settlement_blocks_logical_final_delete(
     db,
@@ -415,6 +507,7 @@ async def test_late_delivery_after_settlement_blocks_logical_final_delete(
             "VALUES($1,1,'late-execution-pod','Running')",
             retry["execution_id"],
         )
+    await delete_is_refused(db, monkeypatch, owner)
     assert await db.prepare_stateless_job_for_delete(str(owner))
     with pytest.raises(JobVMAuditNotReady):
         await db.delete_job(str(owner), prepared_stateless=True)
@@ -671,6 +764,8 @@ async def test_logical_cancel_then_charged_physical_successor_final_disposition(
             "VALUES($1,2,'unattributed-pod','Running')",
             second["execution_id"],
         )
+    if unattributed_delivery is not None:
+        await delete_is_refused(db, monkeypatch, owner)
     assert await db.prepare_stateless_job_for_delete(str(owner))
     lease_id = await db.fetchval(
         "INSERT INTO vm_idle_access_leases "
@@ -1057,7 +1152,14 @@ async def test_repository_pair_needs_exact_undelivered_history(
 
 
 @pytest.mark.asyncio
-async def test_vm_job_without_source_history_stays_live_on_final_delete(db):
+@pytest.mark.parametrize(
+    "proof", [None, {"provision_generation": None, "rootdisk": "absent"}]
+)
+async def test_vm_job_that_nobody_can_account_for_stays_live_on_final_delete(db, proof):
+    """Its record says ``deleted`` and names no VM, and no receipt or charge does.
+
+    What a VM without a charge needs instead: ``test_uncharged_vm_job_delete``.
+    """
     owner = uuid4()
     await db.execute(
         "INSERT INTO jobs(id,description,status,context) VALUES "
@@ -1066,7 +1168,7 @@ async def test_vm_job_without_source_history_stays_live_on_final_delete(db):
         owner,
     )
     with pytest.raises(JobVMAuditNotReady):
-        await db.delete_job(str(owner))
+        await db.delete_job(str(owner), vm_proof=proof)
     assert await db.fetchval("SELECT count(*) FROM jobs WHERE id=$1", owner) == 1
 
 

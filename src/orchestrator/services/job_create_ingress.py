@@ -27,6 +27,7 @@ from shared.operator_pause_hold import (
     LAST_OPERATOR_PAUSE_HOLD_CONTEXT_KEY,
     OPERATOR_PAUSE_HOLD_CONTEXT_KEY,
 )
+from shared.phase_boundary_approval import PHASE_APPROVAL_KEY
 from shared.workspace_contract import (
     WORKSPACE_CONTRACT_CONTEXT_KEY,
     WORKSPACE_DISPATCH_AUTHORITY_CONTEXT_KEY,
@@ -62,6 +63,14 @@ _SERVER_OWNED_RAW_CREATE_CONTEXT_KEYS = (
     | _SERVER_OWNED_REPOSITORY_CONTEXT_KEYS
     | {
         "evidence_manifest",
+        # The payload of an earlier completion, moved here by a resume. It says
+        # which files of the repository may be read as that job's evidence
+        # (services.job_evidence), so a request may not write it.
+        "last_freeze_data",
+        # What a reviewing agent said, on the target job (see the public set).
+        # An agent creates its children over the internal lane, so a seeded
+        # round would be a child's result approved by nobody.
+        "verification_rounds",
         "pull_request",
         "deliverable_contract_provenance",
         "prior_deliverable_contract",
@@ -77,6 +86,12 @@ _SERVER_OWNED_RAW_CREATE_CONTEXT_KEYS = (
         # it; a seeded one would park a job (or an agent's child) forever.
         OPERATOR_PAUSE_HOLD_CONTEXT_KEY,
         LAST_OPERATOR_PAUSE_HOLD_CONTEXT_KEY,
+        # The count of automatic new starts; only the retry itself writes it.
+        "_workspace_start_retry",
+        # A finished job's workspace that is kept; only its teardown writes it.
+        "_unsaved_workspace",
+        # Only a person's approval of the stop it names writes it.
+        PHASE_APPROVAL_KEY,
         # The main cloud's checkout and outbox are decided by admission from
         # the attached connectors (services.job_cloud_checkout); a seeded
         # checkout would copy and capture a folder no connector granted.
@@ -92,6 +107,11 @@ _SERVER_OWNED_RAW_CREATE_CONTEXT_KEYS = (
         # session service writes it, after it started the IDE pod. A seeded
         # one would aim the proxy (and its credentials) at any address.
         "ide_session",
+        # The records of the last save of an ended job's volume
+        # (services.job_final_save). A seeded one that cannot be read would
+        # stop the saves of every job.
+        "final_save",
+        "container_snapshot",
         # A path on the agent's own filesystem. The agent ignores both now;
         # a seeded one used to copy the agent's files into the workspace.
         "document_path",
@@ -118,6 +138,13 @@ PUBLIC_JOB_CONTEXT_RESERVED_KEYS = {
     "automation_id",
     "automation_name",
     "automation_trigger",
+    # Who fired an automation by hand, and that the prompt came with that
+    # request (routers.automations.run_now).
+    "automation_fired_by",
+    "automation_prompt_source",
+    "officer_wake_job_id",
+    # Who cancelled the job (services.job_canceller).
+    "_cancelled_by",
     "cloud_baseline",
     # Admission's main-cloud decision and the completion copy's record
     # (services.job_cloud_checkout).
@@ -133,6 +160,7 @@ PUBLIC_JOB_CONTEXT_RESERVED_KEYS = {
     # creation turns the Gitea service into a confused deputy because its
     # repository/revision coordinates would otherwise arrive in caller data.
     "evidence_manifest",
+    "last_freeze_data",
     # Pull-request evidence and immutable contract provenance are minted only
     # by server-owned repository/admission paths.
     "pull_request",
@@ -159,11 +187,15 @@ PUBLIC_JOB_CONTEXT_RESERVED_KEYS = {
     # the first critic's brief and can trip the cap/no-progress escalation on
     # round one, so it is stripped alongside its `verification_target` pair.
     "verification_rounds",
+    "verification_skipped",
     "verification_target",
     "vm",
     "workspace_container",
     OPERATOR_PAUSE_HOLD_CONTEXT_KEY,
     LAST_OPERATOR_PAUSE_HOLD_CONTEXT_KEY,
+    "_workspace_start_retry",
+    "_unsaved_workspace",
+    PHASE_APPROVAL_KEY,
 }
 
 PUBLIC_JOB_CONFIG_RESERVED_KEYS = {

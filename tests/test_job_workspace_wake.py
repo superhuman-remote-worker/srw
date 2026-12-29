@@ -18,6 +18,12 @@ import pytest
 import pytest_asyncio
 
 from orchestrator.services import job_workspace_wake as wake_module
+from orchestrator.services.job_workspace_restore_record import (
+    RESTORE_VOLUME_MISSING,
+    RESTORE_VOLUME_REPLACED,
+    VOLUME_GONE_MESSAGE,
+    VOLUME_REPLACED_MESSAGE,
+)
 from orchestrator.services.job_workspace_runtime import job_needs_vm
 from orchestrator.services.job_workspace_wake import (
     QUIESCE_WINDOW_SECONDS,
@@ -27,6 +33,7 @@ from orchestrator.services.job_workspace_wake import (
     WakeState,
     job_workspace_needs_wake,
     wake_job_workspace,
+    workspace_wake_message,
 )
 from orchestrator.services.workspace_lifecycle import WorkspaceOwner
 
@@ -312,14 +319,16 @@ async def test_states(writes, row, expected, restored):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("phase", ["verified", "settling"])
 @pytest.mark.parametrize("job_status", ["paused", "pending_review", "created"])
-async def test_open_release_records(writes, job_status):
-    # A finished release whose last write is missing: finished, then restored.
+async def test_open_release_records(writes, job_status, phase):
+    # The archive is whole and the Pod is gone: finished, then restored. It is
+    # the finished record that makes the restore ask for the checksum.
     store = FakeStore(
         job(
             status=job_status,
             ws=workspace("suspended", marker=True),
-            idle_release=release_record("settling"),
+            idle_release=release_record(phase),
             snapshot={"status": "available", "checksum_sha256": CHECKSUM},
         )
     )
@@ -331,12 +340,14 @@ async def test_open_release_records(writes, job_status):
         release_id=RELEASE_ID,
         snapshot={},
         durations_ms={},
+        archive_replaced=False,
     )
     restorer.restore.assert_awaited_once_with(WorkspaceOwner.job(JOB_ID))
     writes.abandon.assert_not_awaited()
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("phase", ["verified", "settling"])
 @pytest.mark.parametrize(
     "snapshot",
     [
@@ -347,19 +358,62 @@ async def test_open_release_records(writes, job_status):
     ],
     ids=["another-archive", "capturing", "capture-failed", "no-snapshot-record"],
 )
-async def test_a_release_whose_archive_was_replaced_is_not_finished(writes, snapshot):
-    context = {"idle_release": release_record("settling")}
+async def test_a_release_whose_archive_may_be_replaced_ends_without_its_checksum(
+    writes, snapshot, phase
+):
+    context = {"idle_release": release_record(phase)}
     if snapshot is not None:
         context["snapshot"] = snapshot
     store = FakeStore(job(ws=workspace("suspended", marker=True), **context))
     restorer = suspension()
 
-    # The record stays; the restore then runs without an expected checksum.
+    # The Pod is gone, so the release is over. It is never kept as `released`:
+    # that would make every restore ask for a checksum the store may not have.
     assert await wake(store, restorer) == WakeResult(WakeState.WAKING)
 
-    writes.finish.assert_not_awaited()
+    writes.finish.assert_awaited_once_with(
+        store,
+        job_id=JOB_ID,
+        release_id=RELEASE_ID,
+        snapshot={},
+        durations_ms={},
+        archive_replaced=True,
+    )
     writes.abandon.assert_not_awaited()
-    restorer.restore.assert_awaited_once()
+    restorer.restore.assert_awaited_once_with(WorkspaceOwner.job(JOB_ID))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("moved", [True, False], ids=["dropped", "drop-refused"])
+@pytest.mark.parametrize("phase", ["recorded", "quiesced", "captured"])
+async def test_a_release_that_never_took_its_pod_is_not_called_released(
+    writes, phase, moved
+):
+    """The Pod went another way (it crashed, for example) before the release
+    had a verified archive. The restore is the same; the history says what
+    happened."""
+    writes.abandon.return_value = moved
+    store = FakeStore(
+        job(
+            ws=workspace("suspended", marker=True),
+            idle_release=release_record(phase),
+            snapshot={"status": "available", "checksum_sha256": CHECKSUM},
+        )
+    )
+    restorer = suspension()
+
+    assert await wake(store, restorer) == WakeResult(WakeState.WAKING)
+
+    writes.abandon.assert_awaited_once_with(
+        store,
+        job_id=JOB_ID,
+        release_id=RELEASE_ID,
+        reason="pod_gone",
+        durations_ms={},
+    )
+    writes.finish.assert_not_awaited()
+    writes.age.assert_not_awaited()
+    restorer.restore.assert_awaited_once_with(WorkspaceOwner.job(JOB_ID))
 
 
 @pytest.mark.asyncio
@@ -880,6 +934,69 @@ async def test_the_wake_of_a_job_in_a_vm_is_ready_and_touches_nothing(
     assert store.reads == 1
     for write in vars(writes).values():
         write.assert_not_awaited()
+
+
+def vm_job_without_its_disk(status="paused", error=RESTORE_VOLUME_MISSING, **vm):
+    """The dispatcher held it: the kept disk of its VM is not there."""
+    row = upgraded_job(
+        ws=workspace("suspended", marker=True),
+        **{RESTORE_KEY: {"held": True, "last_error": error, "vm_disk": "disk-1"}},
+    )
+    row["status"] = status
+    row["context"]["vm"].update(vm)
+    return row
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("retry_held", [True, False])
+@pytest.mark.parametrize("error", [RESTORE_VOLUME_MISSING, RESTORE_VOLUME_REPLACED])
+@pytest.mark.parametrize("vm", [{}, {"status": "ready"}], ids=["no-vm", "ready"])
+async def test_a_job_in_a_vm_waits_for_a_person_when_its_disk_is_missing(
+    writes, vm, error, retry_held
+):
+    row = vm_job_without_its_disk(error=error, **vm)
+    store = FakeStore(row)
+    restorer = suspension()
+
+    assert job_workspace_needs_wake(row) is True
+    assert await wake(store, restorer, retry_held=retry_held) == WakeResult(
+        WakeState.HELD, error
+    )
+
+    # The container from before the upgrade is not restored for it.
+    restorer.restore.assert_not_awaited()
+    for write in vars(writes).values():
+        write.assert_not_awaited()
+    for hold_reset in (True, False):
+        assert workspace_wake_message(row, hold_reset=hold_reset) == (
+            VOLUME_REPLACED_MESSAGE
+            if error == RESTORE_VOLUME_REPLACED
+            else VOLUME_GONE_MESSAGE
+        )
+
+
+def test_its_old_container_is_not_what_a_resume_replaces():
+    from orchestrator.services.job_controls import _held_restore_of_a_deleted_workspace
+
+    row = vm_job_without_its_disk()
+    row["context"]["workspace_container"] = workspace("deleted")
+
+    assert _held_restore_of_a_deleted_workspace(JOB_ID, row) is False
+
+
+@pytest.mark.parametrize(
+    ("status", "waits"),
+    [
+        ("created", True),
+        ("waiting", True),
+        # It can be assigned again by hand.
+        ("failed", True),
+        ("cancelled", False),
+        ("completed", False),
+    ],
+)
+def test_an_ended_job_does_not_wait_for_its_disk(status, waits):
+    assert job_workspace_needs_wake(vm_job_without_its_disk(status)) is waits
 
 
 def test_a_malformed_contract_keeps_the_containers_wake():

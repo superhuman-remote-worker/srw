@@ -46,7 +46,12 @@ from uuid import UUID
 
 from fastapi import HTTPException
 from shared.session_attach_cleanup_identity import PreSetupWorkspaceIdentity
+from orchestrator.services import mcp_policy
 from orchestrator.services.model_availability import WHERE_SESSION, ModelUnavailable
+from orchestrator.services.person_timezone import (
+    delivered_timezone,
+    with_delivered_timezone,
+)
 from orchestrator.services.session_workspace_policy import preparation_wait_budget
 
 from orchestrator.security.access import externalize_gitea_url
@@ -100,6 +105,7 @@ from orchestrator.services.workspace_suspension import (
 )
 from shared.backend_kinds import LITE_BACKENDS
 from shared.connectors.builtin import needs_knowledge_profile
+from shared.personal_memory import GRANT_KEY
 from shared.session_subagent_batch import (
     SESSION_SUBAGENT_BATCH_SETTLE_CONTRACT,
     SESSION_SUBAGENT_BATCH_SETTLE_CONTRACT_KEY,
@@ -166,6 +172,11 @@ class ThreadWorkspaceDeliveryDependencies:
     # (``DeploymentSettings.session_subagent_fanout``), read per payload. Off
     # when a composition does not wire it.
     session_subagent_fanout: Any = lambda _lane: False
+    # ``(thread, project_ids) -> grant``: which memories the session has
+    # (features/memory_connector.md §4.4), for a pinned Pod that attaches
+    # itself. The pushed attach body and the claim bundle carry it as well.
+    # None: no grant key in the payload.
+    session_memory_grant: Any = None
     # ``cloud_remote_plan.resolve_cloud_remote_plan`` behind the session's
     # cloud preparation (``application.workspace.cloud_remote_planner``): a
     # Virtual Session's cloud folders as remote descriptors for its executor
@@ -663,6 +674,7 @@ async def agent_get_thread_workspace_locked(
     presented_runtime_generation: str | None = None,
     presented_attach_token: str | None = None,
     presented_cloud_mount_delivery: str | None = None,
+    selection_capable: bool = False,
     dependencies: ThreadWorkspaceDeliveryDependencies,
 ) -> dict[str, Any]:
     """Build a cold-session payload from state fetched under the DS lock.
@@ -844,6 +856,20 @@ async def agent_get_thread_workspace_locked(
                     WorkspaceOwner.session(thread_id),
                     expected_runtime_incarnation=expected_runtime,
                 )
+                if exact_pod_live is None and (
+                    await container_provisioner.workspace_pod_authority(
+                        WorkspaceOwner.session(thread_id),
+                        expected_runtime_incarnation=expected_runtime,
+                    )
+                    == "exact_terminal"
+                ):
+                    # A Pod being deleted (a drain, an eviction) is never
+                    # called dead by the probe, and SRW's finalizer keeps it
+                    # after its last container ended. Only the ensure takes it
+                    # away, so whoever waits here (a message, an owed cloud
+                    # upload) has to start it: by the same proof the ensure
+                    # asks for itself.
+                    exact_pod_live = False
             if exact_pod_live is True:
                 # The Kubernetes read crossed an await point while workspace
                 # lifecycle writers remained free to replace/invalidate the
@@ -1624,6 +1650,19 @@ async def agent_get_thread_workspace_locked(
         raise HTTPException(
             status_code=503, detail="The session's network could not be read."
         ) from exc
+    timezone_name = await delivered_timezone(postgres_db, thread.get("user_id"))
+    memory_grant = None
+    if (
+        dependencies.session_memory_grant is not None
+        and str(thread.get("execution_lane") or "") == "pinned"
+    ):
+        try:
+            memory_grant = await dependencies.session_memory_grant(thread, project_ids)
+        except Exception:
+            logger.exception(
+                "Workspace: memory grant of thread %s failed; delivering without it",
+                thread_id,
+            )
     final_thread = await postgres_db.get_thread(thread_id)
     if not _thread_accepts_runtime(final_thread):
         raise HTTPException(
@@ -1741,6 +1780,17 @@ async def agent_get_thread_workspace_locked(
             status_code=409,
             detail={"code": "pinned_runtime_generation_unavailable"},
         )
+    if mcp_policy.needs_selection(datasources_payload):
+        if not selection_capable:
+            raise HTTPException(409, "Agent requires MCP tool selection support")
+        mcp_policy.bind_selection(
+            datasources_payload,
+            kind="thread",
+            execution=thread_id,
+            agent=presented_agent_id,
+            generation=presented_runtime_generation,
+            attach=presented_attach_token,
+        )
     # Credential leases (connector drivers C2), after the last authority
     # check and still under the datasource lock: the thread's lease token
     # replaces each lease connector's credentials. A pod recycle or a warm
@@ -1758,6 +1808,7 @@ async def agent_get_thread_workspace_locked(
         ) from exc
 
     session_resolved, co = with_delivered_network(session_resolved, co, network)
+    session_resolved, co = with_delivered_timezone(session_resolved, co, timezone_name)
     response = {
         "status": ws.get("status", "none"),
         **({"vm_startup": startup} if startup is not None else {}),
@@ -1776,6 +1827,7 @@ async def agent_get_thread_workspace_locked(
                 str(final_thread.get("execution_lane") or "")
             )
         ),
+        **({GRANT_KEY: memory_grant} if memory_grant is not None else {}),
         "session_runtime_generation": (
             final_runtime_authority.generation
             if final_runtime_authority is not None

@@ -183,6 +183,17 @@ def test_a_delegated_user_who_may_change_the_job_is_allowed(wire, route, user_id
     operation.assert_awaited_once()
 
 
+def test_a_cancel_says_who_asked_for_it(wire):
+    _, cancel = _call(wire, "cancel", _delegated(EDITOR_ID))
+    assert cancel.await_args.kwargs["cancelled_by"] == {
+        "kind": "person",
+        "user_id": EDITOR_ID,
+    }
+
+    _, cancel = _call(wire, "cancel", {"X-Internal-Key": INTERNAL_KEY})
+    assert cancel.await_args.kwargs["cancelled_by"] == {"kind": "agent"}
+
+
 VIEWER_REFUSAL = "Project role 'editor' or higher required to change this job"
 
 

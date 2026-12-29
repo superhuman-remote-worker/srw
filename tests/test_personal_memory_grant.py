@@ -43,6 +43,15 @@ class GrantStore(Store):
         self.switches: dict[str, bool] = {PROJECT: True}
         self.seq = 41
         self.decisions = 0
+        self.memory_id = None
+
+    async def get_thread(self, thread_id):
+        return {
+            "id": thread_id,
+            "user_id": USER,
+            "metadata": {},
+            "memory_id": self.memory_id,
+        }
 
     async def get_session_memory_grant(self, thread_id):
         return self.grants.get(thread_id)
@@ -108,9 +117,16 @@ class TestTheGrant:
         assert (await _grant(world))["memory"] is True
         world.state.enabled = False
         world.store.switches[PROJECT] = False
-        await world.store.set_user_memory_paused(USER, True)
+        await world.store.set_memory_paused(USER, True)
         assert await _grant(world) == {"memory": True, "past_sessions": True}
         assert world.store.decisions == 1, "a later attach reads, never decides"
+
+    @pytest.mark.asyncio
+    async def test_a_session_started_without_the_persons_notes_has_none(self, world):
+        thread = {**_thread(), "metadata": {"personal_memory": False}}
+        nothing = {"memory": False, "past_sessions": False}
+        assert await _grant(world, thread=thread) == nothing
+        assert await _grant(world) == nothing, "and it stays that way"
 
     @pytest.mark.parametrize("caller", ["officer", "conference", "worker", None])
     @pytest.mark.asyncio
@@ -134,7 +150,7 @@ class TestTheGrant:
 
     @pytest.mark.asyncio
     async def test_a_paused_user_gets_neither(self, world):
-        await world.store.set_user_memory_paused(USER, True)
+        await world.store.set_memory_paused(USER, True)
         assert await _grant(world) == {"memory": False, "past_sessions": False}
 
     @pytest.mark.asyncio
@@ -163,9 +179,9 @@ class TestRunningSessionChecks:
         await _grant(world)
         assert await pm.session_refusal(self.CALLER, world.deps) is None
 
-        await world.store.set_user_memory_paused(USER, True)
+        await world.store.set_memory_paused(USER, True)
         assert await pm.session_refusal(self.CALLER, world.deps) == lines.USER_PAUSED
-        await world.store.set_user_memory_paused(USER, False)
+        await world.store.set_memory_paused(USER, False)
 
         world.store.switches[PROJECT] = False
         assert await pm.session_refusal(self.CALLER, world.deps) == (
@@ -212,6 +228,22 @@ ADD = {"operations": [{"op": "add", "text": "Uses pnpm"}]}
 
 class TestAgentRoutes:
     @pytest.mark.asyncio
+    async def test_a_session_with_a_picked_memory_reads_but_never_writes_the_own(
+        self, world
+    ):
+        """An agent of the version before still calls this route, and takes
+        the user's own notes for the ones it writes."""
+        await _grant(world)
+        world.store.memory_id = "somebody"
+        client, _deps = _client(world)
+        assert client.get("/api/session-runtime/personal-memory").json()["granted"]
+        body = client.post(
+            "/api/session-runtime/personal-memory/edits", json=ADD
+        ).json()
+        assert not body["saved"] and "read-only" in body["text"]
+        assert world.forge.commit_calls == []
+
+    @pytest.mark.asyncio
     async def test_a_save_commits_as_the_agent_with_session_and_seq(self, world):
         await _grant(world)
         client, _deps = _client(world)
@@ -231,7 +263,7 @@ class TestAgentRoutes:
     async def test_saves_are_refused_with_the_reason_after_a_switch(self, world):
         await _grant(world)
         client, _deps = _client(world)
-        await world.store.set_user_memory_paused(USER, True)
+        await world.store.set_memory_paused(USER, True)
         body = client.post(
             "/api/session-runtime/personal-memory/edits", json=ADD
         ).json()

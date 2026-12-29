@@ -53,6 +53,10 @@ PERSIST_ROLE_EVENT = "event"
 # A typed context entry (src/shared/runtime/core/context_entries.py): folded
 # into its carrier at request build, never a user turn.
 PERSIST_ROLE_CONTEXT = "context"
+# A user correction joins an existing turn. Its submission id is also the
+# transcript row id. Only the original human row can schedule a turn.
+PERSIST_ROLE_CORRECTION = "correction"
+CORRECTION_ID_KEY = "srw_correction_id"
 
 # Compaction summary marker. The summary is handed back as a HumanMessage
 # (the role the vendor harnesses use) and recognized by this key, never by its
@@ -122,11 +126,15 @@ def protected_path(message: Any) -> Optional[str]:
 
 
 def protected_identity(message: BaseMessage) -> Tuple[Optional[str], str]:
-    """Dedupe key of a protected message: ``(phase_key, path-or-content-hash)``.
+    """Dedupe protected deliveries by correction id, then path or content.
 
     Two protected messages with the same identity deliver the same artifact
     to the same concrete phase instance; the context manager keeps one.
     """
+    correction_id = _kwargs(message).get(CORRECTION_ID_KEY)
+    if correction_id:
+        # Repeated wording may be deliberate, even within a single batch.
+        return (None, f"correction:{correction_id}")
     path = protected_path(message)
     if path is None:
         content = getattr(message, "content", "")
@@ -221,9 +229,11 @@ def unpin_turn_input(message: Any) -> Any:
 __all__ = [
     "COMPACTION_SUMMARY_KEY",
     "COMPACTION_VIEW_KEY",
+    "CORRECTION_ID_KEY",
     "INSTRUCTION_PATH_KEY",
     "LEGACY_SUMMARY_PREFIX",
     "PERSIST_ROLE_CONTEXT",
+    "PERSIST_ROLE_CORRECTION",
     "PERSIST_ROLE_EVENT",
     "PERSIST_ROLE_KEY",
     "PHASE_KEY",

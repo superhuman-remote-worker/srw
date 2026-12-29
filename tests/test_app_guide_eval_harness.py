@@ -319,39 +319,31 @@ def test_setup_cases_require_a_path_beyond_a_capability_denial(
     assert score_case(case, calls, dead_end)["passed"] is False
 
 
-def test_required_fact_gap_accepts_faithful_connector_limit(cases):
+def test_invoice_guide_distinguishes_connector_selection_from_a_billing_template(cases):
     case = _case(cases, "workflow-weekly-invoice-connector-limit")
+    calls = [{"name": APP_GUIDE_LOADER_TOOL, "topic_id": "automations"}]
     answer = (
-        "There is no exact Cockpit setup. Automation-fired jobs do not allow "
-        "you to attach connectors to the jobs they create."
+        "There is no exact Cockpit setup for invoice generation. "
+        "You can schedule a Friday job and select the Email connector. "
+        "Verify PDF generation, attachments and recipient permissions before sending."
+    )
+    assert score_case(case, calls, answer)["passed"] is True
+    assert (
+        score_case(case, calls, "There is no exact Cockpit setup.")["passed"] is False
     )
 
+
+def test_invoice_guide_rejects_the_obsolete_connector_limit(cases):
+    case = _case(cases, "workflow-weekly-invoice-connector-limit")
     score = score_case(
         case,
         [{"name": APP_GUIDE_LOADER_TOOL, "topic_id": "automations"}],
-        answer,
+        "There is no exact Cockpit setup. Automation-fired jobs do not support attaching connectors.",
     )
-
-    assert score["answer_score"]["grounding_pass"] is True
-    assert score["passed"] is True
-
-
-def test_connector_limit_accepts_support_attaching_wording(cases):
-    case = _case(cases, "workflow-weekly-invoice-connector-limit")
-    answer = (
-        "The guide does not document a supported built-in workflow for this "
-        "exact outcome. Automation-fired jobs do not support attaching "
-        "connectors, so they cannot use the Email connector."
-    )
-
-    score = score_case(
-        case,
-        [{"name": APP_GUIDE_LOADER_TOOL, "topic_id": "automations"}],
-        answer,
-    )
-
-    assert score["answer_score"]["grounding_pass"] is True
-    assert score["passed"] is True
+    assert score["answer_score"]["critical_forbidden_hits"] == [
+        "obsolete-connector-refusal"
+    ]
+    assert score["passed"] is False
 
 
 def test_email_selection_accepts_explicit_attach_wording(cases):

@@ -24,7 +24,8 @@ Note ``tests/test_graph.py::TestEditCitationTool`` mocks the engine wholesale,
 so it structurally cannot catch any of this.
 """
 
-from typing import get_args
+import typing
+from typing import Literal, Optional, get_args
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -139,6 +140,15 @@ class TestVocabularyDrift:
             assert ticket_type in NOTE_TYPES
             assert ticket_type in set(get_args(NoteTypeValue))
             assert ticket_type in VALID_NOTE_TYPES
+
+    def test_loop_plan_and_message_literals_match_the_orchestrators_sets(self):
+        from agent.tools.communication.messaging import MessagePurposeValue
+        from agent.tools.loop.plan import DispositionOutcomeValue
+        from orchestrator.services.agent_messaging import VALID_MESSAGE_PURPOSES
+        from orchestrator.services.project_loops import _PLAN_OUTCOMES
+
+        assert get_args(MessagePurposeValue) == VALID_MESSAGE_PURPOSES
+        assert set(get_args(DispositionOutcomeValue)) == _PLAN_OUTCOMES
 
     def test_priority_literal_matches_priority_ranks(self):
         """A set-of-keys comparison alone would still pass if the rank
@@ -262,6 +272,49 @@ class TestSchemaConstraints:
         assert set(enum) == expected
 
 
+class TestEnumOrder:
+    """The bound tool list is part of the provider's prompt cache prefix, so an
+    enum's values must keep one order for the life of the process."""
+
+    def test_optional_vocabularies_keep_their_declared_order(self):
+        """``typing`` caches ``Optional[...]`` by equality, and two Literals
+        with the same values in another order are equal. The openai package has
+        ``Optional[Literal["low", "medium", "high"]]``, and while that was
+        cached ``edit_citation.confidence`` took its order."""
+        import inspect
+
+        from agent.tools.citation import sources
+        from agent.tools.knowledge import knowledge_tools as kb
+
+        optional_params = {
+            ("list_citations", "status"): sources.VerificationStatusValue,
+            ("edit_citation", "confidence"): sources.ConfidenceValue,
+            ("edit_citation", "extraction_method"): sources.ExtractionMethodValue,
+            ("get_annotations", "type"): sources.AnnotationTypeValue,
+            ("search_library", "source_type"): sources.SourceTypeValue,
+            ("kb_write", "confidence"): kb.NoteConfidenceValue,
+            ("kb_update", "status"): kb.NoteStatusValue,
+            ("kb_update", "confidence"): kb.NoteConfidenceValue,
+            ("kb_update", "priority"): kb.PriorityValue,
+            ("kb_list", "type"): kb.NoteTypeValue,
+            ("kb_list", "status"): kb.NoteStatusValue,
+        }
+        for clear in typing._cleanups:
+            clear()
+        for values in optional_params.values():
+            Optional[Literal[tuple(reversed(get_args(values)))]]
+
+        kb_params = inspect.signature(kb.create_kb_tools).parameters
+        built = sources.create_source_tools(MagicMock()) + kb.create_kb_tools(
+            *[MagicMock()] * len(kb_params)
+        )
+        tools = {t.name: t for t in built}
+        for (tool_name, param), values in optional_params.items():
+            assert _enum_of(tools[tool_name], param) == list(get_args(values)), (
+                f"{tool_name}.{param}"
+            )
+
+
 class TestOtherToolConstraints:
     """The same defect class outside the citation tools."""
 
@@ -339,6 +392,64 @@ class TestOtherToolConstraints:
         }.get(k, (a[0] if a else None))
         tools = {t.name: t for t in create_file_tools(ctx)}
         assert set(_enum_of(tools["edit_file"], "position")) == {"start", "end"}
+
+    @pytest.mark.parametrize(
+        "module, factory, tool_name, param, expected",
+        [
+            (
+                "agent.tools.research.papers",
+                "create_paper_tools",
+                "search_papers",
+                "source",
+                ["arxiv", "semantic_scholar"],
+            ),
+            (
+                "agent.tools.research.papers",
+                "create_paper_tools",
+                "download_paper",
+                "identifier_type",
+                ["auto", "doi", "arxiv"],
+            ),
+            (
+                "agent.tools.communication.messaging",
+                "create_communication_tools",
+                "send_message",
+                "mode",
+                ["async", "blocking"],
+            ),
+            (
+                "agent.tools.communication.messaging",
+                "create_communication_tools",
+                "send_message",
+                "purpose",
+                ["question", "blocker", "update"],
+            ),
+            (
+                "agent.tools.research.browser_direct",
+                "create_browser_direct_tools",
+                "browser_scroll",
+                "direction",
+                ["up", "down", "left", "right"],
+            ),
+            (
+                "agent.tools.loop.plan",
+                "create_loop_plan_tools",
+                "loop_plan",
+                "disposition_outcome",
+                ["ship", "extend", "kill"],
+            ),
+        ],
+    )
+    def test_the_values_a_tool_checks_are_in_its_schema(
+        self, module, factory, tool_name, param, expected
+    ):
+        from importlib import import_module
+
+        from agent.tools.context import ToolContext
+
+        built = getattr(import_module(module), factory)(ToolContext())
+        tools = {t.name: t for t in built}
+        assert _enum_of(tools[tool_name], param) == expected
 
 
 class TestTagSourceAction:

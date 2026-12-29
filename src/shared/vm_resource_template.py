@@ -121,6 +121,7 @@ def inspect_resource_template(
                 "networks",
                 "volumes",
                 "readinessProbe",
+                "terminationGracePeriodSeconds",
                 "nodeSelector",
                 "tolerations",
                 "affinity",
@@ -137,6 +138,10 @@ def inspect_resource_template(
             "periodSeconds": 5,
             "failureThreshold": 60,
         }:
+            _refuse()
+        # It changes nothing that is projected here: no request, no placement.
+        grace = vmi.get("terminationGracePeriodSeconds", 30)
+        if type(grace) is not int or grace <= 0:
             _refuse()
         if vmi.get("schedulerName", "default-scheduler") != "default-scheduler":
             _refuse()

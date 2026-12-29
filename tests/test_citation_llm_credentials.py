@@ -84,6 +84,10 @@ class TestDedicatedKeyPrecedence:
         # A dedicated verifier was built (not the auxiliary fallback).
         assert agent._citation_verify_aux is not agent._auxiliary_llm
         assert agent._citation_verify_aux.llm.cfg is created[0]
+        # The check is a helper task: it runs at their one level.
+        assert created[0].reasoning_level == "high"
+        agent.config.auxiliary.reasoning_level = "low"
+        assert _init_with_captured_create_llm(agent)[0].reasoning_level == "low"
 
     def test_real_client_carries_dedicated_key_and_endpoint(self, monkeypatch):
         # End-to-end through the real create_llm: the constructed ChatOpenAI

@@ -39,8 +39,8 @@ export function workspaceFileViewType(path: string): string | null {
 }
 
 /**
- * Saves one file of a Session's workspace to the user's device, or opens it
- * in a tab.
+ * Saves one file of a Session's workspace or of a Job to the user's device, or
+ * opens a Session's file in a tab.
  *
  * The one way to get a file out of a Session without a cloud folder: a file
  * link the agent writes in chat, the Canvas toolbar, or a cited document.
@@ -54,17 +54,28 @@ export class WorkspaceFileDownloadService {
 
   async download(threadId: string, path: string): Promise<boolean> {
     try {
-      const blob = await firstValueFrom(this.api.downloadThreadFile(threadId, path));
-      const url = URL.createObjectURL(blob);
-      const link = document.createElement('a');
-      link.href = url;
-      link.download = path.split('/').pop() || path;
-      link.click();
-      // Let the browser start reading it, then release the object URL.
-      setTimeout(() => URL.revokeObjectURL(url), 60_000);
+      saveBlob(await firstValueFrom(this.api.downloadThreadFile(threadId, path)), path);
       return true;
     } catch (error) {
       this.toast.danger(this.transloco.translate(downloadErrorKey(error), {path}));
+      return false;
+    }
+  }
+
+  /** Save one job file from its workspace store or committed Git branch. */
+  async downloadFromJob(jobId: string, path: string): Promise<boolean> {
+    try {
+      saveBlob(await firstValueFrom(this.api.downloadJobFile(jobId, path)), path);
+      return true;
+    } catch (error) {
+      // The other reasons speak of a Session: its workspace, and how to wake it.
+      const tooLarge = error instanceof HttpErrorResponse && error.status === 413;
+      this.toast.danger(
+        this.transloco.translate(
+          tooLarge ? 'canvas.workspaceFile.tooLarge' : 'canvas.workspaceFile.downloadFailed',
+          {path},
+        ),
+      );
       return false;
     }
   }
@@ -101,6 +112,16 @@ export class WorkspaceFileDownloadService {
       return false;
     }
   }
+}
+
+function saveBlob(blob: Blob, path: string): void {
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = path.split('/').pop() || path;
+  link.click();
+  // Let the browser start reading it, then release the object URL.
+  setTimeout(() => URL.revokeObjectURL(url), 60_000);
 }
 
 function downloadErrorKey(error: unknown): string {

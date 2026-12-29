@@ -7,26 +7,33 @@ import {workspaceCreationFields, workspacePreviewConfig} from "../agent-settings
 import {AfterViewInit, Component, computed, effect, ElementRef, inject, Injector, linkedSignal, OnInit, signal, untracked, ViewChild} from '@angular/core';
 import {ActivatedRoute, Router} from '@angular/router';
 import {ApiService} from '../../core/services/api.service';
-import {pickOwnDefaultProject} from '../../core/util/own-default-project';
+import {pickNewWorkProject} from '../../core/util/new-work-project';
 import type {SessionToolGroupsResponse} from '../../core/services/api.service';
 import {CapabilitiesService} from '../../core/services/capabilities.service';
 import {FileHandlingService} from '../../core/services/file-handling.service';
 import {JobArtifactService} from '../../core/services/job-artifact.service';
+import {SessionListService} from '../../core/services/session-list.service';
 import {UserService} from '../../core/services/user.service';
 import {ErrorMessageService} from '../../core/services/error-message.service';
-import {EffectiveModels, EligibleDatasource, Expert, ExpertDefaultsResponse, ExpertDetail, ExpertTemplateSource, JobCreateRequest, NetworkTier, Project} from '../../core/models/api.model';
+import {EffectiveModels, EligibleDatasource, Expert, ExpertDefaultsResponse, ExpertDetail, ExpertTemplateSource, JobCreateRequest, NetworkTier, Project, Thread} from '../../core/models/api.model';
 import {FilePreview, UploadStatus} from '../../core/models/file.model';
 import {hasGrant} from '../agent-settings/capability-gates';
 import {AgentSettingsComponent} from '../agent-settings/agent-settings.component';
 import {ExpertPickerComponent} from '../agent-settings/expert-picker.component';
-import {executionManifest, inlineExpertSelection, toYaml} from '../agent-settings/execution-request';
+import {executionManifest, inlineExpertSelection, templateInference, toYaml} from '../agent-settings/execution-request';
 import {LatestLoad, PendingLoad, settleBeforeCreate} from '../agent-settings/settle-before-create';
 import {PRIORITY_LEVELS, resolveEffectiveModels} from '../agent-settings/agent-settings.types';
 import {ModelService} from '../../core/services/model.service';
 import {TranslocoPipe} from '@jsverse/transloco';
+import {StartTime} from '../../core/models/scheduled-job.model';
+import {ScheduledJobsService} from '../../core/services/scheduled-jobs.service';
+import {SettingsService} from '../../core/services/settings.service';
+import {nextFullHour} from '../../core/util/zoned-time';
+import {StartTimeFieldsComponent, startTimeProblem} from '../jobs/start-time-fields.component';
 import {AppButtonComponent} from '../../ui/button';
 import {AppIconButtonComponent} from '../../ui/icon-button';
 import {AppIconComponent} from '../../ui/icon';
+import {forkJoin} from 'rxjs';
 import {ViewportService} from '../../core/services/viewport.service';
 
 /**
@@ -39,6 +46,7 @@ import {ViewportService} from '../../core/services/viewport.service';
     ProjectNamePipe,
     SidebarToggleComponent, AgentSettingsComponent, WorkspacePickerComponent, ExpertPickerComponent,
     TranslocoPipe,
+    StartTimeFieldsComponent,
     AppButtonComponent,
     AppIconButtonComponent,
     AppIconComponent,
@@ -55,9 +63,9 @@ import {ViewportService} from '../../core/services/viewport.service';
 
       <div class="form-container">
         <!-- Error Message -->
-        @if (errorMessage() || settingsStillLoading()) {
+        @if (errorMessage() || settingsStillLoading() || memoryUnfinished()) {
           <div class="error-message">
-            <span>{{ errorMessage() ?? ('jobs.create.settingsStillLoading' | transloco) }}</span>
+            <span>{{ errorMessage() ?? ((memoryUnfinished() ? 'memoryPick.unfinished' : 'jobs.create.settingsStillLoading') | transloco) }}</span>
             <app-button variant="ghost" size="sm" (clicked)="clearError()">
               {{ 'jobs.create.dismiss' | transloco }}
             </app-button>
@@ -72,7 +80,7 @@ import {ViewportService} from '../../core/services/viewport.service';
           <!-- (keydown.enter): Enter in a one-line settings field (connector
                search, number fields) must not create the job. The task fields
                are textareas, where Enter is a newline. -->
-          <app-agent-settings
+          <app-agent-settings [mailProject]="selectedProjectId()"
             (keydown.enter)="blockImplicitSubmit($event)"
             mode="job"
             [workspacePicker]="true"
@@ -85,6 +93,7 @@ import {ViewportService} from '../../core/services/viewport.service';
             [showProjectMemory]="projectHasSharedMemory()"
             [enumerateOnly]="expertDetail()?.enumerate_only ?? frameworkEnumerateOnly()"
             [settingsMatrix]="expertDetail()?.settings_matrix ?? frameworkSettingsMatrix()"
+            [startingInference]="startingInference()"
             [effectiveModels]="resolvedEffectiveModels()"
             [datasources]="availableDatasources()"
             [loadingDatasources]="isLoadingDatasources()"
@@ -95,6 +104,7 @@ import {ViewportService} from '../../core/services/viewport.service';
             [expertName]="selectedExpert()?.display_name ?? ''"
             [expertSource]="selectedExpertSource()"
             (settingsChange)="onSettingsChange()"
+            (memoryChange)="memoryUnfinished.set(false); refreshManifest()"
             (retryDatasources)="loadDatasources()"
             (instructionsChange)="onInstructionsChange($event)"
           >
@@ -168,6 +178,17 @@ import {ViewportService} from '../../core/services/viewport.service';
                   </div>
                 }
 
+                @if (startLater(); as start) {
+                  <div class="start-later" id="job-start-later">
+                    <app-start-time-fields
+                      idPrefix="job-start"
+                      [start]="start"
+                      (startChange)="startLater.set($event)"
+                      [disabled]="isSubmitting()"
+                    />
+                  </div>
+                }
+
                 <div class="composer-bar">
                   <button
                     type="button"
@@ -182,7 +203,6 @@ import {ViewportService} from '../../core/services/viewport.service';
                     <span class="ctrl-label">{{ 'jobs.create.attach' | transloco }}</span>
                   </button>
                   <span class="composer-hint">{{ 'jobs.create.attachHint' | transloco }}</span>
-                  <span class="spacer"></span>
                   <app-button
                     type="button"
                     variant="ghost"
@@ -193,6 +213,19 @@ import {ViewportService} from '../../core/services/viewport.service';
                   >
                     {{ 'jobs.create.reset' | transloco }}
                   </app-button>
+                  <button
+                    type="button"
+                    class="ctrl"
+                    data-testid="job-start-later"
+                    [class.on]="startLater()"
+                    [disabled]="isSubmitting()"
+                    [attr.aria-pressed]="startLater() !== null"
+                    aria-controls="job-start-later"
+                    (click)="toggleStartLater()"
+                  >
+                    <app-icon size="sm" class="ctrl-icon">schedule</app-icon>
+                    <span>{{ 'jobs.startLater.open' | transloco }}</span>
+                  </button>
                   <!-- Not disabled while the settings check (tool preview, Expert
                        detail, connector list) loads: a click then waits for it in
                        onSubmit. Disabling here lost the click (zoneless change
@@ -209,6 +242,8 @@ import {ViewportService} from '../../core/services/viewport.service';
                       {{ 'jobs.create.uploading' | transloco }}
                     } @else if (isSubmitting()) {
                       {{ 'jobs.create.creating' | transloco }}
+                    } @else if (startLater()) {
+                      {{ 'jobs.startLater.submit' | transloco }}
                     } @else {
                       {{ 'jobs.create.submit' | transloco }}
                     }
@@ -815,8 +850,10 @@ import {ViewportService} from '../../core/services/viewport.service';
         background: var(--panel-bg);
       }
 
-      .composer-bar .spacer {
-        flex: 1;
+      .start-later {
+        padding: 12px;
+        border-top: 1px solid var(--border-color, var(--surface-1));
+        background: var(--panel-bg);
       }
 
       .composer-hint {
@@ -825,6 +862,7 @@ import {ViewportService} from '../../core/services/viewport.service';
         white-space: nowrap;
         overflow: hidden;
         text-overflow: ellipsis;
+        flex: 1 1 0;
         min-width: 0;
       }
 
@@ -854,6 +892,11 @@ import {ViewportService} from '../../core/services/viewport.service';
       .ctrl:focus-visible {
         outline: none;
         box-shadow: 0 0 0 3px var(--ring);
+      }
+
+      .ctrl.on {
+        color: var(--accent-color);
+        background: color-mix(in srgb, var(--accent-color) 14%, transparent);
       }
 
       .ctrl:disabled {
@@ -1137,6 +1180,10 @@ import {ViewportService} from '../../core/services/viewport.service';
         app-button.composer-reset {
           display: none;
         }
+
+        .ctrl:first-child {
+          margin-right: auto;
+        }
       }
 
       /* Narrow panel responsive overrides */
@@ -1167,11 +1214,16 @@ export class JobCreateComponent implements OnInit, AfterViewInit {
   private readonly route = inject(ActivatedRoute);
   private readonly router = inject(Router);
   private readonly userService = inject(UserService);
+  private readonly sessions = inject(SessionListService);
+  /** The user's own sessions, read with the projects: the last one's project is the default. */
+  private recentSessions: Thread[] = [];
   private readonly errors = inject(ErrorMessageService);
   private readonly modelService = inject(ModelService);
   readonly fileService = inject(FileHandlingService);
   readonly artifacts = inject(JobArtifactService);
   private readonly injector = inject(Injector);
+  private readonly scheduled = inject(ScheduledJobsService);
+  private readonly settingsService = inject(SettingsService);
   private readonly viewport = inject(ViewportService);
 
   @ViewChild('fileInput') fileInput!: ElementRef<HTMLInputElement>;
@@ -1224,6 +1276,8 @@ export class JobCreateComponent implements OnInit, AfterViewInit {
   readonly errorMessage = signal<string | null>(null);
   /** Create gave up waiting for the settings check (see onSubmit). */
   readonly settingsStillLoading = signal(false);
+  /** Create was asked for while a new memory was named and not made. */
+  readonly memoryUnfinished = signal(false);
   readonly filePreviews = signal<FilePreview[]>([]);
 
   readonly experts = signal<Expert[]>([]);
@@ -1244,6 +1298,7 @@ export class JobCreateComponent implements OnInit, AfterViewInit {
    *  inline copy is built from. Null while loading, or when it cannot be read
    *  (the form then sends selector + overrides, as before). */
   readonly expertTemplate = signal<ExpertTemplateSource | null>(null);
+  readonly startingInference = computed(() => templateInference(this.expertTemplate()));
   readonly manifestOpen = signal(false);
   readonly manifestText = signal('');
   readonly isLoadingExpertDetail = signal(false);
@@ -1324,6 +1379,15 @@ export class JobCreateComponent implements OnInit, AfterViewInit {
 
   private uploadId: string | null = null;
   formData: JobCreateRequest = { description: '' };
+
+  /** When the job starts; null = as soon as it is created. */
+  readonly startLater = signal<StartTime | null>(null);
+
+  /** Opens on the next full hour of the person's own zone, or closes again. */
+  toggleStartLater(): void {
+    const timezone = this.settingsService.timezone();
+    this.startLater.set(this.startLater() ? null : {start_at: nextFullHour(timezone), timezone});
+  }
 
   ngAfterViewInit(): void {
     // The page has one thing to type into. On a phone, focusing it would open
@@ -1632,9 +1696,13 @@ export class JobCreateComponent implements OnInit, AfterViewInit {
    *  so listing it is offering a guaranteed 409. The one exception is a project
    *  named explicitly by `?project=` — see `resolveDeepLinkedProject`. */
   private loadProjects(userId: string): void {
-    this.api.getProjects(userId, ['active'], { selfScoped: true }).subscribe({
-      next: (projects) => {
+    forkJoin([
+      this.api.getProjects(userId, ['active'], { selfScoped: true }),
+      this.sessions.readOwn(),
+    ]).subscribe({
+      next: ([projects, sessions]) => {
         this.projects.set(projects);
+        this.recentSessions = sessions;
         const qp = this.route.snapshot.queryParamMap.get('project');
         if (qp && projects.some((p) => p.id === qp)) {
           this.selectedProjectId.set(qp);
@@ -1678,11 +1746,15 @@ export class JobCreateComponent implements OnInit, AfterViewInit {
     });
   }
 
-  /** Never lands on an archived project by accident: one is only ever in this
-   *  list because the user named it explicitly. */
+  /** The project New chat would open in. Never lands on an archived one by
+   *  accident: one is only ever in this list because the user named it
+   *  explicitly. */
   private selectDefaultProject(projects: Project[]): void {
     const selectable = projects.filter((p) => p.status !== 'archived');
-    const defaultProject = pickOwnDefaultProject(selectable, this.userService.currentUser()?.default_project_id);
+    const user = this.userService.currentUser();
+    const defaultProject = pickNewWorkProject(selectable, {
+      sessions: this.recentSessions, userId: user?.id, ownDefaultProjectId: user?.default_project_id,
+    });
     this.selectedProjectId.set(defaultProject?.id ?? selectable[0]?.id ?? null);
   }
 
@@ -1787,6 +1859,12 @@ export class JobCreateComponent implements OnInit, AfterViewInit {
       !this.formData.description.trim() || this.isSubmitting() || this.isUploading() ||
       this.datasourceLoadError() || !this.vmSizingValid()
     ) return;
+    const start = this.startLater();
+    const wrongStart = start ? startTimeProblem(start) : null;
+    if (wrongStart) {
+      this.errorMessage.set(this.errors.translate(null, wrongStart));
+      return;
+    }
     // Before any await: the button shows its loading state at once, and a
     // second click (or Enter) is refused instead of creating a second job.
     this.isSubmitting.set(true);
@@ -1801,6 +1879,10 @@ export class JobCreateComponent implements OnInit, AfterViewInit {
         if (outcome === 'timeout') this.settingsStillLoading.set(true);
         if (outcome !== 'settled' || this.datasourceLoadError() || !this.vmSizingValid()) return;
       }
+      if (this.agentSettings?.memoryUnfinished?.()) {
+        this.memoryUnfinished.set(true);
+        return;
+      }
 
       const files = this.filePreviews();
       if (files.length > 0 && !this.uploadId) {
@@ -1809,7 +1891,8 @@ export class JobCreateComponent implements OnInit, AfterViewInit {
 
       const request = this.buildRequest();
       sent = true;
-      this.sendCreate(request);
+      if (start) this.sendPlan(request, start);
+      else this.sendCreate(request);
     } finally {
       if (!sent) this.isSubmitting.set(false);
     }
@@ -1818,15 +1901,8 @@ export class JobCreateComponent implements OnInit, AfterViewInit {
   private sendCreate(request: JobCreateRequest): void {
     this.api.createJob(request).subscribe({
       // Back to the list, where the new job is the first row (ApiService
-      // has already said "Job created"). The sent text is cleared first:
-      // JobArtifactService outlives this page and would put it back into the
-      // next New Job form.
-      next: () => {
-        this.isSubmitting.set(false);
-        this.formData = { description: '' };
-        this.artifacts.reset();
-        void this.router.navigate(['/jobs']);
-      },
+      // has already said "Job created").
+      next: () => this.leaveAfterCreate(),
       // The form stays mounted with every selection intact, and shows what the
       // server actually objected to — `err.message` would be Angular's
       // "Http failure response for /api/jobs: 400 Bad Request", which tells the
@@ -1836,6 +1912,26 @@ export class JobCreateComponent implements OnInit, AfterViewInit {
         this.errorMessage.set(this.errors.translate(err, 'errors.jobs.createFailed'));
       },
     });
+  }
+
+  /** The same request, stored until its time. It then stands under "Upcoming". */
+  private sendPlan(request: JobCreateRequest, start: StartTime): void {
+    this.scheduled.plan(request, start).subscribe({
+      next: () => this.leaveAfterCreate(),
+      error: (err) => {
+        this.isSubmitting.set(false);
+        this.errorMessage.set(this.errors.translate(err, 'errors.jobs.createFailed'));
+      },
+    });
+  }
+
+  /** The sent text is cleared first: JobArtifactService outlives this page and
+   *  would put it back into the next New Job form. */
+  private leaveAfterCreate(): void {
+    this.isSubmitting.set(false);
+    this.formData = { description: '' };
+    this.artifacts.reset();
+    void this.router.navigate(['/jobs']);
   }
 
   /**
@@ -1891,6 +1987,10 @@ export class JobCreateComponent implements OnInit, AfterViewInit {
 
     // Empty is an explicit opt-out; omission means "apply server defaults".
     request.datasource_ids = settings?.getSelectedDatasourceIds() ?? [];
+    const memory = settings?.getMemory?.();
+    if (memory) request.memory = memory.id;
+    const mailboxes = settings?.getMailboxes?.() ?? {};
+    if (Object.keys(mailboxes).length) request.config_override = {...request.config_override, mailboxes};
 
     const projectId = this.selectedProjectId();
     if (projectId) request.project_id = projectId;
@@ -1930,6 +2030,7 @@ export class JobCreateComponent implements OnInit, AfterViewInit {
       workspace: request.workspace,
       network: request.network_tier,
       connectors: this.availableDatasources().filter((d) => selected.has(d.id)).map((d) => ({id: d.id, name: d.name})),
+      memory: request.memory ? this.agentSettings?.getMemory()?.name : undefined,
       settings,
     });
     this.manifestText.set(toYaml(doc));
@@ -1980,6 +2081,7 @@ export class JobCreateComponent implements OnInit, AfterViewInit {
     this.expertSelectionTouched = false;
     this.expertDetail.set(null);
     this.selectedPriority.set(5);
+    this.startLater.set(null);
     this.workspaceChoice.set({kind: 'default'});
     this.networkTier.set(null);
     this.picker?.reset();
@@ -1989,7 +2091,11 @@ export class JobCreateComponent implements OnInit, AfterViewInit {
     this.artifacts.reset();
   }
 
-  clearError(): void { this.errorMessage.set(null); this.settingsStillLoading.set(false); }
+  clearError(): void {
+    this.errorMessage.set(null);
+    this.settingsStillLoading.set(false);
+    this.memoryUnfinished.set(false);
+  }
 
   /** Leave the create form and return to the job list. */
   cancel(): void {

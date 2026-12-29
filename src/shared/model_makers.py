@@ -120,6 +120,7 @@ FAMILY_MAKER: dict[str, str] = {
     "gpt-6": MAKER_OPENAI,
     "gpt-6.1-sol": MAKER_OPENAI,
     "gpt-6.2": MAKER_OPENAI,
+    "gpt-6.3": MAKER_OPENAI,
     "codex": MAKER_OPENAI,
     "codex-spark": MAKER_OPENAI,
     "o-series": MAKER_OPENAI,

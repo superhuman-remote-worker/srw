@@ -48,6 +48,7 @@ def _deps(*, library_enabled=True, setting_error=None, logger=None):
     return RouteDeps(
         store=store,
         operations=OpDeps(store=store, logger=logger or MagicMock()),
+        resolve_picker_grants=AsyncMock(return_value=None),
         require_approved_user=approved,
     )
 
@@ -225,6 +226,26 @@ def test_account_voices_never_carry_the_provider_key():
     assert resp.json()["voices"][0]["name"] == "Nova"
 
 
+def test_the_voices_of_a_model_are_asked_with_the_callers_grants():
+    """With the projects of the request, as the list of models is."""
+    deps = _deps()
+    deps.resolve_picker_grants.return_value = grants = {"a": "value of its own"}
+    listed = AsyncMock(return_value={"backend": "elevenlabs", "voices": []})
+    account = AsyncMock()
+    with (
+        patch("orchestrator.services.tts.list_model_voices", listed),
+        patch("orchestrator.services.tts.list_account_voices", account),
+    ):
+        resp = _client(deps).get(
+            "/api/settings/tts/voices",
+            params={"model": "eleven_v3", "project_id": ["p-1", "p-2"]},
+        )
+    assert resp.json() == {"backend": "elevenlabs", "voices": []}
+    assert deps.resolve_picker_grants.await_args.args[1] == ["p-1", "p-2"]
+    listed.assert_awaited_once_with("eleven_v3", grants=grants, postgres_db=deps.store)
+    account.assert_not_awaited()
+
+
 def test_voice_routes_run_the_approved_user_gate():
     from orchestrator.routers.voice import VoiceDependencies
     from orchestrator.services.voice import VoiceDependencies as OpDeps
@@ -236,11 +257,13 @@ def test_voice_routes_run_the_approved_user_gate():
     deps = VoiceDependencies(
         store=store,
         operations=OpDeps(store=store, logger=MagicMock()),
+        resolve_picker_grants=AsyncMock(side_effect=AssertionError("asked too early")),
         require_approved_user=deny,
     )
     client = _client(deps)
     for path in (
         "/api/settings/tts/voices",
+        "/api/settings/tts/voices?model=eleven_v3",
         "/api/settings/tts/library",
         "/api/voice/capabilities",
     ):

@@ -6,6 +6,7 @@ import asyncio
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 import logging
+import time
 from typing import Any
 
 from fastapi import HTTPException, Request
@@ -16,6 +17,8 @@ from orchestrator.services.completion import START_REFUSED_ERROR_TYPE
 
 
 DURABLE_COMPLETION_HTTP_ERROR = "_completion_http_error"
+#: Half of the 60 s after which an agent gives up on its completion call.
+SLOW_COMPLETION_SECONDS = 30.0
 #: Lane fences and transport fields: never part of the admitted payload.
 _COMPLETION_TRANSPORT_FIELDS = frozenset(
     {
@@ -121,6 +124,32 @@ async def run_persisted_completion_workflow(
 
 
 async def complete_job(
+    request: Request,
+    job_id: str,
+    body: JobCompleteRequest,
+    *,
+    dependencies: JobCompletionDependencies,
+    _authorized: bool = False,
+) -> Any:
+    """Run :func:`_complete_job` and say so when the caller waited for long."""
+
+    started = time.monotonic()
+    try:
+        return await _complete_job(
+            request, job_id, body, dependencies=dependencies, _authorized=_authorized
+        )
+    finally:
+        seconds = time.monotonic() - started
+        if seconds > SLOW_COMPLETION_SECONDS:
+            dependencies.logger.warning(
+                "The completion call of job %s took %.0f s; an agent without a "
+                "lease gives up after 60 s and reports again",
+                job_id,
+                seconds,
+            )
+
+
+async def _complete_job(
     request: Request,
     job_id: str,
     body: JobCompleteRequest,

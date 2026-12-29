@@ -1,6 +1,6 @@
 """The one-time notice an agent gets after its workspace was restored or kept.
 
-``shared.workspace_restore_notice`` holds the two texts and picks one from a
+``shared.workspace_restore_notice`` holds the texts and picks one from a
 job's ``context.workspace_restore``. The orchestrator side turns a pending
 notice into the two keys an agent reads and maps a delivery key the agent
 recorded back to its notice id.
@@ -21,6 +21,8 @@ from shared.workspace_restore_notice import (
     GIT_NOTICE,
     KEPT_NOTICE,
     RESTORED_NOTICE,
+    SAVED_COPY_NOTICE,
+    VOLUME_NOTICE,
     workspace_notice,
 )
 
@@ -42,6 +44,12 @@ def test_texts_are_verbatim():
         "shell tabs, IDE terminals and browser sessions were stopped. Start "
         "again what you still need."
     )
+    assert VOLUME_NOTICE == (
+        "Your workspace was asleep. The files in your home folder are as you "
+        "left them. Processes you started, shell tabs, browser sessions and "
+        "packages installed outside the home folder are gone. Start again "
+        "what you still need, and reinstall a package if a command is missing."
+    )
 
 
 def test_notice_selection():
@@ -59,6 +67,9 @@ def test_notice_selection():
     assert workspace_notice(
         {"notice_pending": True, "notice_id": NOTICE_ID, "source": "kept"}
     ) == (NOTICE_ID, KEPT_NOTICE)
+    assert workspace_notice(
+        {"notice_pending": True, "notice_id": NOTICE_ID, "source": "volume"}
+    ) == (NOTICE_ID, VOLUME_NOTICE)
 
 
 @pytest.mark.parametrize(
@@ -88,7 +99,7 @@ def test_a_notice_without_a_source_is_the_restored_one():
 def test_the_git_notice_text():
     assert GIT_NOTICE == (
         "Your workspace was rebuilt from the Git repository. Files that were "
-        "committed and pushed are back. Files that were never committed, "
+        "committed and pushed are back. Files that were never pushed, "
         "processes, shell tabs and installed packages are gone. Start again "
         "what you still need."
     )
@@ -107,6 +118,32 @@ def test_the_git_notice_text():
         "workspace_notice": GIT_NOTICE,
         "workspace_notice_id": NOTICE_ID,
     }
+
+
+@pytest.mark.parametrize(
+    ("restore", "store", "said"),
+    [
+        ({"saved_copy": True}, "available", GIT_NOTICE + SAVED_COPY_NOTICE),
+        # The next save leaves it where it is.
+        ({"saved_copy": True}, "capturing", GIT_NOTICE + SAVED_COPY_NOTICE),
+        # The retention sweep deleted it.
+        ({"saved_copy": True}, "gc_deleted", GIT_NOTICE),
+        ({"saved_copy": True}, "deleted", GIT_NOTICE),
+        ({"saved_copy": True}, None, GIT_NOTICE),
+        ({"saved_copy": False}, "available", GIT_NOTICE),
+        ({}, "available", GIT_NOTICE),
+        ({"saved_copy": True, "source": "volume"}, "available", VOLUME_NOTICE),
+    ],
+)
+def test_the_git_notice_of_a_vm_names_the_saved_copy_while_it_is_there(
+    restore, store, said
+):
+    record = {"source": "git", "notice_pending": True, "notice_id": NOTICE_ID}
+    context = {"workspace_restore": record | restore}
+    if store is not None:
+        context["snapshot"] = {"status": store}
+
+    assert pending_notice_fields(context)["workspace_notice"] == said
 
 
 def test_pending_notice_fields_are_the_two_keys_an_agent_reads():

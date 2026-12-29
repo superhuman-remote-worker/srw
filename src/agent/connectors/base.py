@@ -100,6 +100,9 @@ class RuntimeContext:
     #: How far a clone may retire pre-agent key files (``sweep``, ``own``,
     #: ``keep``; see ``agent.connectors.checkout``).
     legacy_key_files: str = "sweep"
+    #: What the execution tells each MCP server about itself with every call
+    #: (``agent.connectors.mcp.job_request_meta``).
+    request_meta: Mapping[str, str] = field(default_factory=dict)
     #: Forms whose live change waits for the next attach.
     deferred: set[str] = field(default_factory=set)
     #: A live change's ``threading.Event``: set when the change is no longer

@@ -358,6 +358,27 @@ def test_same_cluster_vm_and_cloud_init_contract() -> None:
     assert "ssh-keygen -A" not in cloud_init(rendered)
 
 
+def test_a_vm_gets_180_seconds_to_shut_down() -> None:
+    from orchestrator.services.vm_provisioner import _GUEST_SHUTDOWN_S
+    from shared.vm_resource_template import inspect_resource_template
+
+    configmap = vm_configmap(render_chart(MAIN))
+    vm = yaml.safe_load(configmap["data"]["vm-template.yaml"])
+    # The orchestrator counts with the same time before it calls a VM stopped
+    # whose guest does not answer.
+    assert vm["spec"]["template"]["spec"]["terminationGracePeriodSeconds"] == 180
+    assert _GUEST_SHUTDOWN_S == 180
+    # A creation with a network profile or resource admission reads the template
+    # with a closed list of keys, and refuses every VM of one with another key.
+    inspect_resource_template(
+        configmap["data"]["vm-template.yaml"],
+        request={"cpu_cores": 2, "memory": "4Gi", "disk_size": "20Gi"},
+        node_selector={},
+        tolerations=[],
+        storage_class="local-path",
+    )
+
+
 def test_rootdisk_names_its_volume_mode() -> None:
     """The templated rootdisk must name volumeMode, never inherit it.
 

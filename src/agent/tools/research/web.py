@@ -2,7 +2,9 @@
 
 import asyncio
 import logging
-from typing import Any, Dict, List, Literal, Optional
+import time
+from itertools import pairwise
+from typing import Any, Dict, List, Literal, Optional, Sequence
 
 from langchain_core.tools import tool
 
@@ -110,6 +112,26 @@ def _run_async(coro: Any, loop: Optional[asyncio.AbstractEventLoop] = None) -> A
     if loop is not None and loop.is_running():
         return asyncio.run_coroutine_threadsafe(coro, loop).result()
     return asyncio.run(coro)
+
+
+def _log_step_times(tool_name: str, marks: Sequence[float], sources: int) -> None:
+    """Log what one web tool call waited for.
+
+    ``marks`` are ``time.monotonic()`` values: the start, and the end of the
+    provider call, of the source registration and of the saving. The citation
+    engine logs each source's embedding on its own.
+    """
+    provider, registered, saved = (end - start for start, end in pairwise(marks))
+    logger.info(
+        "%s took %.2f s: provider %.2f s, registering %d source(s) %.2f s, "
+        "saving files %.2f s",
+        tool_name,
+        marks[-1] - marks[0],
+        provider,
+        sources,
+        registered,
+        saved,
+    )
 
 
 def _research_adapter(
@@ -386,6 +408,7 @@ def _direct_web_search(
             "exclude_domains": parsed_exclude,
             "include_raw_content": include_raw_content,
         }
+        marks = [time.monotonic()]
         fallback_annotation = ""
         try:
             provider_results = adapter.search(query, max_results, **search_kwargs)
@@ -420,6 +443,7 @@ def _direct_web_search(
             }
             for item in provider_results
         ]
+        marks.append(time.monotonic())
         if not results:
             return fallback_annotation + f"No web results found for: {query}"
 
@@ -448,6 +472,7 @@ def _direct_web_search(
                             inaccessible_sources.append((url, source_id))
                     except Exception as e:
                         logger.warning(f"Could not register web source {url}: {e}")
+        marks.append(time.monotonic())
 
         # Save web content to disk for persistence
         saved_paths: Dict[str, str] = {}
@@ -467,6 +492,9 @@ def _direct_web_search(
                         )
                         if saved_path:
                             saved_paths[url] = saved_path
+
+        marks.append(time.monotonic())
+        _log_step_times("web_search", marks, len(registered_sources))
 
         # Format output
         result = fallback_annotation + f"Web Search Results for: {query}\n"
@@ -563,6 +591,7 @@ def _extract_webpage(
         return "Error: web fetch provider not configured"
 
     try:
+        marks = [time.monotonic()]
         pages = adapter.extract(
             url_list,
             query=query,
@@ -574,6 +603,7 @@ def _extract_webpage(
             if page.failed is None
         ]
         failed = [page.url for page in pages if page.failed is not None]
+        marks.append(time.monotonic())
 
         if not results and not failed:
             return "No content could be extracted from the provided URL(s)."
@@ -598,6 +628,7 @@ def _extract_webpage(
                         registered.append((url, source_id))
                     except Exception as e:
                         logger.warning(f"Could not register source {url}: {e}")
+        marks.append(time.monotonic())
 
         # Save web content to disk for persistence (before truncation)
         saved_paths: Dict[str, str] = {}
@@ -612,6 +643,9 @@ def _extract_webpage(
                     )
                     if saved_path:
                         saved_paths[url] = saved_path
+
+        marks.append(time.monotonic())
+        _log_step_times("extract_webpage", marks, len(registered))
 
         # Format output
         output = f"Extracted Content from {len(results)} URL(s)"
@@ -711,6 +745,7 @@ def _crawl_website(
     try:
         parsed_select = _parse_comma_list(select_paths)
         parsed_exclude = _parse_comma_list(exclude_paths)
+        marks = [time.monotonic()]
         pages = adapter.crawl(
             url,
             instructions=instructions,
@@ -725,6 +760,7 @@ def _crawl_website(
             for page in pages
             if page.failed is None
         ]
+        marks.append(time.monotonic())
 
         if not results:
             return f"No pages could be crawled from: {url}"
@@ -749,6 +785,7 @@ def _crawl_website(
                         registered.append((page_url, source_id))
                     except Exception as e:
                         logger.warning(f"Could not register source {page_url}: {e}")
+        marks.append(time.monotonic())
 
         # Save web content to disk for persistence (before truncation)
         saved_paths: Dict[str, str] = {}
@@ -765,6 +802,9 @@ def _crawl_website(
                     )
                     if saved_path:
                         saved_paths[page_url] = saved_path
+
+        marks.append(time.monotonic())
+        _log_step_times("crawl_website", marks, len(registered))
 
         # Format output
         output = f"Website Crawl Results for: {url}\n"

@@ -43,6 +43,7 @@ const USER_ID = '55555555-5555-4555-8555-555555555555';
 const OTHER_USER_ID = '66666666-6666-4666-8666-666666666666';
 const DEFAULT_PROJECT_ID = '22222222-2222-4222-8222-000000000005'; // "Ada's Project" in the fixture
 const VIEWER_PROJECT_ID = '22222222-2222-4222-8222-000000000002'; // "Research": the caller only views it
+const LONG_NAME_PROJECT_ID = '22222222-2222-4222-8222-000000000001'; // "Platform"
 const NEW_THREAD_ID = '77777777-7777-4777-8777-777777777777';
 
 const MIME_TYPES = new Map([
@@ -69,12 +70,20 @@ if (!existsSync(resolve(DIST_ROOT, 'index.html'))) {
 
 /**
  * @typedef {object} Scenario
+ * @property {string} [turnStartedAt]  ISO time of the running third turn, omitted when idle
  * @property {'fixture'|'empty'|'queued1000'|'projects12'|'failing'|'html'|'missing'} legion
  * @property {Record<string, unknown>} preferences  the body of GET /api/settings/preferences
  * @property {'ok'|'refuse'} create                  POST /api/persistent/threads
  * @property {'ok'|'refuse'} defaults                POST /api/persistent/threads/preview
+ * @property {object[]} threads                      GET /api/persistent/threads
+ * @property {string} cloud                          the state of GET /api/me/cloud-root
+ * @property {string} [projectName]                  "Platform"'s name, for a long one
  */
-const DEFAULT_SCENARIO = {legion: 'fixture', preferences: {}, create: 'ok', defaults: 'ok'};
+// The line above the input at its fullest: a Container because of the Expert's
+// shell, and the offer to connect a cloud nobody connected yet.
+const DEFAULT_SCENARIO = {
+  legion: 'fixture', preferences: {}, create: 'ok', defaults: 'ok', threads: [], cloud: 'not_connected',
+};
 
 let state = freshState();
 
@@ -188,7 +197,7 @@ async function answerApi(req, res, method, pathname, query) {
     });
   }
   if (pathname === '/api/settings/preferences' && method === 'GET') {
-    return json(res, 200, state.scenario.preferences);
+    return json(res, 200, {timezone: 'Europe/Berlin', ...state.scenario.preferences});
   }
   if (pathname === '/api/users' && method === 'GET') {
     return json(res, 200, [
@@ -251,7 +260,14 @@ async function answerApi(req, res, method, pathname, query) {
     return true;
   }
   if (pathname === '/api/persistent/threads' && method === 'GET') {
-    return json(res, 200, {threads: []});
+    return json(res, 200, {threads: state.scenario.threads});
+  }
+  if (pathname === '/api/me/cloud-root' && method === 'GET') {
+    return json(res, 200, {
+      supported: true, reason: null, state: state.scenario.cloud, connector_id: null, name: 'My cloud',
+      account_id: null, granted_at: null, client_name: null, revoked_at: null, revoked_reason: null,
+      failure: null, connecting: null,
+    });
   }
   if (pathname === '/api/projects' && method === 'GET') {
     return json(res, 200, projects());
@@ -265,7 +281,9 @@ async function answerApi(req, res, method, pathname, query) {
     }
     return json(res, 200, {
       project_ids: body.project_ids ?? [],
-      workspace_backend: 'virtual',
+      workspace_backend: 'sandbox',
+      workspace_sources: {tier: 'expert_shell', template: 'builtin'},
+      workspace_template_name: 'container-full',
       datasource_ids: [],
     });
   }
@@ -300,6 +318,9 @@ async function answerApi(req, res, method, pathname, query) {
   if (pathname === '/api/datasources' && method === 'GET') return json(res, 200, []);
 
   // ---- a job dot: /jobs?job=<id> ----
+  if (pathname === '/api/scheduled-jobs' && method === 'GET') {
+    return json(res, 200, {scheduled_jobs: [], has_more: false});
+  }
   if (pathname === '/api/jobs' && method === 'GET') {
     const search = query.get('search');
     const rows = search ? [jobRow(search)].filter(Boolean) : [];
@@ -369,6 +390,34 @@ async function answerApi(req, res, method, pathname, query) {
     return json(res, 404, {detail: 'No workspace defaults'});
   }
 
+  // ---- the usage ledger: one session's cost (`ref_id`) and /settings/usage ----
+  if (pathname === '/api/usage' && method === 'GET') {
+    const one = query.has('ref_id');
+    const rows = USAGE_ROWS.map(({priced_events, ...row}) => (one ? {...row, priced_events} : row));
+    const total = rows.reduce((sum, row) => sum + row.cost_usd, 0);
+    return json(res, 200, {
+      by_category: rows,
+      total_cost_usd: total,
+      cache_hit_ratio: 0.91,
+      cloud_estimates: [],
+      available: true,
+      ...(one ? {cost: {usd: total, complete: false, priced_events: 84, events: 98}} : {}),
+    });
+  }
+  if (pathname === '/api/usage/breakdown' && method === 'GET') {
+    return json(res, 200, {available: true, group_by: query.get('group_by'), rows: usageRowsBy(query.get('group_by'))});
+  }
+  if (pathname === '/api/usage/timeseries' && method === 'GET') {
+    const days = Array.from({length: 14}, (_, i) => `2026-12-${String(i + 1).padStart(2, '0')}`);
+    return json(res, 200, {
+      available: true, group_by: query.get('group_by'), days,
+      series: usageRowsBy(query.get('group_by')).map((row, s) => ({
+        key: row.key, label: row.label, events: row.events,
+        points: days.map((day, i) => ({day, tokens: 40_000 * ((i + s) % 5), cost_usd: row.cost_usd / 14, events: 3})),
+      })),
+    });
+  }
+
   // ---- a live session: /sessions/<LIVE_THREAD_ID> ----
   const livePath = /^\/api\/(persistent\/threads|sessions)\/([0-9a-f-]{36})(\/.*)?$/.exec(pathname);
   if (livePath && livePath[2] === LIVE_THREAD_ID) {
@@ -378,14 +427,34 @@ async function answerApi(req, res, method, pathname, query) {
 }
 
 // ---------------------------------------------------------------------------
-// A live session, for the header's check (§ The header and the input): the
-// fixture's "Plan the week" session, active on the stateless lane, so the
-// chat attaches through its event stream alone and opens no WebSocket. The
-// stream is the generic `/events` answer above: it opens and stays open,
-// which is what marks the chat connected.
+// The header and composer use the fixture's "Plan the week" session on
+// the stateless lane. The chat attaches through its own event stream.
 // ---------------------------------------------------------------------------
 
+const usageRow = (category, unit, quantity, cost_usd, events, priced_events) =>
+  ({category, unit, quantity, cost_usd, events, priced_events});
+const USAGE_ROWS = [
+  usageRow('compute', 'gib-hour', 14.25, 0, 7, 0),
+  usageRow('compute', 'vcpu-hour', 7.12, 0, 7, 0),
+  usageRow('llm', 'cached-prompt-token', 1_936_000, 0.097, 28, 28),
+  usageRow('llm', 'completion-token', 18_400, 0.037, 28, 28),
+  usageRow('llm', 'prompt-token', 193_400, 0.967, 28, 28),
+];
+/** The longest names on record, and one model without a price. */
+function usageRowsBy(dim) {
+  const units = {
+    'prompt-token': {quantity: 193_400, cost_usd: 0, events: 28},
+    'cached-prompt-token': {quantity: 1_936_000, cost_usd: 0, events: 28},
+    'completion-token': {quantity: 18_400, cost_usd: 0, events: 28},
+  };
+  const names = dim === 'model'
+    ? ['muse-spark-1.3-contributor', 'openrouter/deepseek/deepseek-v4.1-flash-20261104:free']
+    : ['Research and Development Platform, Northern Region (2026/2027)', "Ada Fixture's Project"];
+  return names.map((label, i) => ({key: `${dim}-${i}`, label, events: 84, cost_usd: i ? 0 : 1.101, units}));
+}
+
 const LIVE_THREAD_ID = '00000005-0000-4000-8000-000000000008';
+const LIVE_ACTIVATION = '77777777-1111-4000-8000-000000000003';
 const LIVE_MODEL = 'claude-opus-5-5';
 const LIVE_RUNTIME_GENERATION = '99999999-9999-4999-8999-999999999999';
 /** Two finished turns, so the session shows a conversation, not the landing. */
@@ -422,6 +491,7 @@ async function answerLiveSession(req, res, method, base, rest, query) {
     });
   }
   if (base !== 'persistent/threads') return false;
+  const started = state.scenario.turnStartedAt;
   if (rest === '' && method === 'GET') {
     return json(res, 200, {
       id: LIVE_THREAD_ID,
@@ -445,16 +515,32 @@ async function answerLiveSession(req, res, method, base, rest, query) {
       thread_id: LIVE_THREAD_ID,
       permission_mode: 'read_only',
       narration_mode: 'auto',
-      turn_count: 2,
-      turn_in_flight: false,
+      turn_count: started ? 3 : 2,
+      turn_in_flight: !!started,
+      turn_started_at: started ?? null,
+      server_time: new Date().toISOString(),
       message_count: LIVE_MESSAGES.length,
       model: LIVE_MODEL,
       temperature: null,
       running_tool: null,
       pending_permissions: [],
-      event_cursor: {epoch: 0, seq: 0},
+      event_cursor: {epoch: 0, seq: started ? 1 : 0},
       replay_cursor: {epoch: 0, seq: 0},
       snapshot_source: 'durable_journal',
+    });
+  }
+  if (rest === '/submissions' && method === 'GET') {
+    return json(res, 200, {
+      cursor: 0,
+      reset: true,
+      conversation_revision: 0,
+      queue_enabled: true,
+      steer_enabled: true,
+      can_queue: !!started,
+      can_steer: !!started,
+      activation_id: started ? LIVE_ACTIVATION : null,
+      turn_id: started ? 3 : null,
+      items: [],
     });
   }
   if (rest === '/messages' && method === 'GET') {
@@ -487,7 +573,7 @@ async function answerLiveSession(req, res, method, base, rest, query) {
       reason: null,
     });
   }
-  // The session's own event stream: open, and quiet.
+  // Replay the opening covered by the snapshot on each fresh connection.
   if (rest === '/stream' && method === 'GET') {
     res.writeHead(200, {
       'Cache-Control': 'no-cache, no-transform',
@@ -495,6 +581,13 @@ async function answerLiveSession(req, res, method, base, rest, query) {
       Connection: 'keep-alive',
     });
     res.write(': fixture\n\n');
+    if (started) {
+      const params = {
+        turn_id: 3, activation_id: LIVE_ACTIVATION,
+        started_at: started, server_time: new Date().toISOString(),
+      };
+      res.write(`id: 0:1\ndata: ${JSON.stringify({method: 'turn.started', params})}\n\n`);
+    }
     return true;
   }
   return false;
@@ -602,7 +695,7 @@ function projects() {
     .filter((c) => c.project_id !== null)
     .map((c) => ({
       id: c.project_id,
-      name: c.project_name,
+      name: c.project_id === LONG_NAME_PROJECT_ID && state.scenario.projectName ? state.scenario.projectName : c.project_name,
       status: 'active',
       is_default: c.project_id === DEFAULT_PROJECT_ID,
       created_at: now,

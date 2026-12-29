@@ -215,6 +215,10 @@ tools:
   # (src/agent/tools/delegation/); every name is bound only when the expert names it
   # here AND sets delegation.enabled. Children strip this whole category.
   delegation: []
+  # The other running agents of the project: list_peers shows them
+  # (src/shared/orch_surface/peers/). Naming it here also makes this expert
+  # visible to them. Off by default; children never have it.
+  peers: []
   # Orchestrator tools - job delegation for persistent agents (src/agent/tools/orchestrator/)
   # Empty by default; persistent agents auto-load these via PersistentSession
   orchestrator: [ ]
@@ -257,7 +261,11 @@ context_management:
   keep_recent_messages: 10
   keep_window_max_tool_result_chars: 16000
   summarization_template: summarization_prompt.txt
-  reasoning_level: high  # Only injected when reasoning_method is "prompt" (gpt-oss)
+  # Reasoning of conversation summaries on a model that reads its level from
+  # the prompt (gpt-oss), and nowhere else. Every other model gets it with the
+  # request: auxiliary.summarization_reasoning_level on a dedicated auxiliary
+  # model, llm.summarization.reasoning_level without one.
+  reasoning_level: high
   max_summary_length: 20000
 
 research:
@@ -268,10 +276,15 @@ research:
     host: null
     port: null
 
-# Memory Light (RecallStore) — hybrid search memory for cross-context recall
-# See knowledge-base/knowledge/features/memory_light.md for architecture details.
+# Automatic memory (RecallStore) — DEPRECATED, off for every role since
+# 2026-12-27 (owner). A background model pulled facts out of conversations and a
+# search put the closest ones back; it never paid for itself. Off means no memory
+# store: no extraction, no recalled memories, no memory_search. Knowledge-base
+# notes, personal memory and officer memory do not depend on it. Do not build on
+# it: a memory file an expert gets as a connector takes its place,
+# knowledge-base/knowledge/features/memory_as_a_connector.md.
 memory:
-  enabled: true                    # Opt-in per config; overlays/worker.yaml turns it off for jobs
+  enabled: false
   required: false                  # When true, a memory-dependent job pauses for bounded re-dispatch instead of running blind if memory/KB fail to init (self-improvement loop sets this)
   budget_tokens: 4000              # Max tokens for memory injection per LLM call (P-4 A/B, strategy doc §14); the session overlay raises it
   max_memories_per_injection: 50   # Cap on number of memories injected; the session overlay raises it
@@ -354,6 +367,11 @@ memory:
 # Sessions inherit this true.
 knowledge_injection:
   enabled: true
+  # One list of all notes in the attached knowledge bases, a line each, and
+  # later what changed in it (agent/core/knowledge_index.py). The feed brings notes
+  # that sound like the message; the list also shows the ones that do not, such
+  # as a rule about how the user wants something done. Only Sessions read it.
+  index: true
 
 # Auxiliary LLM — unified support task system for background LLM tasks.
 # Handles memory extraction, knowledge curation, and other support tasks
@@ -372,10 +390,14 @@ auxiliary:
   # Per fold-call budget for conversation summarization (each pass is one
   # bounded call — src/agent/core/summarizer.py)
   summarization_call_timeout: 240
-  # Reasoning for the summarization calls of a dedicated aux model; the other
-  # tasks keep the model's level. "off" = the family's off switch, else its
-  # lowest effort; null = same level as the other tasks. Quote it: a bare
-  # off is a YAML boolean. Those calls also use the family's sampling from
+  # Reasoning of the helper tasks on a dedicated aux model: memory extraction,
+  # knowledge curation, titles, citation checks. One level for all of them,
+  # clamped to what the model's family offers, like llm.reasoning_level.
+  # "off" = the family's off switch, else its lowest effort; null = send none.
+  # Quote it: a bare off is a YAML boolean.
+  reasoning_level: high
+  # The same for the summarization calls, which have their own level; null =
+  # the level above. Those calls also use the family's sampling from
   # model_config_matrix.yaml, not `temperature` above.
   summarization_reasoning_level: "off"
   tasks:

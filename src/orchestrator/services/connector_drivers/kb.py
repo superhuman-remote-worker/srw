@@ -47,6 +47,8 @@ from shared.native_kb import NATIVE_PROJECT_CONFIG_KEY, native_kb_project_id
 
 
 class KnowledgeBaseDriver(DatasourceDriver):
+    never_sent = frozenset({"ssh_key"})
+
     def __init__(self) -> None:
         super().__init__(KB_SPEC)
 

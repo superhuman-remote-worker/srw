@@ -89,17 +89,30 @@ def _watch(monkeypatch, demands):
 
 
 @pytest.mark.asyncio
-async def test_watch_notifies_once_per_incident(monkeypatch):
-    other = T0 + timedelta(hours=1)
+async def test_watch_notifies_once_until_the_backlog_clears(monkeypatch):
+    """The oldest waiting turn can go away during an outage (its Session was
+    deleted or ended). That is still the same outage: no second notice."""
+    other = T0 + timedelta(minutes=10)
+    later = T0 + timedelta(hours=1)
     watch, notes = _watch(
-        monkeypatch, [_stalled(), _stalled(), _stalled(runnable_at=other)]
+        monkeypatch,
+        [
+            _stalled(),
+            _stalled(),
+            _stalled(runnable_at=other),
+            _demand(),
+            _stalled(runnable_at=later),
+        ],
     )
-    for _ in range(2):
+    for _ in range(3):
         assert await watch.run_once() is True
     notes.record_chat_executors_unavailable.assert_awaited_once_with(
         incident="2026-11-13T10:00:00+00:00", runnable=2, oldest_age_s=900.0
     )
-    await watch.run_once()
+
+    assert await watch.run_once() is False
+    notes.resolve_source.assert_awaited_once()
+    assert await watch.run_once() is True
     assert notes.record_chat_executors_unavailable.await_count == 2
     assert (
         notes.record_chat_executors_unavailable.await_args.kwargs["incident"]
@@ -261,7 +274,7 @@ async def test_record_chat_executors_unavailable_notifies_every_admin():
         assert c["subject"] == "Chat is unavailable: no agent is taking messages"
         assert c["body"] == (
             "3 chat message(s) have been waiting for 15 min and no chat executor "
-            "is working on any of them. Open Admin › Capacity and check the "
+            "is working on any of them. Open Settings › Capacity and check the "
             "srw-agent-stateless pods."
         )
 

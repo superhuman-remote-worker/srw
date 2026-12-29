@@ -518,6 +518,7 @@ DEFAULT_CREATION = [
     ("sudo_expiration_sweeper", False, None),
     ("thread_events_prune_sweeper", False, None),
     ("run_queue_reaper_loop", False, None),
+    ("reconcile_submissions", False, None),
     ("stateless_pod_deletion_cost_loop", False, "stateless-pod-deletion-cost"),
     ("SessionMemoryEffectDrain.run_drain", False, "session-memory-effect-drain"),
     # The personal memory review reuses that drain loop for its own rows.
@@ -542,6 +543,7 @@ DEFAULT_CREATION = [
     ("workspace_idle_sweeper", False, None),
     ("code_server_settings_sweeper", True, None),
     ("snapshot_gc_sweeper", False, None),
+    ("upload_retention_loop", True, None),
     ("pinned_agent_create_intent_reconciler", True, None),
     ("pinned_k8s_create_fence_gc_sweeper", True, None),
     ("imap_poll_loop", True, None),
@@ -553,11 +555,16 @@ DEFAULT_CREATION = [
     ("ro_reader_reconciler_loop", True, None),
     ("folder_grant_sweep_loop", True, None),
     ("cron_dispatcher_loop", False, None),
+    ("scheduled_jobs_loop", False, None),
+    ("sweep_loop", False, None),
     ("project_loop_sweeper_loop", False, None),
     ("stale_verification_sweeper_loop", False, None),
     ("session_wake_sweeper_loop", False, None),
+    ("officer_storage_loop", True, None),
     ("default_project_knowledge_backfill_loop", True, None),
     ("kb_reindex_sweeper_loop", True, None),
+    ("KbEmbedder.run", False, None),
+    ("KbPictureEmbedder.run", False, None),
     ("orphaned_graph_knowledge_sweep_loop", True, None),
     ("project_deletion_sweep_loop", True, None),
     ("account_retirement_sweep_loop", True, None),
@@ -570,6 +577,7 @@ DEFAULT_CREATION = [
     # The idle release worker the lifecycle tick queues to; started whatever
     # the switch says (it reads the switch per release).
     ("ContainerIdleReleaseService.run", True, None),
+    ("JobFinalSaveService.run", True, None),
     ("run_listen_loop", False, None),
 ]
 
@@ -585,6 +593,7 @@ DEFAULT_SHUTDOWN = [
     "sudo_expiration_sweeper",
     "thread_events_prune_sweeper",
     "run_queue_reaper_loop",
+    "reconcile_submissions",
     "stateless_pod_deletion_cost_loop",
     "SessionMemoryEffectDrain.run_drain",
     "MemoryReviewRuntime.run_drain",
@@ -607,6 +616,7 @@ DEFAULT_SHUTDOWN = [
     "workspace_idle_sweeper",
     "code_server_settings_sweeper",
     "snapshot_gc_sweeper",
+    "upload_retention_loop",
     "pinned_agent_create_intent_reconciler",
     "pinned_k8s_create_fence_gc_sweeper",
     "imap_poll_loop",
@@ -619,13 +629,19 @@ DEFAULT_SHUTDOWN = [
     "folder_grant_sweep_loop",
     "lifecycle_reconciler_loop",
     "ContainerIdleReleaseService.run",
+    "JobFinalSaveService.run",
     "run_listen_loop",
     "cron_dispatcher_loop",
+    "scheduled_jobs_loop",
+    "sweep_loop",
     "project_loop_sweeper_loop",
     "stale_verification_sweeper_loop",
     "session_wake_sweeper_loop",
+    "officer_storage_loop",
     "default_project_knowledge_backfill_loop",
     "kb_reindex_sweeper_loop",
+    "KbEmbedder.run",
+    "KbPictureEmbedder.run",
     "orphaned_graph_knowledge_sweep_loop",
     "project_deletion_sweep_loop",
     "account_retirement_sweep_loop",
@@ -746,6 +762,38 @@ async def test_provider_minting_off_starts_no_minted_credential_sweeper(monkeypa
     created = {e["label"] for e in recorder.created}
     assert "connector_minted_credential_sweeper" not in created
     assert "connector_lease_sweeper" in created
+    assert sorted(recorder.awaited) == sorted(created)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("answers", [False, True])
+async def test_an_audit_store_that_did_not_answer_is_connected_later(
+    monkeypatch, answers
+):
+    real_environment = _lifespan_environment
+
+    async def refused():
+        raise OSError("audit database is down")
+
+    @contextlib.contextmanager
+    def environment(*args, **kwargs):
+        with real_environment(*args, **kwargs) as world:
+            resources = world.app.state.resources
+            audit_db = _FakeStore([], "audit_db")
+            audit_db.connect = refused
+            monkeypatch.setattr(resources, "audit_db", audit_db)
+            resources.audit_store.is_available = answers
+            yield world
+
+    monkeypatch.setattr(sys.modules[__name__], "_lifespan_environment", environment)
+    recorder = _Recorder()
+    await _run_lifespan(monkeypatch, recorder)
+
+    created = {e["label"]: e for e in recorder.created}
+    assert ("connect_when_reachable" in created) is not answers
+    if not answers:
+        # Each replica serves its own reads.
+        assert created["connect_when_reachable"]["leader"] is False
     assert sorted(recorder.awaited) == sorted(created)
 
 
@@ -1152,6 +1200,12 @@ async def test_the_worker_is_started_with_the_lifecycle_loop(monkeypatch):
     assert managers[0]._snapshot is service._snapshot_service
     assert managers[0]._suspension is service._suspension
     assert managers[0]._db is service._db
+
+    # The saves of the volumes that ended jobs left use the same ones.
+    saves = created["JobFinalSaveService.run"]["arguments"]["self"]
+    assert saves._db is service._db
+    assert saves._provisioner is service._provisioner
+    assert saves._snapshots is service._snapshot_service
 
     order = recorder.awaited
     assert order.index("lifecycle_reconciler_loop") < order.index(

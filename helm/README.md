@@ -29,7 +29,7 @@ server, etc.) — see [Production install](#production-install-bring-your-own).
 | `databases.vector` | pgvector for embeddings, citations, memories | internal or external |
 | `databases.keycloak` | Dedicated Postgres for the bundled Keycloak (only relevant when `keycloak.internal: true`) | internal or external |
 | `databases.audit` | Audit trail — LLM/agent/chat traces (optional but recommended) | internal or external |
-| `databases.neo4j` | Project knowledge graph, **off by default** (`databases.neo4j.enabled`). The knowledge base runs on the Postgres store without it; Neo4j adds only the typed graph edges behind `kb_contradictions`, `kb_provenance` and `kb_unanswered`, the graph projection of note updates and deletes, and the knowledge export. `edition: community` (default) or `enterprise` (set `acceptLicense` to `"yes"` for Startup Program / commercial, or `"eval"` for non-production). | internal or external |
+| `databases.neo4j` | Project knowledge graph, **off by default** (`databases.neo4j.enabled`). The knowledge base runs on the Postgres store without it; Neo4j adds only the typed graph edges behind `kb_contradictions`, `kb_provenance` and `kb_unanswered`, and the graph projection of note updates and deletes. `edition: community` (default) or `enterprise` (set `acceptLicense` to `"yes"` for Startup Program / commercial, or `"eval"` for non-production). | internal or external |
 | `keycloak` | OIDC provider | internal or external |
 | `gitea` | Git server for agent code workspaces | internal or external |
 | `opencloud` / `nextcloud` | Cloud storage backend | one or external |
@@ -44,20 +44,27 @@ server, etc.) — see [Production install](#production-install-bring-your-own).
 For a fresh K3s server, complete [host preparation](../docs/k3s-host-preparation.md)
 first, especially on shared Fedora hosts or when volumes must use a separate disk.
 
-- **Kubernetes** 1.28+ with at least 8 vCPU / 16 GiB RAM available for the namespace
+- **Kubernetes** 1.28+ with [capacity for the selected profile and workload](../docs/getting-started.md#requirements)
 - **Ingress controller** — `nginx`, `traefik`, or another. The chart defaults to `traefik` (override via `ingress.className`). The opt-in single-origin profile supplies its own namespaced gateway instead.
 - **cert-manager** with a `ClusterIssuer` for multi-host TLS (set `ingress.tls.issuerName`). It is not required by the self-signed single-origin profile.
 - **DNS** — wildcard or per-subdomain records pointing at your ingress LB for `*.<global.domain>` (`api`, `auth`, `git`, `cloud`, `mcp`). An IP-based single-origin profile needs no DNS.
 - **Helm** 3.12+
 - **Workspace SSH Secret** `srw-vm-ssh-key` with matching `ssh-privatekey` and
   `ssh-publickey`, including for container-only installations. The generator's
-  `install.sh` creates or validates this before Helm; manual installs must supply it.
+  `install.sh` creates or validates this before Helm. Supply it for manual
+  installs unless using the [small profile](#small-profile-for-local-trials)
+  or enabling `secrets.generateMissing`.
 - **A `dockerconfigjson` pull secret** if you're pulling private GHCR images. Public images need no credentials.
+
+For knowledge base uploads, set `orchestrator.knowledgeFileMaxMb` to 1–100 MB
+(default 25, with 1 MB = 1,048,576 bytes). Allow request bodies at least that
+large at every reverse proxy in front of SRW. The nginx default is 1 MB.
+Each version of a file stays in the Git repository at full size.
 
 Optional but recommended:
 - **External Secrets Operator** + a backing store (Vault, AWS Secrets Manager, etc.) — see `externalSecrets.*`
 - **An OIDC IdP** if you don't want the bundled Keycloak (Azure AD, Google Workspace, Okta, etc.)
-- **Managed databases** for production (any standard Postgres 14+ for app + pgvector + audit; Neo4j 5+ only if you enable the optional knowledge graph)
+- **Managed databases** for production (any standard Postgres 15+ for app + pgvector + audit; Neo4j 5+ only if you enable the optional knowledge graph)
 - **CloudNativePG 1.30+ on Kubernetes 1.29+**, only if a bundled database uses
   `databases.<name>.engine: cnpg|migrating`; add the **Barman Cloud plugin**
   only for object-store backups — see
@@ -309,7 +316,101 @@ cluster as the databases it would be backing up, so one node loss takes both.
 `NOTES.txt` warns on install in both cases — no backups at all, and backups
 aimed at this release's own object store.
 
+### WAL settings for write-heavy databases (opt-in)
+
+The chart sets no WAL or checkpoint settings. CloudNativePG keeps PostgreSQL's
+defaults: `max_wal_size` is 1GB and `checkpoint_timeout` is 5min.
+
+At these defaults, a database that writes in bursts forces a checkpoint about
+every 528 MB of WAL. After each checkpoint, the first change to each page
+writes the whole page again.
+
+On the `cnpg` engine, `databases.<name>.parameters` can change three settings:
+
+- raise `max_wal_size`;
+- cap the WAL kept for a lagging replica with `max_slot_wal_keep_size`. Set it
+  well below the free space of the volume;
+- turn on `wal_compression` (`lz4`).
+
+All three apply on reload, without a restart. `databases.backup.wal.maxParallel`
+lets the archive keep up. The `statefulset` engine ignores `parameters`.
+
+For example:
+
+```yaml
+databases:
+  <name>:
+    parameters:
+      max_wal_size: "4GB"
+      # Sized for a volume of about 96Gi; keep it well below your volume's free space.
+      max_slot_wal_keep_size: "16GB"
+      wal_compression: "lz4"
+```
+
+These are examples to measure against, not recommendations for every install.
+
+**After a large cleanup, expect a second wave of WAL.** SRW removes old job
+checkpoints at a limited pace, but the vacuum that PostgreSQL runs afterwards
+has its own pace. In one measured case the cleanup deleted 7 GB at about 4 MB/s
+of WAL, and the vacuum then wrote about 6.6 GB at 12 MB/s. This happens once,
+on the first upgrade to a release that cleans up an old backlog. If your WAL
+archive is slow or the volume is small, watch the archive for an hour after the
+cleanup has finished.
+
 ---
+
+## Small profile for local trials
+
+Use [profiles/small.yaml](profiles/small.yaml) on a fresh, trusted, single-node
+K3s installation with the default `local-path` StorageClass, working NetworkPolicy
+and support for privileged FUSE workspaces. Use disposable data. Keep the node
+private and map `127.0.0.1:8443` on your host to node port `30443`. A NodePort can
+also be reachable on the node's other interfaces. The chart supplies a
+self-signed HTTPS gateway.
+
+For a complete node in one Docker container, see the [trial guide](../docs/trial.md).
+For a cluster you manage, choose a release containing the small profile and
+install its package into a new namespace. Use the profile from that same release.
+
+```bash
+version=X.Y.Z
+helm pull oci://ghcr.io/superhuman-remote-worker/charts/superhuman-remote-worker \
+  --version "$version"
+chart="superhuman-remote-worker-$version.tgz"
+tar -xOf "$chart" superhuman-remote-worker/profiles/small.yaml > small.yaml
+helm install srw "$chart" --namespace srw --create-namespace \
+  -f small.yaml --wait --timeout 30m
+```
+
+Once Helm reports success, retrieve the initial password in a private terminal.
+
+```bash
+kubectl -n srw get secret srw -o jsonpath='{.data.KC_REALM_ADMIN_PASSWORD}' | base64 --decode
+printf '\n'
+```
+
+Open <https://localhost:8443> and sign in as `srwadmin`. Keycloak imports this
+password once. A later password change in Keycloak leaves the original bootstrap
+value in the Secret. Under **Settings → Administration**, connect an account
+in **Subscriptions** or configure a provider such as OpenRouter in **Models**.
+Choose a tool-capable model for both chat and auxiliary. See [Models](../docs/models.md).
+
+The profile keeps the bundled databases, Keycloak, Gitea, Garage, SearXNG, MCP
+and subscription proxy. It uses no cloud folder provider, starts one stateless
+executor and allows up to three on-demand agents with no reserved slots.
+It skips image prewarming and starts with no warm agent. With a zero minimum,
+idle agents can remain after a job finishes. Jobs default to `container-minimal`.
+Sessions use virtual workspaces by default and can start a container for
+shell tools. The profile reduces requests and PVC sizes while retaining
+the usual resource limits. In the [Docker trial](../docs/trial.md#host-sizing)
+this profile ran one light job alongside a chat on 2 vCPU and 4 GiB RAM.
+Two simultaneous jobs with that chat ran on 2 vCPU and 6 GiB RAM.
+Check the node's allocatable capacity and other workloads before installing
+on a shared cluster.
+
+Keep the same profile, release name, namespace and Secrets across upgrades.
+Back up the data and Secrets together. A fresh offline `helm template` render
+cannot look up the stored credentials and generates new ones.
 
 ## Quick start (evaluation, single command)
 
@@ -341,10 +442,10 @@ see [Secret schema](#secret-schema). No test accounts are created.
 
 After install, follow the printed `NOTES.txt` to back up the encryption key.
 
-Jobs and sessions are refused until chat, auxiliary, embedding (4096-dim) and
-rerank models are configured. One OpenRouter API key covers all four: seed it
-with `llm.seed` or add it under **Settings → Administration → Models** after
-login. See [Models](../docs/models.md).
+Jobs and Sessions need chat and auxiliary models. One tool-capable model can
+fill both roles. Add embedding and rerank models for features that require
+them. Connect a subscription, seed a provider with `llm.seed` or add one under
+**Settings → Administration → Models** after login. See [Models](../docs/models.md).
 
 ---
 
@@ -481,7 +582,8 @@ Edit at minimum:
 - `databases.{postgres,vector}.externalHost` / `externalDb` → your managed
   Postgres and pgvector (user and password come from the Secret);
   `databases.keycloak.externalUrl` only with the bundled Keycloak
-- `llm.seed` → the Secret holding your OpenRouter key (or set
+- `llm.seed` → the Secret holding your model provider key, for example
+  OpenRouter, or your own model server under `systemEndpoints` (or set
   `llm.seed.enabled: false` and add models in Settings → Administration →
   Models)
 - `keycloak.externalIssuerUrl` → your IdP issuer URL
@@ -590,9 +692,24 @@ secrets:
     POSTGRES_PASSWORD: "..."
 ```
 
-Model provider keys do not go into `secrets.values`. In this mode
-`llm.seed.systemApiKeys.<provider>.value` accepts them inline; see
-[Models](../docs/models.md) for the complete OpenRouter seed.
+The [small profile](#small-profile-for-local-trials) also sets
+`secrets.generateMissing: true`. This requires `secrets.create: true` without
+an existing application Secret or External Secrets Operator. It fills in
+missing database, Keycloak, Gitea, MCP and subscription proxy credentials.
+An explicit nonempty `secrets.values` entry wins, followed by the stored value
+and finally a generated value. The database superuser passwords stay in their
+own Secret. The session signing key is also separate and supports either
+`sessionRouter.jwtSecret` or `sessionRouter.jwtSecretName` as an override.
+
+If `secrets.existingVmSshKeySecret` is empty, a one-time Job in the orchestrator
+image generates both halves of an Ed25519 workspace key together. Its service
+account can read and patch only the named SSH Secret. The Job makes that Secret
+immutable, and the next upgrade removes the Job's permissions. Protect access
+to both Kubernetes Secrets and Helm's stored release manifests.
+
+Keep provider keys out of `secrets.values`. Prefer a dedicated Secret referenced
+by the seed or enter the key after login. See [Models](../docs/models.md) for
+the complete OpenRouter seed.
 
 ### Secret schema
 
@@ -1135,11 +1252,16 @@ workspace:
 | `workspace.defaults.vm` | `""` | The name of a `backend: vm` WorkspaceTemplate in Catalog `shared`; empty means `vm-full` |
 | `workspace.defaults.network` | `internet-only` | The network tier of a Job or Session when neither it nor its Project chooses one. It must name a tier in `workspace.networkPolicy.tiers`, or the render fails |
 
-- **The shipped values change nothing.** Jobs get a container with the
+- **What the shipped values give.** Jobs get a container with the
   installation image and sizes (through `container-full`); Sessions get
-  `virtual`. The image pulls as before too: `Always` for a `latest` tag without
-  a digest, `IfNotPresent` for a pinned tag or a digest, whatever
-  `image.workspace.pullPolicy` says.
+  `virtual`, or a container when their Expert has shell tools and the user may
+  use both (see [Which Sessions leave
+  Virtual](../examples/manifests/container-workspace-templates.md#which-sessions-leave-virtual)).
+  The built-in templates use `Always` for a `latest` tag without a digest and
+  `IfNotPresent` for a pinned tag or digest. Set `workspace.builtinTemplates.pullPolicy`
+  to override both. The orchestrator uses `agent.resources.requests` for
+  on-demand agents. The stateless executor inherits these resources unless
+  `agent.stateless.resources` is set.
 - **A template name must exist in the shared Catalog** with the matching
   backend. Any template there works, not only a built-in, so you can point every
   container at your own image without forking the chart.
@@ -1176,13 +1298,38 @@ workspace:
 
 ---
 
+## Stateless executors: health and alarms
+
+With `agent.stateless.enabled` (the default), a pool of executor Pods answers
+chat messages. Two values say when a waiting message becomes an alarm; both
+are measured from the oldest message that could run now:
+
+| Value | Default | Environment variable (orchestrator) | What happens |
+|---|---|---|---|
+| `agent.stateless.chatStallAlarmSeconds` | `300` (at least `60`) | `STATELESS_CHAT_STALL_ALARM_S` | No executor works on anything and the message has waited this long: every administrator gets one notification, "Chat is unavailable: no agent is taking messages", and Cockpit says so under the message in the tab that sent it. The notification resolves itself once no message has waited that long |
+| `agent.stateless.sessionQueuedAgeAlarmSeconds` | `60` (above `0`) | `STATELESS_SESSION_QUEUED_AGE_ALARM_S` | The message has waited this long, also while the pool is only busy: the orchestrator logs `oldest runnable stateless session turn is … old`, at most about once an hour. If it returns often, the pool is too small (`agent.stateless.replicas` or `agent.stateless.autoscaling`) |
+
+An executor whose claim loop ends while the Pod is not shutting down can take
+no more work. Its `/health` answers `503` with `"status": "unhealthy"` and
+`"executor": "stopped"`, and the process exits so that Kubernetes restarts the
+container. The reason is in the log of the ended container, on or before the
+line `stateless turn executor loop ended outside shutdown`:
+
+```bash
+kubectl -n srw get pods -l app.kubernetes.io/component=agent-stateless
+kubectl -n srw logs <pod> -c agent --previous
+```
+
+---
+
 ## Idle release for container workspaces (preview)
 
 A container workspace keeps its Pod for as long as its Job or Session lives,
 also while it only waits for a person. With idle release on, SRW saves such a
-workspace to the snapshot store, releases its Pod, and brings the workspace
-back when the work goes on. It is off by default and it is a preview: run it
-on a test installation before you turn it on where people work.
+workspace to the snapshot store, or leaves its files on its volume, releases
+its Pod, and brings the workspace back when the work goes on. It is off by
+default and it is a preview: run it on a test installation before you turn it
+on where people work.
 
 ```yaml
 orchestrator:
@@ -1193,6 +1340,7 @@ orchestrator:
 
 | Key | Shipped value | Meaning |
 |---|---|---|
+| `orchestrator.knowledgeFileMaxMb` | `25` | Largest knowledge file to write or move in MB (1 to 100). Every version stays in the repository at full size. |
 | `orchestrator.containerIdleRelease.enabled` | `false` | Release container workspaces that wait for a person |
 | `orchestrator.containerIdleRelease.waitMinutes` | `15` | Minutes a workspace stays warm after the wait starts, or after the last IDE or SSH connection ends, whichever is later |
 | `orchestrator.containerIdleRelease.maxFailuresPastMark` | `5` | How many passes of a Session's release may fail after its processes were stopped before the release is held |
@@ -1209,16 +1357,24 @@ A change of these values replaces the orchestrator Pods.
 
 **What is never released.**
 
-- A workspace with a volume (`workspace.pvcEnabled`), and a VM workspace.
-- A pinned Session, and an officer or conference Session.
+- A VM workspace.
+- A Job whose work is not finished: its last report is not finished or is
+  parked, an action on the Job still runs, or a worker still has the Job. This
+  holds with `orchestrator.completionCommandsEnabled` on or off.
+- A pinned Session, including a legacy commissioned officer or conference.
+  A named officer's wake check and worker follow the ordinary Job rules.
 - A workspace with an open IDE or SSH connection, and a Job's workspace while
-  a sub-job that shares its Pod runs.
-- A workspace whose home folder is larger than `s3.snapshotMaxSizeGb`, and a
-  Session whose home folder holds an entry the snapshot cannot read.
+  a sub-job that shares its Pod has not finished, also when that sub-job is
+  paused or waits itself.
+- A workspace without a volume whose home folder is larger than
+  `s3.snapshotMaxSizeGb`, and a Session without a volume whose home folder
+  holds an entry the snapshot cannot read.
 - A Session whose page is open in a browser. The open page keeps the Session
   awake; its wait starts when the page is closed or its computer goes to
   sleep.
-- Any workspace while the snapshot store does not answer or refuses writes.
+- A Session with follow-ups that still wait to be sent.
+- Any workspace without a volume while the snapshot store does not answer or
+  refuses writes.
 
 **What a release keeps.** SRW stops the workspace's processes, saves the home
 folder (`/home/agent-host`) to the snapshot store, checks the archive, and
@@ -1226,6 +1382,9 @@ only then removes the Pod. The archive holds the home folder and nothing
 else. Running processes are not kept, and neither are packages installed
 outside the home folder. The contents of `node_modules` folders and Python
 bytecode caches are left out, as are the credential files SRW manages itself.
+For a workspace on a volume (`workspace.pvcEnabled`) nothing is copied: only
+the Pod goes, and the volume stays with every file of the home folder. What was
+installed outside the home folder is lost there too.
 
 **What brings a workspace back.**
 
@@ -1238,23 +1397,46 @@ bytecode caches are left out, as are the credential files SRW manages itself.
 
 Approve, Cancel and Delete work on a Job whose workspace is asleep, and End
 and Delete on such a Session, without starting the workspace first.
-The agent is told once that its workspace was restored, or that its processes
-were stopped while its files were kept.
+The agent is told once that its workspace was asleep or was restored, or that
+its processes were stopped while its files were kept.
 
 **The snapshot at the end of a Job.** SRW also saves a Job's home folder to
 the snapshot store when the Job completes, fails or is cancelled, with idle
-release on or off. The Job's IDE opens from that snapshot later. Approve of a
-Job on the default lane whose workspace still runs does not take one yet: its
-Pod is removed a few minutes later without a final snapshot. A Job that was
-asleep when it was approved keeps the snapshot of its release.
+release on or off. The Job's IDE opens from that snapshot later, until the
+period for ended Jobs is over: `s3.snapshotRetentionDays` (90 by default) after
+the Job's end, or the number of days that an admin saved in the Cockpit. The
+Job's panel shows the date. The snapshot of a Job that is not finished is kept
+whatever its age. Approve of a Job on the default lane that has no volume and
+whose workspace still runs does not take one yet: its Pod is removed a few
+minutes later without a final snapshot. A Job without a volume that was asleep
+when it was approved keeps the snapshot of its release.
+
+**The volume at the end of a Job.** The volume of a Job is deleted only after
+its files are in the snapshot store, however the Job ends and whether it was
+asleep or not. Where that did not happen during the end, for example because
+the Job was asleep, the orchestrator does it a little later from a small Pod
+on the volume (`workspace-save-…`), for two Jobs at a time. When a save fails,
+the volume stays and the save is tried again; see
+[The volume of an ended Job stays](../docs/troubleshooting.md#the-volume-of-an-ended-job-stays).
+Deleting the Job deletes the volume without a save. Without a configured
+snapshot store there is nowhere to save to, and the volume is deleted when the
+Job ends. `orchestrator.jobFinalSave.enabled: false` turns only the later saves
+off: a Job that ends while its Pod runs is still saved and its volume deleted, and
+the other volumes stay. Volumes that wait for a save count against
+`workspace.resourceQuota`, so while the saves are off or the store is down they can
+use it up, and new workspaces cannot start.
+
+When that snapshot of a Job without a volume cannot be taken, SRW keeps the
+workspace: see [below](#a-finished-job-whose-files-could-not-be-saved).
 
 **When a workspace comes from Git instead.** Resume of a Job that failed or
 was cancelled does not use that snapshot: the Job gets a new workspace from
-its Git repository. The IDE of an ended Job opens from the Git repository
+its Git repository, unless its volume has not been deleted yet: then it goes on
+with the files on it. The IDE of an ended Job opens from the Git repository
 when the Job has no snapshot that can be used. In both cases files that were
-never committed are missing, and SRW says so. The agent is told at the
+never pushed are missing, and SRW says so. The agent is told at the
 Resume, the Job's panel shows **Workspace rebuilt from Git on …**, the IDE
-shows **Opened from the Git repository. Files that were never committed are
+shows **Opened from the Git repository. Files that were never pushed are
 missing.**, and the API carries it in `workspace_restored_from` and
 `git_fallback` (see [API](../docs/api.md#follow-and-control-a-job)).
 
@@ -1292,7 +1474,20 @@ until a try works. A permanent Delete with force ends the Session.
   archive SRW stores; a home folder larger than that is not released. The
   bundled Garage keeps every snapshot on one volume of
   `garage.dataStorageSize` (20Gi by default): size it for the snapshots you
-  keep.
+  keep. Those of an ended Job are kept for `s3.snapshotRetentionDays` days (90
+  by default), those of an ended Session for ever, until an admin sets other
+  periods in the Cockpit. `0` keeps them for ever; in earlier versions it
+  removed them at the next clean-up. The period starts at the latest of three
+  times: when the snapshot was made, when the store got it, and the end of the
+  Job or of the Session, with the clean-up of its workspace. For a failed or
+  cancelled Job the last change of its record counts, which can be later than
+  its end. The period of Sessions also covers
+  the snapshots of Sessions on a volume or a VM. Only a Session without a volume
+  can then no longer be resumed; one on a volume comes back with its files.
+- Give each installation a bucket of its own. Snapshots of a Job that the
+  installation has no record of count as those of a deleted Job and are removed
+  after the same period, so two installations with one bucket remove each
+  other's. Those of a Session without a record stay.
 - The store's key must be allowed to read, write and delete objects and to
   list the bucket. On AWS S3 that is `s3:GetObject`, `s3:PutObject` and
   `s3:DeleteObject` on the bucket's objects and `s3:ListBucket` on the
@@ -1303,26 +1498,102 @@ until a try works. A permanent Delete with force ends the Session.
   small object, `probes/idle-release-write-check`: on a bucket with
   versioning each check leaves a version and a delete marker, and a key that
   may not delete stops every release.
-- Leave `orchestrator.completionCommandsEnabled` off. A completion command
-  does not yet wait for, or wake, a workspace that is being released.
-- With `workspace.pvcEnabled: true` new workspaces get a volume, and idle
-  release never releases those. A workspace released without a volume comes
-  back without one, also after `workspace.pvcEnabled` was turned on.
+- With `orchestrator.completionCommandsEnabled` on, a report that is parked
+  keeps its Job awake until an administrator unparks or force-resolves it.
+  Both work only while the setting is on. If you turned it off with such a
+  report left over, turn it on again to resolve it.
+- With `workspace.pvcEnabled: true` new workspaces get a volume. A workspace
+  released without a volume comes back without one, also after
+  `workspace.pvcEnabled` was turned on.
+- `workspace.idlePodReleaseSeconds` (a day) leaves the waiting Jobs on a volume
+  to idle release while that is on. A Job whose release is refused again and
+  again therefore keeps its Pod, also after a day. See
+  [A workspace does not go to sleep](../docs/troubleshooting.md#a-workspace-does-not-go-to-sleep)
+  for how to find it.
 - If you keep volumes on, also set
   `orchestrator.workspaceCleanupReconciliationEnabled: true`. With it off,
   nothing removes a workspace Pod that is being deleted, for example by a
   node drain or an eviction. A Job that waits for a review on such a Pod
-  fails when it is resumed, and its volume is deleted with the files on it.
+  fails when it is resumed.
 
-**Switching it off.** No new release begins. A release that has begun is
-finished, or cancelled if it had not stopped anything yet. Workspaces that
-are asleep still come back.
+**Switching it off.** No new release begins. A Session's release that has begun
+is finished, or cancelled if it had not stopped anything yet; a Job's is closed
+at the Job's next wake. Workspaces that are asleep still come back.
+
+**Before you go back to an earlier version** that does not put workspaces on a
+volume to sleep, wake every one that is asleep on a volume: a Session with a
+message or an SSH connection, a Job by opening its IDE or with Resume. Then
+switch idle release off before they fall asleep again, look once more, and wake
+what is still shown as asleep or as pausing: that works with idle release off
+too. Do not end the Sessions instead: an earlier version cannot resume a Session
+that was ended while it slept on a volume. The volumes of ended Jobs that still
+wait for their save stay where they are: the earlier version neither saves nor
+deletes them. Delete of a Job that slept, or lost its Pod to
+`workspace.idlePodReleaseSeconds`, answers 503 there for as long as its claim
+`pvc-workspace-<first 12 characters of the Job's id>` exists. A Pod
+`workspace-save-<first 12 characters of the Job's id>` whose save was running
+stays there too and holds the volume; remove those Pods in the namespace of the
+workspaces with `kubectl delete pod -l srw/save-for-job`.
 
 **When something looks wrong.** See
 [A workspace does not go to sleep](../docs/troubleshooting.md#a-workspace-does-not-go-to-sleep),
+[The storage of a workspace is gone or was replaced](../docs/troubleshooting.md#the-storage-of-a-workspace-is-gone-or-was-replaced),
 [A Job shows "Workspace start needs attention"](../docs/troubleshooting.md#a-job-shows-workspace-start-needs-attention)
 and
 [The IDE says it opened from the Git repository](../docs/troubleshooting.md#the-ide-says-it-opened-from-the-git-repository).
+
+### A finished Job whose files could not be saved
+
+When a Job completes, fails or is cancelled, SRW saves its home folder to the
+snapshot store and deletes its workspace. If the snapshot fails twice, or the
+store does not take a small test object, or the workspace does not answer, the
+workspace is **kept**, with idle release on or off. The Job's status does not
+change and its end does not wait. This is about a Job without a volume. Of a Job
+on a volume only the volume is kept, for as long as it takes: see
+[The volume of an ended Job stays](../docs/troubleshooting.md#the-volume-of-an-ended-job-stays).
+
+SRW tries again after 5 and 30 minutes, 2 and 8 hours, and then once a day,
+one workspace at a time. Once the files are saved the workspace is deleted.
+After `workspace.unsavedKeepDays` (default `7`) it is deleted unsaved; with `0`
+it is kept until the Job is deleted. Deleting the Job always deletes it.
+
+The Job's panel shows **Files not saved**, the reason, the next try and until
+when the workspace is kept; the API has it in `workspace_lifecycle` (see
+[API](../docs/api.md#follow-and-control-a-job)). Resume of such a Job is
+refused, because a new workspace would replace the kept one, and makes the
+next try due at once. The person can choose there to resume without these
+files: the kept workspace is deleted and the Job starts again from Git.
+
+A kept workspace goes on using its CPU, memory and disk, and its hours go on
+being recorded. With a snapshot store that stays broken, every Job that ends
+adds one, so repair the store first when the cluster fills up. Without a
+snapshot store nothing is saved and nothing is kept.
+
+---
+
+## Queue and Steer in Sessions
+
+A person can send a message while a Session's turn is still running.
+`orchestrator.sessionComposer` decides what they can do with it:
+
+```yaml
+orchestrator:
+  sessionComposer: "queue"
+```
+
+| Value | What people get |
+|---|---|
+| `"off"` (shipped) | A message sent during a turn waits until the turn ends, as before 0.7.0 |
+| `"queue"` | **Queue**: follow-ups wait as editable text and start one after the other once the Session is idle. Until one starts, it can be edited or removed |
+| `"steer"` | Queue, and **Steer**: text that the agent reads during the running turn, after its current tool calls |
+
+- **On an upgrade, set `"queue"` first**, and `"steer"` once every executor
+  Pod runs the new release (0.7.0 or later). An older executor cannot take a
+  steer, and can leave a Session's queue paused until someone chooses
+  **Resume queue**.
+- **Setting it back to `"off"` loses nothing.** No new follow-ups are
+  accepted, and the ones already queued are still delivered.
+- Changing the value restarts the orchestrator Pods.
 
 ---
 
@@ -1490,7 +1761,10 @@ matches the chart's `appVersion`, which exists only for released charts.
 startup receipts for Jobs and stateless Sessions. Scheduling waits do not spend
 readiness, image-pull or SSH budgets. The exact Pod's scheduling transition starts
 immutable budgets; authenticated Ready settles the receipt. An expired budget
-leaves an attention state with normal Cancel/End controls. A Job whose workspace
+leaves an attention state with normal Cancel/End controls. A Job's workspace
+that ran out of time is replaced on the same volume without a person, at most
+`workspace.startRetries` times (default `2`) per start of the Job; after that
+the Job waits in attention for a Resume or a Cancel. A Job whose workspace
 container exits on its own before its first Ready gets that attention at once,
 with the exit code (`container_exited`); a container the cluster stopped
 (for example `OOMKilled`, an evicted Pod or `ContainerStatusUnknown`) still waits for the budget. A Job's execution
@@ -1874,6 +2148,11 @@ environment and selected Secret items were fixed when they were created.
 
 The chart `fail`s at render time on each of these rather than shipping a pod that crash-loops.
 
+The gateway's NetworkPolicy admits the ingress controller from the namespace `traefik`. K3s runs
+its bundled Traefik in `kube-system`, so set
+`sshGateway.networkPolicy.edgeNamespaceSelector.matchLabels` to
+`kubernetes.io/metadata.name: kube-system` there.
+
 ### Doors
 
 `/api/ssh/attach` (the WSS transport) rides the existing API ingress at Traefik
@@ -2136,6 +2415,9 @@ administrator uses `KEYCLOAK_ADMIN_USER` and `KEYCLOAK_ADMIN_PASSWORD`.
 
 ## Upgrade
 
+If this upgrade introduces migration `0639`, read the
+[MCP tool selection steps](#mcp-tool-selection) before running Helm.
+
 ```bash
 helm upgrade srw oci://ghcr.io/superhuman-remote-worker/charts/superhuman-remote-worker \
   --version <new-version> \
@@ -2144,6 +2426,69 @@ helm upgrade srw oci://ghcr.io/superhuman-remote-worker/charts/superhuman-remote
 
 The chart preserves `APP_ENCRYPTION_KEY` across upgrades when `secrets.create=true`
 via `lookup`. ESO mode reads from Vault on each refresh interval.
+
+### MCP tool selection
+
+Migration `0639` gives existing connectors **All available tools**.
+[Tool selection](../docs/concepts.md#choosing-mcp-tools) takes effect at
+deployment where MCP is enabled. There is no separate activation switch.
+An older agent can already hold credentials, and a managed server pod can
+outlive an upgrade of the orchestrator.
+
+1. Back up the application database. Pause new MCP assignments and connector
+   edits. Record active jobs and sessions so you can resume them. Drain
+   workers and retire persistent agents that use the old code.
+2. Deploy the migration, orchestrator, agents, managed MCP front and Cockpit
+   together. Replace any serving managed pods still using the old front.
+   Verify the running image digests and that agents receiving MCP connectors
+   advertise `mcp_tool_selection_v1`.
+3. Resume the recorded work with fresh bindings. On a test connector,
+   remove one tool and keep another. Within 30 seconds, verify that the
+   removed name disappears from new model tool definitions and a call
+   cannot reach the server. Check that the retained tool still works.
+   Reopen assignments and edits after verification.
+
+**Recovery.** Keep readers that enforce the saved selections in service.
+Before exchanging readers, pause edits and new deliveries, drain affected
+agents and retire their leases. This read-only query finds restricted
+connectors, including those with zero tools, and missing policy rows.
+
+```sql
+SELECT d.id, d.type, p.mode, p.revision
+FROM datasources d
+LEFT JOIN mcp_tool_selections p ON p.connector_id = d.id
+WHERE p.mode IS DISTINCT FROM 'all';
+```
+
+Any result rules out a reader that would expose all tools. An empty result
+alone does not establish schema compatibility. Preserve owners' choices and
+[fix forward](../docs/versioning.md#before-you-upgrade) if the earlier
+release cannot enforce them or read the migrated schema.
+
+### Settings that restart the stateless executors
+
+The stateless executors (`agent.stateless`) take most of their configuration
+with each unit of work, so a changed value usually reaches the next message or
+Job without a restart, and Reloader leaves the pool alone on purpose. A few
+settings are read once, when an executor starts. A `helm upgrade` that changes
+one of them replaces the pool the way a new image does: new Pods come up
+first, and a busy executor finishes its unit within
+`agent.stateless.shutdownTimeoutSeconds`.
+
+| Settings | Values |
+|---|---|
+| Audit | `agent.auditFullToolIo`, `agent.auditSynchronousCommit` |
+| Retries and provider outages | `agent.stateless.worker.errorBackoffSeconds`, `llm.keyCooldownSeconds`, `llmOutage.ceilingSeconds` |
+| Databases and Git | host, port, name and `sslMode` of the `databases.*` entries for the app, vector and audit databases, `agent.dbPool.app`, `checkpointer.backend`, the Neo4j and Gitea addresses |
+| Switches | `orchestrator.completionCommandsEnabled`, `agent.configDbOverridesEnabled`, `agent.appGuideBreakGlassDisabled`, `agent.productCapabilitiesToolEnabled`, `vm.mode` |
+| Logging | `logLevel`, `logFormat`, `llm.debugCodexRawResponse`, `llm.codexRawDumpDir` |
+
+A changed key in the Secret (a rotated database password, for example) is not
+seen by the chart. Restart the pool by hand after it:
+
+```bash
+kubectl -n srw rollout restart deployment -l app.kubernetes.io/component=agent-stateless
+```
 
 ### Bundled Postgres: SRW's role stops being a superuser
 
@@ -2202,8 +2547,8 @@ templates, not tested).
 ### Neo4j is off by default (0.2.0)
 
 Since 0.2.0 `databases.neo4j.enabled` defaults to `false`: the knowledge base
-runs on the Postgres store, and Neo4j adds only the typed graph edges, the
-graph projection of note updates and deletes, and the knowledge export. Since
+runs on the Postgres store, and Neo4j adds only the typed graph edges and the
+graph projection of note updates and deletes. Since
 0.6.1 a note's linked notes come from the Postgres store as well.
 
 An install that ran the bundled Neo4j only because of the old default loses
@@ -2337,7 +2682,8 @@ After the upgrade:
   installed outside its home folder are not in it.
 - **The orchestrator mounts a scratch volume for snapshot archives**
   (`orchestrator.snapshotTmp.sizeLimit`), an `emptyDir` on the node's disk.
-  Its limit is the larger of 32Gi and three times `s3.snapshotMaxSizeGb`.
+  Its limit is the larger of 32Gi and three times `s3.snapshotMaxSizeGb`
+  (five times now, see below).
   Every capture and restore that runs at the same time shares it, and the
   kubelet evicts the orchestrator Pod when the volume grows past the limit.
   Raise the limit if you raised `s3.snapshotMaxSizeGb` and many Jobs end
@@ -2353,6 +2699,80 @@ After the upgrade:
   to the workspaces that exist.
 - **Idle release is off.** See
   [Idle release for container workspaces](#idle-release-for-container-workspaces-preview).
+
+### Before you upgrade to 0.7.0
+
+The [release notes](../docs/release-notes/v0.7.0.md#before-the-upgrade) hold the whole
+list. The points that cannot be undone, or that stop something until you act:
+
+- **Back up the databases.** 0.6.1 does not start on a database that 0.7.0 has migrated: see
+  [Going back to 0.6.1](#going-back-to-061).
+- **Pass your values file with `-f`.** `--reuse-values` keeps the image versions of 0.6.1.
+- **Unused uploads are deleted** when the new orchestrator starts. Set
+  `orchestrator.uploadRetentionDays: 0` in the same upgrade to keep them.
+- **Email connectors.** A mail server's certificate is now checked, and jobs, automations
+  and officers only write drafts until you choose their **Mail delivery**.
+- **A proxy in front of SRW** has to accept uploads of `orchestrator.knowledgeFileMaxMb`
+  (25 MB) for files in knowledge bases.
+- **Keep the embedding model** until all agent Pods run 0.7.0. Changing it makes SRW build new
+  vectors for all notes.
+
+#### Going back to 0.6.1
+
+`helm rollback` alone reports success, but the 0.6.1 orchestrator then stops at every start with
+`applied but missing on disk: […]`. This order works for the bundled databases, with a
+`pg_dump -Fc` of each made before the upgrade:
+
+1. Run `helm rollback` to the revision of 0.6.1.
+2. Scale the orchestrator, the MCP server and the stateless executors to 0, and delete the
+   agent Pods (`srw-agent-j-…` and `persistent-…`).
+3. Drop and create the databases `srw`, `srw_vector` and `srw_audit`, and restore the dumps. Do
+   this as `postgres`: the role `srw` may drop its database but not create it again. For the first
+   one:
+
+   ```bash
+   db() { kubectl -n <namespace> exec -i srw-postgres-0 -c postgres -- "$@"; }
+   db psql -U postgres -c 'DROP DATABASE srw WITH (FORCE)' -c 'CREATE DATABASE srw OWNER srw'
+   db pg_restore -U postgres -d srw --exit-on-error < srw.dump
+   ```
+
+   `srw_vector` is in the container `pgvector` of `srw-pgvector-0`, `srw_audit` in the container
+   `auditdb` of `srw-auditdb-0`. The owner of all three is `srw`, or the user you set.
+4. Scale the Deployments back up.
+
+Everything that happened after the dump is lost. Uploads are files on a volume, not rows in a
+database: those that 0.7.0 deleted stay deleted. A Session whose workspace kept running during
+the restore may not answer for some minutes, until the executor that held it lets go of it.
+
+### The volumes of ended Jobs are saved before they are deleted (0.7.0)
+
+The volume of an ended Job (`workspace.pvcEnabled`) is now deleted only after its
+files are in the snapshot store.
+
+After the upgrade:
+
+- **The volumes that ended Jobs still have are saved and then deleted,** two at a
+  time. A save takes one or two minutes, so 1,000 volumes take about half a day
+  to a day (estimated, not measured). A Job that has just ended does not wait for
+  them.
+- **The snapshot store needs room for all these archives.** The bundled Garage has
+  one volume of `garage.dataStorageSize` (20Gi by default). If there is not
+  enough room, set `orchestrator.jobFinalSave.enabled: false` with the upgrade: these
+  volumes stay, and their saves begin when you turn it on.
+- **The saved files are deleted after the retention time.** The archive of an ended
+  Job is kept for `s3.snapshotRetentionDays` days (90 by default) from the save on, and
+  is gone for good seven days later. Files on a volume that an earlier version left
+  behind were kept without a limit; with the defaults they are gone about 97 days after
+  the upgrade. To keep them for ever, set `s3.snapshotRetentionDays: "0"` before the
+  period ends, but not before the upgrade: 0.6.1 and earlier delete the files with it. If an admin saved a number under **Admin → Users → How long saved
+  workspaces are kept** in the Cockpit, only that number counts: set it to 0 there.
+- **Resume of a Job that failed or was cancelled earlier starts from Git after the
+  save,** and does not put the saved files back. Take what you need out of the store
+  first: the archive is `jobs/<Job's id>/env.tar.zst` in the bucket.
+- **The scratch volume for snapshot archives may grow larger.** Its limit is the
+  larger of 32Gi and five times `s3.snapshotMaxSizeGb` (50Gi by default, before:
+  32Gi), unless `orchestrator.snapshotTmp.sizeLimit` is set. The limit reserves
+  no space on the node.
 
 ### What an upgrade leaves alone in the bundled Keycloak realm
 
@@ -2377,6 +2797,14 @@ they are, and changing values later has no effect on them:
   created with, even one Gitea reserves (such as `admin`), and prints a warning
   in the install notes. Rename that user in Keycloak; see
   [The first administrator has no Git account](../docs/troubleshooting.md#the-first-administrator-has-no-git-account).
+
+### Officers stop once when you leave 0.1.0 or older
+
+An officer's Pod from chart 0.1.0 or older ends its Session when the upgrade
+replaces it. SRW then stands the officer down, keeps its state and tells its
+owner. From 0.7.0 on, such an officer can no longer be commissioned again: set up a
+named officer on the project's **Officers** tab. It does not take over the old
+officer's state.
 
 ### Migration 0185 pinned-runtime cutover
 
@@ -2404,6 +2832,38 @@ commits, never roll back to an image with old pinned-runtime writers; roll
 forward instead. Verify the migration ledger and lifecycle smoke tests before
 reopening admission, then clear the acknowledgement on a later all-new-version
 upgrade.
+
+**An installation on 0.0.23 or older cannot take this step directly.** Those
+releases left the name of a deleted agent Pod on every ended or suspended
+Session. Migration 0185 refuses such a row, whatever you drain first, and the
+orchestrator then restarts with
+`dirty migration '0185_thread_runtime_generation_retirement.sql'`. Nothing is
+lost: the whole batch of migrations was rolled back. Clear the old names, after
+a backup and with no agent Pod running. You can do it before the upgrade, or
+after it has stopped here:
+
+```sql
+-- in the app database: psql -U srw -d srw
+BEGIN;
+-- Keep what is removed: it is the only record of those Pods.
+CREATE TABLE IF NOT EXISTS threads_agent_pod_before_0185 AS
+  SELECT id, status, metadata->'agent_pod' AS agent_pod
+    FROM public.threads WHERE metadata ? 'agent_pod';
+UPDATE public.threads
+   SET metadata = metadata - 'agent_pod'
+ WHERE metadata ? 'agent_pod'
+   AND agent_id IS NULL
+   AND status NOT IN ('active', 'awaiting_user');
+-- Only when the migration has already failed; otherwise this removes nothing.
+DELETE FROM schema_migrations
+ WHERE filename = '0185_thread_runtime_generation_retirement.sql'
+   AND success = FALSE;
+COMMIT;
+```
+
+Then restart the orchestrator, or start the upgrade. A row that still has an
+`agent_id` was not drained: end that Session first. When everything works, drop
+the table `threads_agent_pod_before_0185`.
 
 ### Moving the bundled Gitea from SQLite to Postgres
 

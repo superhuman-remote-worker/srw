@@ -1,4 +1,5 @@
-import {Component, computed, effect, inject, input, output, signal} from '@angular/core';
+import {ContactsService} from '../../core/services/contacts.service';
+import {Injector, Component, computed, effect, inject, input, output, signal} from '@angular/core';
 import {TranslocoPipe} from '@jsverse/transloco';
 import {AppIconComponent} from '../../ui/icon';
 import {AppSpinnerComponent} from '../../ui/spinner';
@@ -17,15 +18,19 @@ import {
   DatasourceIndexStatus,
   DatasourceType,
   EligibleDatasource,
+  WorkMemory,
 } from '../../core/models/api.model';
 import {
   accessLevelLabelKey,
   isPlatformOwned,
+  platformConnectorOwnerId,
   PlatformRow,
   platformKindLabelKey,
   platformOwnedKind,
+  PROJECT_MEMORY,
   USER_CLOUD_ROOT,
 } from '../../core/models/platform-connector';
+import {MemoryPick, MemoryPickComponent, MemoryPickMode} from '../memories/memory-pick.component';
 
 /** A user's explicit picker selection, tagged with the datasource-set identity
  *  it was made against (so a stale tag falls back to the default). */
@@ -155,6 +160,12 @@ export function accessRefusalKey(level: ConnectorAccessChoiceLevel): string | nu
   if (level.offered) return null;
   return ACCESS_REFUSAL_KEYS.get(String(level.reason ?? '')) ??
     'agentSettings.datasources.access.refused.notOffered';
+}
+
+/** Whether a row is the project's memories: a choice of one of them, not a
+ *  connector that is ticked. */
+export function isMemoryConnector(ds: PlatformRow): boolean {
+  return platformOwnedKind(ds) === PROJECT_MEMORY;
 }
 
 /** Stable identity of a datasource set (order-independent). */
@@ -297,10 +308,13 @@ export function allDatasourcesSelected(
 /**
  * Datasource checkbox list. Hidden entirely when no datasources are available.
  */
+interface MailAddressChoice { contact_id: string; address_id: string; address: string }
+interface MailChoice { mode: string; contacts?: MailAddressChoice[]; access?: string }
+
 @Component({
   selector: 'app-datasources-group',
   standalone: true,
-  imports: [TranslocoPipe, AppIconComponent, AppSpinnerComponent],
+  imports: [TranslocoPipe, AppIconComponent, AppSpinnerComponent, MemoryPickComponent],
   template: `
     @if (!loading() && datasources().length > 0) {
       <div class="settings-group">
@@ -348,6 +362,11 @@ export function allDatasourcesSelected(
           </div>
         }
         <div class="ds-picker">
+          <!-- Who the agent is comes first: the project's memories, of which
+               the work has one or none. Not a connector to tick. -->
+          @if (memoryVisible()) {
+            <app-memory-pick [pick]="memoryPick" [disabled]="memoryDisabled() ?? (disabled() || error())" />
+          }
           @for (ds of visibleDatasources(); track ds.id) {
             <label
               class="ds-option"
@@ -480,8 +499,42 @@ export function allDatasourcesSelected(
                 }
               }
             </label>
+            @if (mailJobs() && ds.type === 'email' && isChecked(ds)) {
+              @let choice = mailChoice(ds.id);
+              <div class="ds-mail">
+                @if (mailLevel(ds) !== 'read') {
+                  <label>{{ 'datasources.form.emailAccessLabel' | transloco }}
+                    <select class="ds-access-select" [disabled]="disabled()"
+                      (change)="changeMailAccess(ds, $any($event.target).value)">
+                      @for (level of mailLevels(ds); track level.id) {
+                        <option [value]="level.id" [selected]="(choice.access || mailLevel(ds)) === level.id">
+                          {{ level.label | transloco }}
+                        </option>
+                      }
+                    </select>
+                  </label>
+                }
+                @if (mailLevel(ds) === 'send' && (!choice.access || choice.access === 'send')) {
+                  <label>{{ 'datasources.form.emailJobMode' | transloco }}
+                    <select class="ds-access-select" [disabled]="disabled()" [value]="choice.mode"
+                      (change)="updateMail(ds.id, {mode: $any($event.target).value, contacts: []})">
+                      <option value="draft">{{ 'datasources.form.emailDraftOnly' | transloco }}</option>
+                      <option value="autonomy">{{ 'datasources.form.emailAutonomy' | transloco }}</option>
+                      <option value="contacts">{{ 'datasources.form.emailContacts' | transloco }}</option>
+                    </select>
+                  </label>
+                  @if (choice.mode === 'contacts') {
+                    <span>{{ 'datasources.form.emailSelectAddresses' | transloco }}</span>
+                    @for (entry of mailAddresses(); track entry.address_id) {
+                      <label><input type="checkbox" [disabled]="disabled()" [checked]="selectedAddress(choice, entry)"
+                        (change)="toggleAddress(ds.id, entry)" /> {{ entry.address }}</label>
+                    } @empty { <span>{{ 'datasources.form.emailNoContacts' | transloco }}</span> }
+                  }
+                }
+              </div>
+            }
           }
-          @if (searchable() && visibleDatasources().length === 0) {
+          @if (searchable() && visibleDatasources().length === 0 && !memoryVisible()) {
             <div class="ds-empty">
               {{ (query().trim() ? 'agentSettings.datasources.noMatch' : 'agentSettings.datasources.noneAttached') | transloco:{ query: query().trim() } }}
             </div>
@@ -536,6 +589,8 @@ export function allDatasourcesSelected(
     }
   `,
   styles: [`
+    .ds-mail {display: grid; gap: 8px; padding-inline: 28px 8px; font-size: 13px;}
+    .ds-mail select {max-width: 100%;}
     .settings-group {
       margin-bottom: 20px;
     }
@@ -578,10 +633,13 @@ export function allDatasourcesSelected(
       flex-direction: column;
       gap: 4px;
     }
+    /* In a narrow list the badges go below the name, not over it. */
     .ds-option {
       display: flex;
+      flex-wrap: wrap;
       align-items: center;
-      gap: 10px;
+      justify-content: flex-end;
+      gap: 4px 10px;
       padding: 8px 10px;
       border-radius: var(--radius-control);
       cursor: pointer;
@@ -617,13 +675,14 @@ export function allDatasourcesSelected(
       display: flex;
       flex-direction: column;
       gap: 1px;
-      flex: 1;
+      flex: 1 1 8rem;
       min-width: 0;
     }
     .ds-name {
       font-size: 13px;
       font-weight: 500;
       color: var(--text-primary, var(--text-primary));
+      overflow-wrap: anywhere;
     }
     .ds-desc {
       font-size: 11px;
@@ -646,11 +705,10 @@ export function allDatasourcesSelected(
       border-radius: var(--radius-tag);
       background: rgba(255, 255, 255, 0.06);
       color: var(--text-muted, var(--text-muted));
-      flex-shrink: 0;
     }
     .ds-access-select {
       flex-shrink: 0;
-      max-width: 16rem;
+      max-width: min(16rem, 100%);
       min-height: 28px;
       padding: 2px 6px;
       border: 1px solid var(--border-color);
@@ -797,9 +855,79 @@ export class DatasourcesGroupComponent {
   private readonly connectorDrivers = inject(ConnectorDriversService, {optional: true});
 
   datasources = input<Datasource[]>([]);
+  mailJobs = input(false);
+  mailProject = input<string | null>(null);
+  initialMail = input<unknown>();
+  private readonly injector = inject(Injector);
+  private readonly mailChanges = signal<Record<string, Record<string, MailChoice>>>({});
+  readonly mailAddresses = signal<MailAddressChoice[]>([]);
+
+  mailLevel(ds: Datasource): string {
+    return this.accessLevel(ds) ?? String(ds.config?.['access'] ?? 'draft');
+  }
+
+  mailLevels(ds: Datasource) {
+    const levels = [
+      {id: 'read', label: 'datasources.form.emailAccessRead'},
+      {id: 'read_write', label: 'datasources.form.emailAccessReadWrite'},
+      {id: 'draft', label: 'datasources.form.emailAccessDraft'},
+      {id: 'send', label: 'datasources.form.emailAccessSend'},
+    ];
+    return levels.slice(0, levels.findIndex(l => l.id === this.mailLevel(ds)) + 1);
+  }
+
+  changeMailAccess(ds: Datasource, access: string): void {
+    this.updateMail(ds.id, {access: access === this.mailLevel(ds) ? undefined : access, mode: 'draft', contacts: []});
+  }
+
+  mailChoice(id: string): MailChoice {
+    return this.mailChanges()[this.contextKey()]?.[id] ??
+      (this.initialMail() as Record<string, MailChoice> | undefined)?.[id] ?? {mode: 'draft'};
+  }
+
+  updateMail(id: string, patch: Partial<MailChoice>): void {
+    const key = this.contextKey();
+    const next = {...this.mailChoice(id), ...patch};
+    this.mailChanges.update(all => ({...all, [key]: {...all[key], [id]: next}}));
+    this.settingsChange.emit();
+  }
+
+  selectedAddress(choice: MailChoice, entry: MailAddressChoice): boolean {
+    return !!choice.contacts?.some(c => c.address_id === entry.address_id &&
+      c.contact_id === entry.contact_id && c.address === entry.address);
+  }
+
+  toggleAddress(id: string, entry: MailAddressChoice): void {
+    const choice = this.mailChoice(id);
+    const rest = choice.contacts?.filter(c => c.address_id !== entry.address_id) ?? [];
+    this.updateMail(id, {contacts: this.selectedAddress(choice, entry) ? rest : [...rest, entry]});
+  }
+
+  getMailboxes(): Record<string, MailChoice> {
+    const out: Record<string, MailChoice> = {};
+    if (!this.mailJobs()) return out;
+    for (const ds of this.selectedList()) {
+      if (ds.type !== 'email') continue;
+      const choice = this.mailChoice(ds.id);
+      if (choice.access || choice.mode !== 'draft') out[ds.id] = choice;
+    }
+    return out;
+  }
+
   loading = input(false);
   error = input(false);
   disabled = input(false);
+
+  /** What the project's memory row does here ({@link MemoryPickMode}). */
+  memoryMode = input<MemoryPickMode>('choose');
+  /** The memory the work has already; null where work is started. */
+  memory = input<WorkMemory | null>(null);
+  /** Locks the memory alone. Null follows `disabled`: an automation that
+   *  takes the default connectors can still have a memory. */
+  memoryDisabled = input<boolean | null>(null);
+  /** Another memory was picked. Not a change of the connectors: the server
+   *  attaches the memory connector itself. */
+  memoryChange = output<void>();
   /** Stable identity of the selected project set / execution context. */
   contextKey = input('standalone');
   /**
@@ -866,10 +994,49 @@ export class DatasourcesGroupComponent {
     this.selections()[this.contextKey()] ?? null,
   );
 
+  /** The project's memory connector, when the list has one. */
+  readonly memoryRow = computed(() => this.datasources().find(isMemoryConnector) ?? null);
+  /** Every other connector: the rows with a checkbox. */
+  private readonly boxes = computed(() => this.datasources().filter((ds) => !isMemoryConnector(ds)));
+  readonly memoryPick = new MemoryPick(this.injector, {
+    project: computed(() => platformConnectorOwnerId(this.memoryRow())),
+    mode: computed(() => this.memoryMode()),
+    initial: computed(() => this.memory()),
+    context: computed(() => this.contextKey()),
+    changed: () => this.memoryChange.emit(),
+  });
+  /** A running session keeps its memory connector: the memory is in force
+   *  only while it is attached, so a save of the other connectors names it. */
+  private readonly keptMemoryRow = computed(() => {
+    const row = this.memoryRow();
+    return row && this.memoryMode() === 'session' && this.initialSelectedIds()?.includes(row.id) ? row : null;
+  });
+  /** Whether the memory row stands for somebody. */
+  private readonly hasMemory = computed(() =>
+    this.memoryMode() === 'choose' ? this.memoryPick.picked() !== null : !!this.memory() && !this.memory()!.deleted);
+  /** The memory row after the search text and the Attached-only filter. */
+  readonly memoryVisible = computed(() => {
+    const row = this.memoryRow();
+    return !!row && (!this.onlyAttached() || this.hasMemory()) && this.matchesSearch(row);
+  });
+
   /** Central index status per KB datasource id (for the still-indexing warning). */
   readonly indexStatuses = signal<Record<string, DatasourceIndexStatus>>({});
 
   constructor() {
+    effect((cleanup) => {
+      const project = this.mailProject();
+      this.mailAddresses.set([]);
+      if (!this.mailJobs() || !project || !this.selectedList().some(ds =>
+        ds.type === 'email' && this.mailChoice(ds.id).mode === 'contacts')) return;
+      const sub = this.injector.get(ContactsService).list({project_id: project, channel: 'email'}).subscribe({
+        next: contacts => this.mailAddresses.set(contacts.flatMap(c => c.addresses
+          .filter(a => a.channel === 'email' && a.opt_in_status === 'opted_in')
+          .map(a => ({contact_id: c.id, address_id: a.id, address: a.address})))),
+        error: () => this.mailAddresses.set([]),
+      });
+      cleanup(() => sub.unsubscribe());
+    });
     // Fetch central index status for KB rows so the picker can warn when a
     // selected knowledge base isn't fully indexed yet. Re-runs when the eligible
     // list changes (e.g. project switch); the signal write lands in the async
@@ -912,9 +1079,9 @@ export class DatasourcesGroupComponent {
 
   readonly modifiedCount = computed(() =>
     datasourceSelectionDifferenceCount(
-      this.datasources(), this.selection(), this.defaultIds(),
+      this.boxes(), this.selection(), this.defaultIds(),
       this.datasourceDefaultsEnabled(),
-    ) + Object.keys(this.getSelectedDatasourceAccessFor(this.selectedList())).length,
+    ) + (this.memoryPick.changed() ? 1 : 0) + Object.keys(this.getSelectedDatasourceAccessFor(this.selectedList())).length,
   );
 
   private defaultIds(): Set<string> | null {
@@ -923,14 +1090,15 @@ export class DatasourcesGroupComponent {
   }
 
   /** The connectors that would be attached, in list order — what the
-   *  section's one-line summary names. Same rule as `getSelectedIds`. */
+   *  section's one-line summary names. Same rule as `getSelectedIds`, and
+   *  the memory row when the work has a memory: the server attaches it. */
   readonly selectedList = computed<Datasource[]>(() => {
     const ids = new Set(selectedDatasourceIds(
-      this.datasources(), this.selection(), this.isLiteBackend(), this.defaultIds(),
+      this.boxes(), this.selection(), this.isLiteBackend(), this.defaultIds(),
       this.datasourceDefaultsEnabled(), this.drivers(), this.cloudFoldersTakeContainer(),
       this.liteBackendName(),
     ));
-    return this.datasources().filter(d => ids.has(d.id));
+    return this.datasources().filter(d => ids.has(d.id) || (isMemoryConnector(d) && this.hasMemory()));
   });
 
   /** Nothing would be attached although the project's own connectors were
@@ -940,34 +1108,34 @@ export class DatasourcesGroupComponent {
       !this.loading() &&
       !this.error() &&
       this.selectedList().length === 0 &&
-      this.datasources().some((ds) => isPlatformOwned(ds) && !this.isLiteExcluded(ds)),
+      this.boxes().some((ds) => isPlatformOwned(ds) && !this.isLiteExcluded(ds)),
   );
 
   /** Rows after the search text and the Attached-only filter. */
   readonly visibleDatasources = computed<Datasource[]>(() => {
-    const needle = this.query().trim().toLowerCase();
     const attached = this.onlyAttached() ? new Set(this.selectedList().map(d => d.id)) : null;
-    return this.datasources().filter(ds => {
-      if (attached && !attached.has(ds.id)) return false;
-      if (!needle) return true;
-      return [ds.name, ds.type, ds.description ?? '']
-        .some(text => (text || '').toString().toLowerCase().includes(needle));
-    });
+    return this.boxes().filter(ds => (!attached || attached.has(ds.id)) && this.matchesSearch(ds));
   });
+
+  private matchesSearch(ds: Datasource): boolean {
+    const needle = this.query().trim().toLowerCase();
+    return !needle || [ds.name, ds.type, ds.description ?? '']
+      .some(text => (text || '').toString().toLowerCase().includes(needle));
+  }
 
   /** Datasources the user can actually toggle (not lite-excluded, not locked). */
   readonly selectableDatasources = computed<Datasource[]>(() =>
-    this.datasources().filter(ds => !this.isLiteExcluded(ds) && !this.isLocked(ds))
+    this.boxes().filter(ds => !this.isLiteExcluded(ds) && !this.isLocked(ds))
   );
 
   /** True when every selectable datasource is currently checked. */
   readonly allSelected = computed(() =>
     allDatasourcesSelected(
-      this.datasources(),
+      this.boxes(),
       this.selection(),
       this.isLiteBackend(),
       this.defaultIds(),
-      this.datasources().filter(ds => this.isLocked(ds)).map(ds => ds.id),
+      this.boxes().filter(ds => this.isLocked(ds)).map(ds => ds.id),
       this.datasourceDefaultsEnabled(),
       this.drivers(),
       this.cloudFoldersTakeContainer(),
@@ -993,18 +1161,18 @@ export class DatasourcesGroupComponent {
     return (
       !this.isLiteExcluded(ds) &&
       activeDatasourceIds(
-        this.datasources(), this.selection(), this.defaultIds(),
+        this.boxes(), this.selection(), this.defaultIds(),
         this.datasourceDefaultsEnabled(),
       ).has(ds.id)
     );
   }
 
   toggle(id: string): void {
-    const ds = this.datasources().find(item => item.id === id);
+    const ds = this.boxes().find(item => item.id === id);
     if (!ds || this.isLocked(ds) || this.isLiteExcluded(ds)) return;
     const next = new Set(
       activeDatasourceIds(
-        this.datasources(), this.selection(), this.defaultIds(),
+        this.boxes(), this.selection(), this.defaultIds(),
         this.datasourceDefaultsEnabled(),
       ),
     );
@@ -1016,7 +1184,7 @@ export class DatasourcesGroupComponent {
     const touched = new Set(this.selection()?.touched ?? []);
     touched.add(id);
     this.setCurrentSelection({
-      key: datasourceSetKey(this.datasources()),
+      key: datasourceSetKey(this.boxes()),
       ids: next,
       touched,
     });
@@ -1028,10 +1196,10 @@ export class DatasourcesGroupComponent {
   toggleAll(): void {
     const selectAll = !this.allSelected();
     const active = activeDatasourceIds(
-      this.datasources(), this.selection(), this.defaultIds(),
+      this.boxes(), this.selection(), this.defaultIds(),
       this.datasourceDefaultsEnabled(),
     );
-    const lockedKept = this.datasources()
+    const lockedKept = this.boxes()
       .filter(d => this.isLocked(d) && active.has(d.id))
       .map(d => d.id);
     const ids = selectAll
@@ -1040,7 +1208,7 @@ export class DatasourcesGroupComponent {
     const touched = new Set(
       this.selectableDatasources().map(d => d.id),
     );
-    this.setCurrentSelection({key: datasourceSetKey(this.datasources()), ids, touched});
+    this.setCurrentSelection({key: datasourceSetKey(this.boxes()), ids, touched});
     this.settingsChange.emit();
   }
 
@@ -1157,13 +1325,25 @@ export class DatasourcesGroupComponent {
     return out;
   }
 
+  /** The memory that was picked; null = nobody in particular. A host sends
+   *  its ID (`memory`) and nothing without one. */
+  getMemory(): {id: string; name: string} | null {
+    return this.memoryPick.picked();
+  }
+
+  /** A new memory was named and is not made yet. */
+  memoryUnfinished(): boolean {
+    return this.memoryPick.unfinished();
+  }
+
   /**
    * Selected datasource IDs, excluding clone-based repository sources disabled
-   * by a lite backend and any ids not in the current datasource set.
+   * by a lite backend and any ids not in the current datasource set. The
+   * memory connector is named only where a running session has it already.
    */
   getSelectedIds(): string[] {
-    return selectedDatasourceIds(
-      this.datasources(),
+    const ids = selectedDatasourceIds(
+      this.boxes(),
       this.selection(),
       this.isLiteBackend(),
       this.defaultIds(),
@@ -1172,6 +1352,8 @@ export class DatasourcesGroupComponent {
       this.cloudFoldersTakeContainer(),
       this.liteBackendName(),
     );
+    const memory = this.keptMemoryRow();
+    return memory ? [...ids, memory.id] : ids;
   }
 
   /** Whether the user has ticked or unticked a connector here: until then
@@ -1200,6 +1382,7 @@ export class DatasourcesGroupComponent {
     // an earlier touched selection.
     this.selections.set({});
     this.accessChoices.set({});
+    this.memoryPick.reset();
     this.settingsChange.emit();
   }
 

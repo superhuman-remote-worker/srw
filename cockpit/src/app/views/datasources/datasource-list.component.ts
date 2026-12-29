@@ -56,6 +56,7 @@ import {
   PROJECT_CLOUD,
   PROJECT_CLOUD_CHECKOUT,
   PROJECT_KB,
+  PROJECT_MEMORY,
   platformConnectorOwner,
   platformConnectorOwnerId,
   platformKindLabelKey,
@@ -63,6 +64,7 @@ import {
   platformOwnedKind,
   USER_CLOUD_ROOT,
 } from '../../core/models/platform-connector';
+import {McpPicker, McpToolPickerComponent} from './mcp-tool-picker.component';
 import {LiveConnectorWebhookComponent} from './live-connector-webhook.component';
 import {
   ConnectorFilterBarComponent,
@@ -72,6 +74,7 @@ import {
 import {GenericConnectorFormComponent} from './connector-forms/generic-connector-form.component';
 import {CloudRootCardComponent} from './cloud-root-card.component';
 import {bespokeFormFor} from './connector-forms/connector-form-registry';
+import {asksForSecretAgain, pointsToAnotherHost} from './connector-forms/saved-secret';
 import {
   ConnectorFormError,
   ExistingConnector,
@@ -98,6 +101,7 @@ const KEPT_KIND_ORDER: readonly string[] = [
   PROJECT_CLOUD,
   PROJECT_CLOUD_CHECKOUT,
   PROJECT_KB,
+  PROJECT_MEMORY,
   USER_CLOUD_ROOT,
   CLOUD_OUTBOX,
 ];
@@ -127,6 +131,7 @@ const TYPE_ORDER: readonly string[] = [
   'cloud_folder',
   'cloud_folder_checkout',
   'cloud_outbox',
+  'project_memory',
 ];
 
 function addCounts(target: Record<string, number>, counts: Record<string, number>): void {
@@ -174,6 +179,7 @@ const TOOL_NAME_PATTERN = /^[a-z][a-z0-9]*([_-][a-z0-9]+)*$/;
     AppIconComponent,
     AppSpinnerComponent,
     AppFormFieldComponent,
+    McpToolPickerComponent,
     AppDialogComponent,
     AppConfirmNameDialogComponent,
     AppMenuComponent,
@@ -489,6 +495,12 @@ const TOOL_NAME_PATTERN = /^[a-z][a-z0-9]*([_-][a-z0-9]+)*$/;
                 />
               </app-form-field>
             }
+            @if (needsSecretAgain()) {
+              <div class="trust-notice" data-testid="secret-again-notice">
+                <app-icon size="sm">key</app-icon>
+                <div>{{ 'datasources.form.secretAgainNotice' | transloco }}</div>
+              </div>
+            }
             }
 
             <app-form-field
@@ -515,7 +527,7 @@ const TOOL_NAME_PATTERN = /^[a-z][a-z0-9]*([_-][a-z0-9]+)*$/;
                 [disabled]="isSaving()"
                 [existing]="genericFormExisting"
                 [error]="genericFormError()"
-                (valueChange)="genericFormValue.set($event)"
+                (valueChange)="genericFormValue.set($event); invalidateCatalog()"
               />
             } @else {
             @if (formData.type === 'mcp') {
@@ -528,7 +540,7 @@ const TOOL_NAME_PATTERN = /^[a-z][a-z0-9]*([_-][a-z0-9]+)*$/;
                   type="password"
                   class="mono"
                   [value]="formData.mcpToken"
-                  (valueChange)="formData.mcpToken = $event"
+                  (valueChange)="formData.mcpToken = $event; invalidateCatalog()"
                   [placeholder]="'datasources.form.mcpTokenPlaceholder' | transloco"
                   [disabled]="isSaving()"
                 />
@@ -544,7 +556,7 @@ const TOOL_NAME_PATTERN = /^[a-z][a-z0-9]*([_-][a-z0-9]+)*$/;
                         size="sm"
                         class="mono env-key"
                         [value]="header.key"
-                        (valueChange)="header.key = $event"
+                        (valueChange)="header.key = $event; invalidateCatalog()"
                         [placeholder]="'datasources.form.mcpHeaderKeyPlaceholder' | transloco"
                         [disabled]="isSaving()"
                       />
@@ -554,7 +566,7 @@ const TOOL_NAME_PATTERN = /^[a-z][a-z0-9]*([_-][a-z0-9]+)*$/;
                         type="password"
                         class="mono env-val"
                         [value]="header.value"
-                        (valueChange)="header.value = $event"
+                        (valueChange)="header.value = $event; invalidateCatalog()"
                         [placeholder]="'datasources.form.mcpHeaderValuePlaceholder' | transloco"
                         [disabled]="isSaving()"
                       />
@@ -582,7 +594,7 @@ const TOOL_NAME_PATTERN = /^[a-z][a-z0-9]*([_-][a-z0-9]+)*$/;
                   </app-button>
                 </div>
               </app-form-field>
-              @if (editingId()) {
+              @if (editingId() && !needsSecretAgain()) {
                 <div class="credential-retain-hint">
                   {{ 'datasources.form.mcpCredentialsRetainHint' | transloco }}
                 </div>
@@ -867,6 +879,7 @@ const TOOL_NAME_PATTERN = /^[a-z][a-z0-9]*([_-][a-z0-9]+)*$/;
                   [disabled]="isSaving()"
                 >
                   <option value="custom">{{ 'datasources.form.emailProviderCustom' | transloco }}</option>
+                  <option value="microsoft_graph">Microsoft 365 (Graph)</option>
                   <option value="gmail">{{ 'datasources.form.emailProviderGmail' | transloco }}</option>
                   <option value="fastmail">{{ 'datasources.form.emailProviderFastmail' | transloco }}</option>
                   <option value="icloud">{{ 'datasources.form.emailProviderIcloud' | transloco }}</option>
@@ -881,6 +894,41 @@ const TOOL_NAME_PATTERN = /^[a-z][a-z0-9]*([_-][a-z0-9]+)*$/;
               @if (emailForm.provider === 'icloud') {
                 <div class="form-hint">{{ 'datasources.form.emailProviderIcloudHint' | transloco }}</div>
               }
+              @if (emailForm.provider === 'microsoft_graph') {
+                <div class="form-hint">{{ 'datasources.form.emailGraphHint' | transloco }}</div>
+                @if (emailForm.certificate) {
+                  <app-button size="sm" (clicked)="downloadMailCertificate()">{{ 'datasources.form.emailDownload' | transloco }}</app-button>
+                }
+                @if (emailForm.expires_on && mailExpiresSoon()) {
+                  <div class="form-hint" role="alert">{{ 'datasources.form.emailExpiryWarning' | transloco }} {{ emailForm.expires_on }}</div>
+                }
+                <app-form-field [label]="'datasources.form.emailCredential' | transloco">
+                  <app-select size="sm" [value]="emailForm.auth" (changed)="emailForm.auth = $event ?? emailForm.auth" [disabled]="isSaving()">
+                    @if (emailForm.savedGraph) {<option value="keep">{{ 'datasources.form.emailKeep' | transloco }}</option>}
+                    <option value="generate">{{ 'datasources.form.emailGenerate' | transloco }}</option>
+                    <option value="secret">{{ 'datasources.form.emailSecret' | transloco }}</option>
+                  </app-select>
+                </app-form-field>
+                <div class="form-row">
+                  <app-form-field class="flex-1" [label]="'datasources.form.emailTenant' | transloco">
+                    <app-input size="sm" [value]="emailForm.tenant_id" (valueChange)="emailForm.tenant_id = $event" [disabled]="isSaving() || emailForm.auth === 'keep'" />
+                  </app-form-field>
+                  <app-form-field class="flex-1" [label]="'datasources.form.emailClient' | transloco">
+                    <app-input size="sm" [value]="emailForm.client_id" (valueChange)="emailForm.client_id = $event" [disabled]="isSaving() || emailForm.auth === 'keep'" />
+                  </app-form-field>
+                </div>
+                <app-form-field [label]="'datasources.form.emailMailbox' | transloco">
+                  <app-input size="sm" [value]="emailForm.mailbox" (valueChange)="emailForm.mailbox = $event" [disabled]="isSaving() || emailForm.auth === 'keep'" />
+                </app-form-field>
+                @if (emailForm.auth === 'secret') {
+                  <app-form-field [label]="'datasources.form.emailSecret' | transloco">
+                    <app-input size="sm" type="password" [value]="emailForm.secret" (valueChange)="emailForm.secret = $event" [disabled]="isSaving()" />
+                  </app-form-field>
+                  <app-form-field [label]="'datasources.form.emailExpiry' | transloco">
+                    <app-input size="sm" placeholder="YYYY-MM-DD" [value]="emailForm.expires_on" (valueChange)="emailForm.expires_on = $event" [disabled]="isSaving()" />
+                  </app-form-field>
+                }
+              } @else {
               <div class="form-hint">{{ 'datasources.form.emailOauthNotice' | transloco }}</div>
 
               <div class="form-row">
@@ -948,6 +996,7 @@ const TOOL_NAME_PATTERN = /^[a-z][a-z0-9]*([_-][a-z0-9]+)*$/;
                 </app-form-field>
               </div>
 
+              }
               <app-form-field
                 [label]="'datasources.form.emailAccessLabel' | transloco"
                 [hint]="emailAccessHintKey() | transloco"
@@ -965,7 +1014,7 @@ const TOOL_NAME_PATTERN = /^[a-z][a-z0-9]*([_-][a-z0-9]+)*$/;
                 </app-select>
               </app-form-field>
 
-              @if (emailForm.access === 'send') {
+              @if (emailForm.access === 'send' && emailForm.provider !== 'microsoft_graph') {
                 <div class="form-row">
                   <app-form-field class="flex-1" [label]="'datasources.form.emailSmtpHostLabel' | transloco" [required]="true">
                     <app-input
@@ -1053,6 +1102,13 @@ const TOOL_NAME_PATTERN = /^[a-z][a-z0-9]*([_-][a-z0-9]+)*$/;
                 </app-form-field>
               </div>
 
+              @if (emailForm.access === 'send' || emailForm.access === 'draft') {
+                <app-form-field [label]="'datasources.form.emailSignature' | transloco" [hint]="'datasources.form.emailSignatureHint' | transloco">
+                  <app-textarea size="sm" [value]="emailForm.signature"
+                    (valueChange)="emailForm.signature = $event" [rows]="4" [disabled]="isSaving()" />
+                </app-form-field>
+              }
+
               <app-form-field
                 [label]="'datasources.form.emailRecipientsLabel' | transloco"
                 [hint]="'datasources.form.emailRecipientsHint' | transloco"
@@ -1062,13 +1118,31 @@ const TOOL_NAME_PATTERN = /^[a-z][a-z0-9]*([_-][a-z0-9]+)*$/;
                   size="sm"
                   class="mono"
                   [value]="emailForm.recipient_allowlist"
-                  (valueChange)="emailForm.recipient_allowlist = $event"
+                  (valueChange)="emailForm.recipient_allowlist = $event; emailForm.allow_all_recipients = false"
                   [placeholder]="'datasources.form.emailRecipientsPlaceholder' | transloco"
                   [disabled]="isSaving()"
                 />
               </app-form-field>
 
+              @for (kind of ['imap','smtp']; track kind) {
+                @if (emailForm.tls_pins[kind]; as pin) {
+                  <div class="form-hint">{{ kind.toUpperCase() }} · {{ pin.host }} · {{ pin.port }}
+                    <app-button size="sm" type="button" variant="secondary" (clicked)="removeMailTrust(kind)">{{ 'datasources.form.emailRemoveTrust' | transloco }}</app-button>
+                  </div>
+                }
+              }
+              @if (emailHasWildcard()) {
+                <label class="form-warning">
+                  <input type="checkbox" [checked]="emailForm.allow_all_recipients"
+                    (change)="emailForm.allow_all_recipients = $any($event.target).checked" [disabled]="isSaving()" />
+                  {{ 'datasources.form.emailAllowAll' | transloco }}
+                </label>
+              }
               @if (emailForm.access === 'send') {
+                <app-form-field [label]="'datasources.form.emailLimit' | transloco">
+                  <app-input size="sm" type="number" [value]="emailForm.send_limit"
+                    (valueChange)="emailForm.send_limit = $event" [disabled]="isSaving()" />
+                </app-form-field>
                 <app-form-field
                   [label]="'datasources.form.emailUnattendedSendLabel' | transloco"
                   [hint]="'datasources.form.emailUnattendedSendHint' | transloco"
@@ -1508,6 +1582,11 @@ const TOOL_NAME_PATTERN = /^[a-z][a-z0-9]*([_-][a-z0-9]+)*$/;
               </div>
             }
 
+            @if (supportsToolSelection()) {
+              <app-mcp-tool-picker [picker]="picker" [busy]="isTesting()" [disabled]="isSaving()"
+                [canLoad]="canLoadMcpTools()" (loadTools)="loadMcpTools()" />
+            }
+
             <!-- MCP connectors (remote and managed): what a question the
                  server asks mid-call gets by itself. "Follow the default"
                  stores nothing, so a change of the installation default
@@ -1597,6 +1676,15 @@ const TOOL_NAME_PATTERN = /^[a-z][a-z0-9]*([_-][a-z0-9]+)*$/;
                 <app-icon size="sm">{{ testResultIcon(formTestResult()!) }}</app-icon>
                 {{ formTestResult()!.message }}
               </div>
+              @if (formData.type === 'email' && formTestResult()?.details?.pin; as pin) {
+                <p class="form-hint" style="overflow-wrap:anywhere">
+                  {{ pin.host }} · {{ pin.port }} · SHA-256 {{ formTestResult()?.details?.fingerprint }}
+                </p>
+                <p class="form-hint">{{ 'datasources.form.emailVerifyPin' | transloco }}</p>
+                <app-button size="sm" type="button" variant="secondary" (clicked)="trustMailCertificate()">
+                  {{ 'datasources.form.emailTrust' | transloco }}
+                </app-button>
+              }
               @if (testedHostKeyToPin(); as hostKey) {
                 <div class="ssh-key-actions">
                   <app-button size="sm" variant="secondary" type="button" [disabled]="isSaving()" (clicked)="pinTestedHostKey(hostKey)">
@@ -1765,6 +1853,12 @@ const TOOL_NAME_PATTERN = /^[a-z][a-z0-9]*([_-][a-z0-9]+)*$/;
           </span>
           @if (ds.description) {
             <span class="ds-desc">{{ ds.description }}</span>
+          }
+          @if (ds.tool_selection; as selection) {
+            <span class="ds-desc">
+              {{ (selection.mode === 'all' ? 'datasources.form.tools.all' : 'datasources.form.tools.count') | transloco: {count: selection.names.length} }}
+              @if (selection.names.length) { · {{ selection.names.join(', ') }} }
+            </span>
           }
           @if (ds.driver_env_names?.length) {
             <span class="ds-desc" data-driver-env>
@@ -3688,6 +3782,13 @@ export class DatasourceListComponent implements OnInit {
       );
     }
     if (this.formData.type === 'email') {
+      if (this.emailHasWildcard() && !this.emailForm.allow_all_recipients) return false;
+      const mail = this.emailForm;
+      if (mail.provider === 'microsoft_graph') {
+        return !!(mail.mailbox?.trim() && mail.tenant_id?.trim() && mail.client_id?.trim() &&
+          (mail.auth !== 'secret' || (mail.secret.trim() && mail.expires_on)));
+      }
+      if (mail.savedGraph && !this.formCredentials.password) return false;
       // Editing without touching credentials means "keep existing" — the
       // stored imap/smtp endpoints live inside the (redacted) credentials.
       const wantsCredentialUpdate =
@@ -3723,6 +3824,8 @@ export class DatasourceListComponent implements OnInit {
   }
 
   canTestFromForm(): boolean {
+    // A public certificate has to be uploaded in Entra before it can be tested.
+    if (this.formData.type === 'email' && this.emailForm.provider === 'microsoft_graph' && this.emailForm.auth === 'generate') return false;
     return this.canSave();
   }
 
@@ -3779,7 +3882,27 @@ export class DatasourceListComponent implements OnInit {
   // Email (IMAP/SMTP) form state. Endpoints are credentials (redacted on
   // read-back, "leave blank to keep"); tier/scoping is non-secret config
   // and round-trips through ds.config on edit.
+  mailExpiresSoon(): boolean {
+    return Date.parse(this.emailForm.expires_on) < Date.now() + 30 * 86400000;
+  }
+
+  downloadMailCertificate(): void {
+    const link = document.createElement('a');
+    link.href = URL.createObjectURL(new Blob([this.emailForm.certificate], {type: 'application/x-pem-file'}));
+    link.download = 'srw-mail.cer';
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+  }
+
   emailForm: {
+    tenant_id: string;
+    client_id: string;
+    mailbox: string;
+    auth: string;
+    secret: string;
+    expires_on: string;
+    certificate: string;
+    savedGraph: boolean;
     provider: string;
     imap_host: string;
     imap_port: string;
@@ -3791,6 +3914,10 @@ export class DatasourceListComponent implements OnInit {
     folders: string;
     drafts_folder: string;
     from_address: string;
+    tls_pins: NonNullable<DatasourceConfig['tls_pins']>;
+    signature: string;
+    send_limit: string;
+    allow_all_recipients: boolean;
     recipient_allowlist: string;
     unattended_send: boolean;
   } = this.defaultEmailForm();
@@ -3837,6 +3964,8 @@ export class DatasourceListComponent implements OnInit {
   private defaultEmailForm(): DatasourceListComponent['emailForm'] {
     return {
       provider: 'custom',
+      tenant_id: '', client_id: '', mailbox: '', secret: '', certificate: '',
+      expires_on: '', auth: 'generate', savedGraph: false,
       imap_host: '',
       imap_port: '993',
       imap_security: 'ssl',
@@ -3847,9 +3976,17 @@ export class DatasourceListComponent implements OnInit {
       folders: '',
       drafts_folder: 'Drafts',
       from_address: '',
+      tls_pins: {},
+      signature: '',
+      send_limit: '',
+      allow_all_recipients: false,
       recipient_allowlist: '',
       unattended_send: false,
     };
+  }
+
+  emailHasWildcard(): boolean {
+    return this.parseListInput(this.emailForm.recipient_allowlist).includes('*');
   }
 
   onEmailProviderSelect(value: string | null): void {
@@ -3919,11 +4056,41 @@ export class DatasourceListComponent implements OnInit {
     );
   }
 
+  /** Whether the edited address is on another host while the credential is
+   *  still blank: a saved one is not sent to a new address. A database whose
+   *  login is part of its URL has none to enter, and a GitHub App's key is
+   *  not this form's. */
+  needsSecretAgain(): boolean {
+    if (!this.editingId() || !this.editingOriginal || !this.connectionUrlDirty) return false;
+    if (['postgresql', 'mongodb'].includes(this.formData.type) || this.isGithubAppForm()) return false;
+    if (this.isGitBackedType() && this.gitAuthMethod === 'ssh') return false;
+    return (
+      pointsToAnotherHost(this.editingOriginal.connection_url, this.formData.connection_url) &&
+      this.buildCredentials() === undefined
+    );
+  }
+
   /** What Test must reach while editing: the form as typed, unsaved. An
    *  SSH connector's endpoint; an MCP server's URL and credentials, so a
    *  token typed and not yet saved is the one sent. Blank fields keep the
    *  saved values, as they do on Save. */
+  removeMailTrust(kind: string): void {
+    delete this.emailForm.tls_pins[kind];
+  }
+
+  trustMailCertificate(): void {
+    const details = this.formTestResult()?.details;
+    if (details?.protocol && details.pin && this.formData.type === 'email') {
+      this.emailForm.tls_pins[details.protocol] = details.pin;
+      this.formTestResult.set(null);
+    }
+  }
+
   private formTestEdits(): DatasourceTestEdits | undefined {
+    if (this.formData.type === 'email') {
+      const credentials = this.buildCredentials();
+      return {config: this.buildTypeConfig(), ...(credentials ? {credentials} : {})};
+    }
     if (this.formData.type === 'mcp') {
       const edits: DatasourceTestEdits = {};
       const url = this.connectionUrlForPayload();
@@ -4340,6 +4507,7 @@ export class DatasourceListComponent implements OnInit {
     // knowledge base; the server would refuse the save.
     if (isPlatformOwned(ds) && platformOwnedKind(ds) !== PROJECT_KB) return;
     this.editingOriginal = ds;
+    this.resetPicker(ds);
     this.resetGenericForm({
       connection_url: ds.connection_url,
       connection_url_redacted: ds.connection_url_redacted,
@@ -4384,10 +4552,18 @@ export class DatasourceListComponent implements OnInit {
     this.emailForm = this.defaultEmailForm();
     if (ds.type === 'email') {
       const cfg = ds.config ?? {};
+      if (cfg.backend === 'microsoft_graph') {
+        Object.assign(this.emailForm, {provider: cfg.backend, tenant_id: cfg.tenant_id, client_id: cfg.client_id,
+          mailbox: cfg.mailbox, expires_on: cfg.expires_on, certificate: cfg.certificate ?? '', savedGraph: true, auth: 'keep'});
+      }
       this.emailForm.access = cfg.access ?? 'draft';
       this.emailForm.folders = (cfg.folders ?? []).join(', ');
       this.emailForm.drafts_folder = cfg.drafts_folder ?? 'Drafts';
       this.emailForm.from_address = cfg.from_address ?? '';
+      this.emailForm.tls_pins = {...cfg.tls_pins};
+      this.emailForm.send_limit = cfg.send_limit?.toString() ?? '';
+      this.emailForm.signature = cfg.signature ?? '';
+      this.emailForm.allow_all_recipients = cfg.allow_all_recipients === true;
       this.emailForm.recipient_allowlist = (cfg.recipient_allowlist ?? []).join(', ');
       this.emailForm.unattended_send = cfg.unattended_send ?? false;
     }
@@ -4711,6 +4887,7 @@ export class DatasourceListComponent implements OnInit {
 
   onTypeSelect(value: DatasourceType | null): void {
     if (value) {
+      if (value !== this.formData.type) this.resetPicker();
       this.formData.type = value;
       // A driver forced read-only (the KB) saves read-only: formReadOnly().
       this.genericFormValue.set(null);
@@ -4774,6 +4951,7 @@ export class DatasourceListComponent implements OnInit {
       this.mcpTransportDirty =
         this.mcpTransportDirty || this.formData.mcpTransport !== value;
       this.formData.mcpTransport = value;
+      this.invalidateCatalog();
       this.formTestResult.set(null);
     }
   }
@@ -4801,6 +4979,7 @@ export class DatasourceListComponent implements OnInit {
       // A pinned host key names the old URL's host; the server would refuse it.
       this.sshKnownHosts = '';
     }
+    if (this.formData.type === 'mcp') this.invalidateCatalog();
     this.formData.connection_url = value;
     if (this.formData.type === 'repository' && !this.forgeDirty) {
       this.formData.forge = this.inferForgeFromUrl(value);
@@ -4927,6 +5106,8 @@ export class DatasourceListComponent implements OnInit {
 
   saveForm(): void {
     if (!this.formData.name) return;
+    if (this.supportsToolSelection() && this.picker.mode() === 'selected' && !this.picker.names().size &&
+        !confirm(this.transloco.translate('datasources.form.tools.confirm'))) return;
     const tier = this.publishConfirmTier();
     if (tier) {
       this.publishConfirmName.set(tier === 'name' ? this.formData.name : null);
@@ -5022,6 +5203,7 @@ export class DatasourceListComponent implements OnInit {
           : undefined;
       }
 
+      if (this.supportsToolSelection() && this.picker.change()) update.tool_selection = this.picker.change();
       this.api.updateDatasource(editId, update).subscribe({
         next: (result) => {
           this.isSaving.set(false);
@@ -5031,6 +5213,12 @@ export class DatasourceListComponent implements OnInit {
             const notices = (result.notices ?? []).join(' ');
             const updated = this.transloco.translate('datasources.messages.updated');
             this.successMessage.set(notices ? `${updated} ${notices}` : updated);
+            // A user can reopen the row before the catalog refresh returns.
+            // Give that edit the committed selection and revision immediately.
+            if (result.tool_selection) {
+              const rows = isPlatformOwned(result) ? this.keptDatasources : this.datasources;
+              rows.update(items => items.map(row => row.id === editId ? {...row, ...result} : row));
+            }
             this.closeForm();
             this.refresh();
           } else {
@@ -5042,9 +5230,8 @@ export class DatasourceListComponent implements OnInit {
           if (this.showGenericFormError(err)) return;
           // Surface the server detail (e.g. the publish-capability 403)
           // instead of the generic message — mirrors the create path.
-          const detail = err?.error?.detail;
           this.errorMessage.set(
-            detail || this.transloco.translate('datasources.messages.updateError'),
+            this.refusalText(err) || this.transloco.translate('datasources.messages.updateError'),
           );
         },
       });
@@ -5064,6 +5251,7 @@ export class DatasourceListComponent implements OnInit {
         ...this.createAvailabilityPolicy(),
       };
 
+      if (this.supportsToolSelection() && this.picker.change()) create.tool_selection = this.picker.change();
       this.api.createDatasource(create).subscribe({
         next: (result) => {
           this.isSaving.set(false);
@@ -5087,11 +5275,84 @@ export class DatasourceListComponent implements OnInit {
     if (!this.useGenericForm()) return false;
     const error = connectorFormError(err);
     if (!error) return false;
-    this.genericFormError.set(error);
+    this.genericFormError.set({...error, message: this.refusalText(err)!});
     return true;
   }
 
+  /** The API's refusal in words, or null when it sent none. */
+  private refusalText(err: unknown): string | null {
+    if (asksForSecretAgain(err)) return this.transloco.translate('datasources.form.secretAgain');
+    return connectorFormError(err)?.message ?? null;
+  }
+
+  picker = new McpPicker();
+  private discovery = 0;
+
+  supportsToolSelection(): boolean {
+    const driver = this.formDriver();
+    return this.formData.type === 'mcp' || (!!driver?.service?.['mcp'] &&
+      driver.trust.tier === 'managed' && driver.delivery_forms.includes('mcp_client'));
+  }
+
+  canLoadMcpTools(): boolean {
+    return !this.isTesting() && (this.useGenericForm()
+      ? this.genericFormValue()?.problems.length === 0
+      : !!this.formData.connection_url.trim() || !!this.editingId());
+  }
+
+  private resetPicker(ds?: Datasource): void {
+    this.discovery++;
+    this.isTesting.set(false);
+    this.picker = new McpPicker(ds?.tool_selection);
+  }
+
+  invalidateCatalog(): void {
+    this.discovery++;
+    this.isTesting.set(false);
+    this.formTestResult.set(null);
+    if (this.picker.catalog()) this.picker.stale.set(true);
+  }
+
+  loadMcpTools(): void {
+    if (!this.canLoadMcpTools()) return;
+    const request = ++this.discovery;
+    this.isTesting.set(true);
+    this.formTestResult.set(null);
+    const failed = (err?: unknown) => {
+      if (request !== this.discovery) return;
+      this.isTesting.set(false);
+      this.picker.stale.set(true);
+      this.formTestResult.set({status: 'error', message: this.transloco.translate(
+        asksForSecretAgain(err) ? 'datasources.form.secretAgain' : 'datasources.form.tools.failed',
+      )});
+    };
+    this.api.discoverMcpTools({
+      type: this.formData.type,
+      datasource_id: this.editingId() ?? undefined,
+      connection_url: this.connectionUrlForPayload(),
+      credentials: this.buildCredentials(),
+      config: this.buildTypeConfig(),
+      read_only: this.savedReadOnly(),
+    }).pipe(takeUntilDestroyed(this.destroyRef)).subscribe({
+      next: result => {
+        if (request !== this.discovery) return;
+        if (!result.complete) return failed();
+        this.picker.catalog.set(result);
+        this.picker.stale.set(false);
+        this.isTesting.set(false);
+        this.formTestResult.set({status: 'ok', message: this.transloco.translate(
+          'datasources.form.tools.loaded', {count: result.tools.length},
+        )});
+      },
+      error: failed,
+    });
+  }
+
   testFromForm(): void {
+    if (this.supportsToolSelection() && (!this.editingId() || this.formData.type !== 'mcp')) {
+      this.loadMcpTools();
+      return;
+    }
     // An existing connector is tested as the form edits it (formTestEdits);
     // a new one is saved first, then tested.
     const editId = this.editingId();
@@ -5102,7 +5363,9 @@ export class DatasourceListComponent implements OnInit {
         next: (result) => {
           this.isTesting.set(false);
           this.formTestResult.set(
-            result ?? {status: 'error', message: this.transloco.translate('datasources.messages.testFailed')},
+            asksForSecretAgain(result)
+              ? {...result!, message: this.transloco.translate('datasources.form.secretAgain')}
+              : result ?? {status: 'error', message: this.transloco.translate('datasources.messages.testFailed')},
           );
         },
         error: () => {
@@ -5398,6 +5661,7 @@ export class DatasourceListComponent implements OnInit {
 
   removeMcpHeader(index: number): void {
     this.formData.mcpHeaders.splice(index, 1);
+    this.invalidateCatalog();
   }
 
   /** The repository config keys this form renders (and so decides). */
@@ -5475,7 +5739,11 @@ export class DatasourceListComponent implements OnInit {
         access: this.emailForm.access,
         folders: this.parseListInput(this.emailForm.folders),
         drafts_folder: this.emailForm.drafts_folder.trim() || 'Drafts',
-        from_address: this.emailForm.from_address.trim(),
+        ...(this.emailForm.from_address.trim() ? {from_address: this.emailForm.from_address.trim()} : {}),
+        ...(Object.keys(this.emailForm.tls_pins).length ? {tls_pins: this.emailForm.tls_pins} : {}),
+        ...(this.emailForm.send_limit ? {send_limit: Number(this.emailForm.send_limit)} : {}),
+        ...(this.emailForm.signature.trim() ? {signature: this.emailForm.signature.trim()} : {}),
+        ...(this.emailHasWildcard() && this.emailForm.allow_all_recipients ? {allow_all_recipients: true} : {}),
         recipient_allowlist: this.parseListInput(this.emailForm.recipient_allowlist),
         unattended_send: this.emailForm.unattended_send,
       };
@@ -5559,6 +5827,13 @@ export class DatasourceListComponent implements OnInit {
       return { files: [file] };
     }
     if (this.formData.type === 'email') {
+      const mail = this.emailForm;
+      if (mail.provider === 'microsoft_graph') {
+        if (mail.auth === 'keep' && isEditing) return undefined;
+        return {backend: 'microsoft_graph', tenant_id: mail.tenant_id.trim(), client_id: mail.client_id.trim(),
+          mailbox: mail.mailbox.trim(), ...(mail.auth === 'generate' ? {generate_certificate: true} :
+            {client_secret: mail.secret, expires_on: mail.expires_on})};
+      }
       // F3 again: blank username+password on edit means "keep the stored
       // credentials" (which carry the imap/smtp endpoints too).
       if (isEditing && !this.formCredentials.username && !this.formCredentials.password) {
@@ -5641,6 +5916,7 @@ export class DatasourceListComponent implements OnInit {
   }
 
   private resetFormData(): void {
+    this.resetPicker();
     this.formData = {
       name: '',
       tool_name: '',

@@ -4,7 +4,8 @@ Every path that needs a released job's workspace back asks
 :func:`wake_job_workspace`. It reads the job once and answers:
 
 - ``READY``: the workspace runs and is restored, or the job runs in a VM and
-  has no container to wake; go on.
+  has no container to wake (one that is held for its missing disk is ``HELD``);
+  go on.
 - ``WAKING``: a restore was started or continued, or the Pod is being
   created; ask again later.
 - ``RELEASING``: a release is taking the workspace down, or a quiesce may
@@ -57,18 +58,22 @@ from orchestrator.services.container_idle_release_store import (
     finish_idle_release,
     idle_release_age_seconds,
     idle_release_from_context,
-    idle_release_snapshot,
     open_release_of_current_pod,
+    released_files_are_kept,
 )
 from orchestrator.services.container_idle_settings import (
     container_restore_max_attempts,
 )
 from orchestrator.services.job_workspace_restore_record import (
     RESTORE_KEY,
+    RESTORE_VOLUME_REPLACED,
+    VOLUME_GONE_MESSAGE,
+    VOLUME_REPLACED_MESSAGE,
     WORKSPACE_SNAPSHOT_RESTORE_REQUIRED_KEY,
     read_restore_record,
     record_restore_attempt,
     reset_restore_hold,
+    vm_disk_hold,
 )
 from orchestrator.services.job_workspace_runtime import (
     job_needs_vm,
@@ -129,6 +134,19 @@ class WakeDependencies:
     preflight_timeout_seconds: float | None = None
 
 
+def _held_without_its_disk(job: Mapping[str, Any]) -> str | None:
+    """Why a job in a VM is held: the kept disk of the VM is not there.
+
+    Only a Resume goes on without it, on a new disk. The VM may run already, so its
+    status does not say this. A cancelled or completed job waits for nothing; a
+    failed one can be assigned again. A row read without its status counts as held.
+    """
+    hold = vm_disk_hold(_context(job))
+    if hold is None or job.get("status") in {"cancelled", "completed"}:
+        return None
+    return hold[1]
+
+
 def job_workspace_needs_wake(job: Mapping[str, Any]) -> bool:
     """Whether the job's own workspace must go through the wake before use.
 
@@ -149,7 +167,8 @@ def job_workspace_needs_wake(job: Mapping[str, Any]) -> bool:
     contract assigns the VM tier has no container to wake: the container it
     ran in before a VM upgrade is left until the job ends, and a hold or
     release record on it is the release's own to settle, so the answer is
-    False (``job_needs_vm``; a malformed contract is not the VM tier). A
+    False (``job_needs_vm``; a malformed contract is not the VM tier), unless
+    the job is held because the kept disk of its VM is not there. A
     ``deleted`` workspace is gone: a marker on it is left by a job that ended
     while its restore ran or was held (the job-end teardown and the
     lifecycle tick change the status, not the marker), and an open release
@@ -166,7 +185,7 @@ def job_workspace_needs_wake(job: Mapping[str, Any]) -> bool:
     if stateless_worker_workspace_owner(dict(job)).id != str(job.get("id")):
         return False
     if job_needs_vm(dict(job)):
-        return False
+        return _held_without_its_disk(job) is not None
     context = _context(job)
     workspace = context.get("workspace_container")
     if isinstance(workspace, dict) and workspace.get("provisioner") == "k8s":
@@ -203,7 +222,8 @@ QUEUED_BEHIND_THE_WAKE_FEEDBACK_REASON = (
 )
 
 # Release phases after which the workspace is not kept: a settling release
-# has captured and verified the snapshot and is taking the Pod down.
+# has the files safe (a verified snapshot, or the volume) and is taking the
+# Pod down.
 _RELEASE_PHASES_NOT_KEPT = frozenset({"settling", "released"})
 
 
@@ -220,9 +240,16 @@ def workspace_wake_message(job: Mapping[str, Any], *, hold_reset: bool) -> str:
     open record of the current Pod can have made the predicate True, so a
     record of another Pod never reaches "kept". Every other row is asleep,
     being put to sleep, being restored or being retired, and is restored
-    before the agent continues.
+    before the agent continues. A job in a VM is none of these: it is held for
+    its missing disk, and the answer says so.
     """
     context = _context(job)
+    if (disk_hold := vm_disk_hold(context)) is not None:
+        return (
+            VOLUME_REPLACED_MESSAGE
+            if disk_hold[1] == RESTORE_VOLUME_REPLACED
+            else VOLUME_GONE_MESSAGE
+        )
     restore = context.get(RESTORE_KEY)
     if isinstance(restore, dict) and restore.get("held") is True:
         return WORKSPACE_RESTORE_RETRY_MESSAGE if hold_reset else WORKSPACE_HELD_MESSAGE
@@ -266,6 +293,8 @@ async def wake_job_workspace(
     if job_needs_vm(dict(job)):
         # The job runs in a VM: a container left from before its VM upgrade
         # is not its workspace, and nothing is read or written for it.
+        if (held := _held_without_its_disk(job)) is not None:
+            return WakeResult(WakeState.HELD, held)
         return WakeResult(WakeState.READY)
     if job.get("status") in _TERMINAL_JOB_STATUSES:
         # Its workspace goes with it: the job-end teardown deletes the Pod,
@@ -327,22 +356,43 @@ async def _settle_open_release(
         status == "suspended"
         and workspace.get(WORKSPACE_SNAPSHOT_RESTORE_REQUIRED_KEY) is True
     ):
-        # The release deleted the Pod; only its last write is missing. When
-        # another capture replaced the archive after the release's verify,
-        # the record stays, and the restore runs without an expected checksum.
-        if _snapshot_is_the_released_archive(context):
-            logger.info(
-                "Wake of job %s finishes release %s, whose last write is missing",
-                job_id,
-                record.release_id,
-            )
-            await finish_idle_release(
+        if record.phase not in ("verified", "settling"):
+            # The Pod went another way before the release had a verified
+            # archive. What is restored can be older than the files that Pod
+            # had, so the history must not call it released.
+            if await abandon_idle_release(
                 store,
                 job_id=job_id,
                 release_id=record.release_id,
-                snapshot={},
+                reason="pod_gone",
                 durations_ms={},
-            )
+            ):
+                logger.info(
+                    "Wake of job %s dropped release %s in phase %s (pod_gone)",
+                    job_id,
+                    record.release_id,
+                    record.phase,
+                )
+            return None
+        # The archive was taken after the Pod's processes had stopped, and it
+        # was verified, so nothing is missing in it, whoever deleted the Pod.
+        # Only the release's last write is missing: with it the restore asks
+        # for that archive's checksum. When another capture replaced the
+        # archive after the verify, the record goes, and the restore runs
+        # without an expected checksum.
+        logger.info(
+            "Wake of job %s finishes release %s, whose last write is missing",
+            job_id,
+            record.release_id,
+        )
+        await finish_idle_release(
+            store,
+            job_id=job_id,
+            release_id=record.release_id,
+            snapshot={},
+            durations_ms={},
+            archive_replaced=not released_files_are_kept(context),
+        )
         return None
     if status != "ready":
         return None
@@ -376,20 +426,6 @@ async def _settle_open_release(
         )
         return None
     return WakeResult(WakeState.RELEASING)
-
-
-def _snapshot_is_the_released_archive(context: dict) -> bool:
-    """The job's snapshot record is ``available`` and names the archive the
-    release verified."""
-    snapshot = context.get("snapshot")
-    verified = idle_release_snapshot(context).get("checksum_sha256")
-    return (
-        isinstance(snapshot, dict)
-        and snapshot.get("status") == "available"
-        and isinstance(verified, str)
-        and bool(verified)
-        and snapshot.get("checksum_sha256") == verified
-    )
 
 
 async def _restore(job_id: str, dependencies: Any, *, inline: bool) -> WakeResult:

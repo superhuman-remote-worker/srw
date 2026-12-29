@@ -454,6 +454,26 @@ class TestSessionInjector:
         assert out["auxiliary"]["model"] == "c-open"
         assert notices and notices[0]["skipped"] == "b-restricted"
 
+    @pytest.mark.asyncio
+    async def test_a_restricted_vision_pick_falls_back(self):
+        store = _Store(
+            settings={"default_vision_model": "b-restricted"},
+            pins={"vision": "c-open"},
+        )
+        service, _job_deps = _deps(store, _grants())
+        notices: list = []
+        out = await dc.inject_thread_dispatch_credentials(
+            {"llm": {"model": "a-open"}},
+            user_id=USER,
+            user_settings=store.settings,
+            notices=notices,
+            dependencies=service,
+        )
+        assert out["env_keys"]["VISION_MODEL"] == "c-open"
+        assert [n["skipped"] for n in notices if n["slot"] == "vision"] == [
+            "b-restricted"
+        ]
+
 
 # ---------------------------------------------------------------------------
 # The capability resolver (search, fetch, image, TTS and Whisper routes)

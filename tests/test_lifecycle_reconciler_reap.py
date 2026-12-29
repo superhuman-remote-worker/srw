@@ -392,7 +392,7 @@ async def test_give_up_that_deleted_nothing_is_not_reported_as_force_deleted(cap
     mgr.give_up.assert_awaited_once()
     assert report["workspace"].get("reap_forced", 0) == 0
     assert "force-deleted" not in caplog.text
-    assert "deleted nothing" in caplog.text
+    assert "is not proven gone" in caplog.text
 
 
 @pytest.mark.asyncio

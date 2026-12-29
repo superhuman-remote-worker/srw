@@ -1,23 +1,74 @@
-"""HTTP adapters for the job workspace-browser surface (Gitea proxy).
+"""Authorized job file browsing and Git history.
 
-Every route is gated by ``require_job_access``, which enforces both user
-visibility AND the MCP/officer ``project:<uuid>`` scope. The gate is awaited
-first and its result discarded — these reads take the job id, not the row, so
-the operation re-resolves the repo through ``resolve_job_repo``.
+Every route uses the existing job access and project scope gate.
 """
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
+from urllib.parse import quote
 
-from fastapi import APIRouter, Depends, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
+from starlette.responses import JSONResponse
 
 from orchestrator.security.access import require_job_access
 from orchestrator.services import job_repo_reads
+from orchestrator.services.canvas_files import (
+    MATERIALIZATION_QUEUE_TIMEOUT,
+    MAX_BUFFERED_RESPONSES,
+    CanvasFileError,
+    CanvasResponseLease,
+    acquire_canvas_response_lease,
+)
 
 router = APIRouter()
+
+
+# Job files share the response buffers with Canvas and session downloads. They
+# may take half, so slow job downloads leave room for the other two.
+_JOB_FILE_SLOTS = asyncio.Semaphore(max(1, MAX_BUFFERED_RESPONSES // 2))
+
+
+class _JobFileLease:
+    """A job file slot and a shared response buffer, released together."""
+
+    def __init__(self, buffer: CanvasResponseLease):
+        self._leases = (buffer, CanvasResponseLease(_JOB_FILE_SLOTS))
+
+    @classmethod
+    async def acquire(cls) -> _JobFileLease:
+        try:
+            await asyncio.wait_for(
+                _JOB_FILE_SLOTS.acquire(), max(0.1, MATERIALIZATION_QUEUE_TIMEOUT)
+            )
+        except TimeoutError:
+            raise HTTPException(503, "Workspace storage is busy") from None
+        try:
+            return cls(await acquire_canvas_response_lease())
+        except BaseException:
+            _JOB_FILE_SLOTS.release()
+            raise
+
+    def release(self) -> None:
+        for lease in self._leases:
+            lease.release()
+
+
+class _LeasedFileResponse(Response):
+    """Keep file response capacity until ASGI sends the body or fails."""
+
+    def __init__(self, *args: Any, lease: _JobFileLease, **kwargs: Any):
+        super().__init__(*args, **kwargs)
+        self._lease = lease
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            self._lease.release()
 
 
 @dataclass(frozen=True)
@@ -48,20 +99,24 @@ async def list_repo_contents(
     *,
     dependencies: JobRepoDependencies = Depends(get_job_repo_dependencies),
 ) -> list[dict[str, Any]]:
-    """List directory contents of a job's Gitea repository.
+    """List files from the job's workspace store or committed Git branch.
 
     Proxies the Gitea contents API so the cockpit doesn't need Gitea credentials.
 
     Returns:
         List of entries, each with: name, path, type ("file"|"dir"), size
     """
-    await dependencies.require_job_access(request, dependencies.store, job_id)
-    return await job_repo_reads.list_repo_contents(
+    _, job = await dependencies.require_job_access(request, dependencies.store, job_id)
+    result = await job_repo_reads.list_repo_contents(
         job_id=job_id,
+        authorized_job=job,
         path=path,
         ref=ref,
         dependencies=dependencies.repo_reads,
     )
+
+    await dependencies.require_job_access(request, dependencies.store, job_id)
+    return result
 
 
 @router.get("/api/jobs/{job_id}/repo/file")
@@ -70,21 +125,65 @@ async def get_repo_file(
     job_id: str,
     path: str = Query(..., description="File path within the repo"),
     ref: str | None = Query(default=None, description="Branch, tag, or commit SHA"),
+    download: bool = Query(default=False, description="Download as an attachment"),
     *,
     dependencies: JobRepoDependencies = Depends(get_job_repo_dependencies),
-) -> dict[str, Any]:
-    """Get file content from a job's Gitea repository.
+) -> Any:
+    """Read a job file as JSON, or download it as an inert attachment.
 
     Returns:
         Dict with path, content (text), and size
     """
-    await dependencies.require_job_access(request, dependencies.store, job_id)
-    return await job_repo_reads.get_repo_file(
-        job_id=job_id,
-        path=path,
-        ref=ref,
-        dependencies=dependencies.repo_reads,
-    )
+    _, job = await dependencies.require_job_access(request, dependencies.store, job_id)
+    lease: _JobFileLease | None = None
+    try:
+        if job_repo_reads.uses_virtual_job_files(job):
+            lease = await _JobFileLease.acquire()
+        if download is True:
+            path, raw = await job_repo_reads.download_job_file(
+                job_id=job_id,
+                path=path,
+                ref=ref,
+                authorized_job=job,
+                dependencies=dependencies.repo_reads,
+            )
+            await dependencies.require_job_access(request, dependencies.store, job_id)
+            content = raw
+            media_type = "application/octet-stream"
+            headers = {
+                "Content-Disposition": "attachment; filename*=UTF-8''"
+                + quote(path.rsplit("/", 1)[-1], safe=""),
+                "Cache-Control": "private, no-store",
+                "X-Content-Type-Options": "nosniff",
+                "Referrer-Policy": "no-referrer",
+                "Content-Security-Policy": "default-src 'none'; sandbox",
+            }
+        else:
+            result = await job_repo_reads.get_repo_file(
+                job_id=job_id,
+                authorized_job=job,
+                path=path,
+                ref=ref,
+                dependencies=dependencies.repo_reads,
+            )
+            await dependencies.require_job_access(request, dependencies.store, job_id)
+            if lease is None:
+                return result
+            content = JSONResponse(result).body
+            media_type = "application/json"
+            headers = {}
+        if lease is None:
+            return Response(content=content, media_type=media_type, headers=headers)
+        response = _LeasedFileResponse(
+            content=content, media_type=media_type, headers=headers, lease=lease
+        )
+        lease = None
+        return response
+    except CanvasFileError as exc:
+        raise HTTPException(exc.status_code, "Workspace storage is busy") from exc
+    finally:
+        if lease is not None:
+            lease.release()
 
 
 @router.get("/api/jobs/{job_id}/repo/commits")

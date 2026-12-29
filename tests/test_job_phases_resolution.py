@@ -33,6 +33,7 @@ from shared.runtime.core.loader import (
     get_project_root,
     load_agent_config_from_dict,
     load_config_from_resolved,
+    render_instruction_content,
     serialize_resolved_config,
 )
 
@@ -181,7 +182,9 @@ def test_which_bundled_experts_plan_in_phases():
 
     assert {name for name in WORKER_EXPERTS if _states_phases(name)} == PHASED_EXPERTS
     # The startup backfill leaves exactly the others' catalogue copies alone.
-    assert set(WORKER_EXPERTS) - PHASED_EXPERTS == set(SHIPPED_WITHOUT_PHASES)
+    assert set(WORKER_EXPERTS) - PHASED_EXPERTS == set(SHIPPED_WITHOUT_PHASES) - {
+        "centurion"
+    }
 
 
 @pytest.mark.parametrize("source", SOURCES)
@@ -412,7 +415,8 @@ class TestStandingInstructions:
 
     def test_the_direct_task_instructions_avoid_the_procedure(self):
         text = (TEMPLATES / "direct_task_instructions.md").read_text()
-        assert len(text) <= 1500
+        for tools in (["job_complete"], ["job_complete", "write_file"]):
+            assert len(render_instruction_content(text, tools)) <= 1500
         lowered = text.lower()
         for word in ("plan", "phase", "todo", "strategic", "tactical"):
             assert word not in lowered, word

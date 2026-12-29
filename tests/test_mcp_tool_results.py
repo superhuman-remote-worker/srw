@@ -181,7 +181,7 @@ async def test_a_failed_call_runs_once_and_the_model_reads_the_servers_words(
 
         # The session the errors came over still serves.
         assert await _tool(tools, "__echo").ainvoke({"text": "ok"}) == "echo: ok"
-        assert manager._handles[0].reconnected_once is False
+        assert not manager._handles[0].reconnects
 
 
 @pytest.mark.asyncio
@@ -269,9 +269,10 @@ async def test_a_dead_session_still_reconnects_and_retries(monkeypatch):
                 content=[types.TextContent(type="text", text="done")]
             )
 
-    handle.session = SimpleNamespace(session=DeadSession())
+    handle.session = died = SimpleNamespace(session=DeadSession())
 
-    async def restart(_handle, *, force=False):
+    async def restart(_handle, *, dead=None):
+        assert dead is died
         handle.session = SimpleNamespace(session=FreshSession())
         handle.status = "connected"
         return True
@@ -280,6 +281,39 @@ async def test_a_dead_session_still_reconnects_and_retries(monkeypatch):
     try:
         assert await manager._guarded(handle, "go")() == "done"
         assert calls == ["dead", "fresh"]
+    finally:
+        handle.task.cancel()
+
+
+@pytest.mark.asyncio
+async def test_a_call_that_fails_late_uses_the_connection_opened_meanwhile():
+    """Two calls lose the same connection. The one that notices later finds
+    the server connected again and must not close that connection."""
+    manager = MCPManager(
+        [{"type": "mcp", "name": "R", "connection_url": "https://r.example/mcp"}]
+    )
+    handle = manager._handles[0]
+    handle.status = "connected"
+    handle.task = asyncio.create_task(asyncio.sleep(3600))
+
+    class FreshSession:
+        @staticmethod
+        async def send_request(request, _result_type):
+            return types.CallToolResult(
+                content=[types.TextContent(type="text", text="done")]
+            )
+
+    class DeadSession:
+        @staticmethod
+        async def send_request(request, _result_type):
+            handle.session = SimpleNamespace(session=FreshSession())
+            raise ConnectionError("gone")
+
+    handle.session = SimpleNamespace(session=DeadSession())
+    try:
+        assert await manager._guarded(handle, "go")() == "done"
+        assert handle.status == "connected"
+        assert not handle.reconnects
     finally:
         handle.task.cancel()
 

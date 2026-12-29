@@ -13,6 +13,7 @@ import pytest
 from fastapi import HTTPException
 from starlette.requests import Request
 
+from orchestrator.database.audit_store import AuditReadError
 from orchestrator.routers import bench as bench_router
 from orchestrator.services.bench import (
     BenchStore,
@@ -22,6 +23,7 @@ from orchestrator.services.bench import (
     sweep_run,
     sweep_tick,
 )
+from orchestrator.services.job_audit import AUDIT_READ_FAILED
 from orchestrator.application import jobs as jobs_composition
 from orchestrator.security import access as access_module
 from orchestrator.services import job_mutation_controls as job_mutation_controls_module
@@ -527,6 +529,12 @@ async def test_report_uses_bound_reporting_collaborators(monkeypatch):
         resolve_job_repo=resolve_job_repo,
     )
 
+    # A report with empty jobs would read as a result.
+    report.side_effect = AuditReadError("dsn secret")
+    with pytest.raises(HTTPException) as failed:
+        await bench_router.get_report(_request(dependencies), RUN_ID)
+    assert (failed.value.status_code, failed.value.detail) == (503, AUDIT_READ_FAILED)
+
 
 @pytest.mark.asyncio
 async def test_cancel_uses_authorized_application_operation_without_http_reentry(
@@ -583,7 +591,10 @@ async def test_application_cancel_adapter_revalidates_member_without_request(
     ) == {"status": "cancelled"}
 
     authorize.assert_awaited_once_with(caller, database, "job-1")
-    cancel.assert_awaited_once_with("job-1", job=job)
+    # The person who stops the run is the one who cancelled its jobs.
+    cancel.assert_awaited_once_with(
+        "job-1", job=job, cancelled_by={"kind": "person", "user_id": USER_ID}
+    )
 
 
 def _bound_to_application(operation, function, resources) -> bool:

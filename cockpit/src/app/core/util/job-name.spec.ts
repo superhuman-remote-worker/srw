@@ -1,5 +1,5 @@
 import {describe, expect, it} from 'vitest';
-import {jobDisplayName, jobMayStillBeNamed, jobNameSuggestion} from './job-name';
+import {jobDisplayName, jobMayStillBeNamed, jobHeading, jobNameSuggestion} from './job-name';
 
 describe('jobDisplayName', () => {
   it('shows the task text for a job nobody named', () => {
@@ -81,5 +81,15 @@ describe('jobMayStillBeNamed', () => {
   it('tolerates a server clock a little ahead of the browser', () => {
     expect(jobMayStillBeNamed({...fresh, created_at: '2026-11-22T10:00:33Z'}, NOW)).toBe(true);
     expect(jobMayStillBeNamed({...fresh, created_at: '2026-11-22T10:05:00Z'}, NOW)).toBe(false);
+  });
+});
+
+describe('jobHeading', () => {
+  it('marks a task text that was cut, and nothing else', () => {
+    const long = 'Read the five interview transcripts and tell me what people say about finding their way around';
+    expect(jobHeading({description: long})).toMatch(/^Read the five .*[^\s]…$/);
+    expect(jobHeading({description: 'Fix the login page\n\nDetails below'})).toBe('Fix the login page');
+    expect(jobHeading({title: 'Login page', description: long})).toBe('Login page');
+    expect(jobHeading(null)).toBe('');
   });
 });

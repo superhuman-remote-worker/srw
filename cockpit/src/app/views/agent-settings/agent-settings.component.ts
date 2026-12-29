@@ -1,7 +1,7 @@
 import {Component, computed, contentChild, inject, input, linkedSignal, output, signal, viewChild, ViewChild} from '@angular/core';
 import {TranslocoPipe, TranslocoService} from '@jsverse/transloco';
 import {toSignal} from '@angular/core/rxjs-interop';
-import {Datasource, EffectiveModels} from '../../core/models/api.model';
+import {Datasource, EffectiveModels, WorkMemory} from '../../core/models/api.model';
 import type {
     SessionToolCategory,
     SessionToolGroupsResponse,
@@ -9,9 +9,10 @@ import type {
 import {liveUpgradeState, readConfigPath, SettingsMode, TierReachability, WORKSPACE_BACKENDS} from './agent-settings.types';
 import {deepMergeConfig} from './config-merge';
 import {ExecutionGroupComponent} from './execution-group.component';
+import {StartingInference} from './inference-reset';
 import {ModelGroupComponent} from './model-group.component';
 import {delegationCapScopeForMode, ToolsGroupComponent} from './tools-group.component';
-import {DatasourceAccessMode, DatasourcesGroupComponent} from './datasources-group.component';
+import {DatasourceAccessMode, DatasourcesGroupComponent, isMemoryConnector} from './datasources-group.component';
 import {InstructionsTabComponent} from './instructions-tab.component';
 import {AdvancedAccordionComponent} from './advanced-accordion.component';
 import {WorkspacePickerComponent} from './workspace-picker.component';
@@ -36,6 +37,7 @@ import type {BadgeTone} from '../../ui/badge';
  * - `[settingsTopAside]` — fields that sit beside autonomy (priority);
  * - `[expertPicker]` — the template grid (create forms);
  * - `[workspacePicker]` — the `app-workspace-picker` (create forms);
+ * - `[connectorsTop]` — what stands above the connector list;
  * - `[connectorsExtra]` — controls that belong under the connector list.
  *
  * Live mode shows every section too. What a running session cannot change is
@@ -144,6 +146,8 @@ import type {BadgeTone} from '../../ui/badge';
             [effectiveModels]="effectiveModels()"
             [showSubagent]="delegationEnabled()"
             [rememberLastModel]="false"
+            [startingInference]="startingInference()"
+            [otherPicks]="advancedPicks()"
             (settingsChange)="onChange()"
           />
 
@@ -205,7 +209,9 @@ import type {BadgeTone} from '../../ui/badge';
                   [mode]="mode()"
                   [disabled]="disabled() || mode() === 'live'"
                   [settingsMatrix]="settingsMatrix()"
-                  [modelOverride]="modelGroup?.model() ?? null"
+                  [modelOverride]="mode() === 'live' ? null : modelInEffect()"
+                  [standingInference]="mode() === 'live' ? {} : standingInference()"
+                  [droppedInference]="droppedInference()"
                   [backendOverride]="workspacePicker() ? pickerBackend() : (liveTier() ?? null)"
                   [vmSizing]="false"
                   (settingsChange)="onChange()"
@@ -275,7 +281,8 @@ import type {BadgeTone} from '../../ui/badge';
         (expandedChange)="connectorsOpen.set($event)"
       >
         <div class="es-section">
-          <app-datasources-group
+          <ng-content select="[connectorsTop]" />
+          <app-datasources-group [mailJobs]="mode() === 'job'" [mailProject]="mailProject()"
             [showHeader]="false"
             [searchable]="true"
             [datasources]="datasources()"
@@ -291,6 +298,9 @@ import type {BadgeTone} from '../../ui/badge';
             [accessMode]="datasourceAccessMode()"
             [initialAccess]="mode() === 'live' ? initialDatasourceAccess() : null"
             [lockedIds]="lockedDatasourceIds()"
+            [memoryMode]="mode() === 'live' ? 'session' : 'choose'"
+            [memory]="mode() === 'live' ? sessionMemory() : null"
+            (memoryChange)="memoryChange.emit()"
             (settingsChange)="onChange()"
             (retry)="retryDatasources.emit()"
           />
@@ -454,6 +464,9 @@ export class AgentSettingsComponent {
 
   /** Merged expert/framework config for resolved defaults. */
   config = input<Record<string, unknown>>({});
+  mailProject = input<string | null>(null);
+  getMailboxes() { return this.datasourcesGroup?.getMailboxes() ?? {}; }
+
   mode = input<SettingsMode>('job');
   disabled = input(false);
   /** Caller's resolved capability grants for control-greying; null ⇒ no gating
@@ -481,6 +494,9 @@ export class AgentSettingsComponent {
   /** Server-resolved effective model + provenance per slot (forwarded to the
    *  model picker so the unset "Default" option names what will actually run). */
   effectiveModels = input<EffectiveModels | null>(null);
+  /** The inference values the form starts from: the Expert's own on a create
+   *  form, the running session's in the live pane. Null while unknown. */
+  startingInference = input<StartingInference | null>(null);
   /** Available datasources. */
   datasources = input<Datasource[]>([]);
   loadingDatasources = input(false);
@@ -502,6 +518,8 @@ export class AgentSettingsComponent {
   /** Live mode: the level each attached connector with access levels was
    *  bound at (`metadata.datasource_access`). */
   initialDatasourceAccess = input<Record<string, string> | null>(null);
+  /** Live mode: the memory the session was started with, shown fixed. */
+  sessionMemory = input<WorkMemory | null>(null);
   /** Live mode: whether the session runs a lite backend (virtual/none). */
   liteBackend = input(false);
   /** Live mode: the running session's workspace tier, and which tiers it can
@@ -555,6 +573,9 @@ export class AgentSettingsComponent {
    *  fails on such a name. */
   settingsChange = output<void>();
   retryDatasources = output<void>();
+  /** Another memory was picked. Apart from `settingsChange`: it changes
+   *  nothing the tool preview predicts. */
+  memoryChange = output<void>();
   /** Live mode: a workspace tier the user picked. The host confirms it and
    *  dispatches the upgrade verb — this surface only reports the intent. */
   tierChangeRequested = output<string>();
@@ -595,6 +616,17 @@ export class AgentSettingsComponent {
   readonly connectorsOpen = signal(false);
   readonly expertMoreOpen = signal(false);
   readonly taskMoreOpen = signal(false);
+
+  // ===== Model change =====
+
+  protected readonly modelInEffect = computed(() => this.modelQuery()?.modelInEffect() ?? null);
+  /** Live mode shows the advanced fields locked: no pick of theirs counts. */
+  protected readonly advancedPicks = computed(() =>
+    this.mode() === 'live' ? {} : (this.advancedQuery()?.familyPicks() ?? {}));
+  protected readonly droppedInference = computed(() =>
+    this.mode() === 'live' ? [] : (this.modelQuery()?.inferenceReset.dropped() ?? []));
+  /** The starting inference values that hold for the model in effect. */
+  readonly standingInference = computed(() => this.modelQuery()?.inferenceReset.standing() ?? {});
 
   // ===== Expert section =====
 
@@ -712,12 +744,18 @@ export class AgentSettingsComponent {
     const group = this.datasourcesQuery();
     if (!group) return '';
     if (this.loadingDatasources()) return this.transloco.translate('agentSettings.datasources.loading');
-    const names = group.selectedList().map((d) => d.name);
-    if (names.length === 0) return this.transloco.translate('agentSettings.sections.connectors.none');
+    const names = group.selectedList().filter((d) => !isMemoryConnector(d)).map((d) => d.name);
     const shown = names.slice(0, 2).join(', ');
-    return names.length > 2
-      ? this.transloco.translate('agentSettings.sections.connectors.summaryMore', {n: names.length, names: shown, more: names.length - 2})
-      : this.transloco.translate('agentSettings.sections.connectors.summary', {n: names.length, names: shown});
+    const connectors = names.length === 0
+      ? this.transloco.translate('agentSettings.sections.connectors.none')
+      : names.length > 2
+        ? this.transloco.translate('agentSettings.sections.connectors.summaryMore', {n: names.length, names: shown, more: names.length - 2})
+        : this.transloco.translate('agentSettings.sections.connectors.summary', {n: names.length, names: shown});
+    // Who the agent is stays readable while the section is closed.
+    const memory = this.mode() === 'live' ? this.sessionMemory() : group.getMemory?.();
+    return memory && !('deleted' in memory && memory.deleted)
+      ? `${this.transloco.translate('memoryPick.summary', {name: memory.name})} · ${connectors}`
+      : connectors;
   });
 
   readonly connectorsChip = computed<{label: string; tone: BadgeTone}>(() => {
@@ -754,7 +792,6 @@ export class AgentSettingsComponent {
     this.modelGroup?.resetAll();
     this.toolsGroup?.resetAll();
     this.advancedAccordion?.resetAll();
-    this.advancedAccordion?.prefillFromConfig(this.config());
     this.executionExpertGroup?.resetAll();
     this.instructionsTab?.resetToExpert();
     this.executionGroup?.workspaceBackend.set(workspace);
@@ -796,7 +833,8 @@ export class AgentSettingsComponent {
   }
 
   /** The form's Expert content: model, tools, delegation and Expert → More.
-   *  What a changed template's inline copy is built from. */
+   *  What a changed template's inline copy is built from. An `llm` key that
+   *  is `null` leaves the template's own value out. */
   getExpertOverrides(): Record<string, unknown> {
     const advanced = {...(this.advancedAccordion?.getOverrides() ?? {})};
     const interactive = advanced['interactive'] as Record<string, unknown> | undefined;
@@ -811,6 +849,7 @@ export class AgentSettingsComponent {
       this.modelGroup?.getOverrides() ?? {},
       this.toolsGroup?.getOverrides() ?? {},
       advanced,
+      this.modelGroup?.inferenceReset?.cleared() ?? {},
     ]);
   }
 
@@ -833,6 +872,18 @@ export class AgentSettingsComponent {
   /** Return selected datasource IDs (not part of config_override). */
   getSelectedDatasourceIds(): string[] {
     return this.datasourcesGroup?.getSelectedIds() ?? [];
+  }
+
+  /** The memory picked for the new session or job, or null for nobody in
+   *  particular. Sent as `memory`, beside the connectors. */
+  getMemory(): {id: string; name: string} | null {
+    return this.datasourcesGroup?.getMemory() ?? null;
+  }
+
+  /** A new memory was named and is not made yet: a host does not start work
+   *  before the user has settled who it is. */
+  memoryUnfinished(): boolean {
+    return this.datasourcesGroup?.memoryUnfinished() ?? false;
   }
 
   /** Whether the user changed which connectors are selected. */
@@ -900,11 +951,12 @@ export class AgentSettingsComponent {
     return this.toolsGroup?.hasToolEdits() ?? false;
   }
 
-  /** Called by the parent when the expert changes. Propagates to all groups. */
-  prefillFromConfig(config: Record<string, unknown>): void {
-    this.modelGroup?.prefillFromConfig(config);
+  /** Called by the parent when the expert changes. Propagates to all groups.
+   *  `quiet`: the same settings read again, which takes no pick away. */
+  prefillFromConfig(config: Record<string, unknown>, options: {quiet?: boolean} = {}): void {
+    this.modelGroup?.prefillFromConfig(config, options);
     this.toolsGroup?.prefillFromConfig(config);
-    this.advancedAccordion?.prefillFromConfig(config);
+    this.advancedAccordion?.prefillFromConfig({});
     this.executionExpertGroup?.resetAll();
 
     // The task block reads from the config input directly (via computed

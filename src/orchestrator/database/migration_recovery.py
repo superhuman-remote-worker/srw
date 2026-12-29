@@ -207,6 +207,15 @@ class ConcurrentIndexRecovery:
 # it from the migration file again.  Every new migration that builds an index
 # concurrently must be registered here; a test enforces it.
 NOTX_RECOVERIES: dict[str, ConcurrentIndexRecovery] = {
+    "0036_knowledge_deleted_notes_index.notx.sql": ConcurrentIndexRecovery(
+        index_name="idx_knowledge_deleted_notes",
+        table_name="knowledge_note_revisions",
+        access_method="btree",
+        key_definitions=("kb_id", "note_id", "changed_at", "id"),
+        predicate="(((action)::text = 'delete'::text) AND (path IS NOT NULL))",
+        unique=False,
+        required=False,
+    ),
     "0132_jobs_verification_uniq.notx.sql": ConcurrentIndexRecovery(
         cleanup_filename="0131_drop_jobs_verification_uniq.notx.sql",
         replay_filename="0130_jobs_verification_dedupe.sql",
@@ -285,6 +294,66 @@ NOTX_RECOVERIES: dict[str, ConcurrentIndexRecovery] = {
             "'turn.error'::text, 'turn.interrupted'::text, 'turn.parked'::text, "
             "'ready'::text]))"
         ),
+        unique=False,
+        required=False,
+    ),
+    # An officer is one pair of automations: one wake row and one worker row
+    # per officer name in a project. 0602 is replay-safe: it turns every later
+    # row of the same officer and role back into an ordinary, switched-off
+    # automation and asserts that none remains. 0603 is replay-safe: its exact
+    # DROP INDEX CONCURRENTLY removes an INVALID shell or a same-name index of
+    # another shape.
+    "0604_automations_officer_role_uniq.notx.sql": ConcurrentIndexRecovery(
+        cleanup_filename="0603_drop_automations_officer_role_uniq.notx.sql",
+        replay_filename="0602_automations_officer_role_dedupe.sql",
+        index_name="uq_automations_officer_role",
+        table_name="automations",
+        access_method="btree",
+        key_definitions=("project_id", "officer", "officer_role"),
+        predicate="(officer IS NOT NULL)",
+    ),
+    # One unfinished worker job per officer: the second fence behind the
+    # officer loop's transaction. 0605 is replay-safe: it takes the role from
+    # every later unfinished worker job of the same automation (the job runs
+    # on, as an ordinary job) and asserts that none remains. 0606 drops an
+    # INVALID shell or a same-name index of another shape. The predicate is
+    # the catalog's text for the index the migration builds; its status list
+    # is orchestrator.services.officer_loop.UNFINISHED_STATUSES.
+    "0607_jobs_unfinished_officer_worker_uniq.notx.sql": ConcurrentIndexRecovery(
+        cleanup_filename="0606_drop_jobs_unfinished_officer_worker_uniq.notx.sql",
+        replay_filename="0605_jobs_unfinished_officer_worker_dedupe.sql",
+        index_name="uq_jobs_unfinished_officer_worker",
+        table_name="jobs",
+        access_method="btree",
+        key_definitions=("automation_id",),
+        predicate=(
+            "((officer_role = 'worker'::text) AND ((status)::text = ANY ((ARRAY["
+            "'created'::character varying, "
+            "'processing'::character varying, "
+            "'paused'::character varying, "
+            "'reviewing'::character varying, "
+            "'waiting'::character varying, "
+            "'waiting_for_reply'::character varying])::text[])))"
+        ),
+    ),
+    # An automation's jobs, newest first (its run list, the officer loop's
+    # reads). The key texts carry no sort order.
+    "0608_jobs_automation_created_idx.notx.sql": ConcurrentIndexRecovery(
+        index_name="idx_jobs_automation_created",
+        table_name="jobs",
+        access_method="btree",
+        key_definitions=("automation_id", "created_at"),
+        predicate="(automation_id IS NOT NULL)",
+        unique=False,
+        required=False,
+    ),
+    # The runs an officer still has to do, the earliest first.
+    "0644_scheduled_jobs_officer_line_idx.notx.sql": ConcurrentIndexRecovery(
+        index_name="idx_scheduled_jobs_officer_line",
+        table_name="scheduled_jobs",
+        access_method="btree",
+        key_definitions=("automation_id", "start_at"),
+        predicate="((state = 'planned'::text) AND (automation_id IS NOT NULL))",
         unique=False,
         required=False,
     ),

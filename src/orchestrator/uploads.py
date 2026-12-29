@@ -29,8 +29,11 @@ Access model (security audit 2026-08-27, "uploads router takes no identity"):
 * Bodies are copied to disk in chunks and the running size is checked after
   every chunk: an oversized file is refused when it crosses the limit, never
   after the whole file has been read into memory.
+* An upload no job uses is deleted after a week
+  (``services.upload_retention``, ``UPLOAD_RETENTION_DAYS``).
 """
 
+import contextlib
 import json
 import logging
 import os
@@ -99,11 +102,13 @@ INTERNAL_UPLOADER = "internal"
 # ``upload_files`` mints ids as ``<type>_<epoch-ms>_<8 random bytes as hex>``:
 # one of the UploadType values, a 13-digit millisecond timestamp, 16 hex
 # characters. Anything else is refused before a path is built from it.
-_UPLOAD_ID_RE = re.compile(
-    r"^(?:"
+# The upload sweep also searches stored text for it (PostgreSQL reads it too).
+UPLOAD_ID_PATTERN = (
+    r"(?:"
     + "|".join(re.escape(upload_type.value) for upload_type in UploadType)
-    + r")_[0-9]{13}_[0-9a-f]{16}$"
+    + r")_[0-9]{13}_[0-9a-f]{16}"
 )
+_UPLOAD_ID_RE = re.compile(UPLOAD_ID_PATTERN)
 
 
 # =============================================================================
@@ -161,9 +166,14 @@ async def _authenticate(request: Request) -> Optional[dict[str, Any]]:
     return await require_approved_user(request, _store(request))
 
 
+def is_upload_id(value: Any) -> bool:
+    """Whether ``value`` is an id ``upload_files`` could have minted."""
+    return isinstance(value, str) and bool(_UPLOAD_ID_RE.fullmatch(value))
+
+
 def _validate_upload_id(upload_id: str) -> str:
     """Refuse anything that is not an id ``upload_files`` could have minted."""
-    if not isinstance(upload_id, str) or not _UPLOAD_ID_RE.fullmatch(upload_id):
+    if not is_upload_id(upload_id):
         raise HTTPException(status_code=400, detail="Invalid upload id")
     return upload_id
 
@@ -222,13 +232,19 @@ def authorize_upload_reference(
     (malformed id), 404 (no such upload) or 403 (another user's upload, or
     a legacy ownerless upload and the caller is not an admin). Returns the
     upload's metadata.
+
+    An upload that is granted is touched, which keeps the sweep of unused
+    uploads (``services.upload_retention``) away until the job's row names it.
     """
     metadata = _read_metadata(upload_id)
-    if internal:
-        return metadata
-    if caller is None:
-        raise HTTPException(status_code=403, detail="Upload belongs to another user")
-    _authorize_upload(caller, metadata)
+    if not internal:
+        if caller is None:
+            raise HTTPException(
+                status_code=403, detail="Upload belongs to another user"
+            )
+        _authorize_upload(caller, metadata)
+    with contextlib.suppress(OSError):
+        os.utime(_upload_dir(upload_id) / "metadata.json")
     return metadata
 
 

@@ -269,6 +269,7 @@ ACTION_OPEN_THREAD = ActionSpec("open", A + "openThread")
 ACTION_OPEN_SESSION = ActionSpec("open_session", A + "openSession")
 ACTION_OPEN_PROJECT = ActionSpec("open", A + "openProject")
 ACTION_OPEN_AUTOMATIONS = ActionSpec("open", A + "openAutomations")
+ACTION_OPEN_JOBS = ActionSpec("open", A + "openJobs")
 ACTION_OPEN_ADMIN_USERS = ActionSpec("open", A + "openAdminUsers")
 ACTION_OPEN_ADMIN_CAPACITY = ActionSpec("open", A + "openAdminCapacity")
 ACTION_OPEN_SOURCE = ActionSpec("open", A + "open")
@@ -301,6 +302,10 @@ CATEGORIES: dict[str, CategorySpec] = {
             "officer_question", "high", (ACTION_REPLY, ACTION_OPEN_CONFERENCE)
         ),
         CategorySpec("officer_runtime", "high", (ACTION_OPEN_CONFERENCE,)),
+        CategorySpec("officer_woken", "low", (ACTION_OPEN_JOB,), steps=()),
+        CategorySpec("officer_still_running", "normal", (ACTION_OPEN_JOB,)),
+        CategorySpec("officer_failing", "normal", (ACTION_OPEN_JOB,)),
+        CategorySpec("officer_wake_failing", "high", (ACTION_OPEN_AUTOMATIONS,)),
         # A worker's message to its owner (blocking sends record as `high`).
         CategorySpec("agent_message", "normal", (ACTION_REPLY, ACTION_OPEN_JOB)),
         # A job launched from a session finished while the tab was closed.
@@ -309,6 +314,8 @@ CATEGORIES: dict[str, CategorySpec] = {
         # Q3 — no email, no push).
         CategorySpec("loop_event", "low", (ACTION_OPEN_PROJECT,)),
         CategorySpec("automation_disabled", "normal", (ACTION_OPEN_AUTOMATIONS,)),
+        # A planned job did not start: refused, or held up by an outage.
+        CategorySpec("scheduled_job", "normal", (ACTION_OPEN_JOBS,)),
         # Per admin; resolved when the user is approved.
         CategorySpec("user_registered", "normal", (ACTION_OPEN_ADMIN_USERS,)),
         # Per admin; resolved by the chat-pool stall watch when the stall ends.

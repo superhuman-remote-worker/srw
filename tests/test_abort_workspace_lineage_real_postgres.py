@@ -8,7 +8,10 @@ import pytest
 
 from orchestrator import main
 from orchestrator.application import controls as controls_composition
-from orchestrator.services.session_attach_binding import release_session_attach_binding
+from orchestrator.services.session_attach_binding import (
+    acknowledge_retiring_failed_attach,
+    release_session_attach_binding,
+)
 from tests import test_pinned_workspace_cleanup_real_postgres as workspace
 
 
@@ -17,7 +20,9 @@ pg_dsn = workspace.pg_dsn
 _schema_applied = workspace._schema_applied
 
 
-async def _rotated_soft_end(db, monkeypatch, *, ephemeral, aborts=1):
+async def _rotated_soft_end(
+    db, monkeypatch, *, ephemeral, aborts=1, delivered_without_workspace=False
+):
     ids, owner, provisioner, resources, effects = await workspace._scenario(
         db, monkeypatch, ephemeral=ephemeral
     )
@@ -43,8 +48,14 @@ async def _rotated_soft_end(db, monkeypatch, *, ephemeral, aborts=1):
             expected_agent_pod_uid=metadata["agent_pod"]["pod_uid"],
             local_runtime_quiesced=True,
             local_quiescence_protocol="agent_attach_not_started_v1",
-            workspace_generation=metadata["_workspace_binding"]["generation"],
-            workspace_runtime_incarnation=pod_uid,
+            workspace_generation=(
+                None
+                if delivered_without_workspace
+                else metadata["_workspace_binding"]["generation"]
+            ),
+            workspace_runtime_incarnation=(
+                None if delivered_without_workspace else pod_uid
+            ),
             dependencies=SimpleNamespace(store=db),
         )
         assert released == "released"
@@ -102,8 +113,9 @@ async def _rotated_soft_end(db, monkeypatch, *, ephemeral, aborts=1):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("ephemeral", [True, False])
+@pytest.mark.parametrize("delivered_without_workspace", [False, True])
 async def test_abort_rotation_soft_end_keeps_exact_workspace_permanent_delete(
-    db, monkeypatch, ephemeral
+    db, monkeypatch, ephemeral, delivered_without_workspace
 ):
     (
         ids,
@@ -114,7 +126,12 @@ async def test_abort_rotation_soft_end_keeps_exact_workspace_permanent_delete(
         initial,
         current,
         _pod,
-    ) = await _rotated_soft_end(db, monkeypatch, ephemeral=ephemeral)
+    ) = await _rotated_soft_end(
+        db,
+        monkeypatch,
+        ephemeral=ephemeral,
+        delivered_without_workspace=delivered_without_workspace,
+    )
     permanent = await db.begin_pinned_thread_retirement(owner.id, permanent=True)
     assert permanent["state"] == "pending", permanent
     assert permanent["generation"] == current
@@ -339,3 +356,136 @@ async def test_abort_workspace_lineage_refuses_incomplete_or_changed_authority(
     )
     assert effects == saved_effects
     assert not resources if ephemeral else "pvc" in resources
+
+
+async def _attach_raced_by_the_workspace(db, monkeypatch):
+    """An agent bound before the workspace was published, and the workspace now
+    there: the agent's own cleanup context names none."""
+    ids, owner, _, resources, _ = await workspace._scenario(db, monkeypatch)
+    await db.execute("DELETE FROM project_officers WHERE thread_id=$1::uuid", owner.id)
+    await db.execute("UPDATE threads SET status='created' WHERE id=$1::uuid", owner.id)
+    thread = await db.get_thread(owner.id)
+    metadata = workspace.authority._json(thread["metadata"])
+    return SimpleNamespace(
+        ids=ids,
+        owner=owner,
+        generation=str(thread["runtime_generation"]),
+        agent_pod_uid=metadata["agent_pod"]["pod_uid"],
+        workspace_generation=metadata["_workspace_binding"]["generation"],
+        workspace_runtime=resources["pod"].metadata.uid,
+    )
+
+
+async def _release(db, raced, **overrides):
+    return await release_session_attach_binding(
+        raced.ids["agent"],
+        raced.owner.id,
+        **{
+            "expected_runtime_generation": raced.generation,
+            "expected_attach_token": raced.ids["attach_token"],
+            "expected_agent_pod_uid": raced.agent_pod_uid,
+            "local_runtime_quiesced": True,
+            "local_quiescence_protocol": "agent_attach_not_started_v1",
+            "workspace_generation": None,
+            "workspace_runtime_incarnation": None,
+            "dependencies": SimpleNamespace(store=db),
+            **overrides,
+        },
+    )
+
+
+@pytest.mark.asyncio
+async def test_not_started_attach_without_a_workspace_records_the_published_one(
+    db, monkeypatch
+):
+    raced = await _attach_raced_by_the_workspace(db, monkeypatch)
+    assert await _release(db, raced) == "released"
+    thread = await db.get_thread(raced.owner.id)
+    receipt = workspace.authority._json(thread["runtime_attach_abort_receipt"])
+    outcome = await db.fetchrow(
+        "SELECT * FROM thread_runtime_attach_abort_outcomes WHERE thread_id=$1::uuid",
+        raced.owner.id,
+    )
+    for recorded in (receipt, outcome):
+        assert str(recorded["workspace_generation"]) == raced.workspace_generation
+        assert str(recorded["workspace_runtime_incarnation"]) == raced.workspace_runtime
+        assert recorded["quiescence_protocol"] == "agent_attach_not_started_v1"
+    assert thread["agent_id"] is None
+    # The agent repeats a release whose answer it lost; that must end its loop.
+    assert await _release(db, raced) == "already_detached"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "presented",
+    [
+        {
+            "workspace_generation": "another",
+            "workspace_runtime_incarnation": "another",
+        },
+        {"workspace_generation": "another", "workspace_runtime_incarnation": "same"},
+        {"workspace_generation": "same", "workspace_runtime_incarnation": "another"},
+        {"workspace_generation": "same"},
+        {"workspace_runtime_incarnation": "same"},
+        # An agent that entered setup must name the workspace it worked on.
+        {"local_quiescence_protocol": "workspace_process_zero_v1"},
+        {"local_quiescence_protocol": "agent_runtime_zero_v1"},
+        {"local_runtime_quiesced": False},
+    ],
+)
+async def test_other_workspace_differences_still_refuse_the_release(
+    db, monkeypatch, presented
+):
+    raced = await _attach_raced_by_the_workspace(db, monkeypatch)
+    same = {
+        "workspace_generation": raced.workspace_generation,
+        "workspace_runtime_incarnation": raced.workspace_runtime,
+    }
+    presented = {
+        key: {"same": same.get(key), "another": str(uuid4())}.get(value, value)
+        for key, value in presented.items()
+    }
+    assert await _release(db, raced, **presented) == "unsafe"
+    thread = await db.get_thread(raced.owner.id)
+    assert str(thread["runtime_generation"]) == raced.generation
+    assert str(thread["agent_id"]) == raced.ids["agent"]
+    assert not await db.fetchval(
+        "SELECT count(*) FROM thread_runtime_attach_abort_outcomes WHERE thread_id=$1::uuid",
+        raced.owner.id,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("permanent", [False, True])
+async def test_end_before_the_release_settles_with_the_captured_workspace(
+    db, monkeypatch, permanent
+):
+    """End reached the session first: the release feeds that End its proof."""
+    raced = await _attach_raced_by_the_workspace(db, monkeypatch)
+    retirement = await db.begin_pinned_thread_retirement(
+        raced.owner.id, permanent=permanent
+    )
+    assert retirement["state"] == "pending", retirement
+    assert await db.authorize_pinned_thread_retirement(
+        raced.owner.id,
+        token=retirement["token"],
+        generation=retirement["generation"],
+        settle_status="ended",
+    )
+    assert await _release(db, raced) == "unsafe"
+    assert await acknowledge_retiring_failed_attach(
+        raced.ids["agent"],
+        raced.owner.id,
+        expected_runtime_generation=raced.generation,
+        expected_attach_token=raced.ids["attach_token"],
+        expected_agent_pod_uid=raced.agent_pod_uid,
+        local_quiescence_protocol="agent_attach_not_started_v1",
+        workspace_generation=None,
+        workspace_runtime_incarnation=None,
+        dependencies=SimpleNamespace(store=db),
+    )
+    receipt = workspace.authority._json(
+        (await db.get_thread(raced.owner.id))["runtime_retirement_local_quiescence"]
+    )
+    assert receipt["workspace_generation"] == raced.workspace_generation
+    assert receipt["workspace_runtime_incarnation"] == raced.workspace_runtime

@@ -12,7 +12,7 @@ proven against a real server in ``test_legion_store_real_postgres.py``,
 from __future__ import annotations
 
 import re
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -49,6 +49,7 @@ from tests._legion_fakes import (
     releasing_workspace,
     session,
     waking_workspace,
+    without_its_volume,
 )
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -257,6 +258,28 @@ async def test_every_job_unit_carries_its_workspace(context, word):
     )
 
     assert only_unit(await read(store))["workspace"] == word
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("last_error", "word"),
+    [
+        ("workspace volume is gone", "volume_missing"),
+        ("workspace volume was replaced", "volume_replaced"),
+    ],
+)
+async def test_a_job_unit_whose_storage_is_gone_says_so(last_error, word):
+    held = held_restore()
+    held["workspace_restore"]["last_error"] = last_error
+    store = FakeLegionStore(
+        jobs=[job("j1", project=P1, status="created", context=held)],
+        projects=[project(P1, "Platform")],
+    )
+
+    unit = only_unit(await read(store))
+    # It waits for its person as any other held workspace.
+    assert (unit["state"], unit["detail"]) == ("waiting", "workspace_held")
+    assert unit["workspace"] == word
 
 
 def test_a_workspace_state_the_views_add_later_is_null_until_named():
@@ -483,6 +506,8 @@ def test_the_session_rules_cover_every_phase_the_store_returns():
     [
         ("suspended", asleep_workspace(), "asleep"),
         ("active", asleep_workspace(), "waking"),
+        ("active", without_its_volume(), "volume_missing"),
+        ("active", without_its_volume(other_claim_uid="claim-b"), "volume_replaced"),
         ("active", held_release(), "held"),
         ("active", {}, None),
     ],
@@ -660,6 +685,20 @@ async def test_nine_projects_are_nine_frames_and_ten_are_eight():
 
     everything = await read(_one_job_per_project(_projects(10)))
     assert len(everything["centuries"]) == 10
+
+
+@pytest.mark.asyncio
+async def test_one_frame_asked_is_the_first_frame():
+    result = await read(_one_job_per_project(_projects(3)), frames=1)
+    assert [c["project_name"] for c in result["centuries"]] == ["Project 00"]
+    assert result["projects_total"] == 3
+
+
+@pytest.mark.asyncio
+async def test_the_session_window_starts_24_hours_before_the_injected_clock():
+    store = FakeLegionStore()
+    await read(store)
+    assert store.session_since == NOW - timedelta(hours=24)
 
 
 @pytest.mark.asyncio

@@ -346,7 +346,17 @@ export type DatasourceType =
   | 'cloud_folder'
   | 'cloud_folder_checkout'
   | 'cloud_outbox'
+  // Platform-owned: a project's memories, one of which work is started with.
+  | 'project_memory'
   | 'gpt_live_sip';
+
+/** The memory a session, job or automation was started with: who the agent
+ *  is there. `deleted` keeps the name of one that is gone. */
+export interface WorkMemory {
+  id: string;
+  name: string;
+  deleted: boolean;
+}
 
 /**
  * Access tier for an ``email`` datasource (see knowledge-base/knowledge/features/email_datasource.md).
@@ -398,6 +408,16 @@ export interface DatasourceConfig {
   from_address?: string;
   /** Email: addresses/@domains allowed for new (non-reply) compositions. */
   recipient_allowlist?: string[];
+  signature?: string;
+  allow_all_recipients?: boolean;
+  send_limit?: number;
+  tls_pins?: Record<string, MailCertificate>;
+  backend?: string;
+  tenant_id?: string;
+  client_id?: string;
+  mailbox?: string;
+  certificate?: string;
+  expires_on?: string;
   /** Email: skip the human send-approval freeze (needs the
    *  ``email_autonomous_send`` grant; the server rejects it otherwise). */
   unattended_send?: boolean;
@@ -479,7 +499,21 @@ export interface DatasourceReindexResult {
 /**
  * Datasource configuration from the orchestrator.
  */
+export interface McpSelection {
+  mode: 'all' | 'selected';
+  names: string[];
+  revision?: number;
+}
+
+export interface McpCatalog {
+  complete: boolean;
+  retrieved_at?: string;
+  managed: boolean;
+  tools: Array<{name: string; description: string; effect: string; blocked: boolean}>;
+}
+
 export interface Datasource {
+  tool_selection?: McpSelection;
   id: string;
   name: string;
   /** Name the agent sees (not unique; several connectors may share it):
@@ -633,6 +667,7 @@ export interface DatasourceCatalogFilters {
  * Request body for creating a new datasource.
  */
 export interface DatasourceCreateRequest {
+  tool_selection?: McpSelection;
   name: string;
   /** Name the agent sees; left out = the connector's name. */
   tool_name?: string;
@@ -657,6 +692,7 @@ export interface DatasourceCreateRequest {
  * Request body for updating a datasource.
  */
 export interface DatasourceUpdateRequest {
+  tool_selection?: McpSelection;
   name?: string;
   /** Name the agent sees; null clears it, left out = unchanged. */
   tool_name?: string | null;
@@ -736,6 +772,13 @@ export interface DatasourceTestEdits {
   credentials?: Record<string, unknown>;
 }
 
+export interface MailCertificate {
+  host: string;
+  port: number;
+  security: 'ssl' | 'starttls';
+  certificate: string;
+}
+
 export interface DatasourceTestResult {
   /** 'unsupported': the connector type has no connection test. */
   status: 'ok' | 'error' | 'unsupported';
@@ -746,6 +789,9 @@ export interface DatasourceTestResult {
      *  ``[host]:port type key``), the form the ``known_hosts`` field pins. */
     host_key?: string;
     host_key_fingerprint?: string;
+    protocol?: 'imap' | 'smtp';
+    fingerprint?: string;
+    pin?: MailCertificate;
     [key: string]: unknown;
   };
 }
@@ -814,6 +860,15 @@ export interface McpServerQuestionsSetting {
   updated_by: string | null;
 }
 
+/** For how many days the saved workspace of an ended Job and of an ended
+ *  Session is kept (system setting `snapshot_retention`). 0 = for ever. */
+export interface SnapshotRetentionSettings {
+  ended_job_days: number;
+  ended_session_days: number;
+  updated_at: string | null;
+  updated_by: string | null;
+}
+
 // =============================================================================
 // API Key Models
 // =============================================================================
@@ -821,7 +876,16 @@ export interface McpServerQuestionsSetting {
 /**
  * Provider slugs for the deployment's API keys (Admin → Providers).
  */
-export type ApiKeyProvider = 'openai' | 'anthropic' | 'google' | 'groq' | 'openrouter' | 'mistral' | 'codex' | 'vision';
+export type ApiKeyProvider =
+  | 'openai'
+  | 'anthropic'
+  | 'google'
+  | 'groq'
+  | 'openrouter'
+  | 'mistral'
+  | 'cortecs'
+  | 'codex'
+  | 'vision';
 
 /**
  * Request body for setting an API key.
@@ -851,7 +915,8 @@ export type LlmModelCapability =
   | 'fetch'
   | 'rerank'
   | 'live_voice'
-  | 'image_generation';
+  | 'image_generation'
+  | 'media_embedding';
 
 /**
  * A user-registered OpenAI-compatible LLM endpoint. Models attached to this
@@ -871,6 +936,10 @@ export interface LlmEndpoint {
    * an admin may rename, and never on the hostname.
    */
   transport_kind: string | null;
+  /** The adapter of a search, fetch or speech service (no model list to discover); null for a model server. */
+  service_adapter?: string | null;
+  /** Whether Discover has something to list: every model server, and ElevenLabs. */
+  discoverable?: boolean;
   created_at: string | null;
   updated_at: string | null;
   models: never[];
@@ -1040,14 +1109,15 @@ export type CatalogCapability =
   | 'fetch'
   | 'rerank'
   | 'live_voice'
-  | 'image_generation';
+  | 'image_generation'
+  | 'media_embedding';
 
 /** Provider anchor for a catalog row. */
 export type CatalogProviderKind = 'system' | 'endpoint';
 
 export const CATALOG_CAPABILITIES: CatalogCapability[] = [
   'chat', 'auxiliary', 'embedding', 'vision', 'whisper', 'tts', 'search', 'fetch',
-  'rerank', 'live_voice', 'image_generation',
+  'rerank', 'live_voice', 'image_generation', 'media_embedding',
 ];
 
 /**
@@ -1075,6 +1145,10 @@ export interface CatalogModel {
   context_window_source: 'explicit' | 'family_default';
   reasoning_level: string | null;
   params_json: Record<string, unknown> | null;
+  /** What the row adds to every request (`params_json.request_fields`). Read-only here. */
+  request_fields?: Record<string, unknown> | null;
+  /** The settings those fields override, and a missing price. Read-only, computed server-side. */
+  request_fields_warnings?: CatalogRequestFieldsWarning[];
   enabled: boolean;
   seeded_from: string | null;
   notes: string | null;
@@ -1101,6 +1175,22 @@ export interface CatalogModel {
   maker?: ModelMaker | null;
   /** The key that applies while `color` is null. Read-only. */
   default_color?: ModelColorKey;
+}
+
+/** Something to know about a row's request fields; `message` is English. */
+export interface CatalogRequestFieldsWarning {
+  code: string;
+  /** The field it is about, '' for the row as a whole. */
+  field: string;
+  message: string;
+}
+
+/** A row's own price in USD per million tokens (`params_json.rate_usd_per_million_tokens`). */
+export interface CatalogRowPrices {
+  input: number;
+  output: number;
+  cached_input?: number;
+  cache_write?: number;
 }
 
 export type CatalogModelAccessFlag = 'everyone' | 'restricted';
@@ -1188,19 +1278,20 @@ export interface ResolvedDefaults {
   default_whisper_model?: string | null;
   default_tts_model?: string | null;
   default_embedding_model?: string | null;
-  embedding_provider?: string;
   persistent_agent?: {
     model?: string;
     permission_mode?: string;
     idle_timeout_minutes?: number;
-    workspace_backend?: string;
   };
 }
 
 /**
  * User preference settings.
  */
+export type SessionEnterAction = 'model_default' | 'steer' | 'queue';
+
 export interface UserSettings {
+  session_enter_action?: SessionEnterAction;
   default_model?: string | null;
   default_autonomy?: string | null;
   default_reasoning_level?: string | null;
@@ -1211,8 +1302,10 @@ export interface UserSettings {
   /** User's chosen read-aloud voice (overrides the admin/per-language default). */
   default_tts_voice?: string | null;
   default_embedding_model?: string | null;
-  embedding_provider?: string | null;
   language?: 'en' | 'de-DE' | null;
+  /** The person's time zone, like `Europe/Berlin`: for times they name and the
+   * date agents see. Filled from the browser the first time. */
+  timezone?: string | null;
   /** Admin "View as" scope: 'all' = fleet-wide (default), 'me' = own data only. */
   admin_view_mode?: 'me' | 'all' | null;
   /** Whether the New chat screen shows the legion (on unless `false`) or the
@@ -1251,8 +1344,6 @@ export interface ReadAloudSettings {
 export interface PersistentAgentSettings {
     model?: string | null;
     permission_mode?: string | null;
-    /** Default session workspace tier; null tracks the system default (virtual). */
-    workspace_backend?: 'virtual' | 'sandbox' | 'none' | null;
     idle_timeout_minutes?: number | null;
     // Headless controls. The backend reads these as direct children of
     // users.settings.persistent_agent (orchestrator/main.py create_thread
@@ -1381,6 +1472,8 @@ export interface SubscriptionDiscoveredModel {
   registered: boolean;
   catalog_id: string | null;
   routing_drift: boolean;
+  /** `params_json` its row gets: only for a service with an API of its own (ElevenLabs). */
+  params?: Record<string, unknown>;
 }
 
 /** Result of a subscription-aware endpoint discovery. */
@@ -1393,6 +1486,17 @@ export interface SubscriptionDiscoveryResult {
   unreadable_account_ids: string[];
   /** False when enrichment failed — sources are unknown, not absent. */
   attribution_complete: boolean;
+}
+
+/** Discover on ElevenLabs' endpoint: its models are added all or some, as the proxy's are. */
+export interface ImportableDiscoveryResult {
+  subscription: false;
+  importable: true;
+  ok: boolean;
+  status: number | null;
+  error: string | null;
+  probe_url: string;
+  models: SubscriptionDiscoveredModel[];
 }
 
 /** Outcome of a bulk catalog import. */
@@ -1456,7 +1560,6 @@ export interface CommunicationSettings {
   };
   channels?: {
     email?: boolean;
-    cockpit?: boolean;
     ntfy?: boolean;
     slack_webhook?: boolean;
     discord_webhook?: boolean;
@@ -2367,6 +2470,8 @@ export interface Thread {
   /** A container Session's workspace: asleep, waking or a release held. Null for any
    *  other Session; a VM Session reports workspace_lifecycle. */
   container_lifecycle?: WorkspaceLifecycleView | null;
+  /** Why the files in the VM of an ended Session are gone. Absent when they are not. */
+  vm_files_not_saved?: 'no_snapshot_store' | null;
   /** Bounded progress for this exact pinned VM creation source. */
   vm_creation?: VMCreationView | null;
   workspace_creation?: WorkspaceCreationView | null;
@@ -2426,104 +2531,6 @@ export interface PersistentThreadHistory {
   messages: PersistentThreadMessage[];
   total: number;
   has_more: boolean;
-}
-
-// =============================================================================
-// Knowledge Base Models
-// =============================================================================
-
-/**
- * Knowledge note types.
- */
-export type KnowledgeNoteType =
-  | 'goal'
-  | 'plan'
-  | 'decision'
-  | 'learning'
-  | 'code'
-  | 'source'
-  | 'question'
-  | 'state'
-  | 'retrospective';
-
-/**
- * Knowledge note status types.
- */
-export type KnowledgeNoteStatus = 'active' | 'resolved' | 'superseded' | 'archived';
-
-/**
- * Knowledge note summary (list view).
- */
-export interface KnowledgeNote {
-  id: string;
-  note_id: string;
-  title: string;
-  note_type: KnowledgeNoteType;
-  status: KnowledgeNoteStatus;
-  confidence?: string | null;
-  tags: string[];
-  keywords: string[];
-  job_id?: string | null;
-  phase?: number | null;
-  content_preview?: string;
-  content?: string;
-  created_at: string;
-  modified_at: string;
-}
-
-/**
- * A note directly linked with the opened note, in either direction, as the
- * orchestrator reads it from the knowledge base's link table.
- */
-export interface KnowledgeRelationship {
-  /** The kind of link; `references` for every link read from the link table. */
-  type: string;
-  /** From the opened note's side. Missing in answers of an older orchestrator. */
-  direction?: 'outgoing' | 'incoming' | 'both' | null;
-  target: string;
-  target_title?: string | null;
-  target_type?: string | null;
-}
-
-/**
- * Full knowledge note detail (single note view).
- */
-export interface KnowledgeNoteDetail extends KnowledgeNote {
-  content: string;
-  retrieval_messages?: string[];
-  content_hash?: string;
-  relationships: KnowledgeRelationship[];
-  /** All direct links of the note; `relationships` holds at most 100 of them. */
-  relationships_total?: number;
-}
-
-/**
- * Knowledge base summary statistics.
- */
-export interface KnowledgeSummary {
-  total: number;
-  by_type: Record<string, number>;
-  by_status: Record<string, number>;
-  recent: { note_id: string; title: string; note_type: string; status: string; modified_at: string }[];
-}
-
-/**
- * Paginated knowledge note list response.
- */
-export interface KnowledgeListResponse {
-  notes: KnowledgeNote[];
-  total: number;
-  limit: number;
-  offset: number;
-}
-
-/**
- * Knowledge search response.
- */
-export interface KnowledgeSearchResponse {
-  notes: KnowledgeNote[];
-  query: string;
-  total: number;
 }
 
 // =============================================================================
@@ -2618,7 +2625,7 @@ export interface Agent {
 /**
  * Job status types.
  */
-export type JobStatus = 'created' | 'pending' | 'processing' | 'completed' | 'failed' | 'cancelled' | 'blocked_undelivered' | 'pending_review' | 'paused' | 'reviewing' | 'waiting';
+export type JobStatus = 'created' | 'processing' | 'completed' | 'failed' | 'cancelled' | 'blocked_undelivered' | 'pending_review' | 'paused' | 'reviewing' | 'waiting' | 'waiting_for_reply';
 
 /** Live, normalized state of the pull request persisted against a job. */
 export interface PullRequestStatus {
@@ -2672,7 +2679,7 @@ export interface VMCreationView {
   reason_code: string;
   message: string;
   wait?: {
-    kind: 'resource' | 'count' | 'controller' | 'unknown';
+    kind: 'resource' | 'count' | 'previous_vm' | 'controller' | 'unknown';
     since: string | null;
     size_nonfit: boolean;
     guest_vcpus: number | null;
@@ -2695,6 +2702,10 @@ export interface WorkspaceCreationView {
   readiness_deadline_at: string | null;
   /** The workspace container's exit code; set only for readiness/attention/container_exited. */
   exit_code: number | null;
+  /** Jobs only: how often SRW already started this workspace again by itself because it ran out of time. */
+  automatic_retries?: number;
+  /** Jobs only: how often it still will. 0 in `attention` means the job waits for a person. */
+  automatic_retries_left?: number;
 }
 
 /** A Session's in-place workspace upgrade (stateless lane; C1 and C2). */
@@ -2702,16 +2713,23 @@ export interface WorkspaceUpgradeView {
   target_tier: 'sandbox' | 'vm';
   phase: 'requested' | 'provisioning' | 'copying' | 'failed';
   reason_code?: string | null;
+  /** When the upgrade was requested; absent on one that failed. */
+  started_at?: string | null;
+  /** How many files it copies, when that was known at the start. */
+  file_count?: number | null;
 }
 
 /** Workspace compute state beside the human wait or Job/session status. */
 export interface WorkspaceLifecycleView {
-  state: 'warm' | 'releasing' | 'release_held' | 'suspended' | 'waking' | 'wake_held' | 'ready' | 'unsupported';
+  /** `unsaved`: the job is finished, but its files could not be saved, so its workspace is kept. */
+  state: 'warm' | 'releasing' | 'release_held' | 'suspended' | 'waking' | 'wake_held' | 'ready' | 'unsupported' | 'unsaved';
   /** When the state began; null when it is not known. */
   since?: string | null;
   idle_expires_at?: string | null;
   reason_code?: string | null;
   next_retry_at?: string | null;
+  /** Only with `unsaved`: when the workspace is deleted. Null keeps it until the job is deleted. */
+  kept_until?: string | null;
 }
 
 /**
@@ -2737,6 +2755,16 @@ export interface Job {
   /** Null for a job admitted before the source was recorded, unless its own
    *  settings name the model. Absent from older responses. */
   model_source?: JobModelSource | null;
+  /** Default models the job's creation skipped, frozen with its configuration.
+   *  What a dispatch skipped later is in `context.model_notices`. */
+  admission_model_notices?: unknown[];
+  /** True for a completed job whose configured review (critic) never ran.
+   *  Absent from older responses. */
+  review_skipped?: boolean;
+  /** Until when the saved files of a finished job are kept; null while the job
+   *  is not finished (they are kept) and without saved files. Absent from
+   *  older responses. */
+  snapshot_kept_until?: string | null;
   /** JSONB can arrive as JSON text; normalize before reading its fields. */
   config_override?: Record<string, unknown> | string | null;
   assigned_agent_id?: string | null;
@@ -2778,6 +2806,8 @@ export interface Job {
    * JSONB-may-be-a-string caveat as `context`.
    */
   freeze_data?: Record<string, any> | string | null;
+  /** The newest open sudo or VM request, for `/inbox?sudo=<id>`. */
+  pending_approval_request_id?: string | null;
   /** Mode A diff-review state (job_cloud_export.md). NULL = no diff captured. */
   diff_status?: 'pending' | 'accepted' | 'rejected' | null;
   /** Mode A baseline commit hash for project-folder diff. Internal; only set if attached to project. */
@@ -2821,6 +2851,11 @@ export interface Job {
    *  `workspace_restored_at` is when. */
   workspace_restored_from?: 'snapshot' | 'git' | null;
   workspace_restored_at?: string | null;
+  /** After a rebuild in a VM: the snapshot store has a copy of the old files.
+   *  Not in a list row. */
+  workspace_saved_copy?: boolean;
+  /** Where the job's files are read from: object storage or its Git repository. */
+  file_source?: 'storage' | 'git';
   /** Whether the job plans in phases (`core/util/phases.ts`): `true` plans,
    *  works through to-dos in phases and reviews; `false` does its task
    *  directly. `null` is unknown: a job from before the setting, or one on a
@@ -2832,6 +2867,24 @@ export interface Job {
   network_tier?: NetworkTier | null;
   /** Where `network_tier` came from; null when unknown. */
   network_tier_source?: NetworkTierSource | null;
+  /** Whose memory the job has, fixed when it was created; null = nobody in
+   *  particular. Only when one job is read, not in a list. */
+  memory?: WorkMemory | null;
+  /** Who cancelled the job; null when it is not cancelled, when the platform
+   *  did it, and for a job from before this was kept. Absent from older
+   *  responses and from the list read. */
+  cancelled_by?: JobCanceller | null;
+}
+
+/** A person, or an officer or another job (`agent`) that acted by itself. */
+export interface JobCanceller {
+  kind: 'person' | 'agent';
+  /** The person's name; null when the account is gone. */
+  name: string | null;
+  user_id: string | null;
+  job_id: string | null;
+  thread_id: string | null;
+  at: string | null;
 }
 
 /**
@@ -2909,11 +2962,21 @@ export interface JobCreateRequest {
   execution_lane?: 'pinned' | 'stateless';
   /** Start inside a live session (needs execution.session; set by live automations). */
   live_session?: boolean;
+  /** The voice a live job speaks with: a stored voice's id or name, or one written out. */
+  voice?: string | {inline: Record<string, unknown>};
+  /** What the voice should know for this live job. */
+  voice_prompt?: string;
   /** Overrides the Expert's `phases` setting for this job. API callers only:
    *  the Cockpit's form never sends it. */
   phases?: boolean;
   /** The job's network; omitted means the project's default, then the installation's. */
   network_tier?: NetworkTier;
+  /** A memory of the job's project, by ID; omitted = nobody in particular. The
+   *  server attaches the project's memory connector itself. */
+  memory?: string;
+  /** Repeating the request with the same key gets the same job. API callers
+   *  only: the Cockpit's form never sends it. */
+  idempotency_key?: string;
 }
 
 /**
@@ -3322,6 +3385,10 @@ export interface JobProgress {
   state: JobLivenessState;
   /** Human-readable reasons behind `state` (may be empty, never invented). */
   reasons: string[];
+  /** Who or what holds a paused job; null when nobody does. */
+  held_by?: string | null;
+  /** The stopped job above this one that it waits for. */
+  held_by_job_id?: string | null;
   /** Last observed real activity (audit/heartbeat), or null when unknown. */
   last_activity_at: string | null;
   /** When the server computed this verdict. */
@@ -3346,6 +3413,22 @@ export interface JobProgress {
   updated_at?: string;
   completed_at?: string;
   failed_at?: string | null;
+  /**
+   * The list of steps the job's agent keeps for itself, in the order it wrote
+   * them. Empty for a job that keeps none; absent from an older server.
+   */
+  tasks?: JobTask[];
+}
+
+/** One step on a job's own task list. */
+export interface JobTask {
+  id: string;
+  description: string;
+  status: 'pending' | 'in_progress' | 'completed';
+  priority: string;
+  notes: string;
+  created_at: string | null;
+  completed_at: string | null;
 }
 
 // =============================================================================
@@ -3364,7 +3447,6 @@ export interface JobStatistics {
    */
   total_jobs: number;
   created: number;
-  pending: number;
   processing: number;
   completed: number;
   failed: number;
@@ -3374,6 +3456,7 @@ export interface JobStatistics {
   paused: number;
   reviewing: number;
   waiting: number;
+  waiting_for_reply: number;
   /** Raw server counts, including any status outside the known vocabulary. */
   by_status: Record<string, number>;
 }

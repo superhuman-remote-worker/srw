@@ -78,8 +78,6 @@ describe('the phases strings', () => {
   it('name no job mode', () => {
     const keys = [
       'jobs.detail.phases',
-      'jobs.phasesBadge',
-      'jobs.tooltip.phasesBadge',
       'experts.editor.phases',
       'experts.editor.phasesHint',
       'experts.editor.summary.phases',

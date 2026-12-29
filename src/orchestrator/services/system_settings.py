@@ -22,6 +22,8 @@ from typing import Any, Protocol
 
 from fastapi import HTTPException
 
+from orchestrator.services import snapshot_retention
+
 #: ``system_settings`` keys owned by this module.
 VM_WORKSPACES_SETTING_KEY = "vm_workspaces"
 TTS_LIBRARY_SETTING_KEY = "tts.elevenlabs_library_enabled"
@@ -33,6 +35,15 @@ class SystemSettingsStore(Protocol):
     def upsert_system_setting(
         self, key: str, value: Mapping[str, Any], *, updated_by: str
     ) -> Awaitable[Mapping[str, Any] | None]: ...
+
+    def merge_system_setting(
+        self,
+        key: str,
+        updates: Mapping[str, Any],
+        *,
+        damaged_value: Mapping[str, Any],
+        updated_by: str,
+    ) -> Awaitable[Mapping[str, Any]]: ...
 
 
 @dataclass(frozen=True)
@@ -265,3 +276,88 @@ async def put_image_generation_settings(
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e)) from e
     return image_generation_settings_response(row)
+
+
+def snapshot_retention_response(row: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Shape the retention of saved workspaces for API responses. Absent row →
+    the defaults (``orchestrator.services.snapshot_retention``)."""
+    updated_at = (row or {}).get("updated_at")
+    return {
+        **snapshot_retention.settings_from_row(row),
+        "updated_at": updated_at.isoformat() if updated_at is not None else None,
+        "updated_by": (row or {}).get("updated_by"),
+    }
+
+
+async def get_snapshot_retention_settings(
+    *, dependencies: SystemSettingsDependencies
+) -> dict[str, Any]:
+    """For how many days the saved workspace of an ended Job
+    (``ended_job_days``) and of an ended Session (``ended_session_days``) is
+    kept; 0 = for ever."""
+    try:
+        row = await dependencies.store.get_system_setting(
+            snapshot_retention.SYSTEM_SETTING_KEY
+        )
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e)) from e
+    return snapshot_retention_response(row)
+
+
+async def put_snapshot_retention_settings(
+    *,
+    body: Mapping[str, Any],
+    admin: Mapping[str, Any],
+    dependencies: SystemSettingsDependencies,
+) -> dict[str, Any]:
+    """Change how long saved workspaces are kept. Only the numbers an admin
+    sent are stored, not the effective ones: a number nobody has set keeps
+    following its default, which for Jobs is the chart value. The store merges
+    them itself: a number saved at the same moment must not fall back to it."""
+    problem = snapshot_retention.settings_problem(body)
+    if problem:
+        raise HTTPException(status_code=400, detail=problem)
+    try:
+        row = await dependencies.store.merge_system_setting(
+            snapshot_retention.SYSTEM_SETTING_KEY,
+            dict(body),
+            # A damaged row reads "keep" for both. Store that, or the number
+            # that was not sent would turn into its default.
+            damaged_value=snapshot_retention.normalize_settings(None),
+            updated_by=_actor(admin),
+        )
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e)) from e
+    return snapshot_retention_response(row)
+
+
+MAIL_DISCLOSURE_TEXT = "This email was written and sent by an AI assistant."
+
+
+def mail_disclosure_response(row):
+    value = (row or {}).get("value") or {}
+    text = value.get("text") if isinstance(value, dict) else None
+    return {
+        "enabled": not isinstance(value, dict) or value.get("enabled") is not False,
+        "text": text.strip()
+        if isinstance(text, str) and text.strip()
+        else MAIL_DISCLOSURE_TEXT,
+        "updated_by": (row or {}).get("updated_by"),
+        "updated_at": (row or {}).get("updated_at"),
+    }
+
+
+async def mail_disclosure_settings(store, *, body=None, admin=None):
+    if body is None:
+        return mail_disclosure_response(
+            await store.get_system_setting("mail_disclosure")
+        )
+    text = body.get("text")
+    if not isinstance(text, str) or not text.strip() or len(text) > 2000:
+        raise HTTPException(400, "Enter disclosure text between 1 and 2000 characters.")
+    row = await store.upsert_system_setting(
+        "mail_disclosure",
+        {"enabled": _require_enabled_bool(body), "text": text.strip()},
+        updated_by=_actor(admin),
+    )
+    return mail_disclosure_response(row)

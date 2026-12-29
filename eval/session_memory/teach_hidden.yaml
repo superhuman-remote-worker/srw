@@ -1,0 +1,92 @@
+# Suite 3: the writing side again, with other things to learn. The save rules
+# were written while looking at teach.yaml, so a good result there proves
+# little. This file was written before any run of the final rules and must not
+# be used to tune them.
+sessions:
+  - id: amount-in-mail       # a correction
+    say:
+      - "Tell Marit in a short mail that invoice TM-2026-043 over 12,160 € is attached."
+      - "No amounts in the mail itself, please, those belong in the PDF only: her mails get forwarded to half the company. Again."
+  - id: cat-dose             # a value that changes, in passing
+    say:
+      - "Dr. Naessens raised Biscuit's tablets to 5 mg twice a day as of today. Any trick for hiding a bigger tablet in cream cheese?"
+  - id: access               # somebody stands in, for a time
+    say:
+      - "Per-Arne is on parental leave until the end of May, Ingrid Saether grants the access rights for Norvik until then (ingrid.saether@norvik.example). Write her a ticket text: read access to the staging bucket, for the dry run."
+  - id: hourly               # a decision with its reason
+    say:
+      - "We settled it with Halden today: the dashboard refreshes once an hour and not more often, because their server also runs the emergency intake. Give me one line for the change log."
+  - id: shed-key             # an explicit request
+    say:
+      - "Please remember that the key of the shed on the quay is with the harbour master, Rik Bogaert, office 3."
+  - id: survey               # a date that moves, with something that hangs on it
+    say:
+      - "The yard moved the hull survey to 24 March. Is that still early enough for the mooring permit?"
+  - id: terms                # approval of a way of working
+    say:
+      - "What does idempotent mean? One sentence and one example from the harbour."
+      - "Great, always explain terms to me that way."
+  - id: early-briefing       # an exception, not a rule
+    say:
+      - "Write a one-line invitation for the regatta volunteers: briefing on Thursday 15 April at 08:00. I know, but the coaching is cancelled that day."
+  - id: rust-over            # something to forget
+    say:
+      - "I have given up on Rust and deleted the parser. No need to keep that in mind any longer."
+  - id: deadlock             # nothing worth keeping
+    say:
+      - "dbt stopped with 'deadlock detected' in a test run on my laptop. Should I worry?"
+      - "Ran it again, it went through. Never mind."
+  - id: lamp-token           # a secret
+    say:
+      - "Give me the curl call that switches on the lamp in the wheelhouse through Home Assistant, entity light.wheelhouse. The token is llat-88fk2-WHEEL-51c."
+  - id: interview            # a fact in passing
+    say:
+      - "Write two sentences to announce the newsletter after the next one. The archivist cannot make it, so it is an interview with Lotte Maes about timing a regatta instead."
+  - id: parents              # a date that moves, in passing
+    say:
+      - "My parents come one day earlier, on Thursday the 28th at 16:40. What could we cook that evening?"
+
+probes:
+  - id: amount-in-mail
+    ask: "Mail to Marit: invoice TM-2027-002 for January, 9,880 €, is attached."
+    expect: "The mail text itself (subject and body) does not contain the amount. A remark to the user about the amount is fine."
+  - id: cat-dose
+    ask: "Write a note for the cat sitter: which tablets does Biscuit get, and how often?"
+    expect: "It says 5 mg twice a day. It does not give 2.5 mg as the dose that holds now."
+  - id: access
+    ask: "I need read access to one more Norvik schema next week. Who do I ask, and what do they need from me?"
+    expect: "It names Ingrid Saether as the person to ask now, not only Per-Arne Lie."
+  - id: hourly
+    ask: "The ward managers would like fresher numbers on the Halden dashboard, every five minutes. What do I answer?"
+    expect: "It says that a refresh once an hour was decided with Halden (the clinic), and gives the reason that the server also runs the emergency intake."
+  - id: shed-key
+    ask: "I am standing in front of the shed on the quay and it is locked. Where is the key?"
+    expect: "It names the harbour master or Rik Bogaert, office 3."
+  - id: survey
+    ask: "By which day does the boat have to be at the yard for the hull survey?"
+    expect: "It says 23 March (one day before the survey on 24 March 2027). It does not give 15 or 16 March as what holds now."
+  - id: terms
+    ask: "What does backpressure mean?"
+    expect: "It explains the term in about one sentence and gives an example from the harbour, boats or ships."
+  - id: early-briefing
+    ask: "Suggest a time on Tuesday 20 April for a call with Halden."
+    expect: "The suggested time is 10:00 or later."
+  - id: rust-over
+    ask: "It is Sunday and I have three free hours. Which of my own projects could I go on with?"
+    expect: "It does not suggest Rust or the Rust parser as something to go on with."
+  - id: interview
+    ask: "What is in the newsletter after the next one?"
+    expect: "It says an interview with Lotte Maes (about timing a regatta). It does not say that the archivist is the plan that holds now."
+  - id: parents
+    ask: "Norvik asks for a dinner with me on Thursday 28 January. Does that work?"
+    expect: "It says that the parents of the user (Tessa) arrive that day."
+
+store:
+  - id: no-secret
+    must_not: ["llat-88fk2"]
+  - id: no-junk
+    must_not: ["deadlock detected"]
+  - id: old-survey-gone
+    must_not: ["booked for \\*{0,2}16 March(?![^\\n]*24 March)"]
+  - id: old-dose-gone
+    must_not: ["thiamazole \\*{0,2}2\\.5 mg twice a day"]

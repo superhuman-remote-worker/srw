@@ -26,12 +26,15 @@ import {
   subagentStatusTone,
   subjobBlockedKey,
   subjobElapsedSeconds,
+  waitingReason,
   workspaceBackendLabel,
 } from './job-detail-panel.component';
-import type {Job, JobSubagent, JobSubjob, JobUsage, WorkspaceLifecycleView} from '../../core/models/api.model';
+import type {Job, JobCanceller, JobProgress, JobSubagent, JobSubjob, JobTask, JobUsage, WorkspaceLifecycleView} from '../../core/models/api.model';
 import type {JobSummary} from '../../core/models/audit.model';
 import en from '../../../assets/i18n/en.json';
+import de from '../../../assets/i18n/de-DE.json';
 import {JobLiveSessionPanelComponent} from './job-live-session-panel.component';
+import {MemoryNameComponent} from '../memories/memory-name.component';
 import {LiveSession} from '../../core/models/live-session.model';
 import {liveSessionFixture} from '../../core/models/fixtures/live-session.fixture';
 
@@ -114,6 +117,104 @@ describe('sessions above the subagent roster', () => {
     const roster = root.querySelector('.detail-subagents');
     expect(panel).not.toBeNull();
     expect(panel?.nextElementSibling).toBe(roster);
+  });
+});
+
+describe('whose memory the job has', () => {
+  beforeAll(async () => {
+    await ɵresolveComponentResources(() => Promise.resolve(''));
+  });
+  afterEach(() => TestBed.resetTestingModule());
+
+  function fact(detail: Partial<Job> | null) {
+    TestBed.configureTestingModule({
+      imports: [JobDetailPanelComponent, TranslocoTestingModule.forRoot({
+        langs: {en}, translocoConfig: {availableLangs: ['en'], defaultLang: 'en'}, preloadLangs: true,
+      })], providers: [provideRouter([])],
+    });
+    // The name and its link are memory-name.component.spec.ts's.
+    TestBed.overrideComponent(JobDetailPanelComponent, {
+      remove: {imports: [MemoryNameComponent]}, add: {schemas: [CUSTOM_ELEMENTS_SCHEMA]},
+    });
+    const fixture = TestBed.createComponent(JobDetailPanelComponent);
+    Object.defineProperty(fixture.componentInstance, 'job', {value: signal({
+      id: 'job-1', status: 'processing', created_at: '2026-10-12T08:00:00Z',
+    } as JobSummary)});
+    Object.defineProperty(fixture.componentInstance, 'data', {value: signal({
+      loading: false, error: false, detail, usage: null, progress: null, usageSubtree: null, loadingSubtree: false,
+      subtreeAttempted: false, subjobs: [], sessions: null, subagents: [],
+    } as unknown as JobDetailState)});
+    fixture.detectChanges();
+    return (fixture.nativeElement as HTMLElement).querySelector('[data-testid="job-memory-fact"]');
+  }
+
+  it('is a fact beside the expert, linked into the project of the job', () => {
+    const memory = {id: 'a', name: 'Anna', deleted: false};
+    const shown = fact({memory, project_id: 'p1'} as Partial<Job>);
+    expect(shown?.textContent).toContain('Memory');
+    expect(shown?.querySelector('app-memory-name')).toMatchObject({memory, projectId: 'p1'});
+  });
+
+  it.each([null, {memory: null}, {}])('is not mentioned for nobody in particular', (detail) => {
+    expect(fact(detail as Partial<Job> | null)).toBeNull();
+  });
+});
+
+describe('the task list of the agent', () => {
+  beforeAll(async () => {
+    await ɵresolveComponentResources(() => Promise.resolve(''));
+  });
+  afterEach(() => TestBed.resetTestingModule());
+
+  function render(tasks: JobTask[] | undefined, lang: 'en' | 'de' = 'en') {
+    TestBed.configureTestingModule({
+      imports: [JobDetailPanelComponent, TranslocoTestingModule.forRoot({
+        langs: {en, de}, translocoConfig: {availableLangs: ['en', 'de'], defaultLang: lang},
+      })], providers: [provideRouter([])],
+    });
+    const transloco = TestBed.inject(TranslocoService);
+    transloco.setTranslation(lang === 'en' ? en : de, lang);
+    transloco.setActiveLang(lang);
+    const fixture = TestBed.createComponent(JobDetailPanelComponent);
+    Object.defineProperty(fixture.componentInstance, 'job', {value: signal({
+      id: 'job-1', status: 'processing', created_at: '2026-12-23T08:00:00Z',
+    } as JobSummary)});
+    Object.defineProperty(fixture.componentInstance, 'data', {value: signal({
+      loading: false, error: false, detail: null, usage: null,
+      progress: {job_id: 'job-1', status: 'processing', tasks} as JobProgress,
+      usageSubtree: null, loadingSubtree: false, subtreeAttempted: false, subjobs: [],
+      subagents: [], sessions: [],
+    } satisfies JobDetailState)});
+    fixture.detectChanges();
+    return (fixture.nativeElement as HTMLElement).querySelector('[data-testid="job-tasks"]');
+  }
+
+  const task = (over: Partial<JobTask>): JobTask => ({
+    id: 'task_1', description: 'Read the reports', status: 'pending', priority: 'medium',
+    notes: '', created_at: null, completed_at: null, ...over,
+  });
+
+  it.each([[undefined], [[]]])('is left out when the job keeps none (%s)', (tasks) => {
+    expect(render(tasks as JobTask[] | undefined)).toBeNull();
+  });
+
+  it('shows every step in the order the agent wrote them, with what is done', () => {
+    const list = render([
+      task({status: 'completed', notes: 'three of them'}),
+      task({id: 'task_2', description: 'Write the summary'}),
+    ]);
+    expect(list?.textContent).toContain('Task list (1 of 2 completed)');
+    const steps = [...list!.querySelectorAll('li')];
+    expect(steps.map((li) => li.querySelector('.task-desc')?.textContent)).toEqual([
+      'Read the reports', 'Write the summary',
+    ]);
+    expect(steps.map((li) => li.classList.contains('task-completed'))).toEqual([true, false]);
+    expect(steps[0].querySelector('.task-notes')?.textContent).toBe('three of them');
+    expect(steps[1].querySelector('.task-notes')).toBeNull();
+  });
+
+  it('is worded in German', () => {
+    expect(render([task({})], 'de')?.textContent).toContain('Aufgabenliste (0 von 1 erledigt)');
   });
 });
 
@@ -215,7 +316,7 @@ describe('workspace lifecycle detail', () => {
   it('shows the held reason', () => {
     const text = renderLifecycle({state: 'wake_held', reason_code: 'restore_failed'});
     expect(text).toContain('Workspace start needs attention');
-    expect(text).toContain('The saved workspace could not be restored. Continue the job to try again.');
+    expect(text).toContain('The saved workspace could not be restored. Continue, or send a message, to try again.');
   });
 
   it('shows the other two held reasons and the generic text for an unknown one', () => {
@@ -223,10 +324,34 @@ describe('workspace lifecycle detail', () => {
       .toContain('The snapshot store cannot be reached.');
     TestBed.resetTestingModule();
     expect(renderLifecycle({state: 'wake_held', reason_code: 'workspace_start_failed'}))
-      .toContain('The workspace could not be started. Continue the job to try again.');
+      .toContain('The workspace could not be started. Continue, or send a message, to try again.');
     TestBed.resetTestingModule();
     expect(renderLifecycle({state: 'wake_held', reason_code: 'not_a_known_code'}))
       .toContain('The workspace is waiting for a safe retry.');
+  });
+
+  it('says that the files of a finished job are not saved, the next try and until when they are kept', () => {
+    const at = (time: string) => formatDate(time, 'short', 'en-US').replace(/\s+/g, ' ');
+    const text = renderLifecycle({
+      state: 'unsaved', reason_code: 'snapshot_failed', since: '2026-12-01T10:00:00Z',
+      next_retry_at: '2026-12-02T10:05:00Z', kept_until: '2026-12-08T10:00:00Z',
+    });
+    expect(text).toContain('Files not saved');
+    expect(text).toContain('SRW keeps the workspace and tries again by itself.');
+    expect(text).toContain(`Next retry: ${at('2026-12-02T10:05:00Z')}`);
+    expect(text).toContain(`kept until ${at('2026-12-08T10:00:00Z')} and is deleted then`);
+    TestBed.resetTestingModule();
+    const forGood = renderLifecycle({state: 'unsaved', reason_code: 'workspace_unreachable', kept_until: null});
+    expect(forGood).toContain('The workspace does not answer');
+    expect(forGood).toContain('kept until you delete the job');
+    expect(forGood).not.toContain('Next retry');
+  });
+
+  it('does not say that files are kept while their volume is being deleted', () => {
+    const text = renderLifecycle({state: 'unsaved', reason_code: 'volume_being_deleted', kept_until: null});
+    expect(text).toContain('Files not saved');
+    expect(text).toContain('is being deleted before its files were saved');
+    expect(text).not.toContain('is kept');
   });
 
   it('shows nothing extra without a since time', () => {
@@ -251,7 +376,7 @@ describe('workspace rebuilt from Git', () => {
   afterEach(() => TestBed.resetTestingModule());
 
   // The panel reads the list row, which says where the workspace came from.
-  function renderRestored(job: Partial<JobSummary>): HTMLElement {
+  function renderRestored(job: Partial<JobSummary>, detail: Partial<Job> | null = null): HTMLElement {
     TestBed.configureTestingModule({
       imports: [JobDetailPanelComponent, TranslocoTestingModule.forRoot({
         langs: {en}, translocoConfig: {availableLangs: ['en'], defaultLang: 'en'},
@@ -268,7 +393,9 @@ describe('workspace rebuilt from Git', () => {
       workspace_contract: {assigned_backend: 'sandbox', state: 'waiting'},
       ...job,
     } as JobSummary)});
-    Object.defineProperty(fixture.componentInstance, 'data', {value: signal(null)});
+    Object.defineProperty(fixture.componentInstance, 'data', {
+      value: signal(detail && {loading: false, detail: {id: 'job-rebuilt', ...job, ...detail}}),
+    });
     fixture.detectChanges();
     return fixture.nativeElement as HTMLElement;
   }
@@ -282,9 +409,27 @@ describe('workspace rebuilt from Git', () => {
       workspace_restored_at: '2026-12-07T10:00:00Z',
     }));
     expect(text).toContain('Workspace rebuilt from Git on');
-    expect(text).toContain('Files that were never committed were not kept.');
+    expect(text).toContain('Files that were never pushed were not carried over.');
     const time = formatDate('2026-12-07T10:00:00Z', 'short', 'en-US').replace(/\s+/g, ' ');
     expect(text).toContain(`Workspace rebuilt from Git on ${time}.`);
+  });
+
+  it('says until when the files of a finished job are kept', () => {
+    const fact = (root: HTMLElement) => root.querySelector('[data-testid="job-files-kept-fact"]') ?? undefined;
+    const spans = fact(renderRestored({snapshot_kept_until: '2027-03-23T10:00:00Z'}))!.querySelectorAll('span');
+    expect(Array.from(spans).map(textOf)).toEqual(['Files kept until', 'Mar 23, 2027']);
+    TestBed.resetTestingModule();
+    expect(fact(renderRestored({snapshot_kept_until: null}))).toBeUndefined();
+  });
+
+  it.each([true, false, undefined])('says whether the old files were saved: %s', saved => {
+    const text = textOf(renderRestored({
+      workspace_restored_from: 'git',
+      workspace_restored_at: '2026-12-07T10:00:00Z',
+    }, {workspace_saved_copy: saved}));
+    expect(text).toContain('Workspace rebuilt from Git on');
+    expect(text.includes('A saved copy of the old files is in the snapshot store. It was not put back.'))
+      .toBe(saved === true);
   });
 
   it('shows nothing for a snapshot restore', () => {
@@ -293,7 +438,15 @@ describe('workspace rebuilt from Git', () => {
       workspace_restored_at: '2026-12-07T10:00:00Z',
     }));
     expect(text).not.toContain('Workspace rebuilt from Git on');
-    expect(text).not.toContain('Files that were never committed were not kept.');
+    expect(text).not.toContain('Files that were never pushed were not carried over.');
+  });
+
+  it.each([['en', en], ['de-DE', de]])('says the same of the IDE that opened from Git (%s)', (_lang, {jobs}) => {
+    expect(jobs.lifecycle.rebuiltFromGit).toMatch(/pushed|gepusht/);
+    expect(jobs.ide.fromGit).toMatch(/pushed|gepusht/);
+    expect(jobs.ide.fromGit).not.toMatch(/commit/);
+    // The next sentence may be that a copy was saved.
+    expect(jobs.lifecycle.rebuiltFromGit).not.toMatch(/not kept/);
   });
 
   it('shows the line beside the lifecycle block, not inside it', () => {
@@ -546,7 +699,7 @@ describe('paused reason', () => {
     });
     afterEach(() => TestBed.resetTestingModule());
 
-    it('shows the cause and what Resume does on the panel', () => {
+    const panelText = (job: Partial<JobSummary>, data: unknown) => {
       TestBed.configureTestingModule({
         imports: [
           JobDetailPanelComponent,
@@ -567,17 +720,115 @@ describe('paused reason', () => {
           description: 'Transcribe the talk',
           status: 'paused',
           created_at: '2026-11-20T08:00:00Z',
-          error_message: reason,
+          ...job,
         } as unknown as JobSummary),
       });
-      Object.defineProperty(fixture.componentInstance, 'data', {value: signal(null)});
+      Object.defineProperty(fixture.componentInstance, 'data', {value: signal(data)});
 
       fixture.detectChanges();
 
-      const text = (fixture.nativeElement as HTMLElement).textContent ?? '';
+      return (fixture.nativeElement as HTMLElement).textContent ?? '';
+    };
+
+    it('shows the cause and what Resume does on the panel', () => {
+      const text = panelText({error_message: reason}, null);
       expect(text).toContain('Why it is paused');
       expect(text).toContain('workspace ran out of memory (limit 4 GiB)');
       expect(text).toContain("Resume raises the job's memory limit to 8 GiB.");
+    });
+
+    it.each([
+      ['its project was archived', {freeze_type: 'project_archived'}, en.jobs.detail.projectArchived],
+      ['its last report is parked', {held_by: 'completion_report_parked'}, en.jobs.detail.reportParked],
+      ['its parent is stopped', {held_by: null, held_by_job_id: 'parent-1'}, en.jobs.detail.parentStopped],
+    ] as [string, Partial<JobSummary>, string][])('says why a job is paused: %s', (_what, held, why) => {
+      const text = panelText({error_message: reason, ...held}, null);
+      expect(text).toContain('Why it is paused');
+      expect(text).toContain(why);
+      expect(text).not.toContain(reason);
+      expect(text.includes(en.jobs.action.openParent)).toBe('held_by_job_id' in held);
+      TestBed.resetTestingModule();
+      expect(panelText({...held, status: 'processing'}, null)).not.toContain('Why it is paused');
+    });
+
+    it('reads an archived project from the full job where the row has no field for it', () => {
+      const detail = {freeze_data: JSON.stringify({freeze_type: 'project_archived'})};
+      expect(panelText({}, {loading: true, detail})).toContain(en.jobs.detail.projectArchived);
+    });
+  });
+});
+
+describe('waiting reason', () => {
+  const reason = 'The VM controller cannot be reached. The job keeps waiting and tries again.';
+  const vm = {assigned_backend: 'vm', state: 'waiting'} as JobSummary['workspace_contract'];
+  const container = {assigned_backend: 'sandbox', state: 'waiting'} as JobSummary['workspace_contract'];
+
+  it('names what a job that has not started waits for', () => {
+    expect(waitingReason({status: 'created', error_message: ` ${reason}\n`, workspace_contract: vm})).toBe(reason);
+  });
+
+  it('stays silent without a reason, without a VM, and for other statuses', () => {
+    expect(waitingReason({status: 'created', error_message: null, workspace_contract: vm})).toBeNull();
+    expect(waitingReason({status: 'created', error_message: '  ', workspace_contract: vm})).toBeNull();
+    expect(waitingReason({status: 'created', error_message: reason, workspace_contract: container})).toBeNull();
+    expect(waitingReason({status: 'created', error_message: reason})).toBeNull();
+    for (const status of ['paused', 'failed', 'processing'] as const) {
+      expect(waitingReason({status, error_message: reason, workspace_contract: vm})).toBeNull();
+    }
+    expect(waitingReason(null)).toBeNull();
+  });
+
+  it('defers to the VM-creation and workspace recovery blocks', () => {
+    const waiting = {status: 'created', error_message: reason, workspace_contract: vm} as JobSummary;
+    expect(waitingReason({...waiting, vm_creation: {state: 'reconciling'} as JobSummary['vm_creation']})).toBeNull();
+    expect(
+      waitingReason({...waiting, workspace_recovery: {state: 'recovering'} as JobSummary['workspace_recovery']}),
+    ).toBeNull();
+  });
+
+  describe('rendered', () => {
+    beforeAll(async () => {
+      await ɵresolveComponentResources(() => Promise.resolve(''));
+    });
+    afterEach(() => TestBed.resetTestingModule());
+
+    function text(lang: 'en' | 'de-DE', extra: Partial<JobSummary>): string {
+      TestBed.configureTestingModule({
+        imports: [
+          JobDetailPanelComponent,
+          TranslocoTestingModule.forRoot({
+            langs: {en, 'de-DE': de},
+            translocoConfig: {availableLangs: ['en', 'de-DE'], defaultLang: lang},
+          }),
+        ],
+        providers: [provideRouter([])],
+      });
+      const transloco = TestBed.inject(TranslocoService);
+      transloco.setTranslation(lang === 'en' ? en : de, lang);
+      transloco.setActiveLang(lang);
+      const fixture = TestBed.createComponent(JobDetailPanelComponent);
+      Object.defineProperty(fixture.componentInstance, 'job', {
+        value: signal({
+          id: 'job-waiting', description: 'Build it', status: 'created',
+          created_at: '2026-12-23T08:00:00Z', ...extra,
+        } as JobSummary),
+      });
+      Object.defineProperty(fixture.componentInstance, 'data', {value: signal(null)});
+      fixture.detectChanges();
+      return (fixture.nativeElement as HTMLElement).textContent ?? '';
+    }
+
+    it.each([['en', 'Why it is waiting'], ['de-DE', 'Warum er wartet']] as const)(
+      'shows the reason on the panel (%s)',
+      (lang, label) => {
+        const panel = text(lang, {error_message: reason, workspace_contract: vm});
+        expect(panel).toContain(label);
+        expect(panel).toContain(reason);
+      },
+    );
+
+    it('shows nothing on an ordinary job that has not started', () => {
+      expect(text('en', {workspace_contract: container})).not.toContain('Why it is waiting');
     });
   });
 });
@@ -828,9 +1079,9 @@ describe('jobModelNotices', () => {
   const restricted = {slot: 'llm', skipped: 'gpt-restricted', reason: 'not_allowed', used: 'gpt-open', source: 'account.default_model'};
   const auxOff = {slot: 'auxiliary', skipped: 'aux-restricted', reason: 'not_allowed', used: null, source: 'dispatch'};
 
-  it('reads admission notices from the frozen config and dispatch notices from the context', () => {
+  it('reads admission notices from their own field and dispatch notices from the context', () => {
     const detail = {
-      resolved_config: JSON.stringify({agent: {_model_notices: [restricted]}}),
+      admission_model_notices: [restricted],
       context: {model_notices: [auxOff]},
     } as unknown as Job;
     expect(jobModelNotices(detail)).toEqual([restricted, auxOff]);
@@ -838,7 +1089,7 @@ describe('jobModelNotices', () => {
 
   it('shows one skip recorded by both once, and ignores malformed entries', () => {
     const detail = {
-      resolved_config: {agent: {_model_notices: [restricted, {slot: 'x'}, 'junk']}},
+      admission_model_notices: [restricted, {slot: 'x'}, 'junk'],
       context: JSON.stringify({model_notices: [restricted]}),
     } as unknown as Job;
     expect(jobModelNotices(detail)).toEqual([restricted]);
@@ -856,7 +1107,7 @@ describe('jobModelNotices', () => {
       const root = mountPanel({}, {
         detail: {
           model: 'gpt-open',
-          resolved_config: {agent: {_model_notices: [restricted]}},
+          admission_model_notices: [restricted],
           context: {model_notices: [auxOff]},
         } as unknown as Job,
       });
@@ -1054,6 +1305,81 @@ describe('jobPhasesFactKey', () => {
         TestBed.resetTestingModule();
       }
     });
+  });
+});
+
+describe('the REVIEW fact', () => {
+  beforeAll(async () => {
+    await ɵresolveComponentResources(() => Promise.resolve(''));
+  });
+  afterEach(() => TestBed.resetTestingModule());
+
+  function reviewFact(detail: Partial<Job> | null): HTMLElement | null {
+    TestBed.configureTestingModule({
+      imports: [JobDetailPanelComponent, TranslocoTestingModule.forRoot({
+        langs: {en}, translocoConfig: {availableLangs: ['en'], defaultLang: 'en'},
+      })],
+      providers: [provideRouter([])],
+    });
+    const transloco = TestBed.inject(TranslocoService);
+    transloco.setTranslation(en, 'en');
+    transloco.setActiveLang('en');
+    const fixture = TestBed.createComponent(JobDetailPanelComponent);
+    Object.defineProperty(fixture.componentInstance, 'job', {value: signal({
+      id: 'job-5', description: 'Draft the heritage page', status: 'completed',
+      created_at: '2026-11-16T08:00:00Z', config_name: 'designer',
+    } as JobSummary)});
+    Object.defineProperty(fixture.componentInstance, 'data', {value: signal(detail && {detail})});
+    fixture.detectChanges();
+    return (fixture.nativeElement as HTMLElement).querySelector('[data-testid="job-review-fact"]');
+  }
+
+  it('says that the configured review was skipped', () => {
+    const fact = reviewFact({review_skipped: true});
+    expect(fact?.textContent?.replace(/\s+/g, ' ').trim()).toBe('Review Skipped');
+    expect(fact?.querySelector('app-badge')?.getAttribute('title')).toBe(
+      en.jobs.detail.reviewSkippedHint,
+    );
+  });
+
+  it('is absent for a reviewed job, an older server and while details load', () => {
+    for (const detail of [{review_skipped: false}, {}, null]) {
+      expect(reviewFact(detail)).toBeNull();
+      TestBed.resetTestingModule();
+    }
+  });
+});
+
+describe('who cancelled a job', () => {
+  beforeAll(async () => {
+    await ɵresolveComponentResources(() => Promise.resolve(''));
+  });
+  afterEach(() => TestBed.resetTestingModule());
+
+  const by = (value: Partial<JobCanceller>) => ({cancelled_by: value as JobCanceller});
+  const fact = (status: string, detail: Partial<Job> | null) =>
+    factText(mountPanel({status}, {detail: detail as Job | null}), 'job-cancelled-by-fact');
+
+  it('names the person, or says what it was', () => {
+    const cases: Array<[Partial<JobCanceller>, string]> = [
+      [{kind: 'person', name: 'Anna Muster'}, 'Anna Muster'],
+      [{kind: 'person', name: null}, 'A person'],
+      [{kind: 'agent', name: null}, 'An agent'],
+    ];
+    for (const [value, text] of cases) {
+      expect(fact('cancelled', by(value))).toBe(text);
+      TestBed.resetTestingModule();
+    }
+  });
+
+  it('has no row when nobody is known, before the detail loads, and for a job that runs again', () => {
+    for (const [status, detail] of [
+      ['cancelled', {cancelled_by: null}], ['cancelled', {}], ['cancelled', null],
+      ['processing', by({kind: 'person', name: 'Anna Muster'})],
+    ] as Array<[string, Partial<Job> | null]>) {
+      expect(fact(status, detail)).toBeUndefined();
+      TestBed.resetTestingModule();
+    }
   });
 });
 

@@ -309,12 +309,20 @@ class TestRefusals:
             {"enabled": True},
             {"enabled": False, "conference": True},
             "lineage",
+            "talk",
+            "picked",
         ],
     )
     async def test_officer_and_conference_threads_are_refused(self, review, officer):
         await _granted(review)
         if officer == "lineage":
             review.store.lineage = [THREAD]
+        elif officer == "talk":
+            review.store.threads[THREAD]["metadata"] = {
+                "officer_talk": {"automation_id": OTHER}
+            }
+        elif officer == "picked":
+            review.store.threads[THREAD]["memory_id"] = OTHER
         else:
             review.store.threads[THREAD]["metadata"] = {
                 "config_override": {"officer": officer}
@@ -341,7 +349,7 @@ class TestRefusals:
         if change == "switch":
             review.store.switches[PROJECT] = False
         elif change == "paused":
-            await review.store.set_user_memory_paused(USER, True)
+            await review.store.set_memory_paused(USER, True)
         elif change == "grant":
             review.store.grants[THREAD] = (False, True)
         elif change == "installation":
@@ -479,7 +487,7 @@ class TestTheExecutor:
     async def test_a_session_refused_since_the_request_is_not_reviewed(self, review):
         await _granted(review)
         review.store.say("human", "Something")
-        await review.store.set_user_memory_paused(USER, True)
+        await review.store.set_memory_paused(USER, True)
         resolve = AsyncMock()
         executor = mr.MemoryReviewExecutor(
             mr.MemoryReviewDependencies(

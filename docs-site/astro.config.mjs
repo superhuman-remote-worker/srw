@@ -74,11 +74,14 @@ export default defineConfig({
 				{
 					label: 'Guides',
 					items: [
+						'trial',
 						'models',
 						'local-kubernetes',
 						'k3s-host-preparation',
 						'connector-drivers',
+						'notes',
 						'cloud-folders',
+						'live-talks',
 						'voice-gateway',
 						'workspace-images',
 						'harness-images',
@@ -104,6 +107,7 @@ export default defineConfig({
 							link: `${REPO_URL}/releases`,
 							attrs: { target: '_blank', rel: 'noopener' },
 						},
+						'roadmap',
 						'security-model',
 						'troubleshooting',
 					],

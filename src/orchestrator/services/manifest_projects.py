@@ -13,6 +13,8 @@ from uuid import UUID, uuid4
 
 from fastapi import HTTPException
 
+from orchestrator.services.expert_unavailable import ExpertUnavailable
+from orchestrator.services.live.voices import refuse_voice_as_expert
 from orchestrator.services.manifest_experts import (
     bind_bundled_expert_identity,
     hydrate_expert_rows,
@@ -242,6 +244,8 @@ def project_document(
                     "config": {"config": config, "communicationPolicy": policy},
                 },
             }
+    if previous and "officers" in previous["document"]["spec"]:
+        doc["spec"]["officers"] = deepcopy(previous["document"]["spec"]["officers"])
     validate_documents([doc])
     return doc, recipe
 
@@ -265,6 +269,21 @@ async def hydrate_project_row(db, row):
         default_config_override=deepcopy(recipe.get("sharedConfig") or {}),
     )
     return result
+
+
+async def hydrate_listed_project_row(db, row):
+    """``hydrate_project_row`` for one row of a list. A project whose manifest
+    has no active revision is listed as its plain row, so that it can't hide
+    the others; reading that project alone still answers the 409."""
+    try:
+        return await hydrate_project_row(db, row)
+    except HTTPException as exc:
+        if exc.status_code != 409:
+            raise
+        logger.warning(
+            "Project %s is listed without its manifest: %s", row["id"], exc.detail
+        )
+        return dict(row)
 
 
 async def project_link_projection(db, project_id, row, *, key="config_override"):
@@ -327,7 +346,7 @@ async def project_expert_for_execution(
                     "SELECT EXISTS(SELECT 1 FROM srw_resources WHERE kind='Expert' AND scope_kind='Catalog' AND scope_name='shared' AND name=$1 AND deleted_at IS NOT NULL)",
                     catalog_name,
                 ):
-                    raise HTTPException(
+                    raise ExpertUnavailable(
                         409, "The selected bundled Expert resource is retired."
                     )
                 projected = _base_project_expert(
@@ -752,6 +771,7 @@ async def sync_project_identity(db, resource):
         child = await ManifestStore(db).by_name(
             "Expert", {"kind": "Project", "name": str(project_id)}, alias
         )
+        source = child
         if child and child.get("linked_id"):
             expert_id = child["linked_id"]
         else:
@@ -777,6 +797,7 @@ async def sync_project_identity(db, resource):
             raise HTTPException(
                 422, "Project default requires an Expert with a stable domain identity."
             )
+        refuse_voice_as_expert(project_expert_resource({"name": alias}, source))
         current_role = await db.fetchval(
             "SELECT expert_type FROM experts WHERE id=$1", expert_id
         )
@@ -839,6 +860,12 @@ async def persist_officer_controller(db, project_id, post):
                 "communicationPolicy": _object(post.get("communication_policy")),
             },
         }
+    return await save_project_edit(db, project_id, resource, document, resolved)
+
+
+async def save_project_edit(db, project_id, resource, document, resolved):
+    """Publish an authorized edit under the existing catalog transaction."""
+    store = ManifestStore(db)
     validate_documents([document])
     await store.lock_identity(document)
     saved, _ = await store.save(

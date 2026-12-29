@@ -39,6 +39,9 @@ type Ack struct {
 	// unavailable for a reason no retry cures (the folder is gone, its
 	// credential refused).
 	Lost int `json:"lost,omitempty"`
+	// Files names what Pending or Lost counts, inside the folder (the first
+	// listedFiles of them), so the person who ends the session sees which.
+	Files []string `json:"files,omitempty"`
 }
 
 // Status is what /srw/cloud-status/<index>.json holds. The workspace reads

@@ -8,6 +8,8 @@ import json
 from pathlib import Path
 from unittest.mock import patch
 
+import pytest
+
 from orchestrator.services.completion import (  # noqa: E402
     determine_job_status,
     get_verification_config,
@@ -365,12 +367,23 @@ class TestDetermineJobStatus:
         status, err = determine_job_status(job, result)
         assert status == "pending_review"
 
-    def test_phase_boundary(self):
-        """Phase boundary freeze — always pending_review."""
-        job = make_job(freeze_data={"freeze_type": "phase_boundary"})
+    @pytest.mark.parametrize(
+        "freeze_type", ["phase_boundary", "budget_exceeded", "blocking_message"]
+    )
+    def test_freeze_for_a_person_is_pending_review(self, freeze_type, caplog):
+        """A review the agent asked for is routine, so nothing is logged."""
+        job = make_job(freeze_data={"freeze_type": freeze_type})
         result = {"should_stop": True, "goal_achieved": False}
         status, err = determine_job_status(job, result)
-        assert status == "pending_review"
+        assert (status, err) == ("pending_review", None)
+        assert caplog.records == []
+
+    def test_unknown_freeze_type_is_pending_review_and_logged(self, caplog):
+        job = make_job(freeze_data={"freeze_type": "phase_bondary"})
+        result = {"should_stop": True, "goal_achieved": False}
+        status, err = determine_job_status(job, result)
+        assert (status, err) == ("pending_review", None)
+        assert [r.levelname for r in caplog.records] == ["ERROR"]
 
     def test_workspace_upgrade_required_paused(self):
         """A worker in-process sandbox upgrade that FAILED surfaces the freeze;

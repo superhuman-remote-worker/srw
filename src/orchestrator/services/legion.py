@@ -65,6 +65,7 @@ from orchestrator.database.repositories.legion_sessions import (
     PHASE_OPEN,
     PHASE_PARKED,
     PHASE_QUEUED_INPUT,
+    SESSION_WINDOW,
     LegionOfficer,
     LegionSession,
 )
@@ -74,6 +75,8 @@ from orchestrator.services.container_lifecycle_view import (
     container_job_lifecycle_view,
 )
 from orchestrator.services.session_workspace_view import (
+    REASON_VOLUME_MISSING,
+    REASON_VOLUME_REPLACED,
     session_container_lifecycle,
 )
 from shared.model_makers import DEFAULT_COLOR_KEYS, maker_and_default_key
@@ -139,12 +142,14 @@ MAPPED_JOB_STATUSES: frozenset[str] = frozenset(JOB_STATUS_STATES) | {"paused"}
 #: A job whose workspace restore is held, whatever its status.
 WORKSPACE_HELD = (WAITING, "workspace_held")
 
-#: An automation at rest, by ``trigger_type`` (the CHECK allows these three);
-#: a switched-off one is ``off`` whatever its trigger.
+#: An automation at rest, by ``trigger_type`` (every value the CHECK allows;
+#: a test compares the two); a switched-off one is ``off`` whatever its
+#: trigger.
 AUTOMATION_REST_DETAILS: dict[str, str] = {
     "cron": "scheduled",
     "live": "listening",
     "event": "event",
+    "manual": "on_demand",
 }
 AUTOMATION_OFF = (PAUSED, "off")
 
@@ -157,6 +162,9 @@ WORKSPACE_STATES: dict[str, str] = {
     "wake_held": "held",
     "release_held": "held",
 }
+#: The ``reason_code`` that is the word itself: nothing wakes a workspace whose
+#: storage is not there, whatever state the view gives it.
+WORKSPACE_REASONS = frozenset({REASON_VOLUME_MISSING, REASON_VOLUME_REPLACED})
 
 _HEX_COLOR = re.compile(r"^#[0-9a-fA-F]{6}$")
 _KIND_ORDER = {KIND_JOB: 0, KIND_AUTOMATION: 1, KIND_SESSION: 2}
@@ -214,8 +222,8 @@ def _utc_now() -> datetime:
 
 @dataclass(frozen=True)
 class LegionDependencies:
-    """The store, and the clock ``generated_at`` and the workspace view's
-    staleness test read."""
+    """The store, and the clock ``generated_at``, the workspace view's
+    staleness test and the sessions' window read."""
 
     store: LegionStore
     clock: Callable[[], datetime] = _utc_now
@@ -258,6 +266,8 @@ def workspace_word(view: Mapping[str, Any] | None) -> str | None:
     """The wire's ``workspace`` for a workspace view's answer."""
     if not view:
         return None
+    if view.get("reason_code") in WORKSPACE_REASONS:
+        return str(view["reason_code"])
     return WORKSPACE_STATES.get(str(view.get("state")))
 
 
@@ -274,8 +284,9 @@ def job_count_state(status: str, paused_kind: str | None) -> tuple[str, str]:
 
 
 @dataclass(frozen=True)
-class JobLook:
-    """What a job looks like on the wire: state, detail, since, workspace."""
+class UnitLook:
+    """What a job or a session looks like on the wire: state, detail, since,
+    workspace."""
 
     state: str
     detail: str
@@ -283,7 +294,7 @@ class JobLook:
     workspace: str | None
 
 
-def job_look(job: LegionJobUnit, *, now: datetime | None = None) -> JobLook:
+def job_look(job: LegionJobUnit, *, now: datetime | None = None) -> UnitLook:
     """A live job's look: its status's row, unless its workspace restore is
     held (``wake_held``), which waits for the user whatever the status says.
     ``since`` is ``created_at``; for a question, the moment it was asked."""
@@ -296,10 +307,10 @@ def job_look(job: LegionJobUnit, *, now: datetime | None = None) -> JobLook:
     since = job.created_at
     if detail == "waiting_for_reply" and job.reply_requested_at is not None:
         since = job.reply_requested_at
-    return JobLook(state, detail, since, workspace)
+    return UnitLook(state, detail, since, workspace)
 
 
-def session_look(session: LegionSession) -> JobLook:
+def session_look(session: LegionSession) -> UnitLook:
     """A session unit's look (§ Sessions): an open turn waits on an approval,
     a question or a sudo request (in that order when more than one is
     pending), else works; a message waiting for an executor works; a park
@@ -313,14 +324,14 @@ def session_look(session: LegionSession) -> JobLook:
         elif session.pending_sudo:
             detail = "sudo_approval"
         else:
-            return JobLook(WORKING, "working", session.turn_started_at, workspace)
-        return JobLook(WAITING, detail, session.turn_started_at, workspace)
+            return UnitLook(WORKING, "working", session.turn_started_at, workspace)
+        return UnitLook(WAITING, detail, session.turn_started_at, workspace)
     if session.phase == PHASE_QUEUED_INPUT:
-        return JobLook(WORKING, "queued_input", None, workspace)
+        return UnitLook(WORKING, "queued_input", None, workspace)
     if session.phase == PHASE_PARKED:
-        return JobLook(WAITING, "parked", session.parked_at, workspace)
+        return UnitLook(WAITING, "parked", session.parked_at, workspace)
     detail = "approval_expired" if session.approval_expired else "resting"
-    return JobLook(STANDING_BY, detail, session.last_turn_ended_at, workspace)
+    return UnitLook(STANDING_BY, detail, session.last_turn_ended_at, workspace)
 
 
 def officer_look(officer: LegionOfficer) -> tuple[str, str, datetime | None]:
@@ -472,7 +483,8 @@ class _Frame:
     job_counts: list[LegionJobCount] = field(default_factory=list)
     automations: list[_Unit] = field(default_factory=list)
     sessions: list[_Unit] = field(default_factory=list)
-    officer: LegionOfficer | None = None
+    officer: LegionOfficer | None = None  # Legacy commissioned session
+    officers: list[LegionOfficer] = field(default_factory=list)
     states: Counter[str] = field(default_factory=Counter)
     ring_at: datetime | None = None
     active_at: datetime | None = None
@@ -520,11 +532,12 @@ def _selection_order(frame: _Frame) -> tuple[Any, ...]:
 
 def _select_frames(frames: Sequence[_Frame], *, limit: int | None) -> list[_Frame]:
     """The frames in selection order; with ``limit`` and more frames than
-    that, the first ``limit - 1`` (the last place opens the full view)."""
+    that, the first ``limit - 1`` (the last place opens the full view), but
+    never none."""
     ordered = sorted(frames, key=_selection_order)
     if limit is None or len(ordered) <= limit:
         return ordered
-    return ordered[: limit - 1]
+    return ordered[: max(1, limit - 1)]
 
 
 def _frame_of(frames: dict[str | None, _Frame], project_id: str | None) -> _Frame:
@@ -596,11 +609,11 @@ async def read_legion(
     """The legion of the (already authorized) caller, as the wire carries it.
 
     ``frames``: keep all frames when there are that many or fewer, else the
-    first ``frames - 1`` in selection order; None keeps all. ``dots``: units
-    drawn per frame (1-200). ``project``: only that frame (a project id, or
-    ``none`` for "No project"); an id the caller does not see, or a project
-    with nothing in it, gives no frame. Totals and ``projects_total`` always
-    count the whole legion.
+    first ``frames - 1`` (at least one) in selection order; None keeps all.
+    ``dots``: units drawn per frame (1-200). ``project``: only that frame (a
+    project id, or ``none`` for "No project"); an id the caller does not see,
+    or a project with nothing in it, gives no frame. Totals and
+    ``projects_total`` always count the whole legion.
     """
     if not DOTS_MIN <= dots <= DOTS_MAX:
         raise ValueError(f"dots must be between {DOTS_MIN} and {DOTS_MAX}")
@@ -615,7 +628,7 @@ async def read_legion(
         counts = await store.get_legion_job_counts(conn, viewer)
         automations = await store.get_legion_automations(conn, viewer)
         sessions = (
-            await store.get_legion_sessions(conn, viewer)
+            await store.get_legion_sessions(conn, viewer, since=now - SESSION_WINDOW)
             if reads_sessions(user)
             else []
         )
@@ -673,7 +686,10 @@ async def read_legion(
         "view": VIEW_ALL if viewer.all_data else VIEW_MINE,
         "totals": {
             "units": sum(frame.total for frame in by_id.values()),
-            "officers": sum(1 for frame in by_id.values() if frame.officer),
+            "officers": sum(
+                len(frame.officers) + int(frame.officer is not None)
+                for frame in by_id.values()
+            ),
             **{
                 state: totals[state]
                 for state in (WORKING, WAITING, STANDING_BY, PAUSED)
@@ -721,7 +737,10 @@ def _frames(
         frame.note(unit.state, unit.since, now)
     for officer in officers:
         frame = _frame_of(frames, officer.project_id)
-        frame.officer = officer
+        if officer.worker_id is None:
+            frame.officer = officer
+        else:
+            frame.officers.append(officer)
         state, _detail, since = officer_look(officer)
         frame.note(state, since, now)
     return frames
@@ -798,6 +817,11 @@ def _century(
         "project_name": project.name if project is not None else None,
         "owner_name": _owner_name(project, caller),
         "officer": _officer_wire(frame.officer),
+        **(
+            {"officers": [_officer_wire(o) for o in frame.officers]}
+            if frame.officers
+            else {}
+        ),
         "units": [unit.wire() for unit in drawn],
         "more": {"count": max(frame.total - len(drawn), 0), "by_state": by_state},
     }
@@ -825,6 +849,11 @@ def _officer_wire(officer: LegionOfficer | None) -> dict[str, Any] | None:
         return None
     state, detail, since = officer_look(officer)
     return {
+        **(
+            {"name": officer.name, "worker_id": officer.worker_id}
+            if officer.worker_id
+            else {}
+        ),
         "thread_id": officer.thread_id,
         "state": state,
         "detail": detail,
@@ -840,6 +869,8 @@ def _century_models(century: Mapping[str, Any]) -> Iterable[str | None]:
         yield unit["model"]
     if century["officer"] is not None:
         yield century["officer"]["model"]
+    for officer in century.get("officers", ()):
+        yield officer["model"]
 
 
 __all__ = [
@@ -849,7 +880,6 @@ __all__ = [
     "DOTS_MAX",
     "DOTS_MIN",
     "JOB_STATUS_STATES",
-    "JobLook",
     "KIND_AUTOMATION",
     "KIND_JOB",
     "KIND_SESSION",
@@ -862,6 +892,7 @@ __all__ = [
     "RINGED_STATES",
     "STANDING_BY",
     "TERMINAL_JOB_STATUSES",
+    "UnitLook",
     "VIEW_ALL",
     "VIEW_MINE",
     "WAITING",

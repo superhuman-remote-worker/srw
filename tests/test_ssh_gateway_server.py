@@ -337,10 +337,9 @@ def test_a_malformed_handle_is_refused_at_key_validation():
 def test_validate_public_key_narrows_an_rsa_key_against_sha1():
     """CARRY 1, with its negative control immediately below.
 
-    ``signature_algs`` is advisory server-side: ``SSHServerConnection.
-    validate_public_key`` calls ``key.verify()`` (``connection.py:6217``) on
-    the very object handed to this callback, and ``SSHKey.verify()`` checks
-    only that key's own ``all_sig_algorithms`` (``public_key.py:587``).
+    The second layer behind the listener's ``signature_algs``: asyncssh calls
+    ``key.verify()`` on the very object handed to this callback, and
+    ``SSHKey.verify()`` checks only that key's own ``all_sig_algorithms``.
     Removing the ``narrow_signature_algorithms(key)`` line from
     ``validate_public_key`` makes the first assertion below flip to True --
     i.e. this test fails -- because an unnarrowed RSA key verifies a SHA-1

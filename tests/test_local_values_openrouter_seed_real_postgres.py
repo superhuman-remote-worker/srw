@@ -137,7 +137,7 @@ async def test_an_empty_key_seeds_nothing_and_the_gate_says_why(
     assert await db.list_models() == []
     assert state["ready"] is False
     assert state["missing_providers"] == ["any"]
-    assert state["missing_capabilities"] == ["chat", "embedding", "auxiliary", "rerank"]
+    assert state["missing_capabilities"] == ["chat", "auxiliary"]
 
 
 @pytest.mark.asyncio
@@ -196,3 +196,15 @@ async def test_a_corrected_key_replaces_the_stored_one(db, payload, monkeypatch)
     # Models and pins stay insert-only: nothing else was rewritten.
     assert report.models_seeded == []
     assert report.defaults_seeded == []
+
+
+@pytest.mark.asyncio
+async def test_single_chat_row_helm_seed_needs_no_vector_pins(db, payload, monkeypatch):
+    monkeypatch.setenv("SEED_OPENROUTER_API_KEY", "sk-or-v1-first")
+    chat = next(m for m in payload["systemModels"] if m["id"] == CHAT)
+    await _run_job(db, {**payload, "systemModels": [chat], "defaults": {}})
+    assert (await readiness.compute_readiness(db))["ready"]
+    assert await db.get_default_llm_model("chat") == CHAT
+    assert await db.get_default_llm_model("auxiliary") == CHAT
+    assert await db.resolve_default_for_capability("embedding") is None
+    assert await db.resolve_default_for_capability("rerank") is None

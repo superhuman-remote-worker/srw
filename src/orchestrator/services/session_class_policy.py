@@ -188,9 +188,10 @@ def require_stateless_end_workspace(thread: dict[str, Any]) -> str:
     """Require work admission or an exact in-progress End authority.
 
     ``retiring_process_zero`` is deliberately excluded from the ordinary
-    stateless workspace gate: no new turn, control, upload, or Resume may use a
-    runtime after terminal cleanup has begun.  End itself must nevertheless be
-    able to retry that durable transition.  Admit only the exact intermediate
+    stateless workspace gate: no new turn, control or upload may use a runtime
+    after terminal cleanup has begun.  End itself must nevertheless be able to
+    retry that durable transition, and so must a Resume, which finishes the End
+    it finds before it asks the ordinary gate.  Admit only the exact intermediate
     status on an ended thread with a structurally valid pending retirement
     authority; every other refusal still uses the ordinary fail-closed gate.
     An idle release past its process stage leaves the same status on a

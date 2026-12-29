@@ -355,10 +355,18 @@ class ManifestStore:
                         409,
                         "Managed platform experts cannot be deleted; change the application default instead.",
                     )
-                if await self.db.expert_delete_blockers(str(current["linked_id"])):
+                blockers = await self.db.expert_delete_blockers(
+                    str(current["linked_id"])
+                )
+                if blockers:
+                    # The same list as DELETE /api/experts/{id}.
                     raise HTTPException(
                         409,
-                        "Repoint active Expert references and defaults before deleting this resource.",
+                        {
+                            "message": "Repoint active Expert references and defaults "
+                            "before deleting this resource.",
+                            "blockers": blockers,
+                        },
                     )
             blocker = await self._retirement_blocker(row)
             if blocker:

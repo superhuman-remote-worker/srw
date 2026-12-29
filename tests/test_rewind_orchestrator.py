@@ -141,6 +141,8 @@ def test_apply_thread_rewind_locks_sweeps_bumps_and_journals():
 
         async def fetchval(self, q, *a):
             self.calls.append(q)
+            if "FROM completion_effects" in q:
+                return None
             if "COUNT" in q:
                 return 5
             return 2

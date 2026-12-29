@@ -413,11 +413,12 @@ class TestStrictAccess:
         assert not strict_access(GENERIC_SPEC)
         assert not strict_access(_strict_spec(access_levels=()))
 
-    def test_only_the_main_clouds_folders_are_strict(self):
+    def test_cloud_folders_and_mailboxes_are_strict(self):
         assert {spec.name for spec in BUILTIN_SPECS if strict_access(spec)} == {
             "srw.cloud-folder/v1",
             "srw.cloud-outbox/v1",
             "srw.cloud-folder-checkout/v1",
+            "srw.email/v1",
         }
 
     def test_a_read_only_binding_takes_the_lowest_level_that_writes_nothing(self):
@@ -514,15 +515,14 @@ class TestStrictAccess:
     @pytest.mark.parametrize(
         ("entry", "kwargs", "level"),
         [
-            # Today's rule, untouched: read-only clamps to the lowest level,
-            # an unknown name fails closed to the lowest.
+            # Strict mailbox levels refuse unknown or unavailable choices.
             ({"type": "postgresql", "project_read_only": True}, {}, "ReadOnly"),
             ({"type": "postgresql"}, {}, "ReadWrite"),
-            ({"type": "email", "config": {"access": "bogus"}}, {}, "read"),
-            ({"type": "email"}, {"requested": "bogus"}, "read"),
+            ({"type": "email", "config": {"access": "bogus"}}, {}, None),
+            ({"type": "email"}, {"requested": "bogus"}, None),
             ({"type": "email"}, {"requested": "send"}, "send"),
             # Narrowed, the same rule over what is left.
-            ({"type": "email"}, {"offered": ("read", "read_write")}, "read"),
+            ({"type": "email"}, {"offered": ("read", "read_write")}, None),
             (
                 {"type": "email", "config": {"access": "read_write"}},
                 {"offered": ("read", "read_write")},
@@ -531,13 +531,16 @@ class TestStrictAccess:
             (
                 {"type": "email", "project_read_only": True},
                 {"offered": ("draft", "send")},
-                "draft",
+                None,
             ),
         ],
     )
-    def test_a_driver_without_writes_keeps_todays_rule(self, entry, kwargs, level):
+    def test_mailbox_strict_and_legacy_access(self, entry, kwargs, level):
         spec = spec_for_type(entry["type"])
         resolved = access_resolution(entry, spec, **kwargs)
+        if level is None:
+            assert resolved.refused
+            return
         assert resolved == AccessResolution(level)
         assert effective_access(entry, spec, **kwargs) == level
 

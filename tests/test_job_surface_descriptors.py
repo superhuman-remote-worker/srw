@@ -86,10 +86,10 @@ def test_descriptor_inventory_is_unique_complete_and_classified() -> None:
     # (get_job_completion_report, list_job_evidence, read_job_evidence)
     # + M3's three officer message actions (reply_to_job_message,
     # escalate_job_message, acknowledge_job_message) + the project-folder
-    # diff decision (accept_job_diff, reject_job_diff).
+    # diff decision (accept_job_diff, reject_job_diff) + schedule_job.
     names = [item.name for item in JOB_DESCRIPTORS]
     assert names == sorted(names)
-    assert len(names) == len(set(names)) == 45
+    assert len(names) == len(set(names)) == 46
     assert {item.group for item in JOB_DESCRIPTORS} == {
         "job_control",
         "job_inspection",
@@ -163,10 +163,16 @@ def test_shared_surface_imports_only_stdlib_httpx_and_shared_contracts() -> None
         "shared.job_outcome",
         "shared.expert_reference",
         "shared.worker_execution_hold",
+        # Why a job is held; only the stdlib and the module above.
+        "shared.operator_pause_hold",
         "shared.permission_modes",
         "shared.workspace_disk",
         # The three network names and their order; stdlib only.
         "shared.network_tiers",
+        # Whether the agent did its task or could not; stdlib only.
+        "shared.task_status",
+        # A planned start in words; stdlib only.
+        "shared.start_time",
     )
     for path in SHARED_ROOT.rglob("*.py"):
         tree = ast.parse(path.read_text(encoding="utf-8"))
@@ -724,6 +730,8 @@ def test_active_runtime_config_and_cockpit_have_no_legacy_tool_names() -> None:
                 not path.is_file()
                 or path.suffix not in suffixes
                 or path.name.endswith(".spec.ts")
+                # What earlier releases shipped, kept to recognise it.
+                or path.parent.name == "upgrades"
             ):
                 continue
             text = path.read_text(encoding="utf-8")

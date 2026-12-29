@@ -1,13 +1,21 @@
 import {inject, Injectable, signal} from '@angular/core';
 import {HttpClient} from '@angular/common/http';
-import {catchError, Observable, of, tap} from 'rxjs';
+import {catchError, concatMap, defer, EMPTY, Observable, of, Subject, tap, timeout} from 'rxjs';
 import {
   McpServerQuestionsChoice,
   McpServerQuestionsSetting,
+  SnapshotRetentionSettings,
   User,
   VmWorkspacesSetting,
 } from '../models/api.model';
 import {environment} from '../environment';
+
+export interface MailDisclosure {
+  enabled: boolean;
+  text: string;
+  updated_at?: string | null;
+  updated_by?: string | null;
+}
 
 export interface AdminUserPatch {
   // Admin status is owned by the Keycloak `admin` realm role and is not
@@ -42,6 +50,15 @@ export class AdminUsersService {
   /** The installation default for MCP server questions; null until read
    *  (or when the caller may not read it: the endpoint is admin-only). */
   readonly mcpServerQuestions = signal<McpServerQuestionsSetting | null>(null);
+  /** How long saved workspaces are kept; null until read. */
+  readonly snapshotRetention = signal<SnapshotRetentionSettings | null>(null);
+  private readonly retentionRequests = new Subject<Observable<SnapshotRetentionSettings>>();
+
+  constructor() {
+    this.retentionRequests
+      .pipe(concatMap((request) => request.pipe(catchError(() => EMPTY))))
+      .subscribe();
+  }
 
   loadUsers(): void {
     this.http
@@ -100,6 +117,11 @@ export class AdminUsersService {
 
   /** Read the MCP server-questions default. A failed read leaves what is
    *  known (null at first), never a guess. */
+  disclosure(update?: MailDisclosure): Observable<MailDisclosure> {
+    const url = `${this.baseUrl}/admin/system-settings/mail_disclosure`;
+    return update ? this.http.put<MailDisclosure>(url, update) : this.http.get<MailDisclosure>(url);
+  }
+
   loadMcpServerQuestions(): void {
     this.http
       .get<McpServerQuestionsSetting>(
@@ -120,5 +142,51 @@ export class AdminUsersService {
         {default: value},
       )
       .pipe(tap((row) => this.mcpServerQuestions.set(row)));
+  }
+
+  /** Read how long saved workspaces are kept. A failed read leaves what is
+   *  known (null at first), never a guess. */
+  loadSnapshotRetention(): void {
+    this.readSnapshotRetention().subscribe({error: () => undefined});
+  }
+
+  /** The same read for a caller that needs the answer, or its failure. */
+  readSnapshotRetention(): Observable<SnapshotRetentionSettings> {
+    return this.retentionRequest(() =>
+      this.http.get<SnapshotRetentionSettings>(
+        `${this.baseUrl}/admin/system-settings/snapshot_retention`,
+      ),
+    );
+  }
+
+  /** Save the numbers in `patch`. Send only the changed one: a number nobody
+   *  has set follows its default, until it is sent. */
+  saveSnapshotRetention(
+    patch: Partial<Pick<SnapshotRetentionSettings, 'ended_job_days' | 'ended_session_days'>>,
+  ): Observable<SnapshotRetentionSettings> {
+    return this.retentionRequest(() =>
+      this.http.put<SnapshotRetentionSettings>(
+        `${this.baseUrl}/admin/system-settings/snapshot_retention`,
+        patch,
+      ),
+    );
+  }
+
+  /** Send a request about the retention once the one before it has answered.
+   *  Every answer holds both numbers, so an old one that arrives late would put
+   *  a replaced number back on the page. A request without an answer fails
+   *  after 15 s of its own turn: it must not hold back the saves behind it. */
+  private retentionRequest(
+    send: () => Observable<SnapshotRetentionSettings>,
+  ): Observable<SnapshotRetentionSettings> {
+    return new Observable((caller) => {
+      this.retentionRequests.next(
+        defer(send).pipe(
+          timeout(15_000),
+          tap((row) => this.snapshotRetention.set(row)),
+          tap(caller),
+        ),
+      );
+    });
   }
 }

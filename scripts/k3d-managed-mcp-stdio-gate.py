@@ -58,7 +58,7 @@ Checks (each printed PASS/FAIL; the exit status is 0 only if all pass):
               and canary port, a digest-pinned shim and front (whose image
               carries the bridge), the stdio test server installed at a
               pinned digest and the probe server, room for three pods;
-              migrations 0360-0363 and 0390-0392; the driver namespace's
+              migrations 0360-0363, 0390-0392 and 0639; the driver namespace's
               baseline and default deny, enforced (12-probe harness);
               refusedCidrs covers the node; Docker Hub's registry and token
               hosts resolve and answer from the orchestrator (a bind reads the
@@ -544,7 +544,7 @@ PLAN = [
     "D5a and D5b modules; hosting on with an exchange and canary port, a "
     "digest-pinned shim and front (carrying the bridge), the stdio test server "
     "installed at its pinned stock digest and the stdio probe server, room for "
-    "three pods; migrations 0360-0363 and 0390-0392; the driver namespace's "
+    "three pods; migrations 0360-0363, 0390-0392 and 0639; the driver namespace's "
     "baseline and default deny, enforced (12-probe harness); refusedCidrs "
     "covers the node; Docker Hub resolves and answers from the orchestrator",
     "accounts: a disposable OAuth client and second account; the owner is an "
@@ -568,6 +568,7 @@ PLAN = [
     "denied: no token, a malformed one and session three's lease of another "
     "connector get 401 from the memory endpoint, and start no process",
     "workspace: session one's workspace cannot connect to the memory endpoint",
+    "selection: list an unsaved draft, remove all tools on a live lease and reset to All",
     "readonly: session two lists only the three read tools and create_entities "
     "is 'Unknown tool'; the D5a review's corpus sent with its lease never "
     "reaches the server as a write call; its graph is unchanged",
@@ -806,7 +807,7 @@ class StdioGate(base.ManagedMcpGate):
             f"IN ({names})"
         )
         self.report.check(
-            "preflight: migrations 0360-0363 and 0390-0392 applied",
+            "preflight: migrations 0360-0363, 0390-0392 and 0639 applied",
             applied == str(len(MIGRATIONS)),
             f"{applied} of {len(MIGRATIONS)}",
         )
@@ -1307,6 +1308,7 @@ class StdioGate(base.ManagedMcpGate):
         return {entity.get("name") for entity in parsed.get("entities") or []}
 
     def readonly_checks(self) -> None:
+        self.selection_checks("memory", "read_graph")
         lease = self.live_lease("memory", self.threads["two"]) or {}
         read_only = self.client(
             self.entry("memory", "two"),

@@ -55,8 +55,8 @@ async def get_legion(
         ge=1,
         description=(
             "Frames to return: all when there are this many or fewer, else the "
-            "first frames-1 in selection order (the landing sends 9). Absent: "
-            "all frames."
+            "first frames-1 (at least one) in selection order (the landing "
+            "sends 9). Absent: all frames."
         ),
     ),
     dots: int = Query(

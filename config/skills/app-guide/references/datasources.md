@@ -47,7 +47,7 @@ connectors.
 When a job or session starts with a connector attached, the agent
 automatically gets the matching access:
 
-- An MCP server contributes its discovered, namespaced tools.
+- An MCP server contributes the permitted tools from its connector's selection.
 - A PostgreSQL connector gives it SQL query and schema-inspection tools, and
   a tool that writes a query's rows into a workspace file for analysis.
 - A MongoDB connector gives it query, aggregation, and schema tools.
@@ -61,14 +61,57 @@ line: the note the project gives it on its **Connectors** tab, or else the
 connector's own description. Write there what an agent should know before it
 uses the connector, such as which tables matter or what must not change.
 
+## Choosing MCP tools
+
+In **Connectors**, create or edit a remote or managed MCP connector. The
+choice under **Tools** applies to everyone using it. **All available tools**
+is the default and includes tools the server adds later.
+
+1. To restrict access, choose **Only selected tools** and **Load tools**.
+   Editors can browse with the credentials in the form before saving or
+   attaching the connector. **Test Connection** also works on a draft.
+   Managed discovery starts a temporary server. Private network access
+   requires an existing authorized project link.
+2. Search by name or description. Tick individual names or use **Select all
+   current tools** to include every listed name, even rows hidden by search.
+   Future names stay off. **Clear selection** lets you save zero server tools
+   after confirmation. Separate resource helpers may still read and save files.
+3. Save the connector. Switch back to **All available tools** and save to
+   include future names again.
+
+If a list is incomplete, check the connection and credentials and choose
+**Retry**. Your choices are preserved. A tool marked **Unavailable** stays
+selected until you remove it and may work again if the exact name returns.
+If another editor saved first, note your changes, reopen the connector and
+apply them to the latest selection.
+
+A tool may perform several actions. Selecting it allows all its arguments
+subject to existing checks. A remote server reports its own hints. Managed
+access levels, agent permissions and server questions still apply.
+
+Removing a tool takes effect in running jobs and sessions within 30 seconds.
+A request already sent can finish. Changes invalidate pending approvals for
+this connector. Additions appear on a fresh tool list. If SRW cannot confirm
+the selection, it withholds this connector's server tools until the check succeeds.
+
 ## MCP servers: the token and Test Connection
 
-An MCP server's credential goes in **Bearer Token** (the token alone; SRW
-sends it as `Authorization: Bearer …`) or as **Custom Headers**. **Test
-Connection** tries the URL and credential as they are typed, before
-**Update**; a blank token tests the saved one. When Test fails with **HTTP
-401: the server asks for a credential**, none was sent; **…refused the
-credential** means the server rejected the one sent.
+For a remote MCP server, enter the token alone in **Bearer Token** (SRW
+sends it as `Authorization: Bearer …`) or use **Custom Headers**.
+**Test Connection** tries the details in the form before you save them.
+On a new connector it loads the catalog. For an existing remote connector
+it runs a connection test. Use **Load tools** for the full list.
+
+When editing, leave the token blank to test the saved one at the same
+address. If the test says **HTTP 401: the server asks for a credential**,
+none was sent. **…refused the credential** means the server rejected it.
+
+## Changing a connector's address
+
+A saved token, password or key is never sent to an address it was not saved
+for. When an edit changes the scheme, host or port of the address, SRW asks
+for the credential again; another path on the same host keeps the saved one.
+An SSH key stays, since no server ever receives it.
 
 ## MCP servers: questions and files
 
@@ -76,7 +119,7 @@ An MCP server can ask a question while one of its tools runs, such as "Spend
 6 Buzz to run imageGen?". The MCP connector's setting **When the server asks a
 question mid-call** decides what such a question gets: **Decline**, or
 **Accept yes/no confirmations**. **Follow the installation default** uses the
-**MCP server questions default** an administrator sets under **Admin →
+**MCP server questions default** an administrator sets under **Settings →
 Users**; without one, the question is declined.
 
 - A job and an **Autonomous** session apply the setting; nobody is asked.

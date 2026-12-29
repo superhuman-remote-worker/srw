@@ -137,8 +137,8 @@ async def stand_down_self_retired_officer(
     hold nothing could release, waking every two hours to an authorization
     error (Better Resavio on main dev, 2026-08-30 to 2026-11-06). No path
     revives a suspended pinned officer, so the post is stood down the way
-    decommission does it, his state kept for a recommission, and the owner is
-    paged to recommission him. Returns True when the stand-down ran.
+    decommission does it, his history is retained, and the owner is
+    directed to the Officers tab. Returns True when the stand-down ran.
     """
     thread_id = str(officer_row["id"])
     if dependencies.stand_down_officer is None:
@@ -164,7 +164,7 @@ async def stand_down_self_retired_officer(
         return False
     logger.warning(
         "officer watchdog: officer thread %s retired itself (suspended); "
-        "standing the post down for a recommission",
+        "standing the post down",
         thread_id[:8],
     )
     await dependencies.stand_down_officer(thread_id, thread)
@@ -174,14 +174,11 @@ async def stand_down_self_retired_officer(
             thread_id,
             category="officer_runtime",
             dedup_key=f"officer_self_retired:{thread_id}",
-            subject="Your officer was stood down and needs recommissioning",
+            subject="Your standing officer session ended during an upgrade",
             message_md=(
-                "His pod ran an agent version from before 2026-11-06, which "
-                "retires itself when it is replaced instead of handing over. "
-                "That happened during an upgrade, so the post was stood down "
-                "the way a decommission does it. His state is kept: "
-                "recommission him from the project's Centurion tab to continue. "
-                "Jobs he had dispatched keep running."
+                "The old agent ended its session during an upgrade. "
+                "The post keeps its history and dispatched jobs keep running. "
+                "Use the project's Officers tab to set up a replacement."
             ),
         )
     except Exception:

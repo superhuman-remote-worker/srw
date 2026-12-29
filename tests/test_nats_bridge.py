@@ -666,6 +666,58 @@ class TestQueryVmStatus:
         assert payload["workspace_storage"] == binding
 
     @pytest.mark.asyncio
+    async def test_query_asks_about_the_launcher_node(self, bridge, mock_nc):
+        node = {"name": "node-a", "uid": "node-uid-a"}
+        mock_nc.request.return_value = MagicMock(data=b"{}")
+        await bridge.query_vm_status(
+            "test-job",
+            provision_generation="00000000-0000-4000-8000-000000000324",
+            exact_absence=True,
+            launcher_node=node,
+        )
+        payload = json.loads(mock_nc.request.call_args.args[1])
+        assert payload["launcher_node"] == node
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("any_generation", [False, True])
+    @pytest.mark.parametrize("about", ["job-1", "job-2"])
+    async def test_a_signed_answer_about_another_vm_is_only_for_who_asks(
+        self, bridge, mock_nc, any_generation, about
+    ):
+        from orchestrator.services.vm_lifecycle_auth import AUTH_FIELD, sign_payload
+
+        bridge._lifecycle_hmac_secret = secret = b"test-status-secret"
+        theirs = "00000000-0000-4000-8000-000000000325"
+
+        async def reply(_subject, data, timeout):
+            return MagicMock(
+                data=json.dumps(
+                    sign_payload(
+                        {"job_id": about, "provision_generation": theirs},
+                        direction="response",
+                        operation="status",
+                        secret=secret,
+                        correlation_id=json.loads(data)[AUTH_FIELD]["request_id"],
+                    )
+                ).encode()
+            )
+
+        mock_nc.request = reply
+
+        seen = await bridge.query_vm_status(
+            "job-1",
+            provision_generation="00000000-0000-4000-8000-000000000324",
+            exact_absence=True,
+            **({"any_generation": True} if any_generation else {}),
+        )
+
+        if any_generation and about == "job-1":
+            assert seen["provision_generation"] == theirs
+            assert seen["_identity_authenticated"] is True
+        else:
+            assert seen is None
+
+    @pytest.mark.asyncio
     async def test_query_returns_status_dict(self, bridge, mock_nc):
         response_data = {
             "job_id": "test-job-789",
@@ -963,6 +1015,21 @@ class TestOnVmLifecycleStatus:
         assert updates["golden_progress"] == "68.19%"
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("older_vm", ["agent-vm-job-full", None])
+    async def test_a_wait_for_an_older_vm_is_told_from_the_vm_limit(
+        self, bridge_with_db, mock_db, older_vm
+    ):
+        answer = {"job_id": "job-full", "status": "waiting_capacity"}
+        if older_vm:
+            answer["waits_for_vm"] = older_vm
+
+        await bridge_with_db._on_vm_lifecycle_status(make_msg(answer))
+
+        # None as well: the name of an earlier wait must not stay.
+        updates = mock_db.merge_vm_context.call_args.args[1]
+        assert updates["waits_for_vm"] == older_vm
+
+    @pytest.mark.asyncio
     async def test_non_golden_status_has_no_golden_keys(self, bridge_with_db, mock_db):
         msg = make_msg(
             {
@@ -1129,6 +1196,7 @@ class TestOnDaemonRegister:
         assert updates["daemon_pid"] == 12345
         assert updates["recovering"] is False
         assert updates["registered_at"]
+        assert updates["rootdisk_found"] is None
         assert updates["ssh_registration_id"]
         assert updates["ssh_ready_source"] == "daemon"
         assert updates["ssh_verified_at"]
@@ -2392,6 +2460,31 @@ class TestRootdiskDispositionIsRecorded:
 
         ctx = mock_db.merge_vm_context.await_args.args[1]
         assert ctx["rootdisk"] == "kept"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("owner", ["job", "thread"])
+    @pytest.mark.parametrize("same_disk", [True, False])
+    async def test_a_disk_that_the_vm_owned_is_not_called_kept(
+        self, bridge_with_db, mock_db, owner, same_disk
+    ):
+        """The controller repeats what it was asked for. The orchestrator noted
+        before the delete that this disk goes with its VM."""
+        vm = {
+            "rootdisk_pvc_uid": "disk-a",
+            "rootdisk_goes_with_vm": "disk-a" if same_disk else "disk-of-an-older-vm",
+        }
+        row = {"id": "x1", "context": {"vm": vm}, "metadata": json.dumps({"vm": vm})}
+        thread = owner == "thread"
+        mock_db.get_thread = AsyncMock(return_value=row if thread else None)
+        mock_db.get_job = AsyncMock(return_value=None if thread else row)
+
+        await bridge_with_db._on_vm_lifecycle_status(
+            make_msg({"job_id": "x1", "status": "deleted", "rootdisk": "kept"})
+        )
+
+        merge = mock_db.merge_thread_vm_context if thread else mock_db.merge_vm_context
+        ctx = merge.await_args.args[1]
+        assert ctx["rootdisk"] == (None if same_disk else "kept")
 
     @pytest.mark.asyncio
     async def test_purged_disk_overwrites_an_optimistic_keep(

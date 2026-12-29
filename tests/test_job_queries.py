@@ -100,6 +100,38 @@ async def test_self_filter_preserves_owner_or_project_visibility(deps, user, adm
 
 
 @pytest.mark.asyncio
+async def test_a_parked_report_holds_a_paused_job_whatever_else_does(deps, user):
+    """Read once for the page, and only for its paused jobs."""
+    paused = {
+        "id": UUID(JOB),
+        "status": "paused",
+        "held_by": None,
+        "held_by_job_id": UUID(PROJECT),
+    }
+    running = {**paused, "id": UUID(OTHER), "status": "processing"}
+    page = SimpleNamespace(total=None, total_is_capped=False, has_more=False)
+    page.jobs = [dict(paused), dict(running)]
+    deps.query_jobs.return_value = page
+    reader = AsyncMock(return_value={JOB: {"command_id": OTHER}})
+
+    result = await list_jobs(
+        user=user, dependencies=replace(deps, parked_completions=reader)
+    )
+
+    reader.assert_awaited_once_with([JOB])
+    held = [(job["held_by"], job["held_by_job_id"]) for job in result["jobs"]]
+    assert held == [
+        ("completion_report_parked", None),
+        (None, UUID(PROJECT)),
+    ]
+
+    page.jobs = [dict(running)]
+    reader.reset_mock()
+    await list_jobs(user=user, dependencies=replace(deps, parked_completions=reader))
+    reader.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_shadowed_admin_uses_effective_privilege_and_never_real_admin(deps, user):
     user["real_is_admin"] = True
     user["is_admin"] = False

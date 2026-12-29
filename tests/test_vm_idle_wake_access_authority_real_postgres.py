@@ -185,7 +185,7 @@ async def test_changed_native_authority_never_exempts_live_access(
     import json
     from asyncpg import CheckViolationError
 
-    _, retry, operation, _, _, _, source, store, args = await waiting_access_wake(
+    _, retry, operation, _, _, leases, source, store, args = await waiting_access_wake(
         db, monkeypatch
     )
     if changed in {
@@ -273,20 +273,32 @@ async def test_changed_native_authority_never_exempts_live_access(
             retry["job_id"],
         )
     else:
-        # Normal Cancel remains fenced by live access even for an exact wake.
+        live = (
+            "SELECT count(*) FROM vm_idle_access_leases WHERE owner_id=$1 "
+            "AND closed_at IS NULL AND expires_at>clock_timestamp()"
+        )
+        # An editor that is connected holds a Cancel: nothing of it is passed over.
+        claimed_by = await db.fetchval(
+            "UPDATE vm_idle_access_leases SET claimed_by=claimed_by||':operation:'||id "
+            "WHERE id=$1 RETURNING claimed_by",
+            leases[0]["id"],
+        )
+        assert ":operation:" in claimed_by
         assert not await db.cancel_job(str(retry["job_id"]))
         assert (
             await db.fetchval("SELECT status FROM jobs WHERE id=$1", retry["job_id"])
             == "waiting_for_reply"
         )
-        assert (
-            await db.fetchval(
-                "SELECT creation_admission_id FROM vm_creation_retries WHERE request_id=$1",
-                source["request_id"],
-            )
-            is None
+        assert await db.fetchval(live, retry["job_id"]) >= 1
+        # Without one a person's Cancel closes the open tabs. The wake asks for
+        # nothing more then, and its creation is refused below.
+        await db.execute(
+            "UPDATE vm_idle_access_leases SET claimed_by=$2 WHERE id=$1",
+            leases[0]["id"],
+            leases[0]["claimed_by"],
         )
-        return
+        assert await db.cancel_job(str(retry["job_id"]))
+        assert await db.fetchval(live, retry["job_id"]) == 0
     result = await store.authorize_controller(**args)
     assert not result["allowed"], result
     assert (

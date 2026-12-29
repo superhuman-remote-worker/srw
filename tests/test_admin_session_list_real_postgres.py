@@ -158,3 +158,22 @@ async def test_an_ownerless_session_is_listed_once(db):
     rows = await db.list_threads(user_id=str(admin), include_other_users=True)
 
     assert _ids(rows) == [others, orphan, mine]
+
+
+@pytest.mark.asyncio
+async def test_an_ownerless_session_is_in_no_users_own_list(db):
+    """``require_thread_owner`` lets only an admin open one, so a user's list
+    must not show its title either."""
+    deleted, user = await _user(db), await _user(db)
+    orphan = await _session(db, deleted, 2)
+    mine = await _session(db, user, 1)
+    async with db.acquire() as conn:
+        await conn.execute("DELETE FROM users WHERE id = $1", deleted)
+        assert (
+            await conn.fetchval(
+                "SELECT user_id FROM threads WHERE id = $1::uuid", orphan
+            )
+            is None
+        )
+
+    assert _ids(await db.list_threads(user_id=str(user))) == [mine]

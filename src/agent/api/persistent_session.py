@@ -26,9 +26,12 @@ from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import BaseMessage
 
 from agent.core.context import ContextConfig, ContextManager
+from agent.core.image_budget import request_image_limits
+from agent.core.source_embeddings import SourceEmbeddings
 from agent.core.summarizer import load_summarizer_prompt
 from shared.permission_modes import DEFAULT_PERMISSION_MODE
 from shared.personal_memory import past_sessions_granted, personal_memory_granted
+from agent.tools.run_memory import picked_mode
 from shared.runtime.core.loader import (
     AgentConfig,
     FileResolver,
@@ -62,6 +65,7 @@ from agent.services.cloud_sync.protected_lower import is_protected_reader_transp
 from agent.tools import ToolContext, load_tools, apply_instruction_enforcement
 from agent.tools.context import SessionRuntimeFacts
 from agent.tools.description_manager import apply_description_overrides
+from shared.tool_catalog.definitions import TASK_LIST_TOOL_NAMES
 
 logger = logging.getLogger(__name__)
 
@@ -188,6 +192,21 @@ def _canvas_enabled(config: Any) -> bool:
     """Return whether the session's independent Canvas tool group is enabled."""
     extra = getattr(config, "extra", {}) or {}
     return extra.get(_CANVAS_DISABLED_KEY) is not True
+
+
+def _files_put_aside(manager: Any) -> Optional[Dict[str, Any]]:
+    """What ``manager`` found in the home folder of detached cloud folders. If
+    it could not look, it still names what it moved itself: without a time, so
+    that this only adds to what is known."""
+    listed = getattr(manager, "put_aside", None)
+    if listed is not None:
+        return listed
+    moved = [
+        entry
+        for entry in getattr(manager, "lost_uploads", None) or ()
+        if entry.get("kept_in")
+    ]
+    return {"listed_at": None, "folders": moved} if moved else None
 
 
 def _in_workspace_cloud_folders(
@@ -474,6 +493,9 @@ class PersistentSession:
     # Lazy rclone cloud mounts (initialized from cloud_mount payload)
     cloud_mount_manager: Optional[Any] = None
     cloud_mount_error: Optional[str] = None
+    # What the home folder has of detached folders, of this setup and of
+    # earlier ones (``pending_uploads.put_aside_list``). None: not looked.
+    cloud_files_put_aside: Optional[Dict[str, Any]] = None
     # The watcher of a Pod's sidecar folders (D7), kept for reporting their
     # state even when no cloud manager is active.
     sidecar_mount_watcher: Optional[Any] = None
@@ -570,6 +592,13 @@ class PersistentSession:
                 (e.g. {"backend": "remote", "remote": {"host": ..., "port": 22, ...}})
             git_remote_url: Gitea repo URL for workspace versioning
         """
+        from shared.runtime.core.model_availability import runtime_model_config
+
+        # Restrict the per-attach copy before tools and the prompt are built.
+        self.config, memory_error = runtime_model_config(self.config, os.environ)
+        if memory_error:
+            raise MemoryUnavailableError(memory_error)
+
         workspace_override = dict(workspace_override or {})
         managed_repository_credentials = workspace_override.pop(
             "managed_repository_credentials", None
@@ -731,8 +760,11 @@ class PersistentSession:
             self.config,
             is_strategic=False,
             model=self.config.llm.model or "",
-            tool_names=[t.name for t in self.tools] if self.tools else None,
+            tool_names=[t.name for t in self.tools or []],
             prompt_type="interactive",
+            picked_memory=picked_mode(self.personal_memory_grant),
+            memory_is_shared=(self.personal_memory_grant or {}).get("shared")
+            is not False,
             # A stateless session cannot run a background child; the
             # delegation floor must not offer one (same test as the lane).
             delegation_background_available=self.shell_owner_token is None,
@@ -1365,8 +1397,9 @@ class PersistentSession:
             RcloneMountManager,
         )
 
+        manager = None
         try:
-            self.cloud_mount_manager = RcloneMountManager(
+            manager = self.cloud_mount_manager = RcloneMountManager(
                 thread_id=self.thread_id,
                 cloud_cfg=cloud_mount_cfg,
                 workspace_backend=self.workspace_manager.backend,
@@ -1403,6 +1436,8 @@ class PersistentSession:
             if self.protected_cloud_required:
                 raise
             return
+        finally:
+            self.cloud_files_put_aside = _files_put_aside(manager)
 
         if not cloud_mount_cfg.get("protected"):
             self.config = _config_with_cloud_folders(
@@ -1433,6 +1468,7 @@ class PersistentSession:
                 workspace_root=self.workspace_manager.path,
             )
             await asyncio.to_thread(manager.retire_unplanned_sync, [])
+            self.cloud_files_put_aside = _files_put_aside(manager)
         except Exception:
             logger.warning(
                 "Could not retire cloud mounts outside this claim's set",
@@ -1620,6 +1656,7 @@ class PersistentSession:
             logger.warning("Could not attach to the sidecar cloud folders: %s", e)
         self.cloud_mount_manager = watcher
         self.sidecar_mount_watcher = watcher
+        self.cloud_files_put_aside = _files_put_aside(watcher)
         if cloud_mount_cfg.get("protected") and cloud_mount_cfg.get("overlay"):
             reason = None
             if not watcher.active:
@@ -2559,6 +2596,22 @@ class PersistentSession:
         for key in [key for key in current if key not in fresh]:
             del current[key]
 
+    def refresh_subagent_models(self) -> None:
+        """Hand subagents the CURRENT main model config and auxiliary model.
+
+        ``_setup_tools`` handed both over once, so after a live model change a
+        subagent that inherits its parent's model kept the old model and key.
+        """
+        context = self.tool_context
+        if context is None:
+            return
+        context._llm_config = self.config.llm
+        context.auxiliary_llm = self.auxiliary_llm
+        host = context._parent_host
+        if host is not None:
+            host.live_llm_config = self.config.llm
+            host.auxiliary_llm = self.auxiliary_llm
+
     def apply_subagent_fanout_advertisement(
         self, *, batch_settle_contract: bool, fanout: bool
     ) -> bool:
@@ -2732,6 +2785,8 @@ class PersistentSession:
             knowledge_store=self.knowledge_store,
             knowledge_bindings=list(self.knowledge_bindings),
             runtime_actor=self.runtime_actor,
+            picked_memory=picked_mode(self.personal_memory_grant),
+            own_memory=personal_memory_granted(self.personal_memory_grant),
             orchestrator_client=self.orchestrator_client,
         )
         # Mark the parent before factories close over this context.  Even if a
@@ -3130,7 +3185,8 @@ class PersistentSession:
                 ),
                 email_direct_send_enabled=bool(
                     email_configs
-                    and getattr(email_connection, "unattended_send", False)
+                    and email_connection is not None
+                    and email_tier == "send"
                 ),
                 knowledge_binding_available=bool(self.knowledge_bindings),
                 knowledge_store_available=self.knowledge_store is not None,
@@ -3170,11 +3226,6 @@ class PersistentSession:
 
         all_names = expand_tool_wildcards(get_all_tool_names(self.config))
         tool_names = [n for n in all_names if n not in _EXCLUDED_TOOLS]
-
-        # Always include session task tools in persistent mode
-        for name in ["task_add", "task_complete", "task_list"]:
-            if name not in tool_names:
-                tool_names.append(name)
 
         # The managed product guide is a persistent-session floor, independent
         # of expert/catalog feature flags and workspace tier.
@@ -3216,7 +3267,9 @@ class PersistentSession:
 
         for granted, names in (
             (
-                personal_memory_granted(self.personal_memory_grant),
+                picked_mode(self.personal_memory_grant) == "write"
+                if picked_mode(self.personal_memory_grant)
+                else personal_memory_granted(self.personal_memory_grant),
                 PERSONAL_MEMORY_TOOL_NAMES,
             ),
             (
@@ -3436,20 +3489,17 @@ class PersistentSession:
                 ", ".join(unbound),
             )
 
-        if not self.tools:
+        if not self.tools and self._history_has_tool_calls():
             # Floor rule (live_session_settings.md Slice B, provider research):
-            # never rebind to an EMPTY toolset when history may contain tool
-            # calls — proxies 400, Anthropic degrades to empty responses,
-            # strict chat templates crash. Structurally the session task tools
-            # are always appended above, so this only fires if every candidate
-            # failed to instantiate — keep a minimal built-in belt anyway.
+            # never bind an EMPTY toolset while the history holds tool calls —
+            # proxies 400, Anthropic degrades to empty responses, strict chat
+            # templates crash. A history without tool calls is an ordinary
+            # chat request, so a session configured to have no tools gets none.
             logger.warning(
-                "Toolset resolved empty — binding minimal session task tools "
-                "(never-bind-zero floor)"
+                "Toolset resolved empty while the history holds tool calls — "
+                "binding the task list tools (never-bind-zero floor)"
             )
-            self.tools = load_tools(
-                ["task_add", "task_complete", "task_list"], self.tool_context
-            )
+            self.tools = load_tools(list(TASK_LIST_TOOL_NAMES), self.tool_context)
 
         # Degraded knowledge availability (officer_knowledge_plane.md §3.1,
         # K1): when a background officer's granted KB tools could not bind
@@ -3546,6 +3596,24 @@ class PersistentSession:
 
         logger.info(f"Loaded {len(self.tools)} tools for persistent session")
 
+    def _history_has_tool_calls(self) -> bool:
+        """True when the conversation the model will be sent holds a tool call
+        or a tool result."""
+        return any(
+            getattr(message, "tool_calls", None)
+            or getattr(message, "type", None) == "tool"
+            for message in self.messages
+        )
+
+    def ensure_tool_floor(self) -> None:
+        """Apply the floor of :meth:`_load_tools_for_backend` before a turn.
+
+        Tools are bound at setup, before the stored history is read back, so
+        an empty toolset is looked at again once the history is there.
+        """
+        if self.tool_context and not self.tools and self._history_has_tool_calls():
+            self.resetup_tools_for_backend()
+
     def resetup_tools_for_backend(self) -> None:
         """Re-derive + rebind the toolset after a live backend swap.
 
@@ -3590,6 +3658,9 @@ class PersistentSession:
                 model=self.config.llm.model or "",
                 tool_names=[tool.name for tool in self.tools],
                 prompt_type="interactive",
+                picked_memory=picked_mode(self.personal_memory_grant),
+                memory_is_shared=(self.personal_memory_grant or {}).get("shared")
+                is not False,
                 delegation_background_available=self.shell_owner_token is None,
             )
         backend_name = type(getattr(self.workspace_manager, "backend", None)).__name__
@@ -3708,7 +3779,16 @@ class PersistentSession:
 
         def _swap_harness(connections: Dict[str, Any], clients: Dict[str, Any]) -> None:
             nonlocal new_connection_count
-            register_mcp_tools(connections.get(MCP_SLOT))
+            from agent.tools.mcp import MCPManager
+
+            previous = self.datasources.get(MCP_SLOT)
+            replacement = connections.get(MCP_SLOT)
+            if isinstance(previous, MCPManager) and previous is not replacement:
+                if isinstance(replacement, MCPManager):
+                    replacement.replace(previous)
+                else:
+                    previous._closing = True
+            register_mcp_tools(replacement)
             stale["connections"] = dict(self.datasources)
             stale["clients"] = dict(self._datasource_clients)
             # ToolContext shares this dict by REFERENCE — mutate in place,
@@ -3718,7 +3798,15 @@ class PersistentSession:
             self.datasources.update(connections)
             self._datasource_clients = clients
             new_connection_count = len(connections)
-            for category, names in datasource_tool_categories(new_configs).items():
+            from shared.datasource_policy import narrow_mail_tools
+
+            categories = datasource_tool_categories(new_configs)
+            extra = getattr(self.config, "extra", None)
+            if isinstance(extra, dict):
+                categories = narrow_mail_tools(
+                    categories, {"email": extra.get("_expert_email_tools")}
+                )
+            for category, names in categories.items():
                 setattr(self.config.tools, category, list(names))
 
         # Set when this change is no longer wanted (its task cancelled, the
@@ -3783,9 +3871,38 @@ class PersistentSession:
         )
         return summary
 
-    def _bind_tools(self) -> None:
+    def _rebind_mcp(self):
+        from agent.core.datasource_setup import inject_workspace_facts
+
+        self._refresh_runtime_facts()
+        if self.workspace_manager:
+            try:
+                inject_workspace_facts(
+                    self.datasource_configs,
+                    self.workspace_manager,
+                    expert=getattr(self.config, "display_name", None),
+                    ssh_identity_status=self.workspace_ssh_identity_status,
+                )
+            except Exception:
+                logger.warning("Could not update workspace MCP facts")
+        self._load_tools_for_backend()
+        self._bind_tools(rebinding=True)
+        return self.llm_with_tools, self.tools
+
+    def _bind_tools(self, *, rebinding=False) -> None:
         """Bind tools to LLM."""
-        if not self._llm or not self.tools:
+        if not self._llm or self.tools is None:
+            return
+        from agent.tools.mcp.binding import install
+
+        if not self.tools:
+            # No tools at all: the plain model. An empty `tools` list is an
+            # invalid request, and a set bound earlier must not stay.
+            self.llm_with_tools = self._llm
+            if not rebinding and self.tool_context is not None:
+                install(
+                    self.tool_context, self._rebind_mcp, self.llm_with_tools, self.tools
+                )
             return
 
         bind_kwargs = {}
@@ -3798,6 +3915,10 @@ class PersistentSession:
 
         bound_tools = apply_guardrails_to_tools(self.tools, model=self.config.llm.model)
         self.llm_with_tools = self._llm.bind_tools(bound_tools, **bind_kwargs)
+        if not rebinding and self.tool_context is not None:
+            install(
+                self.tool_context, self._rebind_mcp, self.llm_with_tools, self.tools
+            )
 
     # --- Durable workspace undo ---
 
@@ -3862,6 +3983,9 @@ class PersistentSession:
             # Native compaction where the family uses it (WP6); a model swap
             # rebuilds this from the new model's config.
             compaction=getattr(cfg.llm, "compaction", None),
+            # What the images of one request may add up to; a model swap
+            # brings the new model's limits.
+            **request_image_limits(cfg.llm),
         )
 
     def _setup_context_manager(self) -> None:
@@ -4131,7 +4255,7 @@ class PersistentSession:
                     "RecallStore failed to initialize "
                     f"(EMBEDDING_BASE_URL={os.environ.get('EMBEDDING_BASE_URL', 'unset')}, "
                     f"EMBEDDING_MODEL={os.environ.get('EMBEDDING_MODEL', 'unset')}). "
-                    "Check the embedding model/endpoint (Admin → Models)."
+                    "Check the embedding model/endpoint (Settings → Models)."
                 )
         if _memory_required and self.knowledge_bindings and self._kb_degraded:
             if _officer_session:
@@ -4367,6 +4491,9 @@ class PersistentSession:
                 # aclose disarms and joins first; only now may the cached
                 # engine/source registry be released.
                 self.tool_context.close_citation_engine()
+            embeddings = getattr(self.tool_context, "source_embeddings", None)
+            if isinstance(embeddings, SourceEmbeddings):
+                await embeddings.settle(timeout=10.0)
 
         if self.memory_service is not None:
             close_memory = getattr(self.memory_service, "close_background", None)

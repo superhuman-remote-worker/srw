@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -158,9 +159,8 @@ func manifestBody(files []manifestFile) map[string]any {
 	return map[string]any{"sources": files}
 }
 
-// severalFilesRefused recognises the answer of a server that does not take
-// sources yet: its request model forbids the unknown field.
-func severalFilesRefused(status int, body []byte) bool {
+// fieldRefused recognises an older server whose request model forbids a new field.
+func fieldRefused(status int, body []byte, field string) bool {
 	if status != 422 {
 		return false
 	}
@@ -174,9 +174,56 @@ func severalFilesRefused(status int, body []byte) bool {
 		return false
 	}
 	for _, issue := range envelope.Detail {
-		if issue.Type == "extra_forbidden" && len(issue.Location) > 0 && fmt.Sprint(issue.Location[len(issue.Location)-1]) == "sources" {
+		if issue.Type == "extra_forbidden" && len(issue.Location) > 0 && fmt.Sprint(issue.Location[len(issue.Location)-1]) == field {
 			return true
 		}
 	}
 	return false
+}
+
+func fileExists(destination string) error {
+	return exit.New(exit.Failed, "%s already exists", destination).WithHint("use --force to replace it")
+}
+
+// Publish only a complete file. Without --force, a concurrent writer must win
+// even if the destination did not exist when the download began.
+func copyFileAtomically(destination string, src io.Reader, replace bool, mode os.FileMode) (int64, error) {
+	failed := func(err error) error {
+		var coded *exit.Error
+		if errors.As(err, &coded) {
+			return coded
+		}
+		return exit.New(exit.Failed, "cannot write %s: %v", destination, unwrapPath(err))
+	}
+	file, err := os.CreateTemp(filepath.Dir(destination), ".srw-*")
+	if err != nil {
+		return 0, failed(err)
+	}
+	temporary := file.Name()
+	defer os.Remove(temporary)
+	n, err := io.Copy(file, src)
+	if err == nil {
+		err = file.Chmod(mode)
+	}
+	if err == nil {
+		err = file.Sync()
+	}
+	if closeErr := file.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return 0, failed(err)
+	}
+	if replace {
+		err = os.Rename(temporary, destination)
+	} else {
+		err = renameNew(temporary, destination)
+		if errors.Is(err, os.ErrExist) {
+			return 0, fileExists(destination)
+		}
+	}
+	if err != nil {
+		return 0, failed(err)
+	}
+	return n, nil
 }

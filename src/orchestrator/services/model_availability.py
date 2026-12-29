@@ -320,13 +320,13 @@ def _endpoint_pin_text(entries: list[UnavailableModel]) -> str:
         return (
             f"The certificate pinned for the model endpoint '{labels[0]}' can't "
             "be read. Trust its certificate again or remove the pin in "
-            "Admin → Models."
+            "Settings → Models."
         )
     listed = ", ".join(f"'{label}'" for label in labels)
     return (
         f"The certificates pinned for the model endpoints {listed} can't be "
         "read. Trust their certificates again or remove the pins in "
-        "Admin → Models."
+        "Settings → Models."
     )
 
 
@@ -335,12 +335,12 @@ def _endpoint_key_text(entries: list[UnavailableModel]) -> str:
     if len(labels) == 1:
         return (
             f"The model endpoint '{labels[0]}' has a stored API key that can't "
-            "be decrypted. Re-add the key in Admin → Models."
+            "be decrypted. Re-add the key in Settings → Models."
         )
     listed = ", ".join(f"'{label}'" for label in labels)
     return (
         f"The model endpoints {listed} have stored API keys that can't be "
-        "decrypted. Re-add the keys in Admin → Models."
+        "decrypted. Re-add the keys in Settings → Models."
     )
 
 
@@ -393,12 +393,19 @@ def keeps_explicit_transport(section: dict[str, Any], reason: str) -> bool:
 
 
 def render_fallback_notice(notice: dict[str, Any]) -> str:
-    """The § Messages fallback notice for a skipped account preference."""
-    return _clip(
-        f"Your default model `{notice['skipped']}` is no longer available, so "
-        f"this session uses `{notice['used']}`. Choose a new default in "
-        f"{WHERE_ACCOUNT}."
-    )
+    """The § Messages fallback notice for a skipped default: the user's own, or
+    a system default their models do not include."""
+    slot = notice["slot"]
+    kind = "model" if slot == "llm" else slot_display(slot)
+    if str(notice.get("source") or "").startswith("system."):
+        text = (
+            f"The system's default {kind} `{notice['skipped']}` is not available to you"
+        )
+    else:
+        text = f"Your default {kind} `{notice['skipped']}` is no longer available"
+    if notice.get("used"):
+        text += f", so this session uses `{notice['used']}`"
+    return _clip(f"{text}. Choose a new default in {WHERE_ACCOUNT}.")
 
 
 async def stale_account_model_reason(

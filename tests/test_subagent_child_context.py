@@ -1274,12 +1274,18 @@ _KNOWN_PARENT_CONFIG_KEYS = {
     "browser",
     "color",
     "communication",
+    # The outcomes a job's job_complete must end with
+    # (shared.declared_outcomes). Inert in a child: it has no job_complete.
+    "completion",
     "curator",
     "icon",
     "phases",
     "research",
     "scholar",
     "shell",
+    # An expert's own skill selection as written (`skills: []` = none). Inert
+    # in a child: its list is `_resolved_skills`, chosen by _apply_child_skills.
+    "skills",
     "verification",
     # Written by dispatch (see _DISPATCHED).
     "env_keys",

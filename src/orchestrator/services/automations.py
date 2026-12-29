@@ -17,6 +17,7 @@ from __future__ import annotations
 import logging
 import os
 from datetime import datetime, timezone
+from collections.abc import Mapping
 from typing import Any
 from uuid import UUID
 
@@ -29,6 +30,7 @@ from orchestrator.services.agent_pod_entrypoint import (
     validate_config_name,
 )
 from orchestrator.services.datasource_policy import default_datasource_selection
+from orchestrator.services.transient_errors import is_outage
 from orchestrator.services.default_experts import (
     ExpertSelectionError,
     resolve_root_expert,
@@ -65,31 +67,6 @@ OWNER_CONNECTORS_UNAVAILABLE = (
 )
 
 
-def _is_transient_database_error(exc: BaseException) -> bool:
-    """A database or pool error that a later attempt is likely to pass.
-
-    ``create_job_from_automation`` works on pooled connections of its own, so
-    such an error leaves the cron tick's claim connection healthy: without
-    this, the tick would record the error and the run would be lost.
-    """
-    import asyncpg
-
-    return isinstance(
-        exc,
-        (
-            TimeoutError,  # pool acquire, statement deadline
-            ConnectionError,
-            asyncpg.PostgresConnectionError,
-            asyncpg.InterfaceError,  # connection closed under the caller
-            asyncpg.TooManyConnectionsError,
-            asyncpg.CannotConnectNowError,
-            asyncpg.TransactionRollbackError,  # deadlock, serialization failure
-            asyncpg.LockNotAvailableError,
-            asyncpg.QueryCanceledError,
-        ),
-    )
-
-
 def classify_fire_error(exc: BaseException) -> tuple[str, str]:
     """Sort an error of :func:`create_job_from_automation` for its two callers.
 
@@ -108,6 +85,7 @@ def classify_fire_error(exc: BaseException) -> tuple[str, str]:
       every other cron automation of the installation; Run now lets it
       surface as the server error it is.
     """
+    from orchestrator.database.repositories.agent_memories import MemoryNotInProject
     from orchestrator.services.datasource_policy import DatasourceUnavailableError
     from orchestrator.services.datasource_policy_errors import (
         DatasourceMaterializationAuthorizationError,
@@ -122,8 +100,13 @@ def classify_fire_error(exc: BaseException) -> tuple[str, str]:
     if isinstance(exc, DatasourcePolicyConflictError):
         # A connector's policy changed between the selection and the insert.
         return "retry", str(exc)
-    if _is_transient_database_error(exc):
+    if is_outage(exc):
+        # ``create_job_from_automation`` works on pooled connections of its
+        # own, so the cron tick's claim connection is healthy: recorded as a
+        # failure, the run would be lost.
         return "retry", ""
+    if isinstance(exc, MemoryNotInProject):
+        return "refused", "Its memory was deleted; give it another one, or none."
     if isinstance(
         exc, (DatasourceUnavailableError, DatasourceMaterializationAuthorizationError)
     ):
@@ -237,11 +220,79 @@ async def validate_automation_expert_selection(
     return config_name
 
 
+async def _select_shape_workspace(
+    db: Any,
+    owner_id: str,
+    project_id: Any,
+    workspace: Any,
+    config_override: dict[str, Any],
+) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    """The workspace the automation names (``job_shape.workspace``; None is
+    no workspace), selected as its owner the way a job request's is."""
+    from orchestrator.services.manifest_workspace_selection import (
+        select_execution_workspace,
+    )
+    from shared.runtime.core.workspace_selection import bind_execution_workspace
+
+    user = await db.get_user(str(owner_id))
+    if not user:
+        raise HTTPException(409, "The execution owner is unavailable.")
+    config, selection = await select_execution_workspace(
+        db,
+        user,
+        project_id=str(project_id) if project_id else None,
+        role="worker",
+        workspace=workspace,
+        supplied=True,
+        config_override=config_override,
+    )
+    return bind_execution_workspace(config_override or {}, config), selection
+
+
+async def _shape_connectors(
+    db: Any,
+    connectors: Mapping[str, Any],
+    owner_id: str,
+    project_id: Any,
+    workspace_backend: str | None,
+) -> tuple[list[str], dict[str, int]]:
+    """The connectors the automation names, by alias, as ids the owner may
+    attach to a job of this project now, with their policy snapshot."""
+    from orchestrator.schemas.execution_selection import ExecutionSelection
+    from orchestrator.services.connector_refs import resolve_execution_connectors
+    from orchestrator.services.datasource_policy import (
+        authorize_datasource_selection,
+    )
+
+    project = str(project_id) if project_id else None
+    requested = await resolve_execution_connectors(
+        db,
+        ExecutionSelection(connectors=dict(connectors)),
+        owner_id=owner_id,
+        project_id=project,
+    )
+    return await authorize_datasource_selection(
+        db,
+        await db.get_user(owner_id),
+        owner_id,
+        requested,
+        [project] if project else [],
+        workspace_backend,
+        execution_kind="job",
+    )
+
+
+#: The job origin of an officer's scheduled check (``KNOWN_JOB_ORIGINS``).
+WAKE_CHECK_ORIGIN = "wake_check"
+
+
 async def create_job_from_automation(
     db: Any,
     automation: dict[str, Any],
     *,
     trigger_kind: str = "cron",
+    extra_context: Mapping[str, Any] | None = None,
+    conn: Any = None,
 ) -> dict[str, Any] | None:
     """Materialize a job from an automation template.
 
@@ -259,6 +310,11 @@ async def create_job_from_automation(
             ``db.fetch_next_due_cron_automation`` or ``db.get_automation``).
         trigger_kind: "cron" today; v0.5 will pass "event" so the context
             tag can disambiguate. Stored as ``context.automation_trigger``.
+        conn: The caller's connection when it already holds a transaction.
+            Every read and write of the fire then runs on it. Borrowing a
+            second one from the pool while holding the first hangs the whole
+            process as soon as as many callers do so at once as the pool has
+            free connections.
 
     Returns:
         The created job dict (as ``db.create_job`` returns it), with at
@@ -277,6 +333,29 @@ async def create_job_from_automation(
     advance; the ``run-now`` endpoint turns it into the 409 its caller can
     actually act on.
     """
+    if conn is not None:
+        async with db.using_connection(conn):
+            return await _create_job_from_automation(
+                db,
+                automation,
+                trigger_kind=trigger_kind,
+                extra_context=extra_context,
+                conn=conn,
+            )
+    return await _create_job_from_automation(
+        db, automation, trigger_kind=trigger_kind, extra_context=extra_context
+    )
+
+
+async def _create_job_from_automation(
+    db: Any,
+    automation: dict[str, Any],
+    *,
+    trigger_kind: str,
+    extra_context: Mapping[str, Any] | None,
+    conn: Any = None,
+) -> dict[str, Any] | None:
+    """The body of :func:`create_job_from_automation`."""
     project_id_for_gate = automation.get("project_id")
     if project_id_for_gate:
         project = await db.get_project(str(project_id_for_gate))
@@ -303,6 +382,10 @@ async def create_job_from_automation(
     # automation that fired the job.
     automation_id = str(automation["id"])
     context = {
+        # What the caller adds about this one fire (who started it by hand,
+        # that its prompt came with the request). Written first, so it can
+        # never replace the three keys that tie the job to its automation.
+        **dict(extra_context or {}),
         "automation_id": automation_id,
         "automation_name": automation.get("name") or "",
         "automation_trigger": trigger_kind,
@@ -358,28 +441,29 @@ async def create_job_from_automation(
                         selection.project_override, config_override
                     )
             else:
-                candidates = await db.list_experts_visible(
-                    user_id=owner_id, project_ids=pids, expert_type="worker"
-                )
-                matches = [c for c in candidates if c["name"] == stored_expert]
-                winner = pick_expert_by_name(matches, owner_id, set(pids))
-                if winner:
-                    selection = await _resolve_worker_selection(
-                        db,
-                        owner_id=owner_id,
-                        project_id=str(project_id) if project_id else None,
-                        explicit_expert_id=str(winner["id"]),
+                async with db.transaction_scope():
+                    candidates = await db.list_experts_visible(
+                        user_id=owner_id, project_ids=pids, expert_type="worker"
                     )
-                    expert_id = str(selection.expert["id"])
-                    config_name = "worker_base"
-                    context["expert_selection"] = {
-                        "source": "legacy_name",
-                        "expert_id": expert_id,
-                    }
-                    if selection.project_override:
-                        config_override = deep_merge(
-                            selection.project_override, config_override
+                    matches = [c for c in candidates if c["name"] == stored_expert]
+                    winner = pick_expert_by_name(matches, owner_id, set(pids))
+                    if winner:
+                        selection = await _resolve_worker_selection(
+                            db,
+                            owner_id=owner_id,
+                            project_id=str(project_id) if project_id else None,
+                            explicit_expert_id=str(winner["id"]),
                         )
+                        expert_id = str(selection.expert["id"])
+                        config_name = "worker_base"
+                        context["expert_selection"] = {
+                            "source": "legacy_name",
+                            "expert_id": expert_id,
+                        }
+                        if selection.project_override:
+                            config_override = deep_merge(
+                                selection.project_override, config_override
+                            )
         except Exception as e:
             # Explicit IDs and the unpinned default contract must fail loud.
             # Only a legacy name may safely fall through to a bundled config.
@@ -396,16 +480,29 @@ async def create_job_from_automation(
         select_project_workspace_default,
     )
 
+    # The automation's own job shape: its workspace and its connectors, for
+    # every trigger type (a live automation's fire builds a job request from
+    # the same shape, services/live/inbound.py). Without a shape the job gets
+    # the project's workspace default and the owner's connector defaults.
+    shape = automation.get("job_shape") or {}
     try:
-        (
-            config_override,
-            workspace_selection,
-        ) = await select_project_workspace_default(
-            db,
-            owner_id,
-            project_id,
-            config_override,
-        )
+        if "workspace" in shape:
+            (
+                config_override,
+                workspace_selection,
+            ) = await _select_shape_workspace(
+                db, owner_id, project_id, shape["workspace"], config_override
+            )
+        else:
+            (
+                config_override,
+                workspace_selection,
+            ) = await select_project_workspace_default(
+                db,
+                owner_id,
+                project_id,
+                config_override,
+            )
     except WorkspaceSelectionRace:
         raise  # transient: the tick rolls back and re-claims the row
     except HTTPException as exc:
@@ -418,14 +515,28 @@ async def create_job_from_automation(
     # verifies that the stored owner remains approved and a member of every
     # target project. Let that denial propagate: creating no job is safer than
     # running an unattended automation with a reduced or over-broad contract.
-    datasource_ids, datasource_policy_revisions = await default_datasource_selection(
-        db,
-        owner_id,
-        target_project_ids,
-        workspace_backend,
-        execution_kind="job",
-        unattended=True,
-    )
+    shape_connectors = (shape.get("execution") or {}).get("connectors")
+    if shape_connectors is not None:
+        # Named connectors are the whole selection, as on a job request:
+        # resolved and authorized as the owner at every fire, so a connector
+        # the owner lost since the automation was saved refuses the fire.
+        datasource_ids, datasource_policy_revisions = await _shape_connectors(
+            db, shape_connectors, owner_id, project_id, workspace_backend
+        )
+        selection_origin = "explicit"
+    else:
+        (
+            datasource_ids,
+            datasource_policy_revisions,
+        ) = await default_datasource_selection(
+            db,
+            owner_id,
+            target_project_ids,
+            workspace_backend,
+            execution_kind="job",
+            unattended=True,
+        )
+        selection_origin = "default"
     # The automation's own network, checked again now as its owner: a project
     # narrowed since it was saved refuses a wider one.
     network_choice = {}
@@ -437,6 +548,24 @@ async def create_job_from_automation(
             "caller_is_admin": bool((owner or {}).get("is_admin")),
         }
 
+    # Two facts only this function writes on a job (migration 0600): which
+    # automation fired it, and its role when that automation is one half of an
+    # officer. A wake check gets an origin of its own, so job lists can hide
+    # the 96 a day apart from other automation jobs.
+    officer_role = automation.get("officer_role") or None
+
+    # Who the job is: the memory this automation has, if it has one.
+    memory_id = _uuid_text(automation.get("memory_id"))
+    from orchestrator.services.memory_connectors import attach as attach_memory
+
+    datasource_ids, datasource_policy_revisions, _ = await attach_memory(
+        db,
+        memory_id,
+        project_id=str(project_id) if project_id else None,
+        datasource_ids=datasource_ids,
+        policy_revisions=datasource_policy_revisions,
+    )
+
     job = await db.create_job(
         **network_choice,
         **(
@@ -444,7 +573,14 @@ async def create_job_from_automation(
             if workspace_selection is not None
             else {}
         ),
-        origin="automation",
+        # A caller that holds a transaction (the officer loop) gets the
+        # INSERT inside it, so "this job exists" and what the caller records
+        # about it land together or not at all.
+        **({"conn": conn} if conn is not None else {}),
+        automation_id=automation_id,
+        officer_role=officer_role,
+        **({"memory_id": memory_id} if memory_id else {}),
+        origin=WAKE_CHECK_ORIGIN if officer_role == "wake" else "automation",
         description=automation["prompt"],
         config_name=config_name,
         config_override=config_override,
@@ -455,7 +591,7 @@ async def create_job_from_automation(
         expert_id=expert_id,
         datasource_ids=datasource_ids,
         datasource_selection_provenance={
-            "origin": "default",
+            "origin": selection_origin,
             "creation_path": "automation",
             "trigger_kind": trigger_kind,
             "effective_work_owner_id": owner_id,

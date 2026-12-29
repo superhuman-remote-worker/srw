@@ -67,7 +67,7 @@ def _store(**over):
         list_eligible_datasources=AsyncMock(return_value=[dict(SECRET_ROW)]),
         list_datasource_projects=AsyncMock(return_value=[PROJECT_ID]),
         list_datasource_projects_bulk=AsyncMock(return_value={}),
-        get_projects_for_user=AsyncMock(return_value=[{"id": PROJECT_ID}]),
+        list_member_project_ids=AsyncMock(return_value=[PROJECT_ID]),
         resolve_datasources_for_job=AsyncMock(return_value=[dict(SECRET_ROW)]),
         get_datasource=AsyncMock(return_value=dict(SECRET_ROW)),
         create_datasource=AsyncMock(return_value={"id": DATASOURCE_ID, "type": "kb"}),
@@ -629,7 +629,7 @@ def test_probe_of_an_ssh_repository_connector_reports_its_host_key(monkeypatch):
 
     host_key = " ".join(generate_ed25519_keypair().public_key.split()[:2])
 
-    async def fetch(host, port):
+    async def fetch(host, port, pinned=()):
         assert (host, port) == ("203.0.113.22", 22)
         return host_key
 

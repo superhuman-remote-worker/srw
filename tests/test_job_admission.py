@@ -468,3 +468,30 @@ async def test_a_live_session_job_cannot_run_on_a_custom_harness_image(
     live_factory.assert_not_called()
     prepare_live.assert_not_awaited()
     flow.stages["creation"].assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_refusal_caused_by_the_first_requests_own_job_is_answered_with_it(
+    flow, monkeypatch
+):
+    """The first request with the key committed while this one was admitted:
+    its ticket (or live session) is now taken, by the very job it asks for."""
+    flow.command.idempotency_key = "run-7"
+    flow.factories["creation"].return_value = SimpleNamespace(store=object())
+    answer = {"id": "first-job"}
+    earlier = AsyncMock(side_effect=[None, answer])
+    monkeypatch.setattr(admission, "earlier_job", earlier)
+    flow.stages["creation"].side_effect = HTTPException(409, "ticket already claimed")
+    assert await admit(flow) is answer
+    assert earlier.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_a_refusal_with_an_unused_key_stays_the_refusal(flow, monkeypatch):
+    flow.command.idempotency_key = "run-7"
+    flow.factories["creation"].return_value = SimpleNamespace(store=object())
+    monkeypatch.setattr(admission, "earlier_job", AsyncMock(return_value=None))
+    flow.stages["creation"].side_effect = HTTPException(409, "ticket already claimed")
+    with pytest.raises(HTTPException) as refused:
+        await admit(flow)
+    assert refused.value.detail == "ticket already claimed"

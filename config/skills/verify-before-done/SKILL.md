@@ -78,7 +78,7 @@ emulate one with repeated searches.
 {% else %}
 You have no tool that runs commands{% if not has_shell %}, because this Expert does not include the shell tools. That says nothing about the workspace: it may well have a shell and the programs the task names; you just cannot reach them{% endif %}. Use the file and domain tools that are actually available; do not invent a shell tool or emulate one with repeated searches.
 {% if not has_shell and has_tool("job_complete") %}
-If the task explicitly asks you to execute commands or programs that none of your tools can perform, do not work around it. In a strategic phase, call `job_complete` with confidence 0; in a tactical phase, close the remaining todos with a `completion_note` saying the commands were not run, then call `job_complete` with confidence 0 in the next strategic phase. The first sentence of the summary must say the commands were not run because this Expert has no shell tool, and that the Job should be run again with an Expert that has the shell tools, such as Engineer.
+If the task explicitly asks you to execute commands or programs that none of your tools can perform, do not work around it. {% if has_tool("next_phase_todos") %}In a strategic phase, call `job_complete` with confidence 0; in a tactical phase, close the remaining todos with a `completion_note` saying the commands were not run, then call `job_complete` with confidence 0 in the next strategic phase.{% else %}Call `job_complete` with `task_status` set to `could_not_do`.{% endif %} The first sentence of the summary must say the commands were not run because this Expert has no shell tool, and that the Job should be run again with an Expert that has the shell tools, such as Engineer.
 {% endif %}
 {% endif %}
 {% if has_tool("file_exists") %}
@@ -127,6 +127,17 @@ source return the claimed text, or a 404? Is every required section present?
   bounded fallback above once, and decide. Do not retry an unavailable capability
   or repeat an unchanged evidence bundle.
 
+{% if has_tool("job_complete") %}
+## Hand in what you saw
+
+`job_complete` takes `checks`: what you checked, each `passed`, `failed` or
+`not_checked`. A check you could not run goes in as `not_checked` with the
+reason; do not leave it out. When a result can be seen (a screen, a chart, test
+output), save it in `evidence/` at the workspace root and name the file in its
+check. Look at a screenshot first: a spinner or an error page is not evidence
+that something works. Research or writing needs no such files.
+
+{% endif %}
 ## What counts as evidence
 
 Acceptable: an unmodified quote of a tool's output run in the current state. One

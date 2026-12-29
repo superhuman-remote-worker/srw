@@ -205,7 +205,6 @@ def endpoint_deps(endpoint_db, delivery) -> OfficerPostLifecycleDependencies:
         policy=OfficerPostPolicyDependencies(auto_pull_release_enabled=lambda: False),
         kick_officer_event_drain=MagicMock(),
         deliver_officer_note=delivery,
-        create_thread=AsyncMock(),
         end_thread_flow=AsyncMock(),
     )
 

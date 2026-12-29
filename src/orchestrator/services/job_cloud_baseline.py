@@ -31,18 +31,23 @@ import asyncio
 import base64
 import json
 import logging
+import time
 from collections.abc import Awaitable, Callable
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, TypeVar
 
 from orchestrator.services.cloud import (
     CloudBackendError,
     MainCloudRouter,
     ProjectFolderEntry,
     ProjectFolderHandle,
+    retryable_policy,
 )
+from orchestrator.services.gitea import MAX_FILE_COPY_BYTES
 
 logger = logging.getLogger(__name__)
+
+_T = TypeVar("_T")
 
 
 async def _permit(authority_check: Callable[[], Awaitable[None]] | None) -> None:
@@ -106,6 +111,15 @@ _BASELINE_COMMIT_MESSAGE = (
 #: legacy copy), and files that could not be read or written.
 SEED_COUNT_KEYS: tuple[str, ...] = ("seeded", "skipped_binary", "failed")
 
+#: How many of the files a copy lacks the record names (``missing_files``);
+#: ``failed`` counts them all.
+MISSING_FILES_NAMED = 20
+
+#: How long one copy may spend on reads that needed a second try. After that a
+#: cloud that stays down costs each file one try, as the walk must end well
+#: before the stale-seed sweep gives up on it.
+SEED_RETRY_SECONDS = 5 * 60
+
 #: How long a copy may stay ``seeding`` before the stale-seed sweep (the
 #: leader's stale detector) fails it, so the job dispatches without it. A
 #: seed records when it started (``cloud_baseline.since``); a copy no seed
@@ -141,9 +155,11 @@ async def seed_project_folder_baseline(
     Updates ``jobs.context.cloud_baseline.state`` to ``'seeding'`` while
     running, then ``'ready'`` or ``'failed'`` at termination. The
     dispatcher gate watches that field. A finished walk also records what it
-    did (``seeded``, ``skipped_binary``, ``failed``), which the agent's task
-    brief shows: a copy that silently lacks files is a copy the agent cannot
-    be held to.
+    did (``seeded``, ``skipped_binary``, ``failed`` and the first
+    ``missing_files``), which the agent's task brief shows: a copy that
+    silently lacks files is a copy the agent cannot be held to. A cloud read
+    that fails for the moment (``CloudBackendError.retryable``) is tried again
+    before it counts as failed.
 
     ``include_binary`` seeds binary files byte for byte, as a loop does
     (``require_complete``), without failing the seed on a file it cannot
@@ -165,11 +181,13 @@ async def seed_project_folder_baseline(
         entries: dict[str, str] | None = None,
         project_slug: str | None = None,
         counts: dict[str, int] | None = None,
+        missing: list[str] | None = None,
     ) -> None:
         """Merge ``cloud_baseline`` state at the top level. The merge is
         a JSONB ``||`` so we replace the whole ``cloud_baseline`` object
-        each call; pass ``entries`` to persist the path→etag map and
-        ``counts`` (:data:`SEED_COUNT_KEYS`) for what a walk did.
+        each call; pass ``entries`` to persist the path→etag map,
+        ``counts`` (:data:`SEED_COUNT_KEYS`) for what a walk did and
+        ``missing`` for the files it could not copy.
         """
         payload: dict[str, Any] = {
             "state": state,
@@ -184,6 +202,8 @@ async def seed_project_folder_baseline(
             payload["entries"] = entries
         if counts is not None:
             payload.update({key: int(counts.get(key) or 0) for key in SEED_COUNT_KEYS})
+        if missing:
+            payload["missing_files"] = missing[:MISSING_FILES_NAMED]
         await _permit(authority_check)
         try:
             await postgres_db.merge_job_context(job_id, {"cloud_baseline": payload})
@@ -192,6 +212,27 @@ async def seed_project_folder_baseline(
                 "Mode A: failed to update baseline state for job %s", job_id
             )
         await _permit(authority_check)
+
+    retry_seconds_left = float(SEED_RETRY_SECONDS)
+
+    async def _read_cloud(read: Callable[[], Awaitable[_T]]) -> _T:
+        """One read of the cloud, tried again while its error may pass."""
+        nonlocal retry_seconds_left
+        started = time.monotonic()
+        tries = 0
+        try:
+            async for attempt in retryable_policy(
+                max_attempts=4 if retry_seconds_left > 0 else 1
+            ):
+                with attempt:
+                    tries += 1
+                    await _permit(authority_check)
+                    result = await read()
+                    await _permit(authority_check)
+        finally:
+            if tries > 1:
+                retry_seconds_left -= time.monotonic() - started
+        return result
 
     try:
         # Idempotency: a re-run after a successful seed should no-op.
@@ -212,6 +253,7 @@ async def seed_project_folder_baseline(
                 entries=existing_baseline.get("entries") or {},
                 project_slug=existing_baseline.get("project_slug") or slug,
                 counts=recorded or None,
+                missing=existing_baseline.get("missing_files"),
             )
             return
 
@@ -255,11 +297,9 @@ async def seed_project_folder_baseline(
 
         # 1. Enumerate everything under the project folder.
         try:
-            await _permit(authority_check)
-            entries: list[ProjectFolderEntry] = await backend.list_project_folder(
-                handle
+            entries: list[ProjectFolderEntry] = await _read_cloud(
+                lambda: backend.list_project_folder(handle)
             )
-            await _permit(authority_check)
         except CloudBackendError as e:
             logger.warning(
                 "Mode A: job %s — list_project_folder failed (%s); skipping seed",
@@ -297,14 +337,14 @@ async def seed_project_folder_baseline(
 
         seeded = 0
         skipped_binary = 0
-        failed_files = 0
+        missing: list[str] = []
         for entry in files:
             try:
-                await _permit(authority_check)
-                blob = await backend.get_project_folder_file_bytes(
-                    handle, path=entry.path
+                blob = await _read_cloud(
+                    lambda path=entry.path: backend.get_project_folder_file_bytes(
+                        handle, path=path
+                    )
                 )
-                await _permit(authority_check)
             except CloudBackendError as e:
                 logger.warning(
                     "Mode A: job %s — failed to fetch %s (%s); skipping",
@@ -312,7 +352,7 @@ async def seed_project_folder_baseline(
                     entry.path,
                     e,
                 )
-                failed_files += 1
+                missing.append(entry.path)
                 continue
             # Human-reviewed Mode A keeps its original text-only baseline.
             # Loops are strict: seed binary content byte-for-byte through
@@ -346,7 +386,7 @@ async def seed_project_folder_baseline(
                             job_short,
                             entry.path,
                         )
-                        failed_files += 1
+                        missing.append(entry.path)
                 else:
                     skipped_binary += 1
                     logger.debug(
@@ -376,22 +416,23 @@ async def seed_project_folder_baseline(
                     job_short,
                     gitea_path,
                 )
-                failed_files += 1
+                missing.append(entry.path)
 
         counts = {
             "seeded": seeded,
             "skipped_binary": skipped_binary,
-            "failed": failed_files,
+            "failed": len(missing),
         }
-        if require_complete and failed_files:
+        if require_complete and missing:
             await _set_state(
                 "failed",
                 error=(
                     "loop cloud baseline was incomplete: "
-                    f"{failed_files} file read/write failure(s)"
+                    f"{len(missing)} file read/write failure(s)"
                 ),
                 entries=entries_map,
                 counts=counts,
+                missing=missing,
             )
             return
 
@@ -406,7 +447,10 @@ async def seed_project_folder_baseline(
                 job_short,
             )
             await _set_state(
-                "failed", error="could not read HEAD after seed", counts=counts
+                "failed",
+                error="could not read HEAD after seed",
+                counts=counts,
+                missing=missing,
             )
             return
 
@@ -419,10 +463,10 @@ async def seed_project_folder_baseline(
             job_short,
             seeded,
             skipped_binary,
-            failed_files,
+            len(missing),
             baseline_sha[:8],
         )
-        await _set_state("ready", entries=entries_map, counts=counts)
+        await _set_state("ready", entries=entries_map, counts=counts, missing=missing)
     except Exception as e:
         if authority_check is not None:
             # Durable project-loop handoff authority failures are fail-closed:
@@ -1104,10 +1148,12 @@ async def apply_diff_to_cloud(
                 # decoding those as UTF-8 would turn a valid artifact into a
                 # partial-write review.
                 new_content = await gitea_client.get_file_bytes(
-                    repo_name, gitea_path, ref=head
+                    repo_name, gitea_path, ref=head, max_bytes=MAX_FILE_COPY_BYTES
                 )
                 if new_content is None:
-                    errors.append(f"{gitea_path}: file missing in Gitea HEAD")
+                    errors.append(
+                        f"{gitea_path}: missing in Gitea HEAD, or too large to read"
+                    )
                     continue
                 await backend.put_project_folder_file_bytes(
                     handle, path=rel, content=new_content

@@ -21,6 +21,93 @@ db = _db
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "phase,supplied_lease,wake_requested,expected",
+    [
+        ("releasing", False, False, "restoring"),
+        ("suspended", False, False, "restoring"),
+        ("releasing", True, False, "unavailable"),
+        ("suspended", True, False, "unavailable"),
+        ("releasing", False, True, "restoring"),
+        ("releasing", True, True, "restoring"),
+    ],
+)
+async def test_job_ide_poll_distinguishes_admitted_release_from_requested_wake(
+    db, monkeypatch, supplied_lease, wake_requested, expected, phase
+):
+    """An expired caller must not poll an unrequested restoration forever."""
+    from orchestrator.routers.ide import get_ide_session
+    from orchestrator.services.vm_idle_access import VMIdleAccessStore
+
+    for key, value in {
+        "WORKSPACE_IDLE_RELEASE_ENABLED": "true",
+        "VM_CREATION_RETRY_ENABLED": "true",
+        "VM_REMOTE_OPERATION_PROTOCOL_ENABLED": "true",
+        "VM_MODE": "same-cluster",
+        "VM_PERSISTENT_ROOTDISK": "true",
+    }.items():
+        monkeypatch.setenv(key, value)
+    await db.execute("TRUNCATE vm_idle_access_leases, vm_idle_operations CASCADE")
+    owner, episode, identity = await seed_wait(db)
+    idle = VMIdleLifecycleStore(db)
+    operation = await idle.admit_release(
+        str(owner),
+        episode_id=episode.episode_id,
+        revision=episode.revision,
+        identity=identity,
+    )
+    assert operation
+    # Query-only fixture: this seeds a status, never physical-stop authority.
+    await db.execute(
+        "UPDATE vm_idle_operations SET phase=$2 WHERE id=$1", operation["id"], phase
+    )
+    user = {"id": str(uuid4()), "is_approved": True}
+    lease_id = str(uuid4()) if supplied_lease else None
+    if wake_requested:
+        # Admission is off, but a previously admitted operation must settle.
+        monkeypatch.setenv("WORKSPACE_IDLE_RELEASE_ENABLED", "false")
+        lease = await VMIdleAccessStore(db).request(
+            owner_kind="job", owner_id=str(owner), kind="ide", user_id=user["id"]
+        )
+        assert lease
+        if supplied_lease:
+            lease_id = str(lease["id"])
+    before = dict(
+        await db.fetchrow(
+            "SELECT * FROM vm_idle_operations WHERE id=$1", operation["id"]
+        )
+    )
+
+    async def no_guest_io(*args, **kwargs):
+        raise AssertionError("A pending status poll must not start or probe the guest")
+
+    deps = IdeDependencies(
+        store=db,
+        ide_sessions=SimpleNamespace(),
+        ide_proxy=SimpleNamespace(),
+        require_job_access=AsyncMock(return_value=(user, await db.get_job(str(owner)))),
+        vm_ide_transport=SimpleNamespace(
+            probe=no_guest_io, start_and_probe=no_guest_io
+        ),
+    )
+    result = await get_ide_session(
+        SimpleNamespace(), str(owner), lease_id=lease_id, dependencies=deps
+    )
+    assert result["status"] == expected
+    assert result["code_server_url"] is None
+    if expected == "unavailable":
+        assert result["code"] == "ide_access_expired"
+    assert (
+        dict(
+            await db.fetchrow(
+                "SELECT * FROM vm_idle_operations WHERE id=$1", operation["id"]
+            )
+        )
+        == before
+    )
+
+
+@pytest.mark.asyncio
 async def test_authorized_ide_start_requests_access_only_idle_wake(db, monkeypatch):
     for key, value in {
         "WORKSPACE_IDLE_RELEASE_ENABLED": "true",

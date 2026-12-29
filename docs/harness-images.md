@@ -62,7 +62,7 @@ describes the setting, and the
 list it.
 
 Running an approved image also needs the `custom_harness_images` capability
-grant (Admin → Grants). It is denied by default and resolves user, then
+grant (Settings → Grants). It is denied by default and resolves user, then
 project, then global. Administrators bypass it.
 
 Two operator notes on capacity and upgrades:
@@ -163,6 +163,7 @@ object:
 | `pinned_recipient_binding` | **Must be `true`.** Without it the orchestrator never delivers a Job and the Job silently requeues. |
 | `jobs` | `true` when the image runs Jobs. A `/ready` without the key is treated as an earlier SRW pod, which runs Jobs; `false` refuses the Job. |
 | `model_protocols` | The API shapes the image can call: `openai-responses`, `openai-chat`, `anthropic-messages`. Omitted means any model. A Job whose model has another shape is refused before it starts, with a plain error. |
+| `mcp_tool_selection_v1` | `true` when the image follows the [tool selection](api.md#mcp-connector-tools) of an MCP connector. Without it a Job with an MCP connector attached is refused before it starts, with a plain error. |
 | `pause` | `true` when `/job/pause` works. Without it (and with `jobs` declared) the operator's pause gets 409, "This job's harness does not support pause; cancel it instead." |
 | `steer` | Declared for documentation. Operator guidance for a running Job is stored in the database; a harness that does not read it ignores guidance. |
 | `sessions` | Declared for documentation. Sessions never run on a custom image. |
@@ -241,7 +242,13 @@ answer. Do not call `complete`; the cancellation is the outcome.
 - `freeze_data`, which the Review page reads: `status: "job_completed"`,
   `freeze_type: "job_complete"`, `summary`, `deliverables` (a list of
   paths relative to the workspace root, such as `hello.txt`) and `confidence` (a number; the Claude Code image sends `1.0`) for a reviewable
-  result.
+  result. At `0.5` or lower the page says that the agent itself is unsure; a
+  higher number is not shown.
+  Optional: `notes` (text), `evidence` (a list of `{"source": path, "label":
+  text}`; the server reads the kind of file from its bytes, and also picks up
+  what lies in the workspace's `evidence/` folder) and `checks` (a list of
+  `{"title", "status", "detail", "evidence"}` with the status `passed`,
+  `failed` or `not_checked` and a list of paths as evidence).
 
 Report a failure as `error: {"message": ..., "type": ..., "recoverable": ...}`.
 The message is shown to the user, so keep it plain and keep secrets out of it.
@@ -251,7 +258,7 @@ After the report, deregister and exit.
 
 The model for the Job arrives in `resolved_config.agent.llm` with the API
 shape it is called with in `client_protocol`. An endpoint-backed model in the
-catalog has an **API shape** select (Admin → Models), so one Anthropic-only
+catalog has an **API shape** select (Settings → Models), so one Anthropic-only
 harness can use an Anthropic-compatible server or the subscription proxy: set
 `anthropic-messages` on that endpoint's model. List the shapes your image
 speaks in `model_protocols` so SRW refuses a mismatch before the pod starts.

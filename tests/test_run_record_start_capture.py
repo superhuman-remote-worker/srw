@@ -979,3 +979,21 @@ async def test_the_executor_pod_read_returns_the_claimants_images_only():
         await observe_executor_pod_images(
             "executor-0", POD_UID, core_api_factory=lambda: None
         )
+
+
+def test_a_live_jobs_voice_is_among_its_models():
+    """What the voice is made of is a model the job uses, though no slot the
+    dispatch writes a key into (browser_live_talk.md §4.11)."""
+    facts = capture.StartFacts()
+    live = {"persona": "Desk.", "engine": {"model": "gpt-live-1.1", "voice": "marin"}}
+    config = {
+        "llm": {"model": "deepseek-v4"},
+        "subagents": {"roster": {"voice": {"driver": "live", "live": live}}},
+    }
+    capture.note_delivery(
+        facts, resolved_config={"agent": config}, config_override=None, network=None
+    )
+    assert capture.model_slot_names(facts) == [
+        ("llm", "deepseek-v4"),
+        ("subagents.roster.voice.live.engine", "gpt-live-1.1"),
+    ]

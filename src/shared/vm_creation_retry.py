@@ -15,14 +15,22 @@ import re
 from urllib.parse import parse_qsl, urlsplit
 from uuid import UUID
 
+from shared.vm_disk_unusable import DISK_UNUSABLE
 
 VM_CREATION_RETRY_PROTOCOL = 1
+# The one refusal of the controller that asking again cannot change.
+RETAINED_DISK_GONE = "retained_disk_changed"
+# The refusals that say what is wrong with the disk: the owner reads them. Any
+# other only says that the creation stopped.
+DISK_REFUSALS = frozenset({RETAINED_DISK_GONE, DISK_UNUSABLE})
+# A deleted VM still has the name of the one to create.
+PREVIOUS_VM_WAIT = "previous_vm_wait"
 
 _REFUSALS = (
     ("deadline_valid", "job_admission_expired"),
     ("canonical_request_proven", "creation_request_unproven"),
     ("generation_matches", "generation_changed"),
-    ("disk_matches", "retained_disk_changed"),
+    ("disk_matches", RETAINED_DISK_GONE),
     ("predecessor_settled", "predecessor_cleanup_pending"),
     ("control_available", "job_control_busy"),
     ("recovery_clear", "workspace_recovery_held"),

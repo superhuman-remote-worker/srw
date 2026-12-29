@@ -23,10 +23,19 @@ The mapping follows the vocabulary the Cockpit advertises
 of routes has a ``:read`` scope for GET/HEAD/OPTIONS and a ``:write`` scope for
 everything else — unless the route's effect says otherwise: a GET that mints
 a credential or writes is gated as that write (:data:`READS_THAT_WRITE`).
+One route has a scope of its own, ``live:start``: the page that starts a talk
+needs no right to change jobs, and ``jobs:write`` does not open it.
 Surfaces outside jobs/chat/knowledge need ``admin``, which is also a superset
 of every other scope. Internal agent routes, credential management (SRW API
 keys, MCP tokens, SSH keys — the short-lived SSH attach exchange aside),
 browser-only surfaces and WebSockets refuse PATs outright.
+
+A token can also be limited to chosen knowledge bases: ``knowledge:read:<id>``
+or ``knowledge:write:<id>`` (which includes reading) instead of the general
+scope. It opens the ``/api/knowledge`` routes, and of those with an id in the
+path only its own; the two that reach several bases (:data:`KNOWLEDGE_MANY`)
+ask :func:`knowledge_limits`. No other route knows these scopes, so the token
+opens nothing else, and a server from before them refuses it everywhere.
 
 Manifests are the one catalog surface a token without ``admin`` may write.
 Validating, previewing and exporting a manifest are POST-shaped reads
@@ -45,10 +54,11 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import Any
+from uuid import UUID
 
 from fastapi import HTTPException
 
-from orchestrator.schemas.tokens import VALID_PAT_SCOPES
+from orchestrator.schemas.tokens import VALID_PAT_SCOPES, knowledge_limit
 
 PAT_AUTH_METHOD = "pat"
 ADMIN_SCOPE = "admin"
@@ -76,7 +86,7 @@ _JOBS = _Family("jobs:read", "jobs:write")
 _CHAT = _Family("chat:read", "chat:write")
 _KNOWLEDGE = _Family("knowledge:read", "knowledge:write")
 _MEMORY = _Family("memory:read", "memory:write")
-# POST-shaped reads: a search or bulk export changes nothing.
+# A search uses POST and needs only read access.
 _KNOWLEDGE_READ = _Family("knowledge:read", "knowledge:read")
 # What a job is created against (projects, experts, skills, models,
 # datasources, manifests): readable by a job reader, changed only as the
@@ -86,6 +96,9 @@ _CATALOG = _Family("jobs:read", ADMIN_SCOPE)
 # POST-shaped reads on manifests: validate and export compute from the request
 # alone, and a preview resolves against stored resources the caller may read.
 _MANIFEST_READ = _Family("jobs:read", "jobs:read")
+# A page's talk on a live automation: one route with a scope of its own, for a
+# server that may do nothing else.
+_LIVE_START = _Family("live:start", "live:start")
 # Apply a manifest, delete a stored resource.
 _RESOURCES_WRITE = _Family("resources:write", "resources:write")
 _ADMIN = _Family(ADMIN_SCOPE, ADMIN_SCOPE)
@@ -182,6 +195,14 @@ READS_THAT_WRITE: dict[str, str] = {
 #: document; it is not listed because routes decide it too.
 CONTENT_SCOPES: frozenset[str] = frozenset({"projects:write"})
 
+#: The knowledge base API (features/knowledge_base_api.md §5).
+KNOWLEDGE_BASES = "/api/knowledge/bases"
+KNOWLEDGE_BASE = f"{KNOWLEDGE_BASES}/{{kb_id}}"
+KNOWLEDGE_SEARCH = "/api/knowledge/search"
+#: Its routes without an id in the path: they answer for every knowledge base
+#: the caller reaches, and leave out those a limited token does not open.
+KNOWLEDGE_MANY = frozenset({KNOWLEDGE_BASES, KNOWLEDGE_SEARCH})
+
 # First match wins: exact and narrow rules precede the prefix they refine.
 _RULES: tuple[_Rule, ...] = (
     # -- PATs never ---------------------------------------------------------
@@ -190,6 +211,9 @@ _RULES: tuple[_Rule, ...] = (
     _prefix("/api/runtime-actors", _REFUSED),
     # A session's agent, with its runtime-actor credential (personal memory).
     _prefix("/api/session-runtime", _REFUSED),
+    _prefix("/api/mail-runtime", _REFUSED),
+    # What a voice can be made of: names of models, as GET /api/models.
+    _exact("/api/live/voice-models", _CATALOG, "GET"),
     # A live connector's public webhook: the provider signs it; no token.
     _prefix("/api/live", _REFUSED),
     # -- Reads that write -----------------------------------------------------
@@ -246,9 +270,14 @@ _RULES: tuple[_Rule, ...] = (
     # -- Personal memory (features/personal_memory.md §4.11) ----------------
     _prefix("/api/me/memory", _MEMORY),
     _exact(f"{_PROJECT}/personal-memory", _MEMORY),
+    _prefix(f"{_PROJECT}/officers/{{name}}/memory", _MEMORY),
+    # A project's memories (features/memory_connector.md §4.7).
+    _prefix(f"{_PROJECT}/memories", _MEMORY),
     # -- Knowledge ----------------------------------------------------------
+    _exact(KNOWLEDGE_SEARCH, _KNOWLEDGE_READ),
+    _exact(f"{KNOWLEDGE_BASE}/files/{{path:path}}", _KNOWLEDGE),
+    _prefix(KNOWLEDGE_BASES, _KNOWLEDGE),
     _exact(f"{_PROJECT}/knowledge/search", _KNOWLEDGE_READ),
-    _exact(f"{_PROJECT}/knowledge/export", _KNOWLEDGE_READ),
     _prefix(f"{_PROJECT}/knowledge", _KNOWLEDGE),
     _prefix(f"{_PROJECT}/memory", _KNOWLEDGE),
     _prefix(f"{_JOB}/citations", _KNOWLEDGE),
@@ -264,6 +293,7 @@ _RULES: tuple[_Rule, ...] = (
     # The memory review of a session (personal_memory.md §4.11) changes the
     # user's note, so it needs the memory scopes, not the chat ones.
     _prefix("/api/persistent/threads/{thread_id}/memory-review", _MEMORY),
+    _exact(f"{_PROJECT}/officers/{{name}}/talk", _CHAT),
     _prefix("/api/persistent", _CHAT),
     _prefix("/api/sessions", _CHAT),
     # That review's deprecated alias under the agent prefix (one release):
@@ -282,7 +312,9 @@ _RULES: tuple[_Rule, ...] = (
     _prefix(f"{_PROJECT}/run-records", _JOBS),
     _prefix(f"{_PROJECT}/backlog", _JOBS),
     _prefix(f"{_PROJECT}/loop", _JOBS),
+    _exact("/api/automations/{automation_id}/live-sessions", _LIVE_START, "POST"),
     _prefix("/api/automations", _JOBS),
+    _prefix("/api/scheduled-jobs", _JOBS),
     _prefix("/api/bench", _JOBS),
     _prefix("/api/uploads", _JOBS),
     _prefix("/api/sudo", _JOBS),
@@ -320,6 +352,9 @@ _RULES: tuple[_Rule, ...] = (
     _prefix("/api/workspace-cache", _CATALOG),
     _prefix("/api/workspace-instances", _CATALOG),
     # -- Account and operator surfaces the vocabulary does not name ---------
+    # The caller's own grants and default models, which decide its jobs.
+    _exact("/api/users/me/capabilities", _ANY, "GET"),
+    _exact("/api/settings/preferences", _JOBS, "GET"),
     _prefix("/api/users", _ADMIN),
     _prefix("/api/settings", _ADMIN),
     # A user's own cloud root: connecting it grants SRW their whole account.
@@ -379,6 +414,41 @@ def require_scopes(user: dict[str, Any], *needed: str) -> None:
 
 def _held_scopes(user: dict[str, Any]) -> set[str]:
     return {scope for scope in user.get("scopes") or [] if isinstance(scope, str)}
+
+
+def knowledge_limits(user: dict[str, Any]) -> dict[UUID, str] | None:
+    """The knowledge bases a token is limited to, with ``read`` or ``write``.
+
+    None for every caller without such a limit; then role and membership
+    decide alone.
+    """
+    if user.get("auth_method") != PAT_AUTH_METHOD:
+        return None
+    held = _held_scopes(user)
+    if held & {ADMIN_SCOPE, "knowledge:read", "knowledge:write"}:
+        return None
+    limits: dict[UUID, str] = {}
+    for scope in held:
+        limit = knowledge_limit(scope)
+        if limit is not None and limits.get(limit[1]) != "write":
+            limits[limit[1]] = limit[0]
+    return limits or None
+
+
+def _limit_admits(request: Any, user: dict[str, Any], path: str, needed: str) -> bool:
+    """Whether a token's limit opens this ``/api/knowledge`` route."""
+    limits = knowledge_limits(user)
+    if limits is None:
+        return False
+    if path in KNOWLEDGE_MANY:
+        return needed == "knowledge:read"
+    if path != KNOWLEDGE_BASE and not path.startswith(KNOWLEDGE_BASE + "/"):
+        return False
+    try:
+        level = limits.get(UUID(str(request.path_params["kb_id"])))
+    except (KeyError, ValueError):
+        return False
+    return level == "write" or (level == "read" and needed == "knowledge:read")
 
 
 def holds_scopes(user: dict[str, Any], *needed: str) -> bool:
@@ -444,7 +514,15 @@ def enforce_route_scopes(request: Any, user: dict[str, Any]) -> str:
     if decision == ANY:
         require_scopes(user)
     elif decision in VALID_PAT_SCOPES:
-        require_scopes(user, decision)
+        path = identity[1]
+        if not _limit_admits(request, user, path, decision):
+            if path.startswith("/api/knowledge/") and knowledge_limits(user):
+                raise HTTPException(
+                    status_code=403,
+                    detail=f"{INSUFFICIENT_SCOPE}: this token is limited to other "
+                    "knowledge bases, or to reading this one",
+                )
+            require_scopes(user, decision)
     else:
         raise HTTPException(
             status_code=403,
@@ -459,6 +537,7 @@ __all__ = [
     "ANY",
     "CONTENT_SCOPES",
     "INSUFFICIENT_SCOPE",
+    "KNOWLEDGE_MANY",
     "PAT_AUTH_METHOD",
     "READS_THAT_WRITE",
     "REFUSED",
@@ -466,6 +545,7 @@ __all__ = [
     "classify_route",
     "enforce_route_scopes",
     "holds_scopes",
+    "knowledge_limits",
     "require_scopes",
     "route_identity",
     "tethers_session",

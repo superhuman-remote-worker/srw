@@ -139,6 +139,12 @@ class TestGenerateToolIndex:
         result = mgr.generate_tool_index(["__fake_tool__"])
         assert "Other" in result
 
+    def test_every_tool_of_every_category_is_listed_once(self):
+        """A category outside the preferred order must not drop its tools."""
+        names = list(TOOL_REGISTRY)
+        result = DescriptionManager().generate_tool_index(names)
+        assert [n for n in names if result.count(f"]({n}.md)") != 1] == []
+
 
 # =============================================================================
 # Description overrides

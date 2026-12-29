@@ -78,8 +78,20 @@ MCP_WILDCARD = "*"
 #: the pre-rename spelling of ``shell``, still honoured by ``ToolsConfig``
 #: (``tools_data.get("shell", tools_data.get("coding", []))``).  No shipped
 #: config uses it; it is mapped here so a policy value under it cannot become a
-#: silent ``[]``.
-LEGACY_CATEGORY_ALIASES: dict[str, str] = {"coding": "shell"}
+#: silent ``[]``.  ``session_task`` is the old name of ``tasks``; unlike
+#: ``coding`` it is rewritten in the layer itself
+#: (:data:`RENAMED_CATEGORIES`).
+LEGACY_CATEGORY_ALIASES: dict[str, str] = {
+    "coding": "shell",
+    "session_task": "tasks",
+}
+
+#: Categories that got a new name. A layer that still uses the old key is
+#: rewritten to the new one before it merges, with one deprecation warning per
+#: layer: under the old key it would not replace what a lower layer says under
+#: the new one, so an expert's ``session_task: []`` would switch nothing off.
+#: ``session_task`` became ``tasks`` when jobs got the same three tools.
+RENAMED_CATEGORIES: dict[str, str] = {"session_task": "tasks"}
 
 #: Tool NAMES that no longer exist, keyed by the category they lived in, and
 #: the tool a layer naming them means today.  ``spawn_subagent`` (the light
@@ -149,6 +161,36 @@ def _log_legacy_tool_names_once(
         source,
         sorted(set(renamed.values())),
     )
+
+
+def _rename_legacy_categories(tools: dict[str, Any], *, source: str) -> dict[str, Any]:
+    """Rewrite a layer's old category keys (:data:`RENAMED_CATEGORIES`).
+
+    The new key wins when the layer has both. Returns ``tools`` itself when no
+    old key occurs.
+    """
+    old_keys = [key for key in tools if key in RENAMED_CATEGORIES]
+    if not old_keys:
+        return tools
+    out: dict[str, Any] = {}
+    for key, value in tools.items():
+        new_key = RENAMED_CATEGORIES.get(key, key)
+        if new_key != key and new_key in tools:
+            continue
+        out[new_key] = value
+    log_key = (source, "renamed", tuple(sorted(old_keys)))
+    if log_key not in _ALIAS_LOG_SEEN:
+        if len(_ALIAS_LOG_SEEN) >= _ALIAS_LOG_SEEN_MAX:
+            _ALIAS_LOG_SEEN.clear()
+        _ALIAS_LOG_SEEN.add(log_key)
+        logger.warning(
+            "config: %s uses the old tool group name(s) %s; read as %s (write "
+            "the new name in this config instead)",
+            source,
+            ", ".join(f"tools.{key}" for key in sorted(old_keys)),
+            ", ".join(f"tools.{RENAMED_CATEGORIES[key]}" for key in sorted(old_keys)),
+        )
+    return out
 
 
 def _move_relocated_tool_names(tools: dict[str, Any], *, source: str) -> dict[str, Any]:
@@ -482,9 +524,10 @@ def normalize_tool_policy(fragment: Any, *, source: str = "config-layer") -> Any
     Idempotent, which is what makes the belt-and-braces placement at several
     call sites safe.  ``source`` names the layer (the same label
     ``normalize_llm_tiers`` uses) in the one-per-layer deprecation warning a
-    deleted tool name (:data:`LEGACY_TOOL_NAME_ALIASES`) or a stored ``true``
-    on a now enumerate-only category (:data:`LEGACY_TRUE_EXPANSIONS`) triggers.
-    Both are config-layer compat only — the request boundary does not map them.
+    deleted tool name (:data:`LEGACY_TOOL_NAME_ALIASES`), a renamed category
+    (:data:`RENAMED_CATEGORIES`) or a stored ``true`` on a now enumerate-only
+    category (:data:`LEGACY_TRUE_EXPANSIONS`) triggers.  The last is
+    config-layer compat only — the request boundary does not map it.
 
     It also writes a layer's ``skills: null`` / ``None`` as ``skills: []``
     (:func:`~shared.runtime.core.expert_skills.normalize_skills_key`).
@@ -506,6 +549,7 @@ def normalize_tool_policy(fragment: Any, *, source: str = "config-layer") -> Any
     if not isinstance(tools, dict):
         return fragment
 
+    tools = _rename_legacy_categories(tools, source=source)
     tools = _move_relocated_tool_names(tools, source=source)
     known = config_tool_categories()
     normalized: dict[str, Any] = {}
@@ -615,7 +659,8 @@ def validate_tool_override_fragment(
                 f"{', '.join(sorted(known))}."
             )
         if category in accepted:
-            # Only reachable through an alias (``coding`` + ``shell``).  Two
+            # Only reachable through an alias (``coding`` + ``shell``,
+            # ``session_task`` + ``tasks``).  Two
             # values for one category is unresolvable, and picking one is the
             # silent drop this function exists to remove.
             raise ToolPolicyError(
@@ -810,6 +855,7 @@ def _require_list(value: Any, category: str, key: str) -> list:
 __all__ = [
     "ENUMERATE_ONLY_CATEGORIES",
     "LEGACY_CATEGORY_ALIASES",
+    "RENAMED_CATEGORIES",
     "LEGACY_TOOL_NAME_ALIASES",
     "LEGACY_TRUE_EXPANSIONS",
     "MCP_WILDCARD",

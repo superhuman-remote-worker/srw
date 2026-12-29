@@ -28,11 +28,13 @@ from orchestrator.services.canvas_ssh import (
     CANVAS_LOOPBACK_HOST,
     PINNED_SSH_TRANSPORT_POOL,
     RemoteWorkspaceTarget,
+    _bounded_wait_closed,
     asyncssh,
 )
 
 IDE_LOOPBACK_PORT = 8080
 IDE_START_COMMAND = "systemctl --user start srw-code-server-user.service"
+IDE_START_COMMAND_TIMEOUT_SECONDS = 30
 IDE_STARTUP_TIMEOUT_SECONDS = 10
 IDE_STARTUP_RETRY_SECONDS = 0.25
 
@@ -218,7 +220,7 @@ async def _probe_code_server(connection: Any) -> bool:
         )
     finally:
         writer.close()
-        await writer.wait_closed()
+        await _bounded_wait_closed(writer)
 
 
 class VMIDETransport:
@@ -441,14 +443,22 @@ class VMIDETransport:
         initial = await self._attest(owner_id, owner_kind)
         if not matches_admitted_runtime(initial, expected_generation, expected_vm_uid):
             raise VMIDEUnavailable("ide_runtime_changed")
+        target = _target(owner_id, initial)
         try:
             async with self.pool.checkout(
-                target=_target(owner_id, initial),
+                target=target,
                 key_path=self.key_path,
             ) as connection:
                 if await self._attest(owner_id, owner_kind) != initial:
                     raise VMIDEUnavailable("ide_runtime_changed")
-                result = await connection.run(IDE_START_COMMAND, check=False)
+                # A sleep and Cancel wait for this start, so a hung guest must
+                # not keep it. Its channel closes with the retired transport.
+                try:
+                    async with asyncio.timeout(IDE_START_COMMAND_TIMEOUT_SECONDS):
+                        result = await connection.run(IDE_START_COMMAND, check=False)
+                except TimeoutError as exc:
+                    await self.pool.invalidate(target)
+                    raise VMIDEUnavailable("ide_start_timed_out") from exc
                 if result.exit_status != 0:
                     # Older immutable images have no user unit.  Never fall
                     # back to sudo, a shell daemon, or an unproven endpoint.
@@ -481,7 +491,8 @@ class VMIDETransport:
                                 break
                             await asyncio.sleep(IDE_STARTUP_RETRY_SECONDS)
                 except TimeoutError as exc:
-                    raise VMIDEUnavailable("ide_service_unavailable") from exc
+                    # Started, not ready yet: a fresh VM can need longer.
+                    raise VMIDEUnavailable("ide_service_starting") from exc
                 if await self._attest(owner_id, owner_kind) != initial:
                     raise VMIDEUnavailable("ide_runtime_changed")
         except VMIDEUnavailable:
@@ -511,7 +522,19 @@ class VMIDETransport:
             ) as connection:
                 if await self._attest(owner_id, owner_kind) != initial:
                     raise VMIDEUnavailable("ide_runtime_changed")
-                if not await _probe_code_server(connection):
+                try:
+                    async with asyncio.timeout(IDE_STARTUP_TIMEOUT_SECONDS):
+                        healthy = await _probe_code_server(connection)
+                except Exception as exc:
+                    if (
+                        isinstance(exc, asyncssh.ChannelOpenError)
+                        and exc.code == asyncssh.OPEN_CONNECT_FAILED
+                    ):
+                        if await self._attest(owner_id, owner_kind) != initial:
+                            raise VMIDEUnavailable("ide_runtime_changed") from exc
+                        raise VMIDEUnavailable("ide_service_not_started") from exc
+                    raise
+                if not healthy:
                     raise VMIDEUnavailable("ide_service_unavailable")
                 if await self._attest(owner_id, owner_kind) != initial:
                     raise VMIDEUnavailable("ide_runtime_changed")

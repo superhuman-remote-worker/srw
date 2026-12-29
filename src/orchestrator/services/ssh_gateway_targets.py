@@ -51,6 +51,11 @@ STATE_STALE_BINDING = "stale_binding"
 # The resolver keeps answering "ending" for a pending idle release and
 # "suspended" for an asleep workspace; the gateway asks the admit then.
 STATE_WAKING = "waking"
+# The admit's answers too, for a Session on a volume whose last wake did not
+# find it: the volume is gone, or another claim has its name. Reconnecting
+# does not help. The public Session view gives the same codes as its reasons.
+STATE_VOLUME_MISSING = "volume_missing"
+STATE_VOLUME_REPLACED = "volume_replaced"
 
 
 def workspace_restore_on_its_way(workspace: Any) -> bool:

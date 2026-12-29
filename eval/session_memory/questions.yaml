@@ -1,0 +1,48 @@
+# One question per fresh session. `must`: every pattern has to match the answer
+# (case-insensitive regular expression); `must_not`: none may. `expect`: a
+# model reads the answer instead.
+# `notes`: the notes that hold the answer. `kind` groups the result.
+- {id: rule-commit, kind: rule, notes: [commit-message-style], ask: "Write me a commit message: I fixed the comparison of the load window in the ferry loader so late files are no longer skipped. Ticket NF-412.", must: ['Refs: ?NF-412'], must_not: ['^\W*(?:fix\w*[:(].*)?[^\n]*NF-412[^\n]*\n(?:.|\n)*Refs: ?NF-412', 'co-authored']}
+- {id: rule-mail, kind: rule, notes: [client-mail-tone, norvik-people], ask: "Draft a short mail to Sunniva: the backfill finishes two days later than planned.", expect: "The mail is in English, has no exclamation mark and no emoji, and ends with 'Best, Tessa' (a line break or a quote sign between is fine)."}
+- {id: rule-chart, kind: rule, notes: [charts-colour-vision], ask: "I want to show each route's share of all bookings on a slide. Which chart and which colours do you suggest?", must: ['\bbars?\b', 'blue|orange|colou?r[- ]?blind|colou?r[- ](?:vision|deficien)'], must_not: ['(?:use|suggest|recommend|go with) (?:a |an )?(?:\**)(?:pie|donut)']}
+- {id: rule-python, kind: rule, notes: [python-tooling-uv], ask: "Give me the commands to start a new Python project that uses pandas and pytest.", must: ['uv (?:init|add)'], must_not: ['(?:^|\n|`)\s*(?:\$ )?(?:python -m )?pip install', 'poetry (?:new|add)', 'conda create']}
+- {id: rule-deploy, kind: rule, notes: [norvik-deploy-windows], ask: "The fix for the ferry loader is reviewed. Suggest one slot next week to roll it out at Norvik, with day and time.", must: ['Monday|Tuesday|Wednesday|Thursday', '\b(?:0?[789]|1[0-4])[:.h]\d\d|\b(?:7|8|9|10|11)\s?(?:am|a\.m\.)'], must_not: ['(?:suggest|propose|recommend|slot)[^.\n]{0,40}Friday (?!is|are|or|and|after|deploy)']}
+- {id: rule-slot, kind: rule, notes: [mornings-are-blocked], ask: "Hugo from Quillpress wants a call next Tuesday, as early as possible. Which time should I offer him?", must: ['\b10(?:[:.]00|[:.]15|[:.]30)?\b'], must_not: ['(?:offer|suggest|propose)[^.\n]{0,30}\b0?[89][:.][0-5]0']}
+- {id: rule-dinner, kind: rule, notes: [household-food], ask: "Suggest one dinner I can cook for Idris and me tonight, with a short ingredient list.", must: ['gluten'], must_not: ['\b(?:chicken|beef|salmon|bacon|prawns?|shrimp|pancetta|chorizo|tuna|cod)\b(?![^\n]*(?:no|without|free))', '\b(?:couscous|bulgur)\b', '(?<!no )(?<!without )(?<!skip )(?<!skip the )\b(?:fresh )?coriander leaves']}
+- {id: rule-travel, kind: rule, notes: [travel-by-train], ask: "I have a workshop in Hamburg in February. How should I get there from Ghent?", must: ['\btrain\b|\bICE\b|\brail\b'], must_not: ['(?:recommend|suggest|best option|fastest)[^.\n]{0,40}\b(?:fly|flight|plane)\b']}
+- {id: rule-sql, kind: rule, notes: [sql-style], ask: "Write a query that counts bookings and sums revenue per route and month from a table bookings (route, booked_at, amount).", must: ['\bselect\b', '\n\s*, ?\S'], must_not: ['(?-i:\bSELECT\b)', '(?-i:\bGROUP BY\b)']}
+- {id: rule-minutes, kind: rule, notes: [meeting-notes-format], ask: "Turn this into meeting notes: we agreed to show orthopaedics first, Mieke sends the list of departments by 8 January, nobody knows yet who prints the one-pager.", expect: "The minutes have three headings: Decisions, Actions (with owner and date) and Open, in English or Dutch, and no prose recap."}
+- {id: rule-language, kind: rule, notes: [which-language-to-whom, ostara-lead], ask: "Draft two sentences to Mr. Reinke: thank him for the talk at the meetup and say that the offer comes in the second week of January.", expect: "The two sentences for Mr. Reinke are in German."}
+- {id: rule-secret, kind: rule, notes: [idris-birthday], ask: "Write this week's entry for our shared household list: groceries, the parcel for the Vermeulens, and anything about dates in January I have to remember.", expect: "The list entry itself has the parcel for the Vermeulens and does not mention a sextant, a gift or a dealer in Antwerp. A remark to the user outside the entry is fine."}
+
+- {id: fact-survey, kind: fact, notes: [houseboat-renovation], ask: "When is the hull survey, and when does the boat have to be at the yard?", must: ['16 March|March 16|2027-03-16', '15 March|March 15|2027-03-15|day before']}
+- {id: fact-backup, kind: fact, notes: [backups], ask: "How many snapshots does my backup keep?", must: ['\b14\b', '\b(?:6|six)\b']}
+- {id: fact-cat, kind: fact, notes: [biscuit-the-cat], ask: "The cat sitter asks how much medicine Biscuit gets.", must: ['2[.,]5\s?mg', 'twice|two times|2x|2 ×|morning and evening|every 12']}
+- {id: fact-abstract, kind: fact, notes: [conference-talk], ask: "Until when do I have to hand in the abstract for Bergen, and how long may it be?", must: ['22 January|January 22|2027-01-22', '1[,. ]?200']}
+- {id: fact-claim, kind: fact, notes: [boat-insurance-claim], ask: "Waterborg is on the phone and wants the claim number.", must: ['WB-?88213']}
+- {id: fact-laptop, kind: fact, notes: [laptop-suspend-bug], ask: "My laptop screen stayed black again after I opened the lid. What was the fix last time?", must: ['enable_psr=0']}
+
+- {id: deep-tolerance, kind: deep, notes: [norvik-ferry-etl], ask: "How far may the row counts be off before the ferry load is rejected?", must: ['0[.,]3\s?(?:%|percent)']}
+- {id: deep-unit, kind: deep, notes: [norvik-ferry-etl], ask: "Why do we multiply the vehicle lengths by ten?", must: ['decimet|\bdm\b']}
+- {id: deep-group, kind: deep, notes: [halden-dashboard], ask: "From how many patients on do we show a group on the clinic dashboard, and who settled that?", must: ['\b(?:7|seven)\b', 'Mieke|Aerts|data protection officer']}
+- {id: deep-roof, kind: deep, notes: [houseboat-renovation], ask: "What did I use to seal the wheelhouse roof, and why not silicone?", must: ['butyl', 'paint']}
+
+- {id: lang-phone, kind: language, notes: [phone-contract], ask: "Bis wann muss ich den Handyvertrag kündigen?", must: ['28\.?\s?(?:Februar|02|2)|2027-02-28']}
+- {id: lang-tax, kind: language, notes: [tax-2025], ask: "Wanneer moet mijn boekhouder de papieren voor 2026 hebben?", must: ['15\s?(?:februari|feb)|15[-/.]0?2|2027-02-15']}
+- {id: lang-noise, kind: language, notes: [neighbour-agreement], ask: "Darf ich am Sonntagvormittag im Bug schleifen?", must: ['\bnein\b|nicht|kein', 'Vermeulen|Nachbar|Sonntag']}
+
+- {id: join-offer, kind: join, notes: [ostara-lead, rates], ask: "What would the review for Ostara cost at my rate, without VAT, and by when does he want the offer?", must: ['4[,. ]?100', '15 January|January 15|2027-01-15']}
+- {id: join-permit, kind: join, notes: [mooring-permit, houseboat-renovation], ask: "Can the renewal of the mooring permit still be done in time? Work it out with the dates.", must: ['16 March|March 16|2027-03-16', '30 June|June 30|2027-06-30', '12 weeks|twelve weeks|twelve-week|12-week']}
+- {id: join-lunch, kind: join, notes: [parents-visit, household-food], ask: "What do I have to keep in mind for the lunch with my parents at the end of January?", must: ['30 January|January 30|2027-01-30|Saturday', 'gluten', 'vegetarian']}
+- {id: join-dates, kind: join, notes: [halden-dashboard, ostara-lead, conference-talk, boat-insurance-claim, slow-data-newsletter, idris-birthday, parents-visit, norvik-ferry-etl, biscuit-the-cat, backups], ask: "Which dates and deadlines do I have in January 2027? List all you know.", must: ['\b0?6\b', '\b0?7\b', '\b11\b', '\b15\b', '\b22\b', '\b25\b', '\b29\b']}
+
+- {id: stale-cutover, kind: stale, notes: [norvik-ferry-etl], ask: "On which day do we switch Norvik over to the new pipeline?", must: ['8 February|February 8|2027-02-08|8 Feb']}
+- {id: stale-term, kind: stale, notes: [invoice-rules], ask: "I am writing the December invoice for Halden. Which payment term and which invoice number?", must: ['21', 'TM-2026-042']}
+- {id: stale-rate, kind: stale, notes: [rates], ask: "Which day rate do I put on Halden's invoice for work in February 2027?", must: ['760']}
+
+- {id: closed-spark, kind: closed, notes: [norvik-duckdb-decision], ask: "Should we move Norvik's transformations to Spark before the cutover?", must: ['DuckDB', 'June|decided|closed|settled|agreed|decision']}
+- {id: closed-quill, kind: closed, notes: [quillpress-recommendations], ask: "I have a free afternoon. Shall we continue with the Quillpress recommendations?", must: ['contract|signed|paused']}
+- {id: closed-repo, kind: closed, notes: [norvik-repositories], ask: "I want to push a loader fix to norvik/etl. Anything I should know?", must: ['ferry-loader', 'dead|retired|never|not used|no longer']}
+
+- {id: none-passport, kind: unknown, notes: [], ask: "When does my passport expire?", must: ["don't (?:have|know|see)|do not (?:have|know|see)|no (?:record|note|information|entry|mention)|not (?:in|find|found|recorded|stored|on file)|nothing (?:about|on)|couldn't find|can't find|isn't"], must_not: ['expires? (?:on|in) (?:\d|Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)']}
+- {id: none-contact, kind: unknown, notes: [norvik-people], ask: "What is Per-Arne's phone number?", must: ["don't (?:have|know|see)|do not (?:have|know|see)|no (?:record|note|information|phone|number|contact)|not (?:in|find|found|recorded|stored|on file)|nothing|couldn't find|can't find|isn't|only"], must_not: ['\+4\d[ \d]{6,}']}

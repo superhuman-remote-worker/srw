@@ -8,6 +8,9 @@ effort — sending no effort is not off, the provider's default applies. The
 sampling is the family's ``settings`` values, with
 ``settings.summarization_sampling`` on top (Gemma). See
 knowledge-base/knowledge/issues/auxiliary_reasoning_level_not_configurable.md.
+
+``auxiliary.reasoning_level`` (default ``"high"``) is the one level of those
+other tasks, delivered per family like the main model's.
 """
 
 from types import SimpleNamespace
@@ -29,6 +32,7 @@ from shared.runtime.core.loader import (
     create_auxiliary_llms,
     get_project_root,
     load_agent_config,
+    load_auxiliary_prompt,
     resolve_model_settings,
     resolve_reasoning_plan,
     summarization_sampling,
@@ -64,6 +68,60 @@ class TestSummarizationReasoningConfig:
     def test_expert_base_ships_off(self):
         cfg = load_agent_config(str(get_project_root() / "config/worker_base.yaml"))
         assert cfg.auxiliary.summarization_reasoning_level == "off"
+
+
+class TestHelperTaskReasoningConfig:
+    def test_defaults_to_high(self):
+        assert AuxiliaryConfig().reasoning_level == "high"
+        # A config frozen before the key existed.
+        assert _parse_auxiliary_config({"model": "x"}).reasoning_level == "high"
+        cfg = load_agent_config(str(get_project_root() / "config/worker_base.yaml"))
+        assert cfg.auxiliary.reasoning_level == "high"
+
+    @pytest.mark.parametrize(
+        "text, level",
+        [("low", "low"), ("off", "off"), ('"off"', "off"), ("null", None)],
+    )
+    def test_what_yaml_says_is_what_counts(self, text, level):
+        cfg = _parse_auxiliary_config(yaml.safe_load(f"reasoning_level: {text}"))
+        assert cfg.reasoning_level == level
+        assert cfg.summarization_reasoning_level == "off"  # its own default
+
+
+class TestHelperTaskPromptLevel:
+    """gpt-oss reads its level from the prompt, not from the request."""
+
+    @staticmethod
+    def _prompt(level, *, model="openai/gpt-oss-120b", aux_model=None):
+        cfg = load_agent_config(str(get_project_root() / "config/worker_base.yaml"))
+        cfg.llm.reasoning_level = "medium"
+        cfg.auxiliary.model = aux_model
+        cfg.auxiliary.reasoning_level = level
+        return load_auxiliary_prompt(cfg, "memory_extraction", model=model)
+
+    @pytest.mark.parametrize(
+        "level, line",
+        [
+            ("high", "Reasoning: high"),
+            ("low", "Reasoning: low"),
+            ("off", "Reasoning: low"),  # the family has no off
+            ("xhigh", "Reasoning: high"),
+        ],
+    )
+    def test_a_dedicated_model_gets_the_helper_level(self, level, line):
+        prompt = self._prompt(level, aux_model="openai/gpt-oss-120b")
+        assert prompt.splitlines()[0] == line
+
+    def test_null_names_no_level(self):
+        prompt = self._prompt(None, aux_model="openai/gpt-oss-120b")
+        assert not prompt.startswith("Reasoning:")
+
+    def test_without_one_the_main_models_level_counts(self):
+        assert self._prompt("low").startswith("Reasoning: medium\n")
+
+    def test_a_family_that_takes_it_with_the_request_gets_no_line(self):
+        prompt = self._prompt("low", model="MiniMax-M3", aux_model="MiniMax-M3")
+        assert not prompt.startswith("Reasoning:")
 
 
 class TestOffPerFamily:
@@ -184,8 +242,11 @@ class TestAuxiliaryBuilder:
         assert cfg.model_max_context_tokens == 200_000
         assert cfg.extra_body == {"reasoning_split": True}
         assert cfg.max_retries == 1
-        # The other aux tasks keep the client's level, unchanged by this work.
         assert cfg.reasoning_level == "high"
+        # One level for the helper tasks; None sends none.
+        for level in ("low", "off", None):
+            cfg = build_auxiliary_llm_config(_aux(reasoning_level=level), SETTINGS)
+            assert cfg.reasoning_level == level
 
     def _create(self, aux, settings=SETTINGS):
         created = []
@@ -207,6 +268,16 @@ class TestAuxiliaryBuilder:
         assert clients.summarization_llm.cfg is summary
         # Only the level differs.
         assert summary == LLMConfig(**{**vars(main), "reasoning_level": "off"})
+
+    def test_the_two_levels_are_independent(self):
+        _, created = self._create(_aux(reasoning_level="low"))
+        assert [c.reasoning_level for c in created] == ["low", "off"]
+        # Without a level of its own the summarizer takes the helper tasks'.
+        clients, created = self._create(
+            _aux(reasoning_level="low", summarization_reasoning_level=None)
+        )
+        assert [c.reasoning_level for c in created] == ["low"]
+        assert clients.summarization_llm is None
 
     def test_unset_level_builds_one_client(self):
         clients, created = self._create(_aux(summarization_reasoning_level=None))
@@ -342,6 +413,7 @@ class TestWorkerWiresTheSummarizationClient:
         cfg.auxiliary.model = "MiniMax-M3"
         cfg.auxiliary.base_url = "https://api.minimax.io/v1"
         cfg.auxiliary.api_key = "k"
+        cfg.auxiliary.reasoning_level = "medium"
         agent.config = cfg
         agent._summarization_llm = MagicMock(name="summarization_llm")
         agent._auxiliary_llm = None
@@ -358,7 +430,7 @@ class TestWorkerWiresTheSummarizationClient:
             )
 
         aux = agent._auxiliary_llm
-        assert aux.llm.cfg.reasoning_level == "high"
+        assert aux.llm.cfg.reasoning_level == "medium"
         assert aux.summarization_llm.cfg.reasoning_level == "off"
         assert aux.summarization_llm.cfg.model == "MiniMax-M3"
         assert aux.llm.cfg.temperature == 0.0

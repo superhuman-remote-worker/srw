@@ -1,0 +1,15 @@
+{
+  "session_id": "5b1f6a0e-2d53-4c55-9a55-0d6b6f0f7a11",
+  "provider_session_id": "rtc_page_7741",
+  "job_id": "0b0f4a4e-6a3b-4a70-8a3f-6f1f0e4c2b22",
+  "model": "gpt-live-1.1",
+  "transport": "webrtc",
+  "accepted_at": "2026-12-24T09:15:42.305117+00:00",
+  "accept": {"instructions": "", "voice": null},
+  "greeting_instruction": "Begin immediately and say exactly: \"GREET\" Then pause and listen.",
+  "idle_instruction": "IDLE",
+  "waiting_instruction": "WAITING",
+  "texts": {"fallback": "Begin immediately: One moment, please. Then pause and listen."},
+  "limits": {"max_duration_s": 240, "no_job_fallback_s": 6},
+  "transfer_target": null
+}

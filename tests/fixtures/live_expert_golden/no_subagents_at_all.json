@@ -1,0 +1,12 @@
+{
+  "order": [],
+  "subagents": {
+    "default": null,
+    "llm": {},
+    "roster": {}
+  },
+  "voice": {
+    "refused": "This expert has no live voice: a live job's expert names one subagent roster entry with driver: live"
+  },
+  "warnings": null
+}

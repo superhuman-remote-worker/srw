@@ -227,7 +227,7 @@ def test_only_ssh_key_connectors_deliver_workspace_ssh_identities():
     } == {"repository", "ssh_key"}
 
 
-def test_ssh_and_mcp_connectors_test_the_form_as_edited():
+def test_ssh_mail_and_mcp_connectors_test_the_form_as_edited():
     """Test reaches an SSH endpoint, or an MCP server and its token, as the
     connector form edits them, before Save."""
     from orchestrator.services.connector_drivers.base import SupportsTestOverrides
@@ -236,7 +236,7 @@ def test_ssh_and_mcp_connectors_test_the_form_as_edited():
         type_id
         for type_id in _REGISTRY.type_ids()
         if isinstance(_REGISTRY.for_type(type_id), SupportsTestOverrides)
-    } == {"repository", "ssh_key", "mcp"}
+    } == {"repository", "ssh_key", "mcp", "email"}
 
 
 def test_only_the_knowledge_base_has_index_capabilities():

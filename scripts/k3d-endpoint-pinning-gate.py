@@ -87,7 +87,7 @@ PROVIDER = ROOT / "tests/e2e/app/deterministic_provider/provider.py"
 PIN_SENTENCE = re.compile(
     r"TLS certificate changed for (?P<host>[0-9.]+):(?P<port>\d+): pinned SHA-256 "
     r"(?P<pinned>[0-9A-F:]{95}), server presents (?P<presented>[0-9A-F:]{95})\. "
-    r"An admin must re-trust it in Admin → Models\."
+    r"An admin must re-trust it in Settings → Models\."
 )
 EVENTS = (
     "endpoint_certificate_trusted",

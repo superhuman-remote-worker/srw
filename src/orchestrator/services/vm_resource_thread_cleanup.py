@@ -72,6 +72,17 @@ async def thread_cleanup_scope(conn, recovery_store, permit, proof):
     )
     if charge is None and not nonquota:
         raise ResourceAdmissionError("resource_cleanup_charge_unproven")
+    if version == 3 and charge["state"] == "released" and not intent["purge_disk"]:
+        # Ended in its sleep, which has given the charge back. The End is recorded
+        # like one without quotas: a later Delete or Resume of the disk builds on it.
+        nonquota = await conn.fetchval(
+            "SELECT EXISTS(SELECT 1 FROM vm_idle_operations WHERE owner_kind='thread' "
+            "AND owner_id=$1 AND release_kind='pinned_thread' "
+            "AND provision_generation=$2 AND stop_verified_at IS NOT NULL "
+            "AND phase IN ('suspended','waking','wake_held','superseded'))",
+            owner,
+            generation,
+        )
     if nonquota:
         recorded_stop = await conn.fetchval(
             "SELECT CASE WHEN a.runtime_generation IS DISTINCT FROM t.runtime_generation "
@@ -274,7 +285,11 @@ class ThreadCleanupResource:
             "controller_authenticated": True,
             "pvc_disposition": cleanup_stop_pvc_disposition(candidate),
         }
-        if proof != expected:
+        # The disk that was to stay can be gone when the VM has stopped.
+        if proof != expected and (
+            expected["pvc_disposition"] != "retained"
+            or proof != expected | {"pvc_disposition": "missing"}
+        ):
             raise ResourceAdmissionError("resource_cleanup_stop_unproven")
         zero = await conn.fetchval(
             "SELECT id FROM managed_repository_process_zero_receipts "

@@ -862,6 +862,87 @@ def test_continuing_transcript_pieces_carry_their_space():
     ]
 
 
+class RecordedDisplay:
+    def __init__(self):
+        self.shown = []
+
+    def state(self, state):
+        self.shown.append(("state", state))
+
+    def transcript(self, item_id, speaker, text, final):
+        assert item_id
+        self.shown.append(("transcript", speaker, text, final))
+
+    def error(self, code, message, fatal):
+        self.shown.append(("error", code, message, fatal))
+
+
+@pytest.mark.asyncio
+async def test_a_display_sees_the_talk_and_the_driver_no_state_event(running):
+    gateway, client, _ = await running()
+    sid = await incoming(client)
+    await accept(client, sid)
+    session = gateway.sessions[sid]
+    session.display = display = RecordedDisplay()
+    ws = await client.ws_connect(f"/v1/live/sessions/{sid}/attach")
+    await ws_event(ws, "session.started")
+    session.transcript("caller", "Hallo.")
+    session.status("thinking")
+    session.status("thinking")
+    # A state between two pieces of one speaker keeps their joining space.
+    session.transcript("caller", "Ist jemand da?")
+    session.status("speaking")
+    session.transcript("assistant", "Ja.")
+    session.problem("stage_failed", "speech: 500")
+    assert (await ws_event(ws, "session.input_transcript.delta"))["delta"] == "Hallo."
+    second = await ws_event(ws, "session.input_transcript.delta")
+    assert second["delta"] == " Ist jemand da?"
+    await ws_event(ws, "session.output_transcript.delta")
+    error = (await ws_event(ws, "error"))["error"]
+    assert (error["code"], error["message"]) == ("stage_failed", "speech: 500")
+    assert session.state == "active"
+    assert display.shown == [
+        ("transcript", "user", "Hallo.", True),
+        ("state", "thinking"),
+        ("transcript", "user", "Ist jemand da?", True),
+        ("state", "speaking"),
+        ("transcript", "assistant", "Ja.", True),
+        ("error", "stage_failed", "speech: 500", False),
+    ]
+    with pytest.raises(ValueError):
+        session.status("dancing")
+    await ws.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("hangup_fails", [False, True])
+async def test_a_failed_voice_ends_the_call_with_its_reason(running, hangup_fails):
+    source = ScriptedCallSource()
+    source.hangup = AsyncMock(side_effect=OSError if hangup_fails else None)
+    gateway, client, _ = await running(source=source)
+    sid = await incoming(client)
+    await accept(client, sid)
+    session = gateway.sessions[sid]
+    session.display = display = RecordedDisplay()
+    ws = await client.ws_connect(f"/v1/live/sessions/{sid}/attach")
+    await ws_event(ws, "session.started")
+    if hangup_fails:
+        with pytest.raises(OSError):
+            await session.fail("speech: 401")
+    else:
+        await session.fail("speech: 401")
+    error = (await ws_event(ws, "error"))["error"]
+    assert (error["code"], error["message"]) == ("voice_failed", "speech: 401")
+    await ws_event(ws, "session.usage.updated")
+    assert (await ws_event(ws, "session.closed"))["reason"] == "voice_failed"
+    source.hangup.assert_awaited_once_with(session)
+    assert display.shown == [("error", "voice_failed", "speech: 401", True)]
+    await session.fail("again")  # a second report changes nothing
+    assert session.close_reason == "voice_failed"
+    assert len(display.shown) == 1
+    await ws.close()
+
+
 @pytest.mark.asyncio
 async def test_models_lists_the_profiles_as_live_voice(running):
     """SRW's Admin → Models tests and imports the gateway's endpoint through
@@ -871,6 +952,7 @@ async def test_models_lists_the_profiles_as_live_voice(running):
     assert response.status == 200
     assert await response.json() == {
         "object": "list",
+        "tests": 1,
         "data": [
             {
                 "id": "scripted",

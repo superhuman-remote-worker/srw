@@ -75,6 +75,18 @@ with sync_playwright() as p:
 
 3. **Execute actions** using discovered selectors
 
+## Handing In What You Saw
+
+In a job, save the screenshots that show the result in `evidence/` at the workspace root, not in `/tmp`: that folder is collected with the job's result. Take the states that matter, at desktop and phone width, and name each file after what it shows:
+
+```python
+for name, width in (('desktop', 1440), ('phone', 390)):
+    page.set_viewport_size({'width': width, 'height': 900})
+    page.screenshot(path=f'evidence/pricing-{name}.png', full_page=True)
+```
+
+Look at every image before you hand it in: a spinner or an error page is not evidence that something works. Then name it, with a short label, under `evidence` in `job_complete`, and in the entry of `checks` it belongs to.
+
 ## Common Pitfall
 
 ❌ **Don't** inspect the DOM before waiting for `networkidle` on dynamic apps

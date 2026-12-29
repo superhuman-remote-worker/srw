@@ -1,14 +1,11 @@
 import {
   ChangeDetectionStrategy,
   Component,
-  ElementRef,
   HostListener,
   computed,
-  inject,
   input,
   output,
 } from '@angular/core';
-import { FocusMonitor } from '@angular/cdk/a11y';
 import { resolveAppearance, type ButtonAppearance } from './button-appearance';
 
 export type ButtonVariant =
@@ -68,17 +65,6 @@ export class AppButtonComponent {
   protected dataAppearance = computed(() => resolveAppearance(this.variant(), this.appearance()));
 
   protected isDisabled = computed(() => this.disabled() || this.loading());
-
-  private focusMonitor = inject(FocusMonitor);
-  private host = inject(ElementRef<HTMLElement>);
-
-  constructor() {
-    this.focusMonitor.monitor(this.host.nativeElement, true);
-  }
-
-  ngOnDestroy() {
-    this.focusMonitor.stopMonitoring(this.host.nativeElement);
-  }
 
   @HostListener('click', ['$event'])
   protected onHostClick(event: MouseEvent) {

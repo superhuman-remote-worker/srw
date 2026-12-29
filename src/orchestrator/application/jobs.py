@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import functools
 import logging
+from dataclasses import replace
 from datetime import datetime, timezone
 from typing import Any, Optional
 
@@ -33,6 +34,7 @@ from orchestrator.routers import (
     job_lifecycle as job_lifecycle_routes,
     job_reads as job_reads_routes,
     run_records as run_record_routes,
+    scheduled_jobs as scheduled_jobs_routes,
 )
 from orchestrator.schemas.job_create import JobCreate
 from orchestrator.security import access, auth
@@ -48,10 +50,12 @@ from orchestrator.services import (
     grant_enforcement,
     job_admission,
     job_artifacts as job_artifacts_operations,
+    job_canceller,
     job_create_ingress,
     job_datasource_selection,
     job_dispatcher,
     job_evidence as job_evidence_operations,
+    job_result as job_result_operations,
     job_inspection as job_inspection_operations,
     job_naming,
     job_projection,
@@ -61,8 +65,11 @@ from orchestrator.services import (
     job_workspace_authority,
     job_workspace_runtime,
     manifest_experts,
+    notification_service as notification_service_module,
+    own_runs,
     project_loop_spawn as project_loop_spawn_service,
     run_record,
+    scheduled_jobs,
     session_tool_policy,
     subjob_completion as subjob_completion_operations,
     subjob_output as subjob_output_operations,
@@ -81,6 +88,7 @@ from orchestrator.services.job_admission import JobAdmissionDependencies
 from orchestrator.services.job_admission_config import JobAdmissionConfigDependencies
 from orchestrator.services.job_admission_creation import (
     JobAdmissionCreationDependencies,
+    PlannedWork,
 )
 from orchestrator.services.job_admission_datasources import (
     JobAdmissionDatasourcesDependencies,
@@ -93,11 +101,13 @@ from orchestrator.services.job_admission_scope import (
     _INTERNAL_JOB_SCOPE_DENIED,
     JobAdmissionActor,
     JobAdmissionScopeDependencies,
+    prepare_job_admission_scope,
 )
 from orchestrator.services.job_admission_workspace import (
     JobAdmissionWorkspaceDependencies,
 )
 from orchestrator.services.job_mutation_controls import JobCancelResponse
+from orchestrator.services.live.direct import DirectTalk
 
 logger = logging.getLogger(__name__)
 
@@ -322,6 +332,7 @@ def job_artifacts_dependencies(
                 )
             ),
             evidence=job_evidence_operations,
+            results=job_result_operations,
         ),
         require_job_access=access.require_job_access,
     )
@@ -355,6 +366,11 @@ def job_reads_dependencies(
         expert_name=lambda job: job_projection.job_expert_display_name(
             job,
             bundled_name=functools.partial(bundled_job_expert_name, resources),
+        ),
+        parked_completions=(
+            (lambda ids: store.parked_completion_commands_for_jobs(ids))
+            if resources.settings.completion_commands_enabled
+            else None
         ),
     )
     reads = job_reads.JobReadDependencies(
@@ -725,47 +741,161 @@ async def _load_expert(
     return await resources.postgres_db.get_expert_by_id(expert_id)
 
 
-def _live_admission_dependencies(resources: ApplicationResources):
+def _live_admission_dependencies(resources: ApplicationResources, **told: Any):
     from orchestrator.application.live import live_admission_dependencies
 
-    return live_admission_dependencies(resources)
+    return live_admission_dependencies(resources, **told)
+
+
+def _stored_creator_scope(
+    resources: ApplicationResources, creator_id: str
+) -> JobAdmissionScopeDependencies:
+    """The scope stage for work somebody asked for earlier: its creator is looked
+    up again instead of read from a request."""
+    from orchestrator.services.job_admission_creator import authenticate_job_creator
+
+    db = resources.postgres_db
+    return JobAdmissionScopeDependencies(
+        store=db,
+        thread_project_ids=bound(
+            thread_mount_rows.thread_project_ids,
+            preparation_composition.thread_mount_dependencies,
+            resources,
+        ),
+        revalidate_thread_project_ids=bound(
+            thread_project_authorization_service.revalidate_thread_project_ids,
+            sessions_composition.thread_project_authorization_dependencies,
+            resources,
+        ),
+        authenticate_forwarded_user=functools.partial(
+            authenticate_job_creator, creator_id, db
+        ),
+        authorize_upload_reference=uploads.authorize_upload_reference,
+    )
+
+
+async def admit_planned_job(
+    resources: ApplicationResources,
+    *,
+    command: JobCreate,
+    user_id: str,
+    planned: PlannedWork,
+    check_only: bool = False,
+) -> Any:
+    """Start a job that was planned (``services.scheduled_jobs``), as its owner.
+
+    ``check_only`` refuses what the start would refuse now, and creates nothing.
+    """
+    scope_factory = functools.partial(_stored_creator_scope, resources, user_id)
+    # A job of a session takes its owner from the session, unchecked.
+    await scope_factory().authenticate_forwarded_user()
+    job_create_ingress.strip_raw_officer_claim_context(command)
+    admit = job_admission.check_job if check_only else job_admission.admit_job
+    return await admit(
+        command=command,
+        actor=JobAdmissionActor(
+            forwarded_user_id=user_id,
+            project_settled=True,
+            # Settled when it was planned: a request that an agent stored holds a
+            # memory only where it planned itself (services.own_runs).
+            own_memory=command.memory,
+        ),
+        origin="internal_rest",
+        dependencies=replace(
+            job_admission_dependencies(resources, scope_factory),
+            creation=lambda: replace(
+                job_admission_creation_dependencies(resources), planned=planned
+            ),
+            live=None,
+        ),
+    )
+
+
+def scheduled_jobs_dependencies(
+    resources: ApplicationResources, request: Request | None = None
+) -> scheduled_jobs.ScheduledJobsDependencies:
+    """For the loop, and with ``request`` for the routes."""
+    check = own_run = None
+    if request is not None:
+        check = functools.partial(
+            job_admission.check_job,
+            dependencies=job_admission_dependencies(
+                resources, lambda: job_admission_scope_dependencies(resources, request)
+            ),
+        )
+        connectors = job_admission_datasources_dependencies(resources)
+        own_run = functools.partial(
+            own_runs.own_run,
+            dependencies=own_runs.OwnRunDependencies(
+                store=resources.postgres_db,
+                scope=functools.partial(
+                    prepare_job_admission_scope,
+                    dependencies=job_admission_scope_dependencies(resources, request),
+                ),
+                connectors_of=connectors.inherit_parent_ids,
+                for_jobs=connectors.filter_execution_kind_ids,
+            ),
+        )
+    return scheduled_jobs.ScheduledJobsDependencies(
+        store=resources.postgres_db,
+        admit=functools.partial(admit_planned_job, resources),
+        notices=notification_service_module.notification_service,
+        check=check,
+        own_run=own_run,
+    )
+
+
+def scheduled_job_route_dependencies(
+    resources: ApplicationResources,
+) -> scheduled_jobs_routes.ScheduledJobRouteDependencies:
+    return scheduled_jobs_routes.ScheduledJobRouteDependencies(
+        store=resources.postgres_db,
+        lifecycle=job_lifecycle_route_dependencies(resources),
+        operations=functools.partial(scheduled_jobs_dependencies, resources),
+    )
 
 
 async def create_bench_job(
-    resources: ApplicationResources, creator_id: str, command: JobCreate
+    resources: ApplicationResources,
+    creator_id: str,
+    command: JobCreate,
+    *,
+    briefing: str = "",
+    fired: bool = False,
+    attended: bool = False,
+    direct: DirectTalk | None = None,
+    failed_voice: str = "",
 ) -> dict[str, Any]:
-    """Compose trusted in-process admission with deferred creator revalidation."""
+    """Compose trusted in-process admission with deferred creator revalidation.
+
+    ``briefing`` is what the page that starts a live job's talk tells its voice
+    (``services/live/start.py``), ``fired`` says that a live automation starts
+    the job, ``attended`` that such a page waits for the answer, ``direct`` is
+    its own connection with the engine, and ``failed_voice`` why its talk begins on
+    another line with the backup voice. None of them is part of the job request,
+    so no other caller can name them.
+    """
     from functools import partial
 
-    from orchestrator.services.job_admission_creator import authenticate_job_creator
-
     job_create_ingress.strip_raw_officer_claim_context(command)
-
-    def scope_factory() -> JobAdmissionScopeDependencies:
-        db = resources.postgres_db
-        return JobAdmissionScopeDependencies(
-            store=db,
-            thread_project_ids=bound(
-                thread_mount_rows.thread_project_ids,
-                preparation_composition.thread_mount_dependencies,
-                resources,
-            ),
-            revalidate_thread_project_ids=bound(
-                thread_project_authorization_service.revalidate_thread_project_ids,
-                sessions_composition.thread_project_authorization_dependencies,
-                resources,
-            ),
-            authenticate_forwarded_user=partial(
-                authenticate_job_creator, creator_id, db
-            ),
-            authorize_upload_reference=uploads.authorize_upload_reference,
-        )
-
     return await job_admission.admit_job(
         command=command,
         actor=JobAdmissionActor(forwarded_user_id=creator_id),
         origin="internal_rest",
-        dependencies=job_admission_dependencies(resources, scope_factory),
+        dependencies=replace(
+            job_admission_dependencies(
+                resources, partial(_stored_creator_scope, resources, creator_id)
+            ),
+            live=partial(
+                _live_admission_dependencies,
+                resources,
+                briefing=briefing,
+                fired=fired,
+                attended=attended,
+                direct=direct,
+                failed_voice=failed_voice,
+            ),
+        ),
     )
 
 
@@ -780,7 +910,9 @@ async def cancel_bench_job(
     if not await access.user_can_access_job(caller, resources.postgres_db, job_id):
         raise HTTPException(status_code=403, detail="Not authorized to access this job")
     return await controls_composition.job_mutation_operations(resources).cancel(
-        job_id, job=job
+        job_id,
+        job=job,
+        cancelled_by={"kind": job_canceller.PERSON, "user_id": str(caller["id"])},
     )
 
 

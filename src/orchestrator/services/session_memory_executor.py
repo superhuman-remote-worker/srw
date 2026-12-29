@@ -33,10 +33,14 @@ from shared.runtime.core.loader import (
     resolve_model_settings,
 )
 from shared.runtime.core.message_markers import PERSIST_ROLE_CONTEXT
+from shared.runtime.core.model_availability import apply_memory_availability
 from shared.runtime.core.transport_resolution import served_model_from_env
 from shared.runtime.services.memory_prompts import resolve_memory_extraction_prompt
 from shared.runtime.services.auxiliary import AuxiliaryLLM, ExtractMemoriesTask
-from shared.runtime.services.embedding_service import EmbeddingService
+from shared.runtime.services.embedding_service import (
+    EmbeddingService,
+    validate_dispatched_profile,
+)
 from shared.tls_pinning import TlsPin
 from shared.runtime.services.memory.ingestion import maybe_attach_ingestion_verdict
 from shared.runtime.services.recall_store import RecallStore
@@ -408,6 +412,7 @@ def _build_embedding_service(config: Any) -> EmbeddingService:
     env = (config.extra or {}).get("env_keys") or {}
     if not isinstance(env, Mapping):
         raise RuntimeError("resolved session env_keys must be an object")
+    validate_dispatched_profile("EMBEDDING", env)
     provider = str(env.get("EMBEDDING_PROVIDER") or "local").lower()
     model = str(env.get("EMBEDDING_MODEL") or "qwen3-embedding-8b")
     api_key = env.get("EMBEDDING_API_KEY")
@@ -445,6 +450,7 @@ def _build_embedding_service(config: Any) -> EmbeddingService:
         base_url=str(base_url),
         api_key=str(api_key),
         provider=provider,
+        recipe=env.get("EMBEDDING_RECIPE"),
         expected_dimensions=dimensions,
         profile_identity=(
             str(env["EMBEDDING_PROFILE_ID"])
@@ -626,6 +632,7 @@ class SessionMemoryEffectExecutor:
         ):
             raise RuntimeError("session memory config resolver returned no config")
         config = load_config_from_resolved(dict(resolved))
+        apply_memory_availability(config.memory, resolved["agent"].get("env_keys"))
         task_config = config.auxiliary.tasks.get("extract_memories")
         if not config.memory.enabled or task_config is None or not task_config.enabled:
             return _output("memory_disabled", turn_number=identity.turn_number)

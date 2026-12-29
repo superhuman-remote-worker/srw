@@ -271,8 +271,6 @@ async def current_policy1_retention_parent(
     try:
         owner = _uuid(job_id)
         incarnation = _uuid(generation)
-        expected_vm = _uuid(vm_uid)
-        expected_pvc = _uuid(pvc_uid)
         async with db.acquire() as conn:
             if not await _installed(conn):
                 return None
@@ -295,6 +293,8 @@ async def current_policy1_retention_parent(
                 )
             if row["policy_version"] != 1:
                 return "other"
+            # Only here: the VM can be gone before anybody knew its UID.
+            expected_vm, expected_pvc = _uuid(vm_uid), _uuid(pvc_uid)
             # An outer transaction makes a newly admitted stop intent
             # savepoint-local. Refuse policy-1 physical effects in that scope.
             if conn.is_in_transaction():
@@ -602,24 +602,31 @@ async def retention_settlement_is_current_on_conn(
 async def _ready_purge_replay_on_conn(
     conn, store, *, owner, identity, generation, vm_uid, pvc
 ):
-    """Classify an already-admitted Ready purge; grant no new cleanup authority."""
-    _, _, request_id, digest, _ = vm_cleanup_request_identity(
-        owner_kind="job",
-        owner_id=owner,
-        identity=identity,
-        source="job_terminal_vm_release",
-        purge_disk=True,
+    """Classify an already-admitted end of a Ready VM; grant no new authority.
+
+    Its purge, or the keep of a disk whose files could not be saved: the Job had
+    failed, its end was cut off, and then it was cancelled.
+    """
+    (_, _, request_id, purge, _), (*_, keep, _) = (
+        vm_cleanup_request_identity(
+            owner_kind="job",
+            owner_id=owner,
+            identity=identity,
+            source="job_terminal_vm_release",
+            purge_disk=purge_disk,
+        )
+        for purge_disk in (True, False)
     )
     parent = await conn.fetchrow(
         "SELECT * FROM vm_workspace_cleanup_admissions WHERE owner_kind='job' "
         "AND owner_id=$1 AND request_id=$2 AND pvc_uid=$3 "
-        "AND source='job_terminal_vm_release' AND intent_digest=$4 "
+        "AND source='job_terminal_vm_release' AND intent_digest=ANY($4::text[]) "
         "AND parent_admission_id IS NULL AND completed_at IS NULL AND outcome IS NULL "
         "FOR UPDATE",
         owner,
         request_id,
         pvc,
-        digest,
+        [purge, keep],
     )
     if parent is None:
         return False
@@ -644,7 +651,12 @@ async def _ready_purge_replay_on_conn(
         or job["parent_job_id"] is not None
         or job["assigned_agent_id"] is not None
         or not isinstance(vm, dict)
-        or vm.get("status") not in {"retiring_process_zero", "deleting", "deleted"}
+        or (
+            # A purge that did nothing yet gives way to the retention. A keep
+            # leaves the disk as well, so it goes on from wherever it is.
+            parent["intent_digest"] == purge
+            and vm.get("status") not in {"retiring_process_zero", "deleting", "deleted"}
+        )
         or vm.get("workspace_storage") is not None
         or context.get("_vm_job_retained_resume") is not None
         or context.get("_vm_creation_pending") is not None
@@ -1013,7 +1025,7 @@ async def acquire_cancel_retention(
             )
         ):
             # Ordinary cleanup changes the Ready projection while its original
-            # True parent is still open. Resume that parent through the existing
+            # parent is still open. Resume that parent through the existing
             # stop, process-zero, signed attestation and charge-release checks.
             return None
         if prior is not None:

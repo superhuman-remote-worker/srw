@@ -5,14 +5,9 @@ import {AppInputComponent} from '../../ui/input';
 import {AppPresetChipsComponent, PresetOption} from '../../ui/preset-chips';
 import {AppSelectComponent} from '../../ui/select';
 import {AppTextareaComponent} from '../../ui/textarea';
-import {ACCOUNT_ME, ResourceScope, WorkspaceBackend} from '../../core/models/workspace-template.model';
+import {ACCOUNT_ME, WorkspaceBackend} from '../../core/models/workspace-template.model';
+import {ScopeOption} from './scope-options';
 import {FormField, TemplateFormValue, emptyFormValue, isSrwImage, shortImage, validateTemplateForm} from './workspace-template-utils';
-
-export interface ScopeOption {
-  key: string;
-  scope: ResourceScope;
-  label: string;
-}
 
 let nextFormId = 0;
 

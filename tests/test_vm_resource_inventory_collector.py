@@ -209,6 +209,116 @@ async def test_collects_complete_scope_without_serializing_private_fields():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "volume", ["gone", "with_its_class", "another_claims", "elsewhere", "not_named"]
+)
+@pytest.mark.parametrize("phase", ["Lost", "Bound"])
+async def test_a_lost_volume_does_not_hide_the_rest_of_the_cluster(volume, phase):
+    """These are the cases in which Kubernetes calls a claim ``Lost``.
+
+    While a claim reads ``Bound``, the same is a contradiction as before."""
+    collector, pages, _ = fixture()
+    claim = str(uuid4())
+    spec = {} if volume == "not_named" else {"volumeName": "pv-1"}
+    if volume == "with_its_class":
+        # Somebody has removed the storage system.
+        spec["storageClassName"] = "removed"
+    pages["pvcs"] = [
+        page(
+            [
+                {
+                    "metadata": {"uid": claim, "name": "root", "namespace": "workers"},
+                    "spec": spec,
+                    "status": {"phase": phase},
+                }
+            ]
+        )
+    ]
+    if volume in ("another_claims", "elsewhere"):
+        namespace = "workers" if volume == "another_claims" else "other"
+        pages["pvs"] = [
+            page(
+                [
+                    {
+                        "metadata": {"uid": str(uuid4()), "name": "pv-1"},
+                        "spec": {
+                            "claimRef": {"uid": str(uuid4()), "namespace": namespace}
+                        },
+                    }
+                ]
+            )
+        ]
+
+    snapshot = await collector.collect(1)
+
+    if phase == "Bound":
+        assert (snapshot["complete"], snapshot["reason"]) == (
+            False,
+            "identity_unproven",
+        )
+        return
+    assert snapshot["complete"] is True, snapshot["reason"]
+    assert len(snapshot["nodes"]) == 1
+    assert snapshot["pvcs"] == [
+        {
+            "uid": claim,
+            "name": "root",
+            "pv_uid": None,
+            "pv_name": None,
+            "storage_class_uid": None,
+            "phase": "Lost",
+        }
+    ]
+
+
+@pytest.mark.asyncio
+async def test_mixed_cluster_keeps_non_vm_node_and_its_external_demand():
+    from shared.vm_resource_accounting import account_inventory
+    from shared.vm_resource_admission import ResourceVector
+    from shared.vm_resource_placement import node_exclusion
+    from tests.test_vm_launcher_profile import installed_cr
+
+    collector, pages, _ = fixture()
+    worker = pages["nodes"][0]["items"][0]
+    worker["metadata"]["labels"]["kubernetes.io/arch"] = "amd64"
+    worker["status"]["allocatable"].update(
+        {
+            "ephemeral-storage": "100G",
+            "devices.kubevirt.io/tun": "8",
+            "devices.kubevirt.io/vhost-net": "8",
+        }
+    )
+    control = deepcopy(worker)
+    control["metadata"].update(name="control", uid=str(uuid4()))
+    control["metadata"]["labels"]["kubernetes.io/hostname"] = "control"
+    for device in ["kvm", "tun", "vhost-net"]:
+        del control["status"]["allocatable"]["devices.kubevirt.io/" + device]
+    pages["nodes"][0]["items"].append(control)
+    pages["pods"][0]["items"][0]["spec"]["nodeName"] = "control"
+    collector.protocol = 2
+    collector.kubevirt_namespace = collector.kubevirt_name = "kubevirt"
+    collector.label_keys.append("kubernetes.io/arch")
+    raw_cr = installed_cr()
+    raw_cr["metadata"]["resourceVersion"] = "11"
+    collector.custom.get_namespaced_custom_object = lambda **kwargs: deepcopy(raw_cr)
+    collector.core.list_namespaced_limit_range = lambda **kwargs: page([])
+
+    result = await collector.collect(1)
+    assert result["complete"] is True
+    assert {n["name"] for n in result["nodes"]} == {"node-a", "control"}
+    accounted = account_inventory(result, [], headroom=ResourceVector(0, 0, 0))
+    control_cost = accounted.nodes[control["metadata"]["uid"]]
+    assert control_cost.external.cpu_millicores == 100
+    assert control_cost.external.memory_bytes == 1024**3
+    assert control_cost.available.cpu_millicores == 7900
+    assert control_cost.available.kvm_devices == 0
+    assert control_cost.available.tun_devices == 0
+    assert control_cost.available.vhost_net_devices == 0
+    assert node_exclusion(control) == "kvm_unavailable"
+    assert node_exclusion(worker) is None
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("kubevirt_version", ["v1.6.6", "v1.8.4"])
 async def test_protocol_two_gets_exact_installed_cr_and_limitranges_without_raw_dump(
     kubevirt_version,

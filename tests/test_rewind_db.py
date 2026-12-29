@@ -40,6 +40,8 @@ class _FakeConn:
 
     async def fetchrow(self, query, *args):
         self.calls.append(("fetchrow", query, args))
+        if "FROM eligibility" in query:
+            return {"refusal": None, "interleaved": False}
         return self._fetchrow_returns.pop(0) if self._fetchrow_returns else None
 
     async def fetchval(self, query, *args):
@@ -203,7 +205,7 @@ def test_apply_rewind_cursor_failure_rolls_back_transcript_sweep():
             self.calls.append(query)
             if "SELECT 1 FROM threads" in query:
                 return 1
-            if "WITH swept" in query:
+            if "UPDATE thread_messages SET rewound_at" in query:
                 self.messages_swept = True
                 return 2
             return 5

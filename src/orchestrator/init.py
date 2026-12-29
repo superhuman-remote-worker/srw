@@ -883,6 +883,8 @@ _SEEDABLE_PROVIDERS = (
     "google",
     "groq",
     "openrouter",
+    "mistral",
+    "cortecs",
 )
 
 

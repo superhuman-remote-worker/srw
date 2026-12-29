@@ -1,0 +1,26 @@
+# Use scripts/build-trial.py. The build context contains only the release
+# package, public profile, notices, entrypoint and (for preloaded) OCI archives.
+FROM docker.io/rancher/k3s:v1.36.7-k3s1@sha256:554a006738a9a290295ac4bcd3c14ec850e75da3bec7b112da4131d5f9ab202f AS thin
+ARG VERSION
+ARG REVISION
+ARG CREATED
+LABEL org.opencontainers.image.title="SRW trial" \
+      org.opencontainers.image.source="https://github.com/superhuman-remote-worker/srw" \
+      org.opencontainers.image.url="https://superhuman-remote-worker.com/" \
+      org.opencontainers.image.documentation="https://docs.superhuman-remote-worker.com/trial/" \
+      org.opencontainers.image.description="Single-node SRW trial with K3s" \
+      org.opencontainers.image.version="${VERSION}" \
+      org.opencontainers.image.revision="${REVISION}" \
+      org.opencontainers.image.created="${CREATED}"
+COPY chart.tgz small.yaml small-openrouter.yaml images.txt /opt/srw/
+COPY distribution/ /opt/srw/distribution/
+COPY trial/ /opt/srw/trial/
+COPY trial/password.sh /bin/srw-password
+EXPOSE 30443
+HEALTHCHECK --start-period=30m --interval=20s --timeout=20s --retries=3 CMD ["/opt/srw/trial/health.sh"]
+ENTRYPOINT ["/opt/srw/trial/start.sh"]
+CMD []
+
+FROM thin AS preloaded
+LABEL org.opencontainers.image.description="Single-node SRW trial with K3s and preloaded workloads"
+COPY images/ /opt/srw/images/

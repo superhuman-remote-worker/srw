@@ -16,6 +16,7 @@ from typing import Any, Optional
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 
 from orchestrator.services import citations as citations_operations
+from orchestrator.services.job_projection import shown_error
 from orchestrator.services.thread_projection import stamp_tool_categories
 
 router = APIRouter()
@@ -210,6 +211,11 @@ async def get_thread_messages_history(
                     total = await store.get_thread_message_count(thread_id, conn=conn)
 
     stamp_tool_categories(messages)
+    # Only our own rows about a failed turn: what a person or the model wrote
+    # is shown as it is.
+    for message in messages:
+        if message.get("role") == "error":
+            message["content"] = shown_error(message.get("content"))
 
     return {
         "messages": messages,

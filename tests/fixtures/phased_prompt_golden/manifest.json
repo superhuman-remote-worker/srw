@@ -270,6 +270,19 @@
       "web_search",
       "write_file"
     ],
+    "expert_centurion-wake": [
+      "job_complete",
+      "kb_grep",
+      "kb_list",
+      "kb_read",
+      "kb_search",
+      "list_project_jobs",
+      "mark_complete",
+      "next_phase_todos",
+      "request_replan",
+      "todo_complete",
+      "todo_list"
+    ],
     "expert_critic": [
       "browser_back",
       "browser_click",
@@ -861,8 +874,8 @@
       "config/prompts/systemprompt_minimax.txt": "systemprompt_minimax__6e7b5423917c.txt",
       "config/prompts/systemprompt_minimax_m3.txt": "systemprompt_minimax_m3__6e7b5423917c.txt",
       "config/prompts/systemprompt_muse_spark_1_3.txt": "systemprompt_muse_spark_1_3__d4b1eb06c9ea.txt",
-      "config/experts/engineer/instructions.md": "engineer_instructions__42404b7a1039.txt",
-      "config/experts/designer/instructions.md": "designer_instructions__f93509cb65d5.txt"
+      "config/experts/engineer/instructions.md": "engineer_instructions__6e69861b527d.txt",
+      "config/experts/designer/instructions.md": "designer_instructions__ba2d1d4204b3.txt"
     },
     "phase_tools_only": {
       "config/prompts/systemprompt.txt": "systemprompt__3e6665caf0a3.txt",
@@ -879,8 +892,8 @@
       "config/prompts/systemprompt_minimax.txt": "systemprompt_minimax__b38f22338d9b.txt",
       "config/prompts/systemprompt_minimax_m3.txt": "systemprompt_minimax_m3__b38f22338d9b.txt",
       "config/prompts/systemprompt_muse_spark_1_3.txt": "systemprompt_muse_spark_1_3__d9d264abef50.txt",
-      "config/experts/engineer/instructions.md": "engineer_instructions__b43b042907fb.txt",
-      "config/experts/designer/instructions.md": "designer_instructions__f93509cb65d5.txt"
+      "config/experts/engineer/instructions.md": "engineer_instructions__2229bce7acd3.txt",
+      "config/experts/designer/instructions.md": "designer_instructions__ad4988b976e6.txt"
     },
     "expert_bughunter": {
       "config/prompts/systemprompt.txt": "systemprompt__9be35d5e585b.txt",
@@ -897,8 +910,26 @@
       "config/prompts/systemprompt_minimax.txt": "systemprompt_minimax__6e7b5423917c.txt",
       "config/prompts/systemprompt_minimax_m3.txt": "systemprompt_minimax_m3__6e7b5423917c.txt",
       "config/prompts/systemprompt_muse_spark_1_3.txt": "systemprompt_muse_spark_1_3__d4b1eb06c9ea.txt",
-      "config/experts/engineer/instructions.md": "engineer_instructions__6f47761ea3a5.txt",
-      "config/experts/designer/instructions.md": "designer_instructions__f93509cb65d5.txt"
+      "config/experts/engineer/instructions.md": "engineer_instructions__1396aeeb6932.txt",
+      "config/experts/designer/instructions.md": "designer_instructions__ba2d1d4204b3.txt"
+    },
+    "expert_centurion-wake": {
+      "config/prompts/systemprompt.txt": "systemprompt__3e6665caf0a3.txt",
+      "config/prompts/systemprompt_codex_spark.txt": "systemprompt_codex_spark__98167af4be2e.txt",
+      "config/prompts/systemprompt_deepseek.txt": "systemprompt_deepseek__7c27e5abddea.txt",
+      "config/prompts/systemprompt_gemini_4_argon.txt": "systemprompt_gemini_4_argon__0db8fc859c15.txt",
+      "config/prompts/systemprompt_gemma.txt": "systemprompt_gemma__82fa9af04f9f.txt",
+      "config/prompts/systemprompt_glm.txt": "systemprompt_glm__15e3c5387979.txt",
+      "config/prompts/systemprompt_glm_5_3.txt": "systemprompt_glm_5_3__b827275acfd4.txt",
+      "config/prompts/systemprompt_gpt_5.txt": "systemprompt_gpt_5__ace8ea0fc417.txt",
+      "config/prompts/systemprompt_gpt_6_1_sol.txt": "systemprompt_gpt_6_1_sol__432bcc77f2e0.txt",
+      "config/prompts/systemprompt_gpt_oss.txt": "systemprompt_gpt_oss__080b68289e1c.txt",
+      "config/prompts/systemprompt_kimi_k3.txt": "systemprompt_kimi_k3__81c4414fec86.txt",
+      "config/prompts/systemprompt_minimax.txt": "systemprompt_minimax__b38f22338d9b.txt",
+      "config/prompts/systemprompt_minimax_m3.txt": "systemprompt_minimax_m3__b38f22338d9b.txt",
+      "config/prompts/systemprompt_muse_spark_1_3.txt": "systemprompt_muse_spark_1_3__d9d264abef50.txt",
+      "config/experts/engineer/instructions.md": "engineer_instructions__2229bce7acd3.txt",
+      "config/experts/designer/instructions.md": "designer_instructions__ad4988b976e6.txt"
     },
     "expert_critic": {
       "config/prompts/systemprompt.txt": "systemprompt__9be35d5e585b.txt",
@@ -915,8 +946,8 @@
       "config/prompts/systemprompt_minimax.txt": "systemprompt_minimax__6e7b5423917c.txt",
       "config/prompts/systemprompt_minimax_m3.txt": "systemprompt_minimax_m3__6e7b5423917c.txt",
       "config/prompts/systemprompt_muse_spark_1_3.txt": "systemprompt_muse_spark_1_3__d4b1eb06c9ea.txt",
-      "config/experts/engineer/instructions.md": "engineer_instructions__6f47761ea3a5.txt",
-      "config/experts/designer/instructions.md": "designer_instructions__f93509cb65d5.txt"
+      "config/experts/engineer/instructions.md": "engineer_instructions__1396aeeb6932.txt",
+      "config/experts/designer/instructions.md": "designer_instructions__ba2d1d4204b3.txt"
     },
     "expert_curator": {
       "config/prompts/systemprompt.txt": "systemprompt__9be35d5e585b.txt",
@@ -933,8 +964,8 @@
       "config/prompts/systemprompt_minimax.txt": "systemprompt_minimax__6e7b5423917c.txt",
       "config/prompts/systemprompt_minimax_m3.txt": "systemprompt_minimax_m3__6e7b5423917c.txt",
       "config/prompts/systemprompt_muse_spark_1_3.txt": "systemprompt_muse_spark_1_3__d4b1eb06c9ea.txt",
-      "config/experts/engineer/instructions.md": "engineer_instructions__9f8c3bc08708.txt",
-      "config/experts/designer/instructions.md": "designer_instructions__f93509cb65d5.txt"
+      "config/experts/engineer/instructions.md": "engineer_instructions__645fc98bbc3d.txt",
+      "config/experts/designer/instructions.md": "designer_instructions__ba2d1d4204b3.txt"
     },
     "expert_designer": {
       "config/prompts/systemprompt.txt": "systemprompt__9be35d5e585b.txt",
@@ -951,8 +982,8 @@
       "config/prompts/systemprompt_minimax.txt": "systemprompt_minimax__6e7b5423917c.txt",
       "config/prompts/systemprompt_minimax_m3.txt": "systemprompt_minimax_m3__6e7b5423917c.txt",
       "config/prompts/systemprompt_muse_spark_1_3.txt": "systemprompt_muse_spark_1_3__d4b1eb06c9ea.txt",
-      "config/experts/engineer/instructions.md": "engineer_instructions__53ad2827231e.txt",
-      "config/experts/designer/instructions.md": "designer_instructions__f93509cb65d5.txt"
+      "config/experts/engineer/instructions.md": "engineer_instructions__ad10a47fd996.txt",
+      "config/experts/designer/instructions.md": "designer_instructions__ba2d1d4204b3.txt"
     },
     "expert_developer": {
       "config/prompts/systemprompt.txt": "systemprompt__9be35d5e585b.txt",
@@ -969,8 +1000,8 @@
       "config/prompts/systemprompt_minimax.txt": "systemprompt_minimax__6e7b5423917c.txt",
       "config/prompts/systemprompt_minimax_m3.txt": "systemprompt_minimax_m3__6e7b5423917c.txt",
       "config/prompts/systemprompt_muse_spark_1_3.txt": "systemprompt_muse_spark_1_3__d4b1eb06c9ea.txt",
-      "config/experts/engineer/instructions.md": "engineer_instructions__6f47761ea3a5.txt",
-      "config/experts/designer/instructions.md": "designer_instructions__f93509cb65d5.txt"
+      "config/experts/engineer/instructions.md": "engineer_instructions__1396aeeb6932.txt",
+      "config/experts/designer/instructions.md": "designer_instructions__ba2d1d4204b3.txt"
     },
     "expert_engineer": {
       "config/prompts/systemprompt.txt": "systemprompt__9be35d5e585b.txt",
@@ -987,8 +1018,8 @@
       "config/prompts/systemprompt_minimax.txt": "systemprompt_minimax__6e7b5423917c.txt",
       "config/prompts/systemprompt_minimax_m3.txt": "systemprompt_minimax_m3__6e7b5423917c.txt",
       "config/prompts/systemprompt_muse_spark_1_3.txt": "systemprompt_muse_spark_1_3__d4b1eb06c9ea.txt",
-      "config/experts/engineer/instructions.md": "engineer_instructions__6f47761ea3a5.txt",
-      "config/experts/designer/instructions.md": "designer_instructions__f93509cb65d5.txt"
+      "config/experts/engineer/instructions.md": "engineer_instructions__1396aeeb6932.txt",
+      "config/experts/designer/instructions.md": "designer_instructions__ba2d1d4204b3.txt"
     },
     "expert_general-worker": {
       "config/prompts/systemprompt.txt": "systemprompt__9be35d5e585b.txt",
@@ -1005,8 +1036,8 @@
       "config/prompts/systemprompt_minimax.txt": "systemprompt_minimax__6e7b5423917c.txt",
       "config/prompts/systemprompt_minimax_m3.txt": "systemprompt_minimax_m3__6e7b5423917c.txt",
       "config/prompts/systemprompt_muse_spark_1_3.txt": "systemprompt_muse_spark_1_3__d4b1eb06c9ea.txt",
-      "config/experts/engineer/instructions.md": "engineer_instructions__53ad2827231e.txt",
-      "config/experts/designer/instructions.md": "designer_instructions__f93509cb65d5.txt"
+      "config/experts/engineer/instructions.md": "engineer_instructions__ad10a47fd996.txt",
+      "config/experts/designer/instructions.md": "designer_instructions__ba2d1d4204b3.txt"
     },
     "expert_product-qa": {
       "config/prompts/systemprompt.txt": "systemprompt__9be35d5e585b.txt",
@@ -1023,8 +1054,8 @@
       "config/prompts/systemprompt_minimax.txt": "systemprompt_minimax__6e7b5423917c.txt",
       "config/prompts/systemprompt_minimax_m3.txt": "systemprompt_minimax_m3__6e7b5423917c.txt",
       "config/prompts/systemprompt_muse_spark_1_3.txt": "systemprompt_muse_spark_1_3__d4b1eb06c9ea.txt",
-      "config/experts/engineer/instructions.md": "engineer_instructions__6f47761ea3a5.txt",
-      "config/experts/designer/instructions.md": "designer_instructions__f93509cb65d5.txt"
+      "config/experts/engineer/instructions.md": "engineer_instructions__1396aeeb6932.txt",
+      "config/experts/designer/instructions.md": "designer_instructions__ba2d1d4204b3.txt"
     },
     "expert_receptionist": {
       "config/prompts/systemprompt.txt": "systemprompt__9be35d5e585b.txt",
@@ -1041,8 +1072,8 @@
       "config/prompts/systemprompt_minimax.txt": "systemprompt_minimax__6e7b5423917c.txt",
       "config/prompts/systemprompt_minimax_m3.txt": "systemprompt_minimax_m3__6e7b5423917c.txt",
       "config/prompts/systemprompt_muse_spark_1_3.txt": "systemprompt_muse_spark_1_3__d4b1eb06c9ea.txt",
-      "config/experts/engineer/instructions.md": "engineer_instructions__38417182862c.txt",
-      "config/experts/designer/instructions.md": "designer_instructions__f93509cb65d5.txt"
+      "config/experts/engineer/instructions.md": "engineer_instructions__97d598f3abda.txt",
+      "config/experts/designer/instructions.md": "designer_instructions__ad4988b976e6.txt"
     },
     "expert_scholar": {
       "config/prompts/systemprompt.txt": "systemprompt__9be35d5e585b.txt",
@@ -1059,8 +1090,8 @@
       "config/prompts/systemprompt_minimax.txt": "systemprompt_minimax__6e7b5423917c.txt",
       "config/prompts/systemprompt_minimax_m3.txt": "systemprompt_minimax_m3__6e7b5423917c.txt",
       "config/prompts/systemprompt_muse_spark_1_3.txt": "systemprompt_muse_spark_1_3__d4b1eb06c9ea.txt",
-      "config/experts/engineer/instructions.md": "engineer_instructions__6f47761ea3a5.txt",
-      "config/experts/designer/instructions.md": "designer_instructions__f93509cb65d5.txt"
+      "config/experts/engineer/instructions.md": "engineer_instructions__1396aeeb6932.txt",
+      "config/experts/designer/instructions.md": "designer_instructions__ba2d1d4204b3.txt"
     },
     "expert_writer": {
       "config/prompts/systemprompt.txt": "systemprompt__9be35d5e585b.txt",
@@ -1077,8 +1108,8 @@
       "config/prompts/systemprompt_minimax.txt": "systemprompt_minimax__6e7b5423917c.txt",
       "config/prompts/systemprompt_minimax_m3.txt": "systemprompt_minimax_m3__6e7b5423917c.txt",
       "config/prompts/systemprompt_muse_spark_1_3.txt": "systemprompt_muse_spark_1_3__d4b1eb06c9ea.txt",
-      "config/experts/engineer/instructions.md": "engineer_instructions__9f8c3bc08708.txt",
-      "config/experts/designer/instructions.md": "designer_instructions__f93509cb65d5.txt"
+      "config/experts/engineer/instructions.md": "engineer_instructions__645fc98bbc3d.txt",
+      "config/experts/designer/instructions.md": "designer_instructions__ba2d1d4204b3.txt"
     }
   }
 }

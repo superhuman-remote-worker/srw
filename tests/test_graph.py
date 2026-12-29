@@ -1637,6 +1637,64 @@ class TestHandleTransitionNode:
         assert json.loads(marker)["freeze_type"] == "version_upgrade"
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("ending", ["phase_boundary", "verdict"])
+    async def test_drain_intent_keeps_the_freeze_of_the_transition(
+        self, managers, mock_config, ending
+    ):
+        """A transition that already stopped the job keeps its own freeze: a
+        ``version_upgrade`` in its place would re-dispatch a job that waits
+        for an approval, or lose a verdict."""
+        import json
+
+        from agent.tools.evaluation import evaluation_tools
+
+        job_id = f"test-drain-keeps-{ending}"
+        verdict = {}
+        if ending == "phase_boundary":
+            mock_config.autonomy = "dependent"
+            managers["todo"].stage_tactical_todos(
+                [f"Task {i} with enough detail" for i in range(1, 6)],
+                phase_name="Phase 1",
+            )
+        else:
+            verdict[job_id] = {
+                "_verdict": "returned",
+                "_target_job_id": "target",
+                "round": 1,
+                "open_findings": [{"id": "F1"}],
+            }
+        node = create_handle_transition_node(
+            managers["workspace"],
+            managers["todo"],
+            mock_config,
+            min_todos=5,
+            max_todos=20,
+        )
+        state = {
+            "job_id": job_id,
+            "is_strategic_phase": True,
+            "phase_number": 0,
+            "iteration": 10,
+            "error": {"message": "stale mid-phase error", "type": "job_error"},
+        }
+
+        with (
+            patch("agent.graph._is_drain_requested", return_value=True),
+            patch.dict(evaluation_tools._verdict_data, verdict),
+        ):
+            result = await node(state)
+
+        assert result["should_stop"] is True
+        assert result["freeze_data"]["freeze_type"] == ending
+        assert result["error"] is None
+        if ending == "phase_boundary":
+            assert result["freeze_data"]["status"] == "pending_review"
+            marker = managers["workspace"].read_file("output/job_frozen.json")
+            assert json.loads(marker)["freeze_type"] == "phase_boundary"
+        else:
+            assert result["freeze_data"]["verdict"] == "returned"
+
+    @pytest.mark.asyncio
     async def test_no_drain_intent_no_version_upgrade(self, managers, mock_config):
         """Default path: drain flag false → regular transition, no freeze."""
         managers["todo"].stage_tactical_todos(
@@ -2493,7 +2551,10 @@ class TestPerCallPhaseGate:
                 }
             )
             frozen = await audited(
-                _gate_state([{"name": "read_file", "id": "c3", "args": {}}])
+                {
+                    **_gate_state([{"name": "read_file", "id": "c3", "args": {}}]),
+                    "job_tool_call_count": result["job_tool_call_count"],
+                }
             )
             assert frozen["freeze_data"]["freeze_type"] == "budget_exceeded"
             assert frozen["freeze_data"]["tool_calls_this_job"] == 3

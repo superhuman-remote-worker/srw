@@ -8,6 +8,8 @@ live with their subsystems and are mirrored here for the collision audit:
                   # (services/bench.py BENCH_SWEEP_LOCK, session-scoped per
                   # sweeper tick; int4 range cannot collide with the packed-
                   # ASCII int64 keys above)
+  CHECKPOINT_SCHEMA_LOCK_ID = 0x5352575F434B5054 # "SRW_CKPT"
+                  # (agent/core/checkpoint_schema.py, xact-scoped)
 
 Session-scoped locks (held for a task's lifetime) go here too.
 """

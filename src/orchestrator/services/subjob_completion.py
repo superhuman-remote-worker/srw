@@ -403,7 +403,6 @@ async def handle_scholar_completion(
         )
         return
 
-    is_failure = job_status in ("failed", "cancelled")
     parent = await store.get_job(target_id)
     if not parent:
         logger.warning("Scholar %s parent %s not found", job_id, target_id)
@@ -417,6 +416,21 @@ async def handle_scholar_completion(
         )
         return
 
+    is_failure = job_status in ("failed", "cancelled")
+    output_dir = None
+    if not is_failure:
+        fresh = await store.get_job(job_id)
+        fresh_ctx = (fresh or {}).get("context") or {}
+        if isinstance(fresh_ctx, str):
+            try:
+                fresh_ctx = json.loads(fresh_ctx)
+            except (json.JSONDecodeError, ValueError):
+                fresh_ctx = {}
+        output_dir = (fresh_ctx or {}).get("graft_output_path")
+        # A scholar parked for review is done only if its research reached the
+        # parent; without it, it stopped before it had any.
+        is_failure = job_status == "pending_review" and not output_dir
+
     if is_failure:
         ctx_delta: dict[str, Any] = {"scholar_failed": True}
         logger.warning(
@@ -429,16 +443,9 @@ async def handle_scholar_completion(
             f"scholar {job_id} {job_status}, parent {target_id} unblocked (no research)"
         )
     else:
-        fresh = await store.get_job(job_id)
-        fresh_ctx = (fresh or {}).get("context") or {}
-        if isinstance(fresh_ctx, str):
-            try:
-                fresh_ctx = json.loads(fresh_ctx)
-            except (json.JSONDecodeError, ValueError):
-                fresh_ctx = {}
         ctx_delta = {
             "scholar_completed": True,
-            "scholar_output_dir": (fresh_ctx or {}).get("graft_output_path"),
+            "scholar_output_dir": output_dir,
         }
         logger.info("Scholar %s completed — unblocking parent %s", job_id, target_id)
         actions.append(f"scholar {job_id} completed, parent {target_id} unblocked")

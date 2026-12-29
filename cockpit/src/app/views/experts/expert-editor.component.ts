@@ -53,7 +53,10 @@ import {SubagentsEditorComponent} from './subagents-editor.component';
 import {ExpertSkillsEditorComponent} from './expert-skills-editor.component';
 import {hasModelSelectionList, isModelAllowed} from '../agent-settings/capability-gates';
 import {normalizePermissionMode} from '../../core/models/permission-mode';
-import {defaultModelOptionLabel} from '../agent-settings/agent-settings.types';
+import {defaultModelOptionLabel, readConfigPath} from '../agent-settings/agent-settings.types';
+import {authoredInference} from '../agent-settings/execution-request';
+import {InferenceReset} from '../agent-settings/inference-reset';
+import {InferenceResetNoticeComponent} from '../agent-settings/inference-reset-notice.component';
 import {expertPlansInPhases, phasesFragment} from '../../core/util/phases';
 
 /** Derive a valid expert slug (^[a-z][a-z0-9_-]*$) from a display name. */
@@ -346,6 +349,7 @@ interface EditorForm {
     ExecutionGroupComponent,
     ToolsGroupComponent,
     AdvancedAccordionComponent,
+    InferenceResetNoticeComponent,
     SubagentsEditorComponent,
     ExpertSkillsEditorComponent,
   ],
@@ -589,7 +593,7 @@ interface EditorForm {
               <app-select
                 [value]="form.model"
                 [disabled]="readOnly()"
-                (valueChange)="form.model = $event ?? ''"
+                (valueChange)="onModelChange($event ?? '')"
               >
                 @if (unlistedModel(form.model); as pinned) {
                   <option [value]="pinned">{{ 'common.modelNotAvailable' | transloco: {model: pinned} }}</option>
@@ -603,6 +607,7 @@ interface EditorForm {
                   </optgroup>
                 }
               </app-select>
+              <app-inference-reset-notice [reset]="inferenceReset" [disabled]="readOnly()" />
             </app-form-field>
             @if (mode() === 'job') {
               <app-form-field
@@ -746,7 +751,9 @@ interface EditorForm {
             [mode]="mode()"
             [disabled]="readOnly()"
             [settingsMatrix]="settingsMatrix()"
-            [modelOverride]="form.model || null"
+            [modelOverride]="modelInEffect()"
+            [standingInference]="inferenceReset.standing()"
+            [droppedInference]="inferenceReset.dropped()"
             [backendOverride]="execBackendOverride()"
           />
           <app-form-field
@@ -1419,9 +1426,37 @@ export class ExpertEditorComponent implements OnInit {
     this.loadToolPreview();
   }
 
+  /** The model the expert runs: its own, else the inherited default. */
+  protected modelInEffect(): string | null {
+    return this.form.model || this.inheritedModel();
+  }
+
+  private inheritedModel(): string | null {
+    return this.frameworkEffectiveModels()?.model?.model
+      ?? (readConfigPath(this.frameworkDefaults(), 'llm.model') as string | null);
+  }
+
+  /** What a model change does to the stored and picked inference settings. */
+  protected readonly inferenceReset = new InferenceReset({
+    model: () => this.modelInEffect(),
+    start: () => {
+      const stored = authoredInference(this.rawFragment());
+      return {...stored, model: stored.model ?? this.inheritedModel()};
+    },
+    picks: () => this.advancedGroup()?.familyPicks() ?? {},
+    reasoning: () => this.modelService.reasoningByModel(),
+  });
+
+  onModelChange(model: string): void {
+    const before = this.modelInEffect();
+    this.form.model = model;
+    this.inferenceReset.modelChanged(before);
+  }
+
   /** Seed the structured controls + model selects from the (lifted) fragment. */
   private applyPrefill(frag: Record<string, unknown>): void {
     const llm = (frag['llm'] ?? {}) as Record<string, unknown>;
+    this.inferenceReset.clear();
     this.form.model = (llm['model'] as string) ?? '';
     const subagents = frag['subagents'] as SubagentsConfig | undefined;
     const rosterModel = subagents?.llm?.['model'];
@@ -1486,6 +1521,7 @@ export class ExpertEditorComponent implements OnInit {
     // free to re-anchor them.
     this.resolvedAnchorApplied = false;
     this.loadToolPreview();
+    this.inferenceReset.clear();
     this.form.model = '';
     this.form.subagentModel = '';
     // The new type's role chip locks on; whatever else was ticked stays.
@@ -1656,7 +1692,9 @@ export class ExpertEditorComponent implements OnInit {
       this.execGroup()?.getOverrides() ?? {},
       this.toolsGroup()?.getOverrides() ?? {},
       this.advancedGroup()?.getOverrides() ?? {},
-      buildModelFragment(this.form.model),
+      this.inferenceReset.cleared(),
+      // "Base default" is the absent key, so a stored model is taken out.
+      this.form.model ? buildModelFragment(this.form.model) : {llm: {model: null}},
       // Job-only: a session expert's stored phases rides along in the
       // managed base untouched.
       this.mode() === 'job' ? phasesFragment(this.phases(), this.rawFragment()) : {},

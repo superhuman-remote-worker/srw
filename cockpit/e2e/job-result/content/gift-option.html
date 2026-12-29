@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Checkout | Tidepool Aquarium</title>
+<style>
+  :root { color-scheme: light dark; --ink: #0d2b33; --soft: #47656c; --paper: #f5fafa; --card: #ffffff; --line: #cfe0e1; --deep: #0b5563; --coral: #e4572e; --on-deep: #f2fbfb; }
+  @media (prefers-color-scheme: dark) { :root { --ink: #e8f4f4; --soft: #9dbabd; --paper: #071c22; --card: #0d2a32; --line: #1d444d; --deep: #6fd0d6; --coral: #ff8661; --on-deep: #06262c; } }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--paper); color: var(--ink); font: 16px/1.55 "Avenir Next", Inter, "Noto Sans", sans-serif; }
+  header { display: flex; justify-content: space-between; align-items: center; padding: 20px 6vw; }
+  .brand { font-weight: 700; font-size: 20px; letter-spacing: -0.02em; }
+  nav { display: flex; gap: 28px; color: var(--soft); }
+  nav b { color: var(--ink); }
+  .hero { padding: 40px 6vw 28px; }
+  h1 { max-width: 15ch; margin: 0 0 14px; font-size: clamp(34px, 5.2vw, 64px); line-height: 1.02; letter-spacing: -0.035em; }
+  .hero p { max-width: 52ch; margin: 0; color: var(--soft); font-size: 18px; }
+  .toggle { display: inline-flex; margin-top: 26px; padding: 4px; border: 1px solid var(--line); border-radius: 999px; background: var(--card); }
+  .toggle span { padding: 7px 18px; border-radius: 999px; color: var(--soft); }
+  .toggle .on { background: var(--deep); color: var(--on-deep); font-weight: 600; }
+  .plans { display: grid; grid-template-columns: 1fr 1.15fr 1fr; gap: 20px; align-items: end; padding: 12px 6vw 44px; }
+  .plan { padding: 26px; border: 1px solid var(--line); border-radius: 18px; background: var(--card); }
+  .plan.main { padding: 36px 28px; border: 2px solid var(--deep); }
+  .plan h2 { margin: 0; font-size: 20px; }
+  .price { margin: 10px 0 4px; font-size: 44px; font-weight: 700; letter-spacing: -0.04em; }
+  .price small { color: var(--soft); font-size: 15px; font-weight: 400; letter-spacing: 0; }
+  ul { margin: 14px 0 22px; padding: 0; list-style: none; color: var(--soft); }
+  li { padding: 7px 0; border-top: 1px solid var(--line); }
+  .cta { display: block; padding: 12px; border: 1px solid var(--deep); border-radius: 10px; color: var(--deep); font-weight: 600; text-align: center; }
+  .main .cta { background: var(--coral); border-color: var(--coral); color: #fff; }
+  .faq { display: grid; grid-template-columns: 1fr 2fr; gap: 40px; padding: 44px 6vw 70px; border-top: 1px solid var(--line); }
+  .faq h2 { margin: 0; font-size: 30px; letter-spacing: -0.02em; }
+  .faq p { margin: 0 0 6px; font-weight: 600; } .faq div div { padding: 0 0 20px; color: var(--soft); } .faq div div p { color: var(--ink); }
+  @media (max-width: 720px) { nav { display: none; } .plans, .faq { grid-template-columns: 1fr; } .plan.main { order: -1; } .hero { padding-top: 16px; } }
+  .order { display: grid; grid-template-columns: 1.4fr 1fr; gap: 56px; padding: 8px 6vw 60px; }
+  h1 { max-width: none; font-size: 44px; }
+  .field { margin: 0 0 18px; } .field p { margin: 0 0 6px; font-weight: 600; }
+  .box { padding: 13px 16px; border: 1px solid var(--line); border-radius: 10px; background: var(--card); }
+  .gift { display: flex; gap: 14px; margin: 0 0 22px; padding: 18px; border: 2px solid var(--deep); border-radius: 14px; background: var(--card); }
+  .tick { display: grid; place-items: center; flex: none; width: 24px; height: 24px; border-radius: 6px; background: var(--deep); color: var(--on-deep); font-weight: 700; }
+  .gift p { margin: 0; color: var(--soft); } .gift b { color: var(--ink); }
+  .sum { align-self: start; padding: 28px; border: 1px solid var(--line); border-radius: 18px; background: var(--card); }
+  .sum h2 { margin: 0 0 14px; font-size: 20px; } .sum div { display: flex; justify-content: space-between; padding: 10px 0; border-top: 1px solid var(--line); }
+  .sum .total { font-size: 22px; font-weight: 700; } .sum .cta { margin-top: 16px; background: var(--coral); border-color: var(--coral); color: #fff; }
+</style>
+</head>
+<body>
+<header><span class="brand">Tidepool</span><nav><span>Visit</span><span>Animals</span><b>Membership</b><span>Events</span></nav></header>
+<section class="hero"><h1>Your membership</h1></section>
+<section class="order"><div>
+<div class="gift"><span class="tick">✓</span><p><b>This is a gift</b><br>We send a card with your message instead of the membership papers.</p></div>
+<div class="field"><p>Who is it for?</p><div class="box">Marta Lindqvist</div></div>
+<div class="field"><p>Your message</p><div class="box">For all the Sundays by the reef tank. See you in January!</div></div>
+<div class="field"><p>Send the card on</p><div class="box">December 23</div></div></div>
+<div class="sum"><h2>Family, one year</h2><div><span>Membership</span><span>€140</span></div><div><span>Gift card</span><span>Free</span></div><div class="total"><span>Total</span><span>€140</span></div><span class="cta">Pay €140</span></div></section>
+</body>
+</html>

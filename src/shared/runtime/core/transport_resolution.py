@@ -14,7 +14,8 @@ See knowledge-base/knowledge/issues/openrouter_auxiliary_crashes_session_via_mem
 
 Per-provider base_url / api_key behaviour, from the loader factories:
 
-- ``openrouter`` / ``mistral`` / ``anthropic`` / ``google`` / ``groq``: supply a
+- ``openrouter`` / ``mistral`` / ``cortecs`` / ``anthropic`` / ``google`` /
+  ``groq``: supply a
   built-in default base_url, so the endpoint is never the problem — but they
   RAISE when no api_key resolves (``config.api_key or os.getenv(<PROVIDER>_API_KEY)``).
 - ``openai`` (and the unset default): ``base_url = config.base_url`` (None →
@@ -31,17 +32,20 @@ from dataclasses import dataclass
 from typing import Iterable, Mapping, Optional
 from urllib.parse import urlsplit
 
+from shared.request_fields import REQUEST_FIELDS_ENV_SUFFIX
+from shared.runtime.core.model_availability import VECTOR_AVAILABILITY_ENV_KEYS
 from shared.tls_pinning import TLS_PINNED_CERT_SUFFIX, TlsPin
 
 # Providers whose create_llm factory RAISES when no api_key resolves.
 KEY_REQUIRED_PROVIDERS = frozenset(
-    {"openrouter", "mistral", "anthropic", "google", "groq"}
+    {"openrouter", "mistral", "cortecs", "anthropic", "google", "groq"}
 )
 
 # The env var each provider's factory falls back to (config.api_key or getenv).
 PROVIDER_ENV_KEY = {
     "openrouter": "OPENROUTER_API_KEY",
     "mistral": "MISTRAL_API_KEY",
+    "cortecs": "CORTECS_API_KEY",
     "anthropic": "ANTHROPIC_API_KEY",
     "google": "GOOGLE_API_KEY",
     "groq": "GROQ_API_KEY",
@@ -116,21 +120,31 @@ def embedding_role_violation(
 
 def rerank_role_violation(
     env_keys: Optional[Mapping],
+    *,
+    base_url: Optional[str] = None,
+    api_key: Optional[str] = None,
 ) -> Optional[str]:
-    """Reason string if the *configured* rerank transport is unusable, else
-    ``None``.
+    """Check a rerank transport after explicit memory.reranker overrides.
 
-    Mirrors :func:`embedding_role_violation` for the ``rerank`` catalog slot.
-    The memory reranker binds ``RERANK_BASE_URL`` when dispatch resolved one
-    and otherwise rides the embedding endpoint (``EMBEDDING_BASE_URL``), so
-    the unambiguous failure is: a rerank *model* was delivered but neither
-    endpoint was — the scorer's ``ValueError`` at bind, one pod-spawn later.
-    A delivery with no ``RERANK_MODEL`` is the cluster default and is not
-    second-guessed here.
+    A selected catalog role has its own endpoint and key (a sentinel for
+    keyless servers). Dispatch withholds them if a stored secret or TLS pin
+    cannot be read. Only legacy deliveries can implicitly share the embedding
+    router. An explicit scorer URL continues to select its own transport.
     """
-    if not env_keys:
+    if not env_keys or base_url:
         return None
     model = env_keys.get("RERANK_MODEL")
+    if env_keys.get("SRW_RERANK_AVAILABLE") == "1":
+        if not model:
+            return "Configured rerank role is missing RERANK_MODEL"
+        if not env_keys.get("RERANK_BASE_URL"):
+            return (
+                f"rerank model '{model}' is missing RERANK_BASE_URL. "
+                "Check the configured endpoint, key and TLS certificate."
+            )
+        if not (api_key or env_keys.get("RERANK_API_KEY")):
+            return f"rerank model '{model}' is missing RERANK_API_KEY"
+        return None
     if not model:
         return None
     if env_keys.get("RERANK_BASE_URL") or env_keys.get("EMBEDDING_BASE_URL"):
@@ -200,7 +214,7 @@ class ModelRouteMissing(RuntimeError):
         self.model = model
         super().__init__(
             f"Model `{model}` has no configured endpoint. Choose another "
-            "model, or ask your administrator to check Admin → Models."
+            "model, or ask your administrator to check Settings → Models."
         )
 
 
@@ -286,6 +300,7 @@ PROVIDER_OPENAI_COMPATIBLE_BASE_URLS: dict[str, str] = {
     "openrouter": "https://openrouter.ai/api/v1",
     "groq": "https://api.groq.com/openai/v1",
     "mistral": "https://api.mistral.ai/v1",
+    "cortecs": "https://api.cortecs.ai/v1",
     "google": "https://generativelanguage.googleapis.com/v1beta/openai",
 }
 
@@ -330,6 +345,7 @@ _DISPATCH_ENV_PREFIXES = (
 _DISPATCH_ENV_SUFFIXES = (
     "MODEL",
     "SERVED_MODEL",
+    REQUEST_FIELDS_ENV_SUFFIX,
     "BASE_URL",
     "API_KEY",
     "PROVIDER",
@@ -354,7 +370,8 @@ _TUNING_ENV_KEY_NAMES = frozenset(
 DISPATCH_ENV_KEY_NAMES = frozenset(
     {f"{p}_{s}" for p in _DISPATCH_ENV_PREFIXES for s in _DISPATCH_ENV_SUFFIXES}
     | {name for names in ENV_ENDPOINT_ALIASES.values() for name in names}
-    | {"OPENROUTER_API_KEY"}
+    | {"OPENROUTER_API_KEY", "EMBEDDING_RECIPE", "KB_EMBEDDING_RECIPE"}
+    | set(VECTOR_AVAILABILITY_ENV_KEYS)
     | _TUNING_ENV_KEY_NAMES
 )
 
@@ -384,17 +401,22 @@ def served_model_from_env(
 
 
 def clear_served_model_env(prefixes: Optional[Iterable[str]] = None) -> None:
-    """Drop ``{PREFIX}_SERVED_MODEL`` from the process environment.
+    """Drop ``{PREFIX}_SERVED_MODEL`` and ``{PREFIX}_REQUEST_FIELDS`` from the
+    process environment.
 
     A served string belongs to the dispatch block that named it. Agent pods
     are reused, and a later block that pins its own ``{PREFIX}_MODEL`` may
     carry no served string, so every export seam clears these before
     applying a block — the previous model's upstream name must never pair
-    with the next model. The citation slot's provider comes from the same row
-    and is dropped with it.
+    with the next model. The row's request fields and the citation slot's
+    provider come from the same row and are dropped with it.
     """
     for prefix in _DISPATCH_ENV_PREFIXES if prefixes is None else prefixes:
         os.environ.pop(f"{prefix}_SERVED_MODEL", None)
+        os.environ.pop(f"{prefix}_{REQUEST_FIELDS_ENV_SUFFIX}", None)
+        if prefix in ("EMBEDDING", "KB_EMBEDDING"):
+            os.environ.pop(f"{prefix}_DIMENSIONS", None)
+            os.environ.pop(f"{prefix}_RECIPE", None)
         if prefix == "CITATION_LLM":
             os.environ.pop(CITATION_PROVIDER_ENV_KEY, None)
 

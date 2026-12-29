@@ -46,6 +46,15 @@ class JobAdmissionActor:
 
     principal: dict[str, Any] | None = None
     forwarded_user_id: str | None = None
+    creator_grant_id: str | None = None
+    #: The project was decided when the job was planned
+    #: (``services.scheduled_jobs``): none then stays none, and does not become
+    #: the owner's default project.
+    project_settled: bool = False
+    #: The memory of the agent that asks, when it plans its own next run
+    #: (``services.own_runs``). The one memory work of an agent may start with;
+    #: read from the agent's row, never from its request.
+    own_memory: str | None = None
 
 
 @dataclass(frozen=True)
@@ -70,6 +79,7 @@ class JobAdmissionScope:
     user_id: str | None
     project_id: str | None
     origin_bound: bool
+    creator_grant_id: str | None = None
 
 
 async def prepare_job_admission_scope(
@@ -90,6 +100,11 @@ async def prepare_job_admission_scope(
     job = command
     # Merge upload IDs into context
     context = dict(job.context) if job.context else {}
+    context.pop("creator_job_id", None)
+    if actor.creator_grant_id and (
+        origin != "internal_rest" or job.thread_id or job.parent_job_id
+    ):
+        raise HTTPException(403, _INTERNAL_JOB_SCOPE_DENIED)
     if job.upload_id:
         context["upload_id"] = job.upload_id
     if job.config_upload_id:
@@ -130,7 +145,9 @@ async def prepare_job_admission_scope(
                 str(referenced_upload),
                 internal=origin == "internal_rest" and principal is None,
             )
-    return JobAdmissionScope(context, principal, user_id, project_id, origin_bound)
+    return JobAdmissionScope(
+        context, principal, user_id, project_id, origin_bound, actor.creator_grant_id
+    )
 
 
 async def _resolve_internal_scope(
@@ -267,6 +284,10 @@ async def _resolve_internal_scope(
             if requested_project and requested_project != scoped_project_id:
                 raise denied()
             requested_project = requested_project or scoped_project_id
-        return principal, principal_id, requested_project, False
+        if actor.creator_grant_id:
+            if not scoped_project or principal_id != str(forwarded_user_id):
+                raise denied()
+            return principal, principal_id, requested_project, True
+        return principal, principal_id, requested_project, actor.project_settled
 
     raise denied()

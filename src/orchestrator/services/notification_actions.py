@@ -10,7 +10,8 @@ and nothing downstream of that has to learn a domain.
 ``notification_service.connect()``; re-registration replaces, so a reload is
 harmless. The handlers call request-free operations rather than re-entering
 endpoint coroutines, because ``act()`` has already proven the caller is the
-row's recipient.
+row's recipient. A token restricted to one project still needs its own check
+there: the recipient's work spans all their projects.
 
 Three registries are populated here and each has a distinct job:
 
@@ -42,6 +43,12 @@ from typing import Any, Awaitable, Callable
 
 from fastapi import HTTPException
 
+from orchestrator.database.repositories import scheduled_jobs
+from orchestrator.security.access import (
+    mcp_scope_project_id,
+    require_personal_scope,
+)
+from orchestrator.services.job_projection import shown_error, shown_error_record
 from orchestrator.services.notification_api import notification_jsonable
 from orchestrator.services.notification_catalog import (
     ActionContext,
@@ -54,6 +61,7 @@ from orchestrator.services.officer_post_policy import (
     OFFICER_NOTE_MAX_CHARS,
     format_legate_note,
 )
+from orchestrator.services.thread_project_authorization import session_in_project
 
 logger = logging.getLogger(__name__)
 
@@ -103,6 +111,35 @@ def register_notification_actions(
     def _navigate(path: str) -> ActionResult:
         return ActionResult(result={"navigate": path})
 
+    async def _require_token_project(
+        ctx: ActionContext,
+        *,
+        project_id: Any = None,
+        job_id: Any = None,
+        thread_id: Any = None,
+    ) -> None:
+        """Refuse a token restricted to one project on work outside it: a
+        job's project, a session's, or the one named."""
+        scope = mcp_scope_project_id(ctx.user)
+        if scope is None:
+            return
+        store = dependencies.store
+        if thread_id:
+            thread = await store.get_thread(str(thread_id))
+            inside = bool(thread) and await session_in_project(store, thread, scope)
+        else:
+            if job_id:
+                project_id = (await store.get_job(str(job_id)) or {}).get("project_id")
+            inside = str(project_id) == str(scope)
+        if not inside:
+            await require_personal_scope(
+                None,
+                store,
+                ctx.user,
+                resource_type="notification",
+                resource_id=str(ctx.notification["id"]),
+            )
+
     async def _owned_job(ctx: ActionContext) -> tuple[str, dict[str, Any]]:
         # record() addressed the row to jobs.user_id and act() verified the
         # caller is that recipient, so the caller is the job owner.
@@ -110,6 +147,7 @@ def register_notification_actions(
         job = await dependencies.store.get_job(job_id) if job_id else None
         if not job:
             raise HTTPException(status_code=404, detail=f"Job '{job_id}' not found")
+        await _require_token_project(ctx, project_id=job.get("project_id"))
         return job_id, job
 
     async def _sudo_row(ctx: ActionContext) -> tuple[str, dict[str, Any]]:
@@ -119,11 +157,19 @@ def register_notification_actions(
             if request_id
             else None
         )
-        if not row:
+        # Only a request of the job or session the notification is about.
+        if not row or not any(
+            row.get(key) and str(row[key]) == str(ctx.params.get(key))
+            for key in ("job_id", "thread_id")
+        ):
             raise HTTPException(
                 status_code=404, detail=f"Sudo request '{request_id}' not found"
             )
-        return request_id, dict(row)
+        row = dict(row)
+        await _require_token_project(
+            ctx, job_id=row.get("job_id"), thread_id=row.get("thread_id")
+        )
+        return request_id, row
 
     async def _resume(ctx: ActionContext) -> ActionResult:
         job_id, job = await _owned_job(ctx)
@@ -226,6 +272,7 @@ def register_notification_actions(
                 detail=f"message must be at most {OFFICER_NOTE_MAX_CHARS} characters",
             )
         project_id = ctx.params.get("project_id")
+        await _require_token_project(ctx, project_id=project_id)
         if not project_id:
             raise HTTPException(
                 status_code=409, detail="This officer notification has no project"
@@ -247,7 +294,7 @@ def register_notification_actions(
         if not officer:
             raise HTTPException(
                 status_code=409,
-                detail="The post is vacant — commission an officer before replying",
+                detail="The post is vacant. Use the project's Officers tab to contact a named officer.",
             )
         text = format_legate_note(ctx.user, message)
         delivered = await dependencies.deliver_officer_note(
@@ -298,13 +345,15 @@ def register_notification_actions(
             "created_at",
             "updated_at",
             "completed_at",
-            "error_message",
         )
         return notification_jsonable(
             {
                 "kind": "job",
-                "job": {k: job.get(k) for k in keep},
-                "freeze_data": freeze_data,
+                "job": {
+                    **{k: job.get(k) for k in keep},
+                    "error_message": shown_error(job.get("error_message")),
+                },
+                "freeze_data": shown_error_record(freeze_data),
             }
         )
 
@@ -368,6 +417,7 @@ def register_notification_actions(
             raise HTTPException(status_code=400, detail="message must not be empty")
         job_id = str(ctx.params.get("job_id") or "")
         thread_id = str(ctx.params.get("thread_id") or "")
+        await _require_token_project(ctx, job_id=job_id)
         try:
             strategy, sequence = await dependencies.route_inbound_reply(
                 job_id=job_id,
@@ -378,12 +428,26 @@ def register_notification_actions(
             )
         except ValueError as e:
             raise HTTPException(status_code=404, detail=str(e)) from e
+        from orchestrator.services.inbound_reply import reply_delivery_text
+
         return ActionResult(
-            result={"delivery_strategy": strategy, "sequence": sequence},
+            result={
+                "delivery_strategy": strategy,
+                "sequence": sequence,
+                "delivery_message": reply_delivery_text(strategy),
+            },
             resolve=True,
         )
 
     register_action("agent_message", "open")(_open_job)
+    register_action("officer_woken", "open")(_open_job)
+    register_action("officer_still_running", "open")(_open_job)
+    register_action("officer_failing", "open")(_open_job)
+
+    @register_action("officer_wake_failing", "open")
+    async def _open_wake_automation(ctx: ActionContext) -> ActionResult:
+        automation_id = str(ctx.params["automation_id"])
+        return _navigate(f"/automations?automation={automation_id}")
 
     async def _open_session(ctx: ActionContext) -> ActionResult:
         return _navigate(f"/sessions/{ctx.params.get('thread_id')}")
@@ -400,6 +464,10 @@ def register_notification_actions(
     @register_action("automation_disabled", "open")
     async def _open_automations(ctx: ActionContext) -> ActionResult:
         return _navigate("/automations")
+
+    @register_action("scheduled_job", "open")
+    async def _open_scheduled_jobs(ctx: ActionContext) -> ActionResult:
+        return _navigate("/jobs")
 
     @register_action("user_registered", "open")
     async def _open_admin_users(ctx: ActionContext) -> ActionResult:
@@ -433,6 +501,7 @@ def register_notification_actions(
         # owner the sweeper addressed it to.
         thread_id = str(ctx.params.get("thread_id") or "")
         request_id = str(ctx.params.get("request_id") or "")
+        await _require_token_project(ctx, thread_id=thread_id)
         outcome = await dependencies.decide_permission_request(
             thread_id,
             request_id,
@@ -520,6 +589,7 @@ def register_notification_actions(
             {"kind": "loop", "loop": {k: loop.get(k) for k in keep if k in loop}}
         )
 
+    @register_source_loader("officer_wake")
     @register_source_loader("automation")
     async def _load_automation(
         db: Any, automation_id: str, user: dict[str, Any]
@@ -530,6 +600,24 @@ def register_notification_actions(
         keep = ("id", "name", "enabled", "disabled_reason", "created_at")
         return notification_jsonable(
             {"kind": "automation", "automation": {k: row.get(k) for k in keep}}
+        )
+
+    @register_source_loader("scheduled_job")
+    async def _load_scheduled_job(
+        db: Any, scheduled_id: str, user: dict[str, Any]
+    ) -> dict | None:
+        row = await scheduled_jobs.get(db, scheduled_id)
+        if row is None:
+            return None
+        keep = ("id", "state", "start_at", "timezone", "status_text", "job_id")
+        return notification_jsonable(
+            {
+                "kind": "scheduled_job",
+                "scheduled_job": {
+                    **{k: row[k] for k in keep},
+                    "description": row["request"].get("description"),
+                },
+            }
         )
 
     @register_source_loader("user")
@@ -574,6 +662,34 @@ def register_notification_actions(
     async def _probe_automation(db: Any, automation_id: str) -> bool:
         row = await db.get_automation(automation_id)
         return True if not row else bool(row.get("enabled"))
+
+    @register_source_probe("scheduled_job")
+    async def _probe_scheduled_job(db: Any, scheduled_id: str) -> bool:
+        # Settled: started, cancelled or cleared away, or planned again.
+        row = await scheduled_jobs.get(db, scheduled_id)
+        return row is None or not (
+            row["state"] == scheduled_jobs.FAILED
+            or (row["state"] == scheduled_jobs.PLANNED and row["delay_notice_at"])
+        )
+
+    @register_source_probe("officer_wake")
+    async def _probe_wake(db: Any, automation_id: str) -> bool:
+        from orchestrator.database.repositories import officers
+
+        wake = await db.get_automation(automation_id)
+        if not wake or not wake.get("enabled"):
+            return True
+        async with db.acquire() as conn:
+            worker = await conn.fetchrow(
+                """SELECT enabled FROM automations WHERE project_id = $1
+                     AND officer = $2 AND officer_role = 'worker'""",
+                wake["project_id"],
+                wake["officer"],
+            )
+        if not worker or not worker["enabled"]:
+            return True
+        health = officers.officer_state(wake).get("wake_health") or {}
+        return not (health.get("check_job") or health.get("fire_slot"))
 
     @register_source_probe("user")
     async def _probe_user(db: Any, user_id: str) -> bool:

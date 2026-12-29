@@ -55,6 +55,7 @@ async def db(pg_dsn):
                 id uuid PRIMARY KEY,
                 description text,
                 status text NOT NULL,
+                parent_job_id uuid,
                 context jsonb,
                 created_at timestamptz DEFAULT now(),
                 updated_at timestamptz DEFAULT now()
@@ -132,6 +133,16 @@ async def test_shed_is_repeatable(db):
 
     ctx = await _context(db)
     assert ctx["last_vm"] == PARKED_VM
+
+
+@pytest.mark.asyncio
+async def test_a_job_that_changed_since_it_was_read_keeps_its_record(db):
+    """The clean-up of a job that was cancelled meanwhile still needs it."""
+    assert not await db.shed_workspace_context(JOB, "vm", expected_status="paused")
+    assert (await _context(db))["vm"] == PARKED_VM
+
+    assert await db.shed_workspace_context(JOB, "vm", expected_status="failed")
+    assert (await _context(db))["last_vm"] == PARKED_VM
 
 
 @pytest.mark.asyncio

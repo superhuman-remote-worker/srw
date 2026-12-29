@@ -48,7 +48,7 @@ Run with the repository venv on the k3d-srw cluster, alone: a mutating gate.
 
   .venv/bin/python scripts/k3d-virtual-cloud-folders-gate.py          # plan
   .venv/bin/python scripts/k3d-virtual-cloud-folders-gate.py \\
-      --run --confirm LOCAL-K3D-DISPOSABLE [--model gpt-5-mini] [--json out.json]
+      --run --confirm LOCAL-K3D-DISPOSABLE [--model MODEL] [--json out.json]
   .venv/bin/python scripts/k3d-virtual-cloud-folders-gate.py \\
       --run --confirm LOCAL-K3D-DISPOSABLE --sweep --gate-id vcf-0123456789
 """

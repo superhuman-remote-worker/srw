@@ -794,6 +794,68 @@ class TestRerankerScorer:
             await scorer.score(AssembleRequest(query_text="q"), items)
         assert len(client.calls) == 1
 
+    @staticmethod
+    def _status_error(status, **response):
+        import httpx
+
+        req = httpx.Request("POST", "https://router/v1/rerank")
+        return httpx.HTTPStatusError(
+            f"HTTP {status}",
+            request=req,
+            response=httpx.Response(status, request=req, **response),
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "answer",
+        [
+            {"html": "<html><center><h1>404 Not Found</h1></center>nginx</html>"},
+            {"text": "404 page not found\n"},
+            {},
+        ],
+        ids=["nginx page", "traefik text", "empty"],
+    )
+    async def test_a_404_from_the_proxy_is_transient(self, answer):
+        # The proxy in front of the endpoint answers while its backend
+        # restarts; that must cost the turn its rerank, not fail the job.
+        from agent.services.memory import TransientScorerError
+
+        items = [make_scored("a"), make_scored("b")]
+        client = FakeRerankClient(
+            scores={"a": 0.1, "b": 0.9}, errors=[self._status_error(404, **answer)]
+        )
+        scorer = self._scorer(client, retries=2, retry_backoff=0)
+        out = await scorer.score(AssembleRequest(query_text="q"), items)
+        assert [i.candidate.text for i in out] == ["b", "a"]
+        assert len(client.calls) == 2
+
+        client = FakeRerankClient(error=self._status_error(404, **answer))
+        scorer = self._scorer(client, retries=2, retry_backoff=0)
+        with pytest.raises(TransientScorerError, match="3 attempts"):
+            await scorer.score(AssembleRequest(query_text="q"), items)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "status, answer",
+        [
+            (404, {"json": {"error": {"message": "The model `x` does not exist"}}}),
+            (404, {"json": {"detail": "Not Found"}}),
+            (401, {"html": "<html>Unauthorized</html>"}),
+            (403, {"html": "<html>Forbidden</html>"}),
+        ],
+        ids=["unknown model", "unknown route", "401 page", "403 page"],
+    )
+    async def test_an_answer_from_the_api_stays_structural(self, status, answer):
+        import httpx
+
+        client = FakeRerankClient(error=self._status_error(status, **answer))
+        scorer = self._scorer(client, retries=2, retry_backoff=0)
+        with pytest.raises(httpx.HTTPStatusError):
+            await scorer.score(
+                AssembleRequest(query_text="q"), [make_scored("a"), make_scored("b")]
+            )
+        assert len(client.calls) == 1
+
     @pytest.mark.asyncio
     async def test_short_or_queryless_passthrough(self):
         client = FakeRerankClient()

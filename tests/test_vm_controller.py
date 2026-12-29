@@ -20,6 +20,7 @@ import hashlib
 import json
 import sys
 import types
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -125,6 +126,7 @@ from vm_controller.controller import (  # noqa: E402
     KUBEVIRT_GROUP,
     KUBEVIRT_PLURAL,
     KUBEVIRT_VERSION,
+    KUBEVIRT_VMI_PLURAL,
     LIFECYCLE_NONCE_GC_PAGE_LIMIT,
     VM_NAMESPACE,
     VMController,
@@ -319,6 +321,124 @@ spec:
             "waiting_capacity",
         ]
         assert create_call.call_count == 1
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("cap", [0, 5])
+    async def test_a_create_does_not_wait_for_an_old_vm_to_shut_down(self, cap):
+        """A deleted VM keeps its name until its guest is down, up to 180 s. The
+        create of its next VM gives up at once, makes nothing and holds up no
+        other. The orchestrator asks it again without using an attempt."""
+        from orchestrator.services.dispatch_guards import (
+            VM_CAPACITY_POLL,
+            vm_provisioning_decision,
+        )
+
+        ctrl = _make_controller(headscale_available=True)
+        again = {**SAMPLE_JOB_CONFIG, "job_id": "sleepy"}
+        other = {**SAMPLE_JOB_CONFIG, "job_id": "other"}
+        clock, made = [0.0], {}
+        create_call = ctrl.k8s_client.create_namespaced_custom_object
+        admit = create_call.side_effect
+
+        def shutting_down(name):
+            return name == "agent-vm-sleepy" and clock[0] < 180
+
+        def read(**kwargs):
+            if kwargs["plural"] == KUBEVIRT_PLURAL and shutting_down(kwargs["name"]):
+                metadata = {
+                    "name": kwargs["name"],
+                    "uid": "old-vm",
+                    "deletionTimestamp": "2026-12-24T00:00:00Z",
+                }
+                return {"metadata": metadata}
+            if kwargs["name"] in made:
+                return made[kwargs["name"]]
+            raise _FakeApiException(status=404, body="")
+
+        def create(**kwargs):
+            name = kwargs["body"]["metadata"]["name"]
+            if shutting_down(name):
+                raise _FakeApiException(status=409, body="object is being deleted")
+            made[name] = admit(**kwargs)
+            return made[name]
+
+        async def sleep(seconds):
+            clock[0] += seconds
+
+        ctrl.k8s_client.get_namespaced_custom_object.side_effect = read
+        ctrl.k8s_client.list_namespaced_custom_object.return_value = {"items": []}
+        create_call.side_effect = create
+        with (
+            patch("vm_controller.controller.VM_MAX_CONCURRENT", cap),
+            patch("asyncio.sleep", sleep),
+        ):
+            for _ in range(6):
+                first = await ctrl._do_create(again)
+                assert first["job_id"] == "sleepy"
+                assert first["status"] == "waiting_capacity"
+                # Not the count limit: it names the VM it waits for.
+                assert first["waits_for_vm"] == "agent-vm-sleepy"
+                assert "max_concurrent_vms" not in first
+                assert (
+                    vm_provisioning_decision(
+                        first,
+                        provision_attempts=3,
+                        max_provision_attempts=3,
+                        now=clock[0],
+                        timeout_s=600.0,
+                    )
+                    == VM_CAPACITY_POLL
+                )
+                clock[0] += 30
+            # Nobody waited, and nothing was made for it.
+            assert clock[0] == 180
+            create_call.assert_not_called()
+            ctrl.core_api.create_namespaced_secret.assert_not_called()
+            ctrl.headscale.create_auth_key.assert_not_awaited()
+
+            clock[0] = 10.0
+            waiting, second = await asyncio.gather(
+                ctrl._do_create(again), ctrl._do_create(other)
+            )
+            assert waiting["status"] == "waiting_capacity"
+            assert second["status"] == "created" and clock[0] == 10.0
+
+            clock[0] = 180.0
+            assert (await ctrl._do_create(again))["status"] == "created"
+
+    @pytest.mark.asyncio
+    async def test_a_vm_that_does_not_finish_its_shutdown_is_named_once(self, caplog):
+        ctrl = _make_controller(headscale_available=False)
+        metadata = {"name": "agent-vm-one", "uid": "old-vm"}
+        ctrl.k8s_client.get_namespaced_custom_object.return_value = {
+            "metadata": metadata
+        }
+
+        async def warnings(minutes, uid="old-vm"):
+            asked = datetime.now(timezone.utc) - timedelta(minutes=minutes)
+            metadata["deletionTimestamp"] = asked.strftime("%Y-%m-%dT%H:%M:%SZ")
+            metadata["uid"] = uid
+            caplog.clear()
+            for _ in range(3):
+                wait = await ctrl._capacity_wait("agent-vm-one")
+                assert wait["waits_for_vm"] == "agent-vm-one"
+            return [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+
+        assert await warnings(9) == []
+        [said] = await warnings(11)
+        assert "agent-vm-one" in said and "10 minutes" in said
+        assert await warnings(60) == []
+        assert len(await warnings(11, uid="the-next-one")) == 1
+
+    @pytest.mark.asyncio
+    async def test_a_name_that_cannot_be_read_does_not_stop_a_create(self):
+        """The create itself says when the name is taken."""
+        ctrl = _make_controller(headscale_available=False)
+        ctrl.k8s_client.get_namespaced_custom_object.side_effect = _FakeApiException(
+            status=500, body="etcd"
+        )
+        with patch("vm_controller.controller.VM_MAX_CONCURRENT", 0):
+            assert await ctrl._capacity_wait("agent-vm-one") is None
 
     @pytest.mark.asyncio
     async def test_cloud_init_secret_create_and_delete_calls_core_api(self):
@@ -1521,21 +1641,17 @@ class TestHandleCreate:
     @pytest.mark.asyncio
     async def test_create_vm_conflict_exhausted_retries(self, controller):
         """409 Conflict persisting after all retries publishes 'failed'."""
-
-        def make_conflict():
-            return _FakeApiException(
-                status=409, body="vm agent-vm-test is being deleted"
-            )
-
-        # 13 calls = initial + 12 retries
-        controller.k8s_client.create_namespaced_custom_object.side_effect = [
-            make_conflict() for _ in range(14)
-        ]
+        controller.k8s_client.create_namespaced_custom_object.side_effect = (
+            _FakeApiException(status=409, body="vm agent-vm-test is being deleted")
+        )
 
         msg = make_nats_msg(SAMPLE_JOB_CONFIG)
-        with patch("asyncio.sleep", new_callable=AsyncMock):
+        with patch("asyncio.sleep", new_callable=AsyncMock) as sleep:
             await controller.handle_create(msg)
 
+        # Only a VM whose delete came after the look at its name is waited for
+        # here: the wait holds up every other create.
+        assert sum(call.args[0] for call in sleep.await_args_list) == 60
         payload = json.loads(controller.nc.publish.call_args[0][1].decode())
         assert payload["status"] == "failed"
 
@@ -1563,13 +1679,17 @@ class TestHandleCreate:
         assert payload["status"] == "created"
         assert payload["vm_name"] == f"agent-vm-{SAMPLE_JOB_CONFIG['job_id']}"
         assert payload["vm_uid"] == "existing-vm-uid-002"
-        controller.k8s_client.get_namespaced_custom_object.assert_called_once_with(
-            group=KUBEVIRT_GROUP,
-            version=KUBEVIRT_VERSION,
-            namespace=VM_NAMESPACE,
-            plural=KUBEVIRT_PLURAL,
-            name=f"agent-vm-{SAMPLE_JOB_CONFIG['job_id']}",
-        )
+        # Once before anything is made, and once for the VM that is there.
+        reads = controller.k8s_client.get_namespaced_custom_object.call_args_list
+        asked = [read for read in reads if read.kwargs["plural"] == KUBEVIRT_PLURAL]
+        assert len(asked) == 2
+        assert asked[-1].kwargs == {
+            "group": KUBEVIRT_GROUP,
+            "version": KUBEVIRT_VERSION,
+            "namespace": VM_NAMESPACE,
+            "plural": KUBEVIRT_PLURAL,
+            "name": f"agent-vm-{SAMPLE_JOB_CONFIG['job_id']}",
+        }
 
     @pytest.mark.asyncio
     async def test_create_vm_without_admitted_uid_fails_closed(self, controller):
@@ -2036,7 +2156,7 @@ class TestHandleStatusQuery:
 
     @pytest.mark.asyncio
     async def test_status_query_uses_correct_k8s_coordinates(self, controller):
-        """Status query uses KubeVirt group/version/plural."""
+        """Status query uses KubeVirt and CDI group/version/plural."""
         job_id = "coords-test"
         controller.k8s_client.get_namespaced_custom_object.return_value = {
             "status": {"conditions": [], "printableStatus": "Running"},
@@ -2053,8 +2173,12 @@ class TestHandleStatusQuery:
         assert coordinates == {
             ("kubevirt.io", "v1", "virtualmachines"),
             ("kubevirt.io", "v1", "virtualmachineinstances"),
+            ("cdi.kubevirt.io", "v1beta1", "datavolumes"),
         }
-        assert {call.kwargs["name"] for call in calls} == {f"agent-vm-{job_id}"}
+        assert {call.kwargs["name"] for call in calls} == {
+            f"agent-vm-{job_id}",
+            f"agent-vm-{job_id}-rootdisk",
+        }
 
     @pytest.mark.asyncio
     async def test_status_query_with_extra_fields(self, controller):
@@ -3267,6 +3391,48 @@ class TestPersistentRootdiskEnabled:
         assert "dataVolumeTemplates" not in body["spec"]
 
     @pytest.mark.asyncio
+    async def test_the_next_vm_waits_for_the_one_before_and_takes_its_disk(
+        self, controller
+    ):
+        """A Job whose VM does not answer: the new VM never starts beside the old
+        one, and it gets that disk, not a new one."""
+        disk, before = _dv_phase("Succeeded"), {"stops": True}
+
+        def read(**kwargs):
+            if kwargs["plural"] != KUBEVIRT_PLURAL:
+                return disk(**kwargs)
+            if before["stops"]:
+                asked = "2026-12-24T00:00:00Z"
+                return {"metadata": {"uid": "old-vm", "deletionTimestamp": asked}}
+            raise _FakeApiException(status=404)
+
+        controller.k8s_client.get_namespaced_custom_object.side_effect = read
+        create = controller.k8s_client.create_namespaced_custom_object
+        with patch("vm_controller.controller.VM_PERSISTENT_ROOTDISK", True):
+            waiting = await controller._do_create(SAMPLE_JOB_CONFIG)
+            assert waiting["status"] == "waiting_capacity"
+            assert waiting["waits_for_vm"] == f"agent-vm-{SAMPLE_JOB_CONFIG['job_id']}"
+            create.assert_not_called()
+            controller._acquire_workspace_cleanup_reservation.assert_not_awaited()
+
+            before["stops"] = False
+            made = await controller._do_create(SAMPLE_JOB_CONFIG)
+
+        assert made["status"] == "created"
+        assert not _calls_for(create, CDI_PLURAL)
+        volumes = _vm_create_body(controller)["spec"]["template"]["spec"]["volumes"]
+        [root] = [v for v in volumes if v["name"] == "rootdisk"]
+        assert root["dataVolume"]["name"] == _rootdisk_name(SAMPLE_JOB_CONFIG["job_id"])
+        [taken] = controller._acquire_workspace_cleanup_reservation.await_args_list
+        assert taken.kwargs["source"] == "controller_rootdisk_adopt"
+        assert taken.kwargs["dv_uid"] == "rootdisk-dv-uid"
+        assert (
+            made["rootdisk_pvc_uid"]
+            == taken.kwargs["pvc_uid"]
+            == f"root-pvc-uid-{SAMPLE_JOB_CONFIG['job_id']}"
+        )
+
+    @pytest.mark.asyncio
     async def test_succeeded_rootdisk_adoption_refuses_active_recovery_pin(
         self, controller
     ):
@@ -3333,7 +3499,10 @@ class TestPersistentRootdiskEnabled:
         controller._complete_workspace_cleanup_reservation.assert_not_awaited()
 
     @pytest.mark.asyncio
-    async def test_failed_rootdisk_is_deleted_and_recreated(self, controller):
+    @pytest.mark.parametrize("claim", ["Bound", "Pending"])
+    async def test_failed_rootdisk_is_deleted_and_recreated(self, controller, claim):
+        """The import failed: CDI says so on the claim, which is bound already or,
+        with a volume populator, still waits for its files."""
         owner_id = SAMPLE_JOB_CONFIG["job_id"]
         name = _rootdisk_name(owner_id)
         recreated = False
@@ -3389,7 +3558,13 @@ class TestPersistentRootdiskEnabled:
                             kind="DataVolume", uid=dv_uid, controller=True
                         )
                     ],
-                )
+                    annotations={
+                        "cdi.kubevirt.io/createdForDataVolume": dv_uid,
+                        "cdi.kubevirt.io/storage.pod.phase": "Failed",
+                        "cdi.kubevirt.io/storage.import.fatalError": "true",
+                    },
+                ),
+                status=types.SimpleNamespace(phase=claim),
             )
 
         controller.k8s_client.get_namespaced_custom_object.side_effect = get_object
@@ -3422,6 +3597,173 @@ class TestPersistentRootdiskEnabled:
             ]
             == "recreated"
         )
+
+    @staticmethod
+    def _failed_rootdisk(controller, phase, annotations, volume="Failed"):
+        """A DataVolume that reads Failed, with its claim as given. CDI made that,
+        unless the annotations say something else."""
+        read = controller.core_api.read_namespaced_persistent_volume_claim.side_effect
+        if isinstance(annotations, dict):
+            annotations = {
+                "cdi.kubevirt.io/createdForDataVolume": "rootdisk-dv-uid",
+                **annotations,
+            }
+
+        def claim(**kwargs):
+            value = read(**kwargs)
+            value.metadata.annotations = annotations
+            if phase is not None:
+                value.status = types.SimpleNamespace(phase=phase)
+            return value
+
+        controller.core_api.read_namespaced_persistent_volume_claim.side_effect = claim
+        controller.k8s_client.get_namespaced_custom_object.side_effect = _dv_phase(
+            volume
+        )
+
+    @staticmethod
+    def _nothing_was_changed(controller):
+        controller.k8s_client.delete_namespaced_custom_object.assert_not_called()
+        core = controller.core_api
+        core.delete_namespaced_persistent_volume_claim.assert_not_called()
+        core.create_namespaced_secret.assert_not_called()
+        controller.k8s_client.create_namespaced_custom_object.assert_not_called()
+        controller.coordination_api.create_namespaced_lease.assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("phase", "annotations"),
+        [
+            ("Lost", None),
+            ("Lost", {"cdi.kubevirt.io/storage.pod.phase": "Failed"}),
+            ("Bound", {"cdi.kubevirt.io/storage.populatedFor": "a-rootdisk"}),
+            ("Bound", {"cdi.kubevirt.io/storage.pod.phase": "Succeeded"}),
+            ("Bound", {"cdi.kubevirt.io/clonePhase": "Succeeded"}),
+            (None, None),
+            ("", {"cdi.kubevirt.io/storage.pod.phase": "Failed"}),
+            ("Bound", "unreadable"),
+            # An operator put it there: CDI did not make it for this DataVolume.
+            ("Bound", None),
+            ("Bound", {"cdi.kubevirt.io/createdForDataVolume": "the-dv-before"}),
+        ],
+    )
+    async def test_a_failed_rootdisk_that_was_used_is_not_replaced(
+        self, controller, phase, annotations
+    ):
+        """CDI also calls a finished disk Failed, when its volume is lost. So does
+        a claim that cannot say how it stands: then nobody knows, and it stays."""
+        self._failed_rootdisk(controller, phase, annotations)
+
+        with patch("vm_controller.controller.VM_PERSISTENT_ROOTDISK", True):
+            with pytest.raises(RuntimeError, match="^The disk of this VM can't be"):
+                await controller._do_create(SAMPLE_JOB_CONFIG)
+
+        self._nothing_was_changed(controller)
+        # Nor is anything left open that End or Delete would have to wait for.
+        controller._acquire_workspace_cleanup_reservation.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("volume", ["Succeeded", "ImportInProgress"])
+    async def test_a_rootdisk_whose_volume_is_lost_is_not_adopted(
+        self, controller, volume
+    ):
+        """CDI leaves the DataVolume of an imported disk as it was."""
+        marks = {"cdi.kubevirt.io/storage.pod.phase": "Succeeded"}
+        self._failed_rootdisk(controller, "Lost", marks, volume)
+
+        with patch("vm_controller.controller.VM_PERSISTENT_ROOTDISK", True):
+            with pytest.raises(RuntimeError, match="^The disk of this VM can't be"):
+                await controller._do_create(SAMPLE_JOB_CONFIG)
+
+        self._nothing_was_changed(controller)
+        controller._acquire_workspace_cleanup_reservation.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("claim", ["Bound", "Pending", "", None])
+    async def test_a_rootdisk_whose_claim_is_not_lost_is_adopted(
+        self, controller, claim
+    ):
+        self._failed_rootdisk(controller, claim, None, "Succeeded")
+
+        with patch("vm_controller.controller.VM_PERSISTENT_ROOTDISK", True):
+            result = await controller._do_create(SAMPLE_JOB_CONFIG)
+
+        assert result["status"] == "created"
+
+    @pytest.mark.asyncio
+    async def test_a_rootdisk_the_orchestrator_calls_used_is_not_replaced(
+        self, controller
+    ):
+        """The claim looks like that of a failed import, but a VM was ready on it."""
+        self._failed_rootdisk(
+            controller, "Bound", {"cdi.kubevirt.io/storage.pod.phase": "Failed"}
+        )
+        controller._acquire_workspace_cleanup_reservation = (
+            VMController._acquire_workspace_cleanup_reservation.__get__(controller)
+        )
+        controller._workspace_cleanup_authority_request = AsyncMock(
+            return_value={"allowed": False, "reason": "disk_unusable"}
+        )
+
+        with patch("vm_controller.controller.VM_PERSISTENT_ROOTDISK", True):
+            with pytest.raises(RuntimeError, match="^The disk of this VM can't be"):
+                await controller._do_create(SAMPLE_JOB_CONFIG)
+
+        self._nothing_was_changed(controller)
+
+    @pytest.mark.asyncio
+    async def test_the_answer_says_why_a_used_rootdisk_is_not_replaced(
+        self, controller
+    ):
+        self._failed_rootdisk(controller, "Lost", None)
+        request = MagicMock()
+        request.json = AsyncMock(
+            return_value=sign_payload(
+                {**SAMPLE_JOB_CONFIG, "provision_generation": PROVISION_GENERATION},
+                direction="request",
+                operation="create",
+                secret=LIFECYCLE_SECRET,
+            )
+        )
+        with (
+            patch("vm_controller.controller.VM_PERSISTENT_ROOTDISK", True),
+            patch("vm_controller.controller.LIFECYCLE_HMAC_SECRET", LIFECYCLE_SECRET),
+        ):
+            response = await controller.http_create(request)
+
+        answer = json.loads(response.body)
+        assert (response.status, answer["status"]) == (500, "failed")
+        assert answer["error_code"] == "disk_unusable"
+        assert answer["error"] == (
+            "The disk of this VM can't be used. It may still hold files, so it was "
+            "not replaced. An operator has to look at it before the VM can start."
+        )
+
+    @pytest.mark.asyncio
+    async def test_a_recreation_left_open_does_not_take_a_used_rootdisk(
+        self, controller
+    ):
+        """An older controller asked for it and stopped before the delete."""
+        self._failed_rootdisk(controller, "Lost", None)
+        lease = _cleanup_carrier_lease(
+            source="controller_failed_dv_recreate",
+            outcome="recreated",
+            generation="legacy",
+            old_dv_uid="rootdisk-dv-uid",
+            old_pvc_uid=f"root-pvc-uid-{SAMPLE_JOB_CONFIG['job_id']}",
+        )
+        controller.coordination_api.list_namespaced_lease.return_value = {
+            "items": [lease]
+        }
+        controller.coordination_api.read_namespaced_lease.return_value = lease
+
+        # The background pass, and then the next start.
+        await controller._reconcile_workspace_cleanup_carriers()
+        with patch("vm_controller.controller.VM_PERSISTENT_ROOTDISK", True):
+            with pytest.raises(RuntimeError, match="^The disk of this VM can't be"):
+                await controller._do_create(SAMPLE_JOB_CONFIG)
+
+        self._nothing_was_changed(controller)
 
     @pytest.mark.asyncio
     async def test_in_progress_rootdisk_is_adopted(self, controller):
@@ -4309,7 +4651,9 @@ class TestGcRootdisks:
                 "uid": f"dv-uid-{name}",
                 "labels": {
                     "srw.io/rootdisk": "true",
-                    "srw.io/owner-kind": "job",
+                    "srw.io/owner-kind": (
+                        "thread" if name.startswith("agent-vm-thread-") else "job"
+                    ),
                     "srw.io/owner-id": name[len("agent-vm-") : -len("-rootdisk")],
                 },
                 "creationTimestamp": ts.strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -4428,6 +4772,37 @@ class TestGcRootdisks:
             ]
             == "deleted"
         )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("owner", "reason"),
+        [("j1", "disk_not_saved"), ("thread-1", "session_not_deleted")],
+    )
+    async def test_a_disk_the_orchestrator_refuses_stays(
+        self, controller, caplog, owner, reason
+    ):
+        """The files of an ended Job that nobody could save, or the disk of a
+        Session that still exists. One line in each pass, and no lease that
+        another loop would go on with."""
+        self._wire(controller, [self._dv(f"agent-vm-{owner}-rootdisk", 100)], [])
+        controller._acquire_workspace_cleanup_reservation = (
+            VMController._acquire_workspace_cleanup_reservation.__get__(controller)
+        )
+        controller._workspace_cleanup_authority_request = AsyncMock(
+            return_value={"allowed": False, "reason": reason}
+        )
+        with (
+            patch("vm_controller.controller.VM_ROOTDISK_ORPHAN_HOURS", 72),
+            caplog.at_level("INFO"),
+        ):
+            await controller._gc_rootdisks()
+
+        assert not _calls_for(
+            controller.k8s_client.delete_namespaced_custom_object, CDI_PLURAL
+        )
+        controller.coordination_api.create_namespaced_lease.assert_not_called()
+        [line] = [r.getMessage() for r in caplog.records if "rootdisk GC" in r.message]
+        assert f"agent-vm-{owner}-rootdisk" in line and reason in line
 
     @pytest.mark.asyncio
     async def test_pin_authority_failure_aborts_orphan_gc(self, controller):
@@ -5012,6 +5387,662 @@ class TestLifecycleIdentityGeneration:
             job_id, PROVISION_GENERATION, exact_absence=True
         )
         assert status["runtime_absence_known"] is False
+
+    @pytest.mark.asyncio
+    async def test_exact_absence_reports_how_the_guest_stopped(self, controller):
+        job_id = SAMPLE_JOB_CONFIG["job_id"]
+        # The phase of the machine. None: it is gone, and the VM with it.
+        machine = {"phase": "Running"}
+
+        def read(**kwargs):
+            if machine["phase"] is None:
+                raise _FakeApiException(404)
+            if kwargs["plural"] == "virtualmachineinstances":
+                return {"metadata": {"uid": "vmi-uid"}, "status": dict(machine)}
+            return {
+                "metadata": {
+                    "name": f"agent-vm-{job_id}",
+                    "uid": "admitted-vm-uid-001",
+                    "annotations": {
+                        "srw.io/provision-generation": PROVISION_GENERATION
+                    },
+                }
+            }
+
+        async def said(ctrl, generation=PROVISION_GENERATION):
+            answer = await ctrl._do_status(job_id, generation, exact_absence=True)
+            assert answer["status"] == "not_found"
+            return answer["guest_stop"]
+
+        controller.k8s_client.get_namespaced_custom_object.side_effect = read
+        controller.k8s_client.delete_namespaced_custom_object.side_effect = (
+            lambda **_kwargs: machine.update(phase="Failed")
+        )
+        await controller._do_delete(job_id, provision_generation=PROVISION_GENERATION)
+        for _ in range(5):
+            await asyncio.sleep(0)
+        machine["phase"] = None
+
+        assert await said(controller) == "killed"
+        other = "99999999-9999-4999-8999-999999999999"
+        assert await said(controller, other) == "unknown"
+        # A controller that was restarted has seen nothing.
+        controller._guest_stop_observer = None
+        assert await said(controller) == "unknown"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("spec", "grace_s"),
+        [({"terminationGracePeriodSeconds": 180}, 180), ({}, 30)],
+        ids=["180", "made_before"],
+    )
+    async def test_delete_starts_the_watch_before_the_delete_call(
+        self, controller, spec, grace_s
+    ):
+        job_id = SAMPLE_JOB_CONFIG["job_id"]
+        name = f"agent-vm-{job_id}"
+        calls = []
+
+        def read(**kwargs):
+            if kwargs["plural"] == "virtualmachineinstances":
+                return {"metadata": {"name": name, "uid": "vmi-uid"}, "spec": spec}
+            return {
+                "metadata": {
+                    "name": name,
+                    "uid": "admitted-vm-uid-001",
+                    "annotations": {
+                        "srw.io/provision-generation": PROVISION_GENERATION
+                    },
+                }
+            }
+
+        controller.k8s_client.get_namespaced_custom_object.side_effect = read
+        controller.k8s_client.delete_namespaced_custom_object.side_effect = (
+            lambda **_kwargs: calls.append("delete")
+        )
+        controller._guest_stop_observer = MagicMock()
+        controller._guest_stop_observer.watch.side_effect = lambda **watched: (
+            calls.append(watched)
+        )
+
+        deleted = await controller._do_delete(
+            job_id, provision_generation=PROVISION_GENERATION
+        )
+
+        assert deleted["status"] == "deleted"
+        assert calls == [
+            {
+                "name": name,
+                "generation": PROVISION_GENERATION,
+                "vmi_uid": "vmi-uid",
+                "grace_s": grace_s,
+            },
+            "delete",
+        ]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("status", [404, 500])
+    async def test_delete_goes_on_when_the_machine_cannot_be_read(
+        self, controller, status
+    ):
+        """It is a record. Nothing may wait for it or fail with it."""
+        job_id = SAMPLE_JOB_CONFIG["job_id"]
+
+        def read(**kwargs):
+            if kwargs["plural"] == "virtualmachineinstances":
+                raise _FakeApiException(status)
+            return {
+                "metadata": {
+                    "name": f"agent-vm-{job_id}",
+                    "uid": "admitted-vm-uid-001",
+                    "annotations": {
+                        "srw.io/provision-generation": PROVISION_GENERATION
+                    },
+                }
+            }
+
+        controller.k8s_client.get_namespaced_custom_object.side_effect = read
+        controller._guest_stop_observer = MagicMock()
+
+        deleted = await controller._do_delete(
+            job_id, provision_generation=PROVISION_GENERATION
+        )
+
+        assert deleted["status"] == "deleted"
+        controller.k8s_client.delete_namespaced_custom_object.assert_called_once()
+        controller._guest_stop_observer.watch.assert_not_called()
+
+    @staticmethod
+    def _node(uid="node-uid-a", ready="True", since=None):
+        return types.SimpleNamespace(
+            metadata=types.SimpleNamespace(uid=uid),
+            status=types.SimpleNamespace(
+                conditions=[
+                    types.SimpleNamespace(
+                        type="MemoryPressure", status="False", last_transition_time=None
+                    ),
+                    types.SimpleNamespace(
+                        type="Ready", status=ready, last_transition_time=since
+                    ),
+                ]
+            ),
+        )
+
+    @staticmethod
+    def _launchers(*nodes):
+        return types.SimpleNamespace(
+            items=[
+                types.SimpleNamespace(
+                    metadata=types.SimpleNamespace(uid="launcher-uid"),
+                    spec=types.SimpleNamespace(node_name=node),
+                )
+                for node in nodes
+            ]
+        )
+
+    @pytest.mark.asyncio
+    async def test_status_names_the_launcher_node(self, controller, caplog):
+        job_id = SAMPLE_JOB_CONFIG["job_id"]
+        controller.k8s_client.get_namespaced_custom_object.return_value = {
+            "metadata": {"name": f"agent-vm-{job_id}", "uid": "admitted-vm-uid-001"},
+            "spec": {"terminationGracePeriodSeconds": 180},
+            "status": {"printableStatus": "Running", "activePods": {"pod-uid": "x"}},
+        }
+        controller.core_api.read_node.return_value = self._node()
+        # CDI made its claim: nothing else is worth a line here.
+        read = controller.core_api.read_namespaced_persistent_volume_claim.side_effect
+
+        def claim(**kwargs):
+            found = read(**kwargs)
+            found.metadata.annotations = {
+                "cdi.kubevirt.io/createdForDataVolume": "admitted-vm-uid-001"
+            }
+            return found
+
+        controller.core_api.read_namespaced_persistent_volume_claim.side_effect = claim
+        caplog.set_level("WARNING")
+
+        async def status(*nodes, **kwargs):
+            controller.core_api.list_namespaced_pod.return_value = self._launchers(
+                *nodes
+            )
+            return await controller._do_status(job_id, PROVISION_GENERATION, **kwargs)
+
+        named = await status("node-a", exact_absence=True)
+        assert named["launcher_node"] == {"name": "node-a", "uid": "node-uid-a"}
+        assert named["shutdown_grace_s"] == 180
+        controller.core_api.read_node.assert_called_once_with(name="node-a")
+        controller.core_api.list_namespaced_pod.assert_called_once_with(
+            namespace=VM_NAMESPACE,
+            label_selector=f"vm.kubevirt.io/name=agent-vm-{job_id}",
+        )
+
+        # No launcher, not scheduled yet, on two nodes, or a node without a UID.
+        for nodes in ((), (None,), ("node-a", "node-b")):
+            assert "launcher_node" not in await status(*nodes, exact_absence=True)
+        controller.core_api.read_node.return_value = self._node(uid=None)
+        assert "launcher_node" not in await status("node-a", exact_absence=True)
+        assert caplog.text == ""
+        controller.core_api.read_node.side_effect = _FakeApiException(403)
+        assert "launcher_node" not in await status("node-a", exact_absence=True)
+        assert f"agent-vm-{job_id}" in caplog.text
+
+        # The ordinary status poll names it too: once the machine is gone,
+        # nothing else can.
+        controller.core_api.read_node.reset_mock(side_effect=True)
+        controller.core_api.read_node.return_value = self._node()
+        polled = await status("node-a")
+        assert polled["launcher_node"] == {"name": "node-a", "uid": "node-uid-a"}
+        assert not {"vmi_absent", "launcher_absent"} & set(polled)
+        # A poll every few seconds does not fill the log.
+        caplog.clear()
+        controller.core_api.read_node.side_effect = _FakeApiException(403)
+        assert "launcher_node" not in await status("node-a")
+        assert caplog.text == ""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("exact_absence", [False, True])
+    @pytest.mark.parametrize(
+        ("phase", "nodes", "unscheduled"),
+        [
+            # KubeVirt has not made the launcher Pod yet.
+            (None, (), True),
+            ("Pending", (), True),
+            # The Pod waits for a node.
+            ("Scheduling", (None,), True),
+            ("Scheduling", (None, None), True),
+            # The Pod of a machine that had one is gone: it was forced away.
+            ("Scheduling", (), False),
+            ("Running", (), False),
+            ("Scheduling", ("node-a",), False),
+            ("Running", ("node-a", None), False),
+        ],
+    )
+    async def test_status_says_that_the_launcher_has_no_node_yet(
+        self, controller, exact_absence, phase, nodes, unscheduled
+    ):
+        job_id = SAMPLE_JOB_CONFIG["job_id"]
+
+        def read(**kwargs):
+            return {
+                "metadata": {
+                    "name": f"agent-vm-{job_id}",
+                    "uid": "admitted-vm-uid-001",
+                },
+                "spec": {},
+                "status": {"phase": phase}
+                if kwargs["plural"] == "virtualmachineinstances"
+                else {"created": True},
+            }
+
+        controller.k8s_client.get_namespaced_custom_object.side_effect = read
+        controller.core_api.list_namespaced_pod.return_value = self._launchers(*nodes)
+        controller.core_api.read_node.return_value = self._node()
+
+        status = await controller._do_status(
+            job_id, PROVISION_GENERATION, exact_absence=exact_absence
+        )
+
+        assert status.get("launcher_unscheduled", False) is unscheduled
+
+    @pytest.mark.asyncio
+    async def test_status_of_a_vm_without_its_machine(self, controller):
+        """The guest switched itself off. The VM object stays."""
+        job_id = SAMPLE_JOB_CONFIG["job_id"]
+        vm = {
+            "metadata": {"name": f"agent-vm-{job_id}", "uid": "admitted-vm-uid-001"},
+            "spec": {},
+            "status": {"runStrategy": "RerunOnFailure"},
+        }
+
+        def read(**kwargs):
+            if kwargs["plural"] == "virtualmachines":
+                return vm
+            raise _FakeApiException(404)
+
+        controller.k8s_client.get_namespaced_custom_object.side_effect = read
+        controller.core_api.read_node.return_value = self._node(
+            since=datetime.now(timezone.utc) - timedelta(seconds=400)
+        )
+
+        async def status(*nodes, **kwargs):
+            controller.core_api.list_namespaced_pod.return_value = self._launchers(
+                *nodes
+            )
+            return await controller._do_status(
+                job_id, PROVISION_GENERATION, exact_absence=True, **kwargs
+            )
+
+        asked = {"launcher_node": {"name": "node-a", "uid": "node-uid-a"}}
+        gone = await status(**asked)
+        assert gone["vmi_absent"] is True and gone["launcher_absent"] is True
+        assert gone["launcher_node_ready_for_s"] == pytest.approx(400, abs=2)
+        assert not {"launcher_node", "launcher_unscheduled"} & set(gone)
+        assert "launcher_node_ready_for_s" not in await status()
+
+        # Its launcher is still there.
+        ending = await status("node-a", **asked)
+        assert ending["vmi_absent"] is True and ending["launcher_absent"] is False
+        # Its node may have been lost meanwhile, so that is said here too.
+        assert ending["launcher_node_ready_for_s"] == pytest.approx(400, abs=2)
+        assert ending["launcher_node"] == {"name": "node-a", "uid": "node-uid-a"}
+
+        # A list that cannot be read is not an absence.
+        controller.core_api.list_namespaced_pod.side_effect = _FakeApiException(500)
+        unread = await controller._do_status(
+            job_id, PROVISION_GENERATION, exact_absence=True
+        )
+        assert unread["launcher_absent"] is False
+
+    @pytest.mark.asyncio
+    async def test_absent_status_names_the_node_of_a_launcher_that_remains(
+        self, controller
+    ):
+        job_id = SAMPLE_JOB_CONFIG["job_id"]
+        controller.k8s_client.get_namespaced_custom_object.side_effect = (
+            _FakeApiException(404)
+        )
+        controller.core_api.list_namespaced_pod.return_value = self._launchers("node-a")
+        controller.core_api.read_node.return_value = self._node()
+
+        status = await controller._do_status(
+            job_id, PROVISION_GENERATION, exact_absence=True
+        )
+
+        assert status["launcher_absent"] is False
+        assert status["launcher_node"] == {"name": "node-a", "uid": "node-uid-a"}
+        # A Pod without an owner or a time says neither.
+        assert not {"launcher_vmi_uid", "launcher_created_at"} & set(status)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("vm", ["there", "gone"])
+    @pytest.mark.parametrize("machine", ["there", "gone"])
+    async def test_status_says_which_machine_a_launcher_is_of_and_since_when(
+        self, controller, vm, machine
+    ):
+        """Two answers can arrive in the wrong order. These settle it."""
+        from datetime import datetime, timedelta, timezone
+
+        from vm_controller.controller import KUBEVIRT_VMI_PLURAL
+
+        job_id = SAMPLE_JOB_CONFIG["job_id"]
+        name = f"agent-vm-{job_id}"
+
+        def read(plural, **_kwargs):
+            if (machine if plural == KUBEVIRT_VMI_PLURAL else vm) == "gone":
+                raise _FakeApiException(404)
+            uid = "vmi-uid" if plural == KUBEVIRT_VMI_PLURAL else "admitted-vm-uid-001"
+            return {
+                "metadata": {
+                    "name": name,
+                    "uid": uid,
+                    "creationTimestamp": "2026-12-23T10:00:00Z",
+                },
+                "spec": {},
+                "status": {},
+            }
+
+        controller.k8s_client.get_namespaced_custom_object.side_effect = read
+        made = datetime(2026, 12, 23, 10, 0, 1, tzinfo=timezone.utc)
+        pods = self._launchers("node-a", "node-a")
+        for number, pod in enumerate(pods.items):
+            pod.metadata.creation_timestamp = made + timedelta(seconds=number)
+            pod.metadata.owner_references = [
+                types.SimpleNamespace(
+                    kind="VirtualMachineInstance", uid="vmi-uid", controller=True
+                )
+            ]
+        controller.core_api.list_namespaced_pod.return_value = pods
+        controller.core_api.read_node.return_value = self._node()
+
+        async def status():
+            return await controller._do_status(
+                job_id, PROVISION_GENERATION, exact_absence=True
+            )
+
+        answer = await status()
+        there = machine == "there"
+        assert answer.get("vmi_uid") == ("vmi-uid" if there else None)
+        assert answer.get("vmi_created_at") == (
+            "2026-12-23T10:00:00Z" if there else None
+        )
+        assert answer["launcher_vmi_uid"] == "vmi-uid"
+        assert answer["launcher_created_at"] == "2026-12-23T10:00:02Z"
+
+        # Pods of two machines on one node: only the newest time is sure.
+        pods.items[0].metadata.owner_references[0].uid = "another-vmi"
+        answer = await status()
+        assert "launcher_vmi_uid" not in answer
+        assert answer["launcher_created_at"] == "2026-12-23T10:00:02Z"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("spec", "outlives"),
+        [
+            ({}, True),
+            ({"dataVolumeTemplates": []}, True),
+            ({"dataVolumeTemplates": [{"metadata": {"name": "disk"}}]}, False),
+            (None, None),
+        ],
+        ids=["standalone", "empty", "owned", "unreadable"],
+    )
+    async def test_status_says_whether_the_disk_outlives_the_vm(
+        self, controller, spec, outlives
+    ):
+        assert await self._outlives(controller, spec=spec) is outlives
+
+    async def _outlives(self, controller, *, spec, volume=None, claim=None):
+        """What the status says. ``volume`` and ``claim``: what is different about
+        the metadata of the DataVolume and its claim, or what reading them gives."""
+        job_id = SAMPLE_JOB_CONFIG["job_id"]
+        vm = {
+            "metadata": {"name": f"agent-vm-{job_id}", "uid": "admitted-vm-uid-001"},
+            "status": {"printableStatus": "Running", "created": True},
+            **({} if spec is None else {"spec": spec}),
+        }
+
+        def disk(uid, change):
+            if isinstance(change, Exception):
+                raise change
+            return {
+                "metadata": {
+                    "name": f"agent-vm-{job_id}-rootdisk",
+                    "uid": uid,
+                    "labels": {"srw.io/owner-kind": "job", "srw.io/owner-id": job_id},
+                    **(change or {}),
+                }
+            }
+
+        controller.k8s_client.get_namespaced_custom_object.side_effect = lambda **kw: (
+            disk("dv-uid", volume) if kw["plural"] == CDI_PLURAL else vm
+        )
+        controller.core_api.read_namespaced_persistent_volume_claim.side_effect = (
+            lambda **kw: disk("pvc-uid", claim)
+        )
+        controller.core_api.list_namespaced_pod.return_value = self._launchers()
+        status = await controller._do_status(
+            job_id, PROVISION_GENERATION, exact_absence=True
+        )
+        return status["rootdisk_outlives_vm"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("which", ["volume", "claim"])
+    @pytest.mark.parametrize(
+        ("what", "outlives"),
+        [
+            (
+                {
+                    "ownerReferences": [
+                        {"kind": "DataVolume", "uid": "dv-uid", "controller": True}
+                    ]
+                },
+                True,
+            ),
+            (
+                {
+                    "ownerReferences": [
+                        {"kind": "VirtualMachine", "uid": "admitted-vm-uid-001"}
+                    ]
+                },
+                False,
+            ),
+            ({"deletionTimestamp": "2026-12-24T00:00:00Z"}, False),
+            # No answer: the next read may say that it stays.
+            (_FakeApiException(status=500, body="etcd"), None),
+            (RuntimeError("no answer"), None),
+            # Nothing is there that could go with the VM.
+            (_FakeApiException(status=404, body=""), True),
+        ],
+        ids=["another_owner", "vm_owns_it", "being_deleted", "error", "lost", "gone"],
+    )
+    async def test_what_the_status_says_about_a_disk_and_its_vm(
+        self, controller, which, what, outlives
+    ):
+        """The VM's own template is not the only way to lose the disk with it."""
+        assert (await self._outlives(controller, spec={}, **{which: what})) is outlives
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("vm_status", "ran_before"),
+        [
+            ({}, False),
+            ({"created": False}, False),
+            # KubeVirt keeps this from the first start on. ``created`` only says
+            # whether a machine exists now.
+            ({"created": False, "runStrategy": "RerunOnFailure"}, True),
+        ],
+        ids=["no_status", "new", "ran"],
+    )
+    async def test_status_tells_a_vm_that_ran_from_a_new_one(
+        self, controller, vm_status, ran_before
+    ):
+        job_id = SAMPLE_JOB_CONFIG["job_id"]
+        vm = {
+            "metadata": {"name": f"agent-vm-{job_id}", "uid": "admitted-vm-uid-001"},
+            "spec": {"runStrategy": "RerunOnFailure"},
+            "status": vm_status,
+        }
+
+        def read(**kwargs):
+            if kwargs["plural"] == "virtualmachines":
+                return vm
+            raise _FakeApiException(404)
+
+        controller.k8s_client.get_namespaced_custom_object.side_effect = read
+        controller.core_api.list_namespaced_pod.return_value = self._launchers()
+
+        status = await controller._do_status(
+            job_id, PROVISION_GENERATION, exact_absence=True
+        )
+
+        assert status["credential_runtime_started"] is False
+        assert status["ran_before"] is ran_before
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("node", "expected"),
+        [
+            ({"since": 400}, 400),
+            ({"since": 400, "wire": True}, 400),
+            ({"since": 10}, 10),
+            ({"since": 400, "ready": "False"}, 0),
+            ({"since": 400, "ready": "Unknown"}, 0),
+            # 0 says "not Ready". Its clock may be ahead of the controller's.
+            ({"since": 0}, 1),
+            ({"since": -30}, 1),
+            # Removed from the cluster: only the cluster's own answer says so.
+            ({"since": 400, "uid": "node-uid-b"}, "removed"),
+            (404, "removed"),
+            ({"since": 400, "uid": None}, None),
+            ({"since": None}, None),
+            (403, None),
+            (500, None),
+            (TimeoutError(), None),
+        ],
+        ids=[
+            "ready",
+            "ready_wire",
+            "just_back",
+            "not_ready",
+            "unknown",
+            "now",
+            "ahead",
+            "other_uid",
+            "404",
+            "no_uid",
+            "no_time",
+            "403",
+            "500",
+            "timeout",
+        ],
+    )
+    async def test_absent_status_says_how_long_that_node_is_ready(
+        self, controller, node, expected, caplog
+    ):
+        job_id = SAMPLE_JOB_CONFIG["job_id"]
+        controller.k8s_client.get_namespaced_custom_object.side_effect = (
+            _FakeApiException(404)
+        )
+        controller.core_api.list_namespaced_pod.return_value = self._launchers()
+        if not isinstance(node, dict):
+            controller.core_api.read_node.side_effect = (
+                _FakeApiException(node) if isinstance(node, int) else node
+            )
+        else:
+            since = node["since"]
+            if since is not None:
+                since = datetime.now(timezone.utc) - timedelta(seconds=since)
+                if node.get("wire"):
+                    since = since.isoformat().replace("+00:00", "Z")
+            controller.core_api.read_node.return_value = self._node(
+                uid=node.get("uid", "node-uid-a"),
+                ready=node.get("ready", "True"),
+                since=since,
+            )
+
+        status = await controller._do_status(
+            job_id,
+            PROVISION_GENERATION,
+            exact_absence=True,
+            launcher_node={"name": "node-a", "uid": "node-uid-a"},
+        )
+
+        assert status["status"] == "not_found"
+        assert status.get("launcher_node_removed", False) is (expected == "removed")
+        if isinstance(expected, int):
+            ready_for_s = status["launcher_node_ready_for_s"]
+            assert type(ready_for_s) is int
+            assert ready_for_s == pytest.approx(expected, abs=2)
+            assert (ready_for_s == 0) is (expected == 0)
+        else:
+            assert "launcher_node_ready_for_s" not in status
+        # An operator has to give the permission: waiting does not help.
+        assert ('lacks the permission "get" on "nodes"' in caplog.text) is (node == 403)
+        unasked = await controller._do_status(
+            job_id, PROVISION_GENERATION, exact_absence=True
+        )
+        assert not {"launcher_node_ready_for_s", "launcher_node_removed"} & set(unasked)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("transport", ["http", "nats"])
+    async def test_launcher_node_is_part_of_the_signed_request(
+        self, controller, transport
+    ):
+        from orchestrator.services.vm_provisioner import _http_lifecycle_query
+
+        job_id = SAMPLE_JOB_CONFIG["job_id"]
+        node = {"name": "node-a", "uid": "node-uid-a"}
+        controller._do_status = AsyncMock(
+            return_value={"job_id": job_id, "status": "not_found"}
+        )
+
+        async def ask(sent, signed=node):
+            """Whether the controller answered a request signed for ``signed``."""
+            controller._do_status.reset_mock()
+            encoded = json.dumps(sent, sort_keys=True, separators=(",", ":"))
+            payload = {
+                "job_id": job_id,
+                "provision_generation": PROVISION_GENERATION,
+                "exact_absence": True,
+            }
+            if transport == "nats":
+                request = sign_payload(
+                    {**payload, "launcher_node": signed},
+                    direction="request",
+                    operation="status",
+                    secret=LIFECYCLE_SECRET,
+                )
+                request["launcher_node"] = sent
+                await controller.handle_status_query(
+                    make_nats_msg(request, reply="reply.node")
+                )
+                return controller._do_status.await_count == 1
+            query = {
+                "provision_generation": PROVISION_GENERATION,
+                "exact_absence": "true",
+                "launcher_node": encoded,
+                **_http_lifecycle_query(
+                    {
+                        **payload,
+                        "launcher_node": json.dumps(
+                            signed, sort_keys=True, separators=(",", ":")
+                        ),
+                    },
+                    operation="status",
+                    secret=LIFECYCLE_SECRET,
+                ),
+            }
+            response = await controller.http_status(
+                types.SimpleNamespace(match_info={"job_id": job_id}, query=query)
+            )
+            assert response.status in {200, 401}
+            return response.status == 200
+
+        with patch("vm_controller.controller.LIFECYCLE_HMAC_SECRET", LIFECYCLE_SECRET):
+            assert await ask(node)
+            assert controller._do_status.await_args.kwargs["launcher_node"] == node
+            assert not await ask({**node, "uid": "node-uid-b"})
+            controller._do_status.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_signed_exact_absence_can_prove_released_retained_pvc(
@@ -6570,6 +7601,41 @@ class TestWorkspaceRecoveryControllerEvidence:
         controller.k8s_client.delete_namespaced_custom_object.assert_not_called()
 
     @pytest.mark.asyncio
+    async def test_real_sdk_native_sidecar_stop_observation_is_stopped(
+        self, controller
+    ):
+        pod = self.wire(controller, terminal=True)
+        for owner in pod["metadata"]["ownerReferences"]:
+            owner.update(apiVersion="kubevirt.io/v1", name="test-vmi")
+        for container in pod["spec"]["containers"]:
+            for mount in container.get("volumeMounts", []):
+                mount["mountPath"] = "/rootdisk"
+        for status in pod["status"]["containerStatuses"]:
+            status.update(image="test-image", imageID="test-image-id", ready=False)
+            status["state"]["terminated"]["exitCode"] = 0
+        pod["spec"]["initContainers"] = [pod["spec"]["containers"].pop()]
+        pod["spec"]["initContainers"][0]["restartPolicy"] = "Always"
+        pod["status"]["initContainerStatuses"] = [
+            pod["status"]["containerStatuses"].pop()
+        ]
+        controller.core_api.list_namespaced_pod.return_value = (
+            KubernetesApiClient()._ApiClient__deserialize(  # noqa: SLF001
+                {"items": [pod]}, "V1PodList"
+            )
+        )
+
+        observed = await controller._do_observe_workspace_recovery(self.identity())
+
+        assert observed["prior_runtime"] == "stopped"
+        assert observed["stop_evidence"]["launcher_uid"] == self.OLD_POD_UID
+        assert {
+            (item["kind"], item["name"])
+            for item in observed["stop_evidence"]["containers"]
+        } == {("regular", "compute"), ("init", "guest-console-log")}
+        controller.k8s_client.create_namespaced_custom_object.assert_not_called()
+        controller.k8s_client.delete_namespaced_custom_object.assert_not_called()
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize("ephemeral_status", ["running", "missing"])
     async def test_unproven_ephemeral_container_cannot_mint_launcher_stop_evidence(
         self, controller, ephemeral_status
@@ -6687,6 +7753,168 @@ class TestWorkspaceRecoveryControllerEvidence:
 
         assert observed["prior_runtime"] != "stopped"
         assert observed["stop_evidence"] == "unknown"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "runtime_shape",
+        ["absent", "old_launcher", "terminal_old_launcher", "vmi_without_launcher"],
+    )
+    @pytest.mark.parametrize("trusted_receipt", [False, True])
+    async def test_missing_runtime_preserves_identity_without_proving_stop(
+        self, controller, runtime_shape, trusted_receipt
+    ):
+        from datetime import datetime, timedelta, timezone
+        from uuid import uuid4
+
+        from orchestrator.services.vm_workspace_recovery import (
+            VMWorkspaceRecoveryService,
+        )
+        from orchestrator.services.vm_workspace_recovery_store import RecoveryClaim
+        from shared.workspace_recovery import WorkspaceRecoveryCode
+
+        self.wire(controller, terminal=runtime_shape == "terminal_old_launcher")
+        get_object = controller.k8s_client.get_namespaced_custom_object.side_effect
+
+        def read_object(**kwargs):
+            if (
+                kwargs["plural"] == KUBEVIRT_VMI_PLURAL
+                and runtime_shape != "vmi_without_launcher"
+            ):
+                raise KubernetesApiException(status=404)
+            return get_object(**kwargs)
+
+        controller.k8s_client.get_namespaced_custom_object.side_effect = read_object
+        if runtime_shape in {"absent", "vmi_without_launcher"}:
+            controller.core_api.list_namespaced_pod.return_value = (
+                types.SimpleNamespace(items=[])
+            )
+
+        observed = await controller._do_observe_workspace_recovery(self.identity())
+
+        assert observed["ambiguous"] is False
+        assert observed["prior_runtime"] == "unknown"
+        assert observed["stop_evidence"] == "unknown"
+        assert observed["successor"] == {}
+        assert observed["ready"] is False
+        assert observed["authenticated"] is False
+        claim = RecoveryClaim(
+            operation_id=uuid4(),
+            version=2,
+            claim_token=7,
+            deadline_at=datetime.now(timezone.utc) + timedelta(seconds=900),
+            remaining_seconds=900,
+            captured_identity=self.identity(),
+        )
+        store = types.SimpleNamespace(
+            worker_id="missing-runtime-test",
+            trusted_stop_receipt=AsyncMock(
+                return_value="sha256:" + "a" * 64 if trusted_receipt else None
+            ),
+            accept_stop_evidence=AsyncMock(),
+            pause_for_attention=AsyncMock(return_value=True),
+            defer_claim=AsyncMock(return_value=True),
+            release_recovered=AsyncMock(),
+        )
+        service = VMWorkspaceRecoveryService(
+            store, observer=None, telemetry=MagicMock()
+        )
+        attached = await service._attach_stop_receipt(claim, observed)
+        rejected = await service._reject_unsafe_observation(
+            claim, {**attached, "continuation": "safe", "remote_operations": "settled"}
+        )
+
+        assert rejected is True
+        store.accept_stop_evidence.assert_not_awaited()
+        store.release_recovered.assert_not_awaited()
+        if trusted_receipt:
+            store.pause_for_attention.assert_not_awaited()
+            assert store.defer_claim.await_args.kwargs["phase"] == "waiting_runtime"
+        else:
+            store.defer_claim.assert_not_awaited()
+            assert store.pause_for_attention.await_args.kwargs["code"] == (
+                WorkspaceRecoveryCode.PRIOR_RUNTIME_UNFENCED
+            )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "unsafe",
+        [
+            "vm_owner",
+            "pvc_owner",
+            "dv_owner",
+            "foreign_launcher",
+            "extra_launcher",
+            "non_controller_owner",
+            "wrong_launcher_uid",
+            "wrong_disk",
+            "no_mount",
+            "pod_read_failure",
+            "malformed_pod_list",
+            "malformed_vmi_response",
+            "migration_without_launcher",
+        ],
+    )
+    async def test_missing_runtime_does_not_clear_identity_or_writer_ambiguity(
+        self, controller, unsafe
+    ):
+        pod = self.wire(controller, migration=unsafe == "migration_without_launcher")
+        get_object = controller.k8s_client.get_namespaced_custom_object.side_effect
+        if unsafe in {"vm_owner", "dv_owner"}:
+            plural = KUBEVIRT_PLURAL if unsafe == "vm_owner" else CDI_PLURAL
+            get_object(plural=plural)["metadata"]["labels"]["srw.io/owner-id"] = (
+                "foreign"
+            )
+        elif unsafe == "pvc_owner":
+            controller.core_api.list_namespaced_persistent_volume_claim.return_value.items[
+                0
+            ].metadata.owner_references[0].uid = self.OLD_VMI_UID
+        elif unsafe == "foreign_launcher":
+            pod["metadata"]["ownerReferences"][0]["uid"] = self.VM_UID
+        elif unsafe == "non_controller_owner":
+            pod["metadata"]["ownerReferences"][0]["controller"] = False
+        elif unsafe == "wrong_launcher_uid":
+            pod["metadata"]["uid"] = self.VM_UID
+        elif unsafe == "extra_launcher":
+            controller.core_api.list_namespaced_pod.return_value.items.append(
+                copy.deepcopy(pod)
+            )
+        elif unsafe == "wrong_disk":
+            pod["spec"]["volumes"][0]["persistentVolumeClaim"]["claimName"] = "foreign"
+        elif unsafe == "no_mount":
+            pod["spec"]["containers"][0]["volumeMounts"] = []
+        elif unsafe == "pod_read_failure":
+            controller.core_api.list_namespaced_pod.side_effect = (
+                KubernetesApiException(status=503)
+            )
+        elif unsafe == "malformed_pod_list":
+            controller.core_api.list_namespaced_pod.return_value = (
+                types.SimpleNamespace(items=None)
+            )
+        else:
+            controller.core_api.list_namespaced_pod.return_value = (
+                types.SimpleNamespace(items=[])
+            )
+
+        def read_object(**kwargs):
+            if (
+                kwargs["plural"] == KUBEVIRT_VMI_PLURAL
+                and unsafe == "malformed_vmi_response"
+            ):
+                return None
+            if (
+                kwargs["plural"] == KUBEVIRT_VMI_PLURAL
+                and unsafe != "migration_without_launcher"
+            ):
+                raise KubernetesApiException(status=404)
+            return get_object(**kwargs)
+
+        controller.k8s_client.get_namespaced_custom_object.side_effect = read_object
+        observed = await controller._do_observe_workspace_recovery(self.identity())
+
+        assert observed["ambiguous"] is True
+        assert observed["stop_evidence"] == "unknown"
+        assert observed["successor"] == {}
+        assert observed["ready"] is False
 
     @pytest.mark.asyncio
     async def test_missing_old_launcher_is_not_stop_proof(self, controller):
@@ -6953,7 +8181,11 @@ class TestWorkspaceRecoveryControllerPins:
                             kind="DataVolume", uid="failed-dv-uid", controller=True
                         )
                     ],
-                )
+                    annotations={
+                        "cdi.kubevirt.io/createdForDataVolume": "failed-dv-uid"
+                    },
+                ),
+                status=types.SimpleNamespace(phase="Bound"),
             )
         )
         controller._delete_dv = AsyncMock(side_effect=delete)
@@ -8425,3 +9657,117 @@ class TestRenderDiskSize:
                 {"job_id": "test-id", "disk_size": "lots; rm -rf /"}
             )
         assert self._dv_storage(result) == "20Gi"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("case", "sent"),
+    [
+        ("off", True),
+        ("running", True),
+        ("machine_without_launcher", True),
+        ("disk_of_the_vm", False),
+        ("foreign_pod", False),
+        ("machine_of_another_vm", False),
+        ("launcher_of_another_machine", False),
+        ("two_launchers", False),
+    ],
+)
+@pytest.mark.parametrize("disk_goes_next", [True, False])
+async def test_the_vm_of_an_ended_job_is_deleted_while_its_machine_runs(
+    controller, case, sent, disk_goes_next
+):
+    """The disk is used by this VM's own machine, which goes with it, also when the
+    disk is to stay. Nobody else may use it, and one that would go along with the VM
+    is never taken for one that stays."""
+    from uuid import uuid4
+
+    owner, pvc_uid, dv, pvc = _wire_cancel_retention_disk(controller)
+    name, vm_uid, vmi_uid = f"agent-vm-{owner}", str(uuid4()), str(uuid4())
+    if case == "disk_of_the_vm":
+        dv["metadata"]["ownerReferences"] = [{"kind": "VirtualMachine", "uid": vm_uid}]
+    disk = {"claimName": pvc["metadata"]["name"]}
+    volumes = [{"name": "root", "persistentVolumeClaim": disk}]
+
+    def item(item_name, uid, spec, owned_by=None, labels=None):
+        kind, owner_uid = owned_by or (None, None)
+        refs = [{"kind": kind, "uid": owner_uid, "controller": True}]
+        return {
+            "metadata": {
+                "name": item_name,
+                "namespace": VM_NAMESPACE,
+                "uid": uid,
+                "labels": labels or {},
+                "ownerReferences": refs if owned_by is not None else [],
+            },
+            "spec": spec,
+        }
+
+    def launcher(of=vmi_uid):
+        return item(
+            f"virt-launcher-{uuid4()}",
+            str(uuid4()),
+            {"volumes": volumes},
+            ("VirtualMachineInstance", of),
+            {"vm.kubevirt.io/name": name},
+        )
+
+    vm = item(name, vm_uid, {"template": {"spec": {"volumes": volumes}}})
+    vm["metadata"]["annotations"] = {
+        "srw.io/provision-generation": PROVISION_GENERATION
+    }
+    of = str(uuid4()) if case == "machine_of_another_vm" else vm_uid
+    vmi = item(name, vmi_uid, {"volumes": volumes}, ("VirtualMachine", of))
+    pods = {
+        "off": [],
+        "machine_without_launcher": [],
+        "foreign_pod": [
+            launcher(),
+            item("backup", str(uuid4()), {"volumes": volumes}),
+        ],
+        "launcher_of_another_machine": [launcher(str(uuid4()))],
+        "two_launchers": [launcher(), launcher()],
+    }.get(case, [launcher()])
+
+    def listing(items):
+        return {"metadata": {"resourceVersion": "10"}, "items": items}
+
+    def read(plural, **_kwargs):
+        if plural == "virtualmachines":
+            return vm
+        if case == "off":
+            raise _FakeApiException(404)
+        return vmi
+
+    controller.k8s_client.get_namespaced_custom_object.side_effect = read
+    controller.k8s_client.list_namespaced_custom_object.side_effect = (
+        lambda plural, **_kwargs: listing(
+            [vm] if plural == "virtualmachines" else [vmi] * (case != "off")
+        )
+    )
+    controller.core_api.list_namespaced_pod.return_value = listing(pods)
+    delete = controller._do_delete(
+        owner,
+        purge_disk=False,
+        provision_generation=PROVISION_GENERATION,
+        expected_vm_uid=vm_uid,
+        expected_rootdisk_pvc_uid=pvc_uid,
+        parent_cleanup={
+            "admission_id": str(uuid4()),
+            "request_id": str(uuid4()),
+            "intent_digest": "sha256:" + "a" * 64,
+            "intent": {
+                "source": "job_terminal_vm_release",
+                "purge_disk": disk_goes_next,
+                "owner_kind": "job",
+                "owner_id": owner,
+            },
+        },
+    )
+
+    if sent:
+        assert (await delete)["rootdisk"] == "kept"
+    else:
+        with pytest.raises(RuntimeError, match="consumers are unproven|standalone"):
+            await delete
+    assert controller.k8s_client.delete_namespaced_custom_object.called is sent

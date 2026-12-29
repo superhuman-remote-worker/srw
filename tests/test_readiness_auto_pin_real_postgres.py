@@ -80,7 +80,7 @@ async def test_fresh_install_is_ready_after_the_auto_pin(db, monkeypatch):
     pinned = await readiness.auto_pin_required_defaults(db)
     after = await readiness.compute_readiness(db)
 
-    assert before["missing_defaults"] == ["chat", "embedding", "auxiliary", "rerank"]
+    assert before["missing_defaults"] == ["chat", "auxiliary"]
     assert after["ready"] is True
     assert pinned == [
         ("chat", "a-chat"),
@@ -132,3 +132,111 @@ async def test_conditional_pin_only_fills_an_empty_slot(db, stored, pins):
     else:
         assert row["value"] == stored
         assert (row["updated_by"], row["source"]) == ("admin-1", "ui")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "vectors", [(), ("embedding",), ("rerank",), ("embedding", "rerank")]
+)
+async def test_single_chat_source_auto_pins_available_roles(db, monkeypatch, vectors):
+    monkeypatch.setenv("EXPERTS_DB_ENABLED", "false")
+    endpoint = await db.create_system_llm_endpoint(
+        label="Local", base_url="http://local.invalid/v1", api_key=None, key_prefix=None
+    )
+    ref = str(endpoint["id"])
+    await _add(db, ref, "one", "chat", "auxiliary")
+    for role in vectors:
+        await _add(db, ref, role, role)
+    pins = dict(await readiness.auto_pin_required_defaults(db))
+    assert pins == {"chat": "one", "auxiliary": "one", **{k: k for k in vectors}}
+    assert (await readiness.compute_readiness(db))["ready"]
+
+
+@pytest.mark.asyncio
+async def test_subscription_import_supplies_both_dispatchers(db, monkeypatch):
+    """Only the proxy's upstream inventory and account responses are simulated."""
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    from uuid import uuid4
+
+    from orchestrator.application import preparation
+    from orchestrator.schemas.provider_catalog import SubscriptionModelImport
+    from orchestrator.services import (
+        dispatch_credentials,
+        job_dispatch_credentials,
+        llm_endpoint_probe,
+        subscription_discovery,
+        subscriptions,
+    )
+    from orchestrator.services.provider_catalog import ProviderCatalogService
+    from shared.runtime.core import model_registry
+
+    monkeypatch.setenv("EXPERTS_DB_ENABLED", "false")
+    monkeypatch.delenv("EMBEDDING_MODEL", raising=False)
+    monkeypatch.setattr(model_registry, "_catalog_lookup", db.resolve_catalog_model)
+    proxy_url = "http://proxy.invalid/v1"
+    proxy = await db.create_system_llm_endpoint(
+        label="Shared subscriptions",
+        base_url=proxy_url,
+        api_key="proxy-key",
+        key_prefix="proxy",
+        transport_kind="subscription-proxy",
+    )
+    model = "gpt-5.6-sol"
+    account = subscriptions.account_from_entry(
+        {"name": "a.json", "provider": "codex", "status": "active"}
+    )
+    probe = llm_endpoint_probe.ProbeResult(
+        ok=True,
+        status=200,
+        error=None,
+        probe_url=f"{proxy_url}/models",
+        models=[{"id": model, "owned_by": "openai"}],
+    )
+    monkeypatch.setattr(
+        llm_endpoint_probe, "probe_endpoint_models", AsyncMock(return_value=probe)
+    )
+    monkeypatch.setattr(
+        subscription_discovery,
+        "account_model_map",
+        AsyncMock(return_value=({model: [account]}, [])),
+    )
+    monkeypatch.setattr(
+        subscription_discovery, "channel_model_definitions", AsyncMock(return_value={})
+    )
+    catalog = ProviderCatalogService(
+        store=db,
+        discovery=None,
+        probe=llm_endpoint_probe,
+        subscriptions=subscription_discovery,
+    )
+    result = await catalog.import_provider_endpoint_models(
+        str(proxy["id"]), SubscriptionModelImport(model_ids=[model])
+    )
+    assert result["created"] == [model]
+    assert (await readiness.compute_readiness(db))["ready"]
+    assert await db.get_default_llm_model("chat") == model
+    assert await db.get_default_llm_model("auxiliary") == model
+
+    resources = SimpleNamespace(postgres_db=db)
+    user, project = await db.create_user_with_default_project(display_name="Trial")
+    session = await dispatch_credentials.inject_thread_dispatch_credentials(
+        {},
+        user_id=str(user["id"]),
+        project_id=str(project["id"]),
+        include_kb_profile=True,
+        dependencies=preparation.dispatch_credential_dependencies(resources),
+    )
+    job = await job_dispatch_credentials.inject_dispatch_credentials(
+        {"id": str(uuid4()), "user_id": user["id"], "project_id": project["id"]},
+        {},
+        include_kb_profile=True,
+        dependencies=preparation.job_dispatch_credential_dependencies(resources),
+    )
+    for delivered in (session, job):
+        for slot in ("llm", "auxiliary"):
+            assert delivered[slot]["model"] == model
+            assert delivered[slot]["base_url"] == proxy_url
+            assert delivered[slot]["client_protocol"] == "openai-responses"
+        for role in ("EMBEDDING", "RERANK", "KB_EMBEDDING"):
+            assert delivered["env_keys"][f"SRW_{role}_AVAILABLE"] == "0"

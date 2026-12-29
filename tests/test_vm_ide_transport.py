@@ -65,6 +65,10 @@ class _Pool:
     def __init__(self, connection):
         self.connection = connection
         self.targets = []
+        self.invalidated = []
+
+    async def invalidate(self, target):
+        self.invalidated.append(target)
 
     @asynccontextmanager
     async def checkout(self, *, target, key_path):
@@ -136,7 +140,7 @@ async def test_cold_start_waits_for_loopback_and_accepts_expired_idle_heartbeat(
 
 
 @pytest.mark.asyncio
-async def test_cold_start_refusal_deadline_closes_as_service_unavailable(monkeypatch):
+async def test_cold_start_that_is_not_ready_in_time_says_it_is_starting(monkeypatch):
     import orchestrator.services.vm_ide_transport as module
 
     monkeypatch.setattr(module, "IDE_STARTUP_TIMEOUT_SECONDS", 0.03, raising=False)
@@ -153,7 +157,7 @@ async def test_cold_start_refusal_deadline_closes_as_service_unavailable(monkeyp
         pool=_Pool(connection),
         key_path="/private/guest-key",
     )
-    with pytest.raises(module.VMIDEUnavailable, match="ide_service_unavailable"):
+    with pytest.raises(module.VMIDEUnavailable, match="ide_service_starting"):
         await transport.start_and_probe(
             "job-1",
             owner_kind="job",
@@ -576,3 +580,118 @@ async def test_websocket_handshake_keeps_immediate_coalesced_server_frames():
         assert await channel.recv() == "welcome"
         assert await channel.recv() == "ready"
     assert reader.reads == 1
+
+
+@pytest.mark.asyncio
+async def test_status_distinguishes_stopped_loopback_from_ssh_failure_without_starting():
+    from orchestrator.services.vm_ide_transport import VMIDETransport, VMIDEUnavailable
+
+    proof = _proof()
+    connection = SimpleNamespace(
+        run=AsyncMock(),
+        open_connection=AsyncMock(
+            side_effect=ChannelOpenError(OPEN_CONNECT_FAILED, "Connection refused")
+        ),
+    )
+    transport = VMIDETransport(
+        SimpleNamespace(attest_workspace_runtime=AsyncMock(return_value=proof)),
+        pool=_Pool(connection),
+        key_path="/private/key",
+    )
+    with pytest.raises(VMIDEUnavailable, match="ide_service_not_started"):
+        await transport.probe(
+            "job-1",
+            owner_kind="job",
+            expected_generation=proof.workspace_generation,
+            expected_vm_uid=proof.vm_uid,
+        )
+    connection.run.assert_not_awaited()
+    connection.open_connection.side_effect = ChannelOpenError(
+        OPEN_ADMINISTRATIVELY_PROHIBITED, "Denied"
+    )
+    with pytest.raises(VMIDEUnavailable, match="ide_guest_transport_unavailable"):
+        await transport.probe(
+            "job-1",
+            owner_kind="job",
+            expected_generation=proof.workspace_generation,
+            expected_vm_uid=proof.vm_uid,
+        )
+    connection.run.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_hung_start_command_ends_and_retires_its_transport(monkeypatch):
+    """The start holds the sleep and Cancel: a hung guest must not keep it."""
+    import orchestrator.services.vm_ide_transport as module
+
+    monkeypatch.setattr(
+        module, "IDE_START_COMMAND_TIMEOUT_SECONDS", 0.02, raising=False
+    )
+    proof = _proof()
+
+    async def hang(*args, **kwargs):
+        await asyncio.sleep(2)
+
+    connection = SimpleNamespace(run=hang, open_connection=AsyncMock())
+    pool = _Pool(connection)
+    transport = module.VMIDETransport(
+        SimpleNamespace(attest_workspace_runtime=AsyncMock(return_value=proof)),
+        pool=pool,
+        key_path="/private/guest-key",
+    )
+    with pytest.raises(module.VMIDEUnavailable, match="ide_start_timed_out"):
+        await asyncio.wait_for(
+            transport.start_and_probe(
+                "job-1",
+                owner_kind="job",
+                expected_generation=proof.workspace_generation,
+                expected_vm_uid=proof.vm_uid,
+            ),
+            0.5,
+        )
+    connection.open_connection.assert_not_awaited()
+    assert pool.invalidated == [pool.targets[0][0]]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("call", ("start_and_probe", "probe"))
+@pytest.mark.parametrize("silent", ("channel", "answer", "close"))
+async def test_a_guest_that_stops_answering_ends_every_probe(monkeypatch, call, silent):
+    import orchestrator.services.canvas_ssh as ssh
+    import orchestrator.services.vm_ide_transport as module
+
+    monkeypatch.setattr(module, "IDE_STARTUP_TIMEOUT_SECONDS", 0.2)
+    monkeypatch.setattr(ssh, "DEFAULT_SSH_CLOSE_TIMEOUT_SECONDS", 0.02)
+    proof = _proof()
+
+    async def hang(*args, **kwargs):
+        await asyncio.sleep(2)
+
+    reader, writer = _Reader(_health_response("alive")), _Writer()
+    if silent == "answer":
+        reader.read = hang
+    if silent != "channel":
+        writer.wait_closed = hang
+    connection = SimpleNamespace(
+        run=AsyncMock(return_value=SimpleNamespace(exit_status=0)),
+        open_connection=(
+            hang if silent == "channel" else AsyncMock(return_value=(reader, writer))
+        ),
+    )
+    transport = module.VMIDETransport(
+        SimpleNamespace(attest_workspace_runtime=AsyncMock(return_value=proof)),
+        pool=_Pool(connection),
+        key_path="/private/guest-key",
+    )
+    asked = getattr(transport, call)(
+        "job-1",
+        owner_kind="job",
+        expected_generation=proof.workspace_generation,
+        expected_vm_uid=proof.vm_uid,
+    )
+    if silent == "close":
+        # The answer was there; only the goodbye is missing.
+        assert await asyncio.wait_for(asked, 0.5) == proof
+        return
+    with pytest.raises(module.VMIDEUnavailable):
+        await asyncio.wait_for(asked, 0.5)

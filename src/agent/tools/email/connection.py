@@ -8,9 +8,8 @@ via ``ToolContext.connection_for("email")``.
 
 Connections are strictly per-operation: every tool call opens a fresh IMAP
 (or SMTP) connection with an explicit socket timeout and closes it when the
-operation finishes. Nothing is cached across tool calls, so there is no
-keepalive/reconnect machinery and a dead mail host fails fast instead of
-wedging the tool node.
+operation finishes. Draft references live in the active binding. A failed
+connection never leaves a shared socket for a later call.
 
 Correctness rules enforced here (see knowledge-base/knowledge/features/email_datasource.md,
 "IMAP correctness caveats"):
@@ -21,12 +20,15 @@ Correctness rules enforced here (see knowledge-base/knowledge/features/email_dat
   (never a hardcoded ``/``) with subtree semantics and case-insensitive INBOX.
 - Special folders (Drafts/Trash/Archive/...) are resolved via RFC 6154
   SPECIAL-USE attributes from LIST, with the configured name as fallback.
+- Flag changes use UID STORE alone. The library's flag() expunges the folder.
 - ``move_uids`` never issues a bare EXPUNGE: server-side UID MOVE when the
   capability exists, else UID COPY + UID STORE ``\\Deleted`` + UID EXPUNGE
   scoped to exactly the moved UIDs (RFC 4315 UIDPLUS), else fail closed.
 """
 
+import imaplib
 import logging
+from shared import mail_transport
 from contextlib import contextmanager
 from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
 
@@ -135,6 +137,7 @@ class EmailConnection:
         self.username: str = str(credentials.get("username") or "")
         self._password: str = str(credentials.get("password") or "")
         self._imap: Dict[str, Any] = dict(credentials.get("imap") or {})
+        self._pins = dict(config.get("tls_pins") or {})
         self._smtp: Dict[str, Any] = dict(credentials.get("smtp") or {})
 
         access = str(config.get("access") or "draft")
@@ -158,7 +161,14 @@ class EmailConnection:
             for a in (config.get("recipient_allowlist") or [])
             if str(a).strip()
         ]
-        self.unattended_send: bool = bool(config.get("unattended_send") or False)
+        from threading import RLock
+
+        self.own_drafts = {}
+        self.draft_lock = RLock()
+        self.connector_id = str(config.get("connector_id") or "")
+        self.signature = str(config.get("signature") or "").strip()
+        self.allow_all_recipients = config.get("allow_all_recipients") is True
+        self.unattended_send = config.get("unattended_send") is True
 
     def close(self) -> None:
         """No-op — connections are per-operation and closed by ``connect()``."""
@@ -169,28 +179,27 @@ class EmailConnection:
 
     def _new_mailbox(self) -> Any:
         """Build and log in a fresh imap_tools MailBox (override point for tests)."""
-        from imap_tools import MailBox, MailBoxStartTls, MailBoxUnencrypted
+        from imap_tools.mailbox import BaseMailBox
 
-        host = self._imap.get("host")
-        if not host:
+        if not self._imap.get("host"):
             raise EmailToolError("email connector has no IMAP host configured")
-        port = self._imap.get("port")
-        security = str(self._imap.get("security") or "ssl").lower()
-        if security in ("ssl", "tls", "ssl/tls", "ssl_tls"):
-            mailbox = MailBox(
-                host, port=int(port or 993), timeout=DEFAULT_SOCKET_TIMEOUT
-            )
-        elif security == "starttls":
-            mailbox = MailBoxStartTls(
-                host, port=int(port or 143), timeout=DEFAULT_SOCKET_TIMEOUT
-            )
-        else:  # "none"/"plain" — test servers (GreenMail) or localhost bridges
-            mailbox = MailBoxUnencrypted(
-                host, port=int(port or 143), timeout=DEFAULT_SOCKET_TIMEOUT
-            )
+        transport = mail_transport.connect(
+            "imap", self._imap, self._pins, timeout=DEFAULT_SOCKET_TIMEOUT
+        )
+
+        class VerifiedMailBox(BaseMailBox):
+            def _get_mailbox_client(self):
+                return transport
+
+        mailbox = VerifiedMailBox()
         # initial_folder=None: no implicit INBOX SELECT — folder selection is
-        # explicit (and readonly for read paths).
-        mailbox.login(self.username, self._password, initial_folder=None)
+        # explicit (and readonly for read paths). The pinned imap-tools also
+        # refreshes client.capabilities here, after the server authenticates us.
+        try:
+            mailbox.login(self.username, self._password, initial_folder=None)
+        except Exception:
+            mail_transport.disconnect(transport, "imap")
+            raise
         return mailbox
 
     @contextmanager
@@ -256,6 +265,11 @@ class EmailConnection:
             logger.debug("email STATUS UIDVALIDITY failed for %r: %s", folder, e)
             return None
 
+    def read_message(self, mailbox: Any, uid: str, include_files: bool):
+        from agent.tools.email.reading import read_message
+
+        return read_message(mailbox, uid, include_files)
+
     def resolve_special_use(self, mailbox: Any, attribute: str) -> Optional[str]:
         """Folder name carrying a SPECIAL-USE attribute (e.g. '\\Drafts')."""
         target = attribute.lower()
@@ -284,61 +298,79 @@ class EmailConnection:
         destinations per the design). Anything else must pass the allowlist.
         """
         try:
-            infos = self.list_folders(mailbox)
+            infos = list(self.list_folders(mailbox))
         except Exception as e:
             logger.debug("email LIST for destination resolution failed: %s", e)
-            infos = []
-        for info in infos:
-            if folder_name_eq(info.name, destination):
-                flags = tuple(getattr(info, "flags", ()) or ())
-                is_special = any(str(f) in SPECIAL_USE_FLAGS for f in flags)
-                return info.name, is_special, True
-        token = destination.strip().lower()
-        special_flag = SPECIAL_DESTINATION_TOKENS.get(token)
-        if special_flag:
-            resolved = self.resolve_special_use(mailbox, special_flag)
-            if resolved:
-                return resolved, True, True
-        return destination, False, False
+            return destination, False, False
+
+        def flags(info: Any) -> set[str]:
+            return {str(f).lower() for f in (getattr(info, "flags", ()) or ())}
+
+        target = next(
+            (item for item in infos if folder_name_eq(item.name, destination)), None
+        )
+        special = SPECIAL_DESTINATION_TOKENS.get(destination.strip().lower())
+        if target is None and special:
+            target = next(
+                (item for item in infos if special.lower() in flags(item)), None
+            )
+        if target is None:
+            return destination, False, False
+
+        names = flags(target)
+        if names.intersection({r"\drafts", r"\sent"}) or target.name.casefold() in {
+            "drafts",
+            "sent",
+            self.drafts_folder.casefold(),
+        }:
+            raise EmailToolError(
+                "Moving incoming messages into Drafts or Sent is not allowed"
+            )
+        is_special = bool(names.intersection({r"\archive", r"\trash", r"\junk"}))
+        return target.name, is_special, True
 
     # ------------------------------------------------------------------
     # Mutation helpers
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _uid_command(mailbox: Any, command: str, *args: str | bytes) -> None:
+        """Check each mutation before allowing the next step of a move."""
+        try:
+            status, _ = mailbox.client.uid(command, *args)
+        except (imaplib.IMAP4.error, OSError) as exc:
+            raise EmailToolError(f"UID {command} failed ({exc})") from exc
+        if status != "OK":
+            raise EmailToolError(f"UID {command} failed ({status})")
+
+    def flag_uids(
+        self, mailbox: Any, uids: Sequence[str], flag: str, value: bool
+    ) -> None:
+        """Change one system flag without imap_tools.flag()'s bare EXPUNGE."""
+        operation = "+FLAGS.SILENT" if value else "-FLAGS.SILENT"
+        self._uid_command(mailbox, "STORE", ",".join(uids), operation, f"({flag})")
+
     def move_uids(self, mailbox: Any, uids: Sequence[str], destination: str) -> None:
-        """Move UIDs without ever issuing a bare EXPUNGE.
+        """Use UID MOVE or the UIDPLUS sequence, never the library's move fallback."""
+        from imap_tools.utils import encode_folder
 
-        imap_tools' own move()/delete() fallback ends in a bare EXPUNGE that
-        removes EVERY \\Deleted-flagged message in the folder (the exact
-        hazard RFC 6851 was written to avoid). We therefore:
-
-        1. call ``mailbox.move()`` ONLY when the server advertises MOVE — on
-           that branch the library does a server-side UID MOVE and its unsafe
-           fallback is unreachable;
-        2. otherwise do UID COPY + UID STORE \\Deleted + UID EXPUNGE scoped
-           to exactly the moved UIDs (RFC 4315 UIDPLUS);
-        3. fail closed when the server supports neither.
-        """
-        uid_list = [str(u) for u in uids]
-        uid_set = ",".join(uid_list)
+        uid_set = ",".join(uids)
         capabilities = {
             str(c).upper() for c in (getattr(mailbox.client, "capabilities", ()) or ())
         }
         if "MOVE" in capabilities:
-            mailbox.move(uid_list, destination)
+            self._uid_command(mailbox, "MOVE", uid_set, encode_folder(destination))
             return
         if "UIDPLUS" in capabilities:
-            mailbox.copy(uid_list, destination)
-            mailbox.flag(uid_list, [DELETED_FLAG], True)
-            # Scoped UID EXPUNGE — never mailbox.delete()/mailbox.expunge().
-            result = mailbox.client.uid("EXPUNGE", uid_set)
-            status = result[0] if isinstance(result, tuple) and result else "OK"
-            if str(status).upper() != "OK":
+            self._uid_command(mailbox, "COPY", uid_set, encode_folder(destination))
+            try:
+                self.flag_uids(mailbox, uids, DELETED_FLAG, True)
+                self._uid_command(mailbox, "EXPUNGE", uid_set)
+            except EmailToolError as exc:
                 raise EmailToolError(
-                    f"UID EXPUNGE failed after copy ({status}); the messages were "
-                    f"copied to '{destination}' and flagged \\Deleted in the source "
-                    "folder but not expunged"
-                )
+                    f"{exc} after messages were copied to '{destination}'. "
+                    "Check both folders before retrying the move."
+                ) from exc
             return
         raise EmailToolError(
             "this IMAP server supports neither MOVE nor UIDPLUS, so a move "
@@ -352,26 +384,41 @@ class EmailConnection:
 
     def open_smtp(self) -> Any:
         """Open and authenticate an SMTP connection (caller must quit())."""
-        import smtplib
-
-        host = self._smtp.get("host")
-        if not host:
-            raise EmailToolError(
-                "email connector has no SMTP server configured — sending is "
-                "not possible for this mailbox"
-            )
-        port = self._smtp.get("port")
-        security = str(self._smtp.get("security") or "ssl").lower()
-        if security in ("ssl", "tls", "ssl/tls", "ssl_tls"):
-            smtp = smtplib.SMTP_SSL(
-                host, int(port or 465), timeout=DEFAULT_SOCKET_TIMEOUT
-            )
-        else:
-            smtp = smtplib.SMTP(host, int(port or 587), timeout=DEFAULT_SOCKET_TIMEOUT)
+        if not self._smtp.get("host"):
+            raise EmailToolError("email connector has no SMTP server configured")
+        smtp = mail_transport.connect(
+            "smtp", self._smtp, self._pins, timeout=DEFAULT_SOCKET_TIMEOUT
+        )
+        try:
             smtp.ehlo()
-            if security == "starttls":
-                smtp.starttls()
-                smtp.ehlo()
-        if self._password:
             smtp.login(self.username, self._password)
+        except Exception:
+            mail_transport.disconnect(smtp, "smtp")
+            raise
         return smtp
+
+
+class Mailboxes:
+    def __init__(self):
+        self.accounts = {}
+
+    @property
+    def access(self) -> str:
+        """Report available session capabilities. Each tool still checks its account."""
+        return max(
+            (conn.access for conn in self.accounts.values()),
+            key=ACCESS_TIERS.index,
+            default="read",
+        )
+
+    def add(self, name, conn):
+        key = name.strip() or conn.username
+        if key in self.accounts:
+            key = f"{key} ({conn.connector_id or conn.username})"
+        if not key or key in self.accounts:
+            raise EmailToolError("Each mailbox needs a unique connector name")
+        self.accounts[key] = conn
+
+    def close(self):
+        for conn in self.accounts.values():
+            conn.close()

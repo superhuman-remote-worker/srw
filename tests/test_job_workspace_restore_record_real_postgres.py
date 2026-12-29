@@ -25,6 +25,11 @@ from orchestrator.services.job_workspace_restore_record import (
     record_kept_after_release,
     record_restore_attempt,
     record_restore_success,
+    RESTORE_VOLUME_MISSING,
+    accepted_volume_loss,
+    bound_namespace,
+    claim_restored_from,
+    drop_accepted_volume_loss,
     reset_restore_hold,
     workspace_restored_from,
 )
@@ -289,6 +294,96 @@ async def test_reset_reports_whether_it_was_held(db):
     assert await reset_restore_hold(db, job_id=str(job_id)) is False
 
 
+@pytest.mark.asyncio
+async def test_an_accepted_loss_names_one_claim_and_ends_with_the_restore(db):
+    job_id = await plain_job(db)
+    claim = str(uuid4())
+    held = await attempt(db, job_id, max_attempts=1, error=RESTORE_VOLUME_MISSING)
+    assert (held["attempts"], held["held"]) == (1, True)
+    assert accepted_volume_loss((await job_row(db, job_id))["context"]) is None
+
+    assert await reset_restore_hold(db, job_id=str(job_id), accept_lost_volume=claim)
+
+    context = (await job_row(db, job_id))["context"]
+    assert accepted_volume_loss(context) == claim
+    assert context[RESTORE_KEY] == {
+        **held,
+        "attempts": 0,
+        "held": False,
+        "held_at": None,
+        "volume_loss_accepted": claim,
+    }
+    # A failed try, and a reset that accepts nothing, keep it.
+    await attempt(db, job_id)
+    await reset_restore_hold(db, job_id=str(job_id))
+    assert accepted_volume_loss((await job_row(db, job_id))["context"]) == claim
+
+    await record_restore_success(db, job_id=str(job_id), source="git")
+
+    context = (await job_row(db, job_id))["context"]
+    assert accepted_volume_loss(context) is None
+    assert context[RESTORE_KEY]["source"] == "git"
+
+
+@pytest.mark.asyncio
+async def test_a_new_workspace_drops_the_accepted_loss_and_nothing_else(db):
+    job_id = await plain_job(db)
+    await attempt(db, job_id, max_attempts=1, error=RESTORE_VOLUME_MISSING)
+    await reset_restore_hold(db, job_id=str(job_id), accept_lost_volume="claim")
+    before = (await job_row(db, job_id))["context"]
+
+    await drop_accepted_volume_loss(db, job_id=str(job_id))
+
+    restore = dict(before[RESTORE_KEY])
+    assert restore.pop("volume_loss_accepted") == "claim"
+    assert (await job_row(db, job_id))["context"] == {**before, RESTORE_KEY: restore}
+
+
+@pytest.mark.asyncio
+async def test_the_claim_a_restore_starts_from():
+    own, taken, suspension = str(uuid4()), str(uuid4()), str(uuid4())
+    asked = []
+
+    class Store:
+        async def get_managed_repository_workspace_cleanup_intent_by_id(
+            self, intent_id, **scope
+        ):
+            asked.append((intent_id, scope))
+            return {"pvc_uid": own} if intent_id == suspension else None
+
+    async def of(creation):
+        return await claim_restored_from(Store(), job_id="job", creation=creation)
+
+    named = {"claimed_by": f"container-restore:{suspension}", "pvc_uid": taken}
+    assert await of(named) == own
+    assert asked == [
+        (
+            suspension,
+            {
+                "owner_id": "job",
+                "owner_kind": "job",
+                "scope": "workspace_container",
+            },
+        )
+    ]
+    # Being cancelled, it names no suspension: the claim it took itself.
+    assert await of({**named, "claimed_by": "creation-cancellation:x"}) == taken
+    assert await of({"claimed_by": "x", "pvc_uid": None}) is None
+    assert await of(None) is None
+
+
+def test_the_namespace_of_a_claim_is_known_only_for_the_bound_one():
+    claim = str(uuid4())
+
+    def bound(backing_id):
+        return {"_workspace_binding": {"backing_id": backing_id}}
+
+    assert bound_namespace(bound(f"k8s-pvc:agents:{claim}"), claim) == "agents"
+    assert bound_namespace(bound(f"k8s-pvc:agents:{uuid4()}"), claim) is None
+    assert bound_namespace(bound(f"k8s-pod:agents:{claim}"), claim) is None
+    assert bound_namespace({}, claim) is None
+
+
 # --- the IDE's own record (ide_restore) --------------------------------------
 
 
@@ -427,12 +522,14 @@ async def test_kept_after_release_arms_the_other_notice(db):
 
 
 @pytest.mark.asyncio
-async def test_kept_leaves_a_restore_notice_the_agent_was_not_told_yet(db):
+@pytest.mark.parametrize("source", ["snapshot", "volume", "git"])
+async def test_kept_leaves_a_restore_notice_the_agent_was_not_told_yet(db, source):
     # A restore lost node_modules; "Its files are unchanged" would be false.
+    # One on its own volume lost what is outside the home folder.
     job_id = await plain_job(db)
-    await record_restore_success(db, job_id=str(job_id))
+    await record_restore_success(db, job_id=str(job_id), source=source)
     before = await job_row(db, job_id)
-    assert before["context"][RESTORE_KEY]["source"] == "snapshot"
+    assert before["context"][RESTORE_KEY]["source"] == source
 
     await record_kept_after_release(db, job_id=str(job_id))
 

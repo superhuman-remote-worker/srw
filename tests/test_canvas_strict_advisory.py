@@ -155,6 +155,29 @@ def test_a_plain_page_and_an_interactive_page_carry_no_advisory(monkeypatch):
         assert "X-Canvas-Strict-Removed" not in shown.headers
 
 
+def test_a_repeated_presentation_is_marked_unchanged(monkeypatch):
+    client, service, gateway, _ = _route_client(monkeypatch, file=_html(PLAIN))
+    body = {"source_type": "workspace_file", "path": "output/page.html"}
+
+    def unchanged(**extra) -> str | None:
+        shown = client.post(SET_URL, headers=OPT_IN, json={**body, **extra})
+        assert shown.status_code == 200
+        assert shown.headers["X-Canvas-Mutation-Changed"] == "true"
+        return shown.headers.get("X-Canvas-Unchanged")
+
+    assert unchanged() is None  # the first time it is new
+    assert unchanged() == "true"
+    assert service.record.presentation_revision == 2  # the revision still moves
+    assert unchanged(title="Report") is None
+    assert unchanged(title="Report", editable=True) is None
+    assert unchanged(title="Report", editable=True) == "true"
+    gateway.file = _html(PLAIN, "html-interactive")
+    assert unchanged(title="Report", editable=True) is None
+    gateway.file = _html(SCRIPTED, "html-interactive")
+    assert unchanged(title="Report", editable=True) is None
+    assert unchanged(title="Report", editable=True) == "true"
+
+
 def test_stored_presentations_are_untouched_by_d5(monkeypatch):
     """Re-materialising passes the recorded renderer, and validation itself
     never refuses: D5 lives only in a new presentation's route."""
@@ -219,6 +242,23 @@ async def test_the_client_opts_in_and_keeps_only_known_tag_names():
 
     assert seen[0].headers["X-SRW-Canvas-Agent"] == "html-needs-renderer"
     assert result.strict_removed == ("script", "style", "svg")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("value", "expected"), [("true", True), (None, False)])
+async def test_the_client_reads_the_unchanged_header(value, expected):
+    def handler(request: httpx.Request) -> httpx.Response:
+        headers = {"X-Canvas-Unchanged": value} if value else {}
+        return httpx.Response(200, headers=headers, json={"canvas_id": "main"})
+
+    client = _client(handler)
+    try:
+        result = await client.set_thread_canvas("t", {"source_type": "workspace_file"})
+    finally:
+        await client.close()
+
+    assert result.unchanged is expected
+    assert result.changed is True
 
 
 @pytest.mark.asyncio
@@ -291,3 +331,52 @@ async def test_set_canvas_turns_the_advisory_into_one_sentence(monkeypatch):
         "'html-interactive' (it has no network, so everything must be inline)."
     )
     assert "note" not in looked
+
+
+@pytest.mark.asyncio
+async def test_set_canvas_says_when_nothing_changed(monkeypatch):
+    from agent.tools.canvas import create_canvas_tools
+    from agent.tools.context import ToolContext
+
+    monkeypatch.setenv("MCP_INTERNAL_KEY", "k")
+    state = {
+        "canvas_id": "main",
+        "source": {"type": "workspace_file", "path": "output/page.html"},
+        "renderer": "html",
+        "status": "ready",
+    }
+    results = [
+        CanvasSetResult(state=state, changed=True),
+        CanvasSetResult(state=state, changed=True, unchanged=True),
+        CanvasSetResult(
+            state=state, changed=True, unchanged=True, strict_removed=("svg",)
+        ),
+    ]
+
+    class Client:
+        async def set_thread_canvas(self, thread_id, payload):
+            return results.pop(0)
+
+        async def close(self):
+            return None
+
+    monkeypatch.setattr(
+        "agent.tools.canvas._new_orchestrator_client", lambda *a, **k: Client()
+    )
+    set_canvas = next(
+        t
+        for t in create_canvas_tools(
+            ToolContext(_thread_id="t", user_id="u", config={"agent_id": "a"})
+        )
+        if t.name == "set_canvas"
+    )
+    call = {"source_type": "workspace_file", "path": "output/page.html"}
+    sentence = (
+        "Nothing changed: the Canvas already shows this version of "
+        "output/page.html with renderer 'html'."
+    )
+
+    assert "note" not in await set_canvas.ainvoke(call)
+    assert (await set_canvas.ainvoke(call))["note"] == sentence
+    both = (await set_canvas.ainvoke(call))["note"]
+    assert both.startswith(sentence + " The Canvas shows this page as strict HTML")

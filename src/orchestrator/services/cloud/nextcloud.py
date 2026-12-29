@@ -1853,6 +1853,7 @@ class NextcloudBackend(NextcloudUserRootGrant, NextcloudAgentServiceCredential):
                 f"unexpected PROPFIND status {resp.status_code} for {url_path}",
                 backend=self.backend_id,
                 status_code=resp.status_code,
+                retryable=resp.status_code == 429 or resp.status_code >= 500,
                 raw={"body": resp.text[:500]},
             )
         self._raise_on_foreign_hrefs(resp.text, href_prefix, url_path)
@@ -1966,6 +1967,7 @@ class NextcloudBackend(NextcloudUserRootGrant, NextcloudAgentServiceCredential):
                 f"GET file {path!r}: unexpected status {resp.status_code}",
                 backend=self.backend_id,
                 status_code=resp.status_code,
+                retryable=resp.status_code == 429 or resp.status_code >= 500,
             )
         return resp.content
 

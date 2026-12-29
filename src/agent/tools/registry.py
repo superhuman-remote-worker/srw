@@ -42,6 +42,7 @@ from agent.tools.mongodb import create_mongodb_tools
 from agent.tools.network_access import apply_offline_refusal
 from agent.tools.orchestrator import create_orchestrator_tools
 from agent.tools.orchestrator.catalog import create_catalog_tools
+from agent.tools.orchestrator.peers import create_peer_tools
 from agent.tools.orchestrator.workflows import create_workflow_tools
 from agent.tools.product_capabilities import create_product_capability_tools
 from agent.tools.past_sessions import create_past_session_tools
@@ -422,6 +423,15 @@ def load_tools_for_phase(
     return load_tools(filtered_names, context)
 
 
+#: Added to ``message_agent`` and ``list_agents`` for an agent that also has
+#: the tools for the other running agents.
+MESSAGE_AGENT_POINTER = " Not for other running agents: message_peer."
+LIST_AGENTS_POINTER = (
+    " Only your own subagents are here: other running agents, such as a second "
+    "phone call, are in list_peers."
+)
+
+
 def load_tools(tool_names: List[str], context: ToolContext) -> List[Any]:
     """Load tools by name from the registry.
 
@@ -525,17 +535,17 @@ def load_tools(tool_names: List[str], context: ToolContext) -> List[Any]:
                 all_tools.append(tool)
                 logger.debug(f"Loaded core tool: {tool.name}")
 
-    # Session task tools (lightweight todos for persistent sessions)
-    if "session_task" in tools_by_category:
+    # Task list tools (the agent's own list of steps)
+    if "tasks" in tools_by_category:
         try:
             st_tools = create_session_task_tools(context)
-            requested = set(tools_by_category["session_task"])
+            requested = set(tools_by_category["tasks"])
             for tool in st_tools:
                 if tool.name in requested:
                     all_tools.append(tool)
-                    logger.debug(f"Loaded session task tool: {tool.name}")
+                    logger.debug(f"Loaded task list tool: {tool.name}")
         except Exception as e:
-            logger.debug(f"Session task tools not available: {e}")
+            logger.debug(f"Task list tools not available: {e}")
 
     # Research tools
     if "research" in tools_by_category:
@@ -595,6 +605,14 @@ def load_tools(tool_names: List[str], context: ToolContext) -> List[Any]:
             if tool.name in requested:
                 all_tools.append(tool)
                 logger.debug(f"Loaded past_sessions tool: {tool.name}")
+
+    # The other running agents of the project
+    if "peers" in tools_by_category:
+        requested = set(tools_by_category["peers"])
+        for tool in create_peer_tools(context):
+            if tool.name in requested:
+                all_tools.append(tool)
+                logger.debug(f"Loaded peers tool: {tool.name}")
 
     # Direct browser control tools
     if "browser_direct" in tools_by_category:
@@ -971,6 +989,16 @@ def load_tools(tool_names: List[str], context: ToolContext) -> List[Any]:
             len(unloaded),
             ", ".join(unloaded),
         )
+
+    # Two lists of agents: the wrong one says "nobody" about the other phone call.
+    for name, other, pointer in (
+        ("list_agents", "list_peers", LIST_AGENTS_POINTER),
+        ("message_agent", "message_peer", MESSAGE_AGENT_POINTER),
+    ):
+        if {name, other} <= loaded_names:
+            for tool in all_tools:
+                if tool.name == name:
+                    tool.description += pointer
 
     # Every runtime (worker, session rebuilds, subagent children, the worktree
     # reader) loads here, so this one wrap refuses the agent pod's own web

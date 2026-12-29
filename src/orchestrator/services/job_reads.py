@@ -17,12 +17,17 @@ from uuid import UUID
 
 from fastapi import HTTPException
 
+from orchestrator.services import run_memories
+from orchestrator.services.completion import job_outcome
+from orchestrator.services.job_canceller import cancelled_by
 from orchestrator.services.job_projection import (
+    admission_model_notices,
     effective_phases,
     expert_template_reference,
     is_expert_id,
     job_expert_display_name,
     job_model,
+    review_skipped,
 )
 from orchestrator.services.workspace_defaults_resolution import network_source
 
@@ -37,6 +42,8 @@ class JobReadStore(Protocol):
     def acquire(self) -> AbstractAsyncContextManager[JobReadConnection]: ...
 
     async def get_project(self, project_id: str) -> dict[str, Any] | None: ...
+
+    async def get_user(self, user_id: str) -> dict[str, Any] | None: ...
 
 
 class JobReadAuditReader(Protocol):
@@ -119,8 +126,14 @@ async def read_job(
     job_id: str,
     authorized_job: dict[str, Any],
     dependencies: JobReadDependencies,
+    include_resolved_config: bool = False,
 ) -> dict[str, Any]:
-    """Enrich the exact row returned by the caller's completed access check."""
+    """Enrich the exact row returned by the caller's completed access check.
+
+    ``resolved_config``, the job's frozen configuration, is most of the row
+    (hundreds of kilobytes) and only returned on request. What a reader of a
+    job needs from it are fields of their own.
+    """
     job = authorized_job
     try:
         if dependencies.audit_reader.is_available:
@@ -130,20 +143,37 @@ async def read_job(
         # Read from the unredacted row: the frozen configuration says whether
         # the job plans in phases, the value admission wrote is the fallback.
         phases = effective_phases(job)
+        outcome = job_outcome(job)
+        skipped_review = review_skipped(job)
         # Likewise what the job runs as: its Expert's name and its model.
         expert_name = await read_job_expert_name(job, dependencies)
         model, model_source = job_model(job)
+        model_notices = admission_model_notices(job)
         # The network the job was admitted with, and where it came from (the
         # server-owned workspace_sources record). Both are null for a job
         # admitted before jobs had a network of their own.
         network_tier_source = network_source(job.get("context"))
+        canceller = await cancelled_by(dependencies.store, job)
+        memory = await run_memories.shown(dependencies.store, job.get("memory_id"))
         result = dependencies.with_cloud_review_mode(dependencies.redact_job(job))
+        if not include_resolved_config:
+            # Only now, so the projection always works on the complete row.
+            result.pop("resolved_config", None)
         result["phases"] = phases
+        # What the job ended with, for a job whose expert declares outcomes
+        # (shared.declared_outcomes). Every other job's read has no such key.
+        if outcome is not None:
+            result["outcome"] = outcome
+        result["review_skipped"] = skipped_review
         result["expert_display_name"] = expert_name
         result["model"] = model
         result["model_source"] = model_source
+        result["admission_model_notices"] = model_notices
         result["network_tier"] = job.get("network_tier")
         result["network_tier_source"] = network_tier_source
+        result["cancelled_by"] = canceller
+        result.pop("memory_id", None)
+        result["memory"] = memory
         return result
     except HTTPException:
         raise
@@ -155,6 +185,7 @@ async def read_project_jobs(
     *,
     project_id: str,
     status: str | None,
+    origins: list[str] | None = None,
     limit: int,
     dependencies: JobReadDependencies,
 ) -> list[dict[str, Any]]:
@@ -202,6 +233,9 @@ async def read_project_jobs(
                     )
                 else:
                     query += " AND js.status = $2"
+            if origins:
+                params.append(origins)
+                query += f" AND j.origin = ANY(${len(params)}::text[])"
             query += " ORDER BY js.created_at DESC LIMIT $" + str(len(params) + 1)
             params.append(limit)
             rows = await conn.fetch(query, *params)

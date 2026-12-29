@@ -111,9 +111,9 @@ def _prose_files(expert: str) -> list[Path]:
     )
 
 
-def _granted_tools(expert: str) -> set[str]:
+def _granted_tools(expert: str, *, role=None) -> set[str]:
     path, _ = resolve_config_path(expert)
-    tools = (load_and_merge_config(path) or {}).get("tools") or {}
+    tools = (load_and_merge_config(path, role=role) or {}).get("tools") or {}
     return {
         name
         for names in tools.values()
@@ -125,9 +125,19 @@ def _granted_tools(expert: str) -> set[str]:
 
 @pytest.mark.parametrize("expert", _expert_names())
 def test_expert_prompts_only_name_granted_tools(expert):
-    granted = _granted_tools(expert)
+    native = _granted_tools(expert)
     offenders: list[str] = []
     for path in _prose_files(expert):
+        granted = native
+        if expert == "centurion" and path.name == "persona.txt":
+            # The shared persona explicitly separates automated runs from
+            # conversation. Only the worker overlay supplies completion and
+            # communication. Check the actual overlay, not a list of exceptions.
+            granted = native | _granted_tools(expert, role="worker")
+        elif expert == "centurion" and path.name == "legacy_persona.txt":
+            from shared.orch_surface.jobs import caller_default_names
+
+            granted = native | caller_default_names("officer", "job_control")
         for lineno, line in enumerate(
             path.read_text(encoding="utf-8").splitlines(), start=1
         ):

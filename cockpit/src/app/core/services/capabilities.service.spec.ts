@@ -71,6 +71,17 @@ describe('CapabilitiesService', () => {
     expect(svc.permissionRestricted()).toBe(false);
   });
 
+  it('only a caller known to lack the grant is told to merge the pull request first', () => {
+    const may = (caps: UserCapabilities | null) => {
+      TestBed.resetTestingModule();
+      return make(caps).mayCompleteUnmergedPr();
+    };
+    expect(may({is_admin: false, grants: {complete_unmerged_pr: false}, catalog: CATALOG})).toBe(false);
+    expect(may({is_admin: false, grants: {complete_unmerged_pr: true}, catalog: CATALOG})).toBe(true);
+    expect(may({is_admin: true, grants: null, catalog: CATALOG})).toBe(true);
+    expect(may(null)).toBe(true);
+  });
+
   it('API unavailable (null) ⇒ fails open to all modes (Phase 1 backstops)', () => {
     const svc = make(null);
     expect(svc.permissionModes()).toEqual(['read_only', 'auto_accept', 'autonomous']);

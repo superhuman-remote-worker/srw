@@ -136,9 +136,17 @@ def test_verify_before_done_blames_the_tier_when_an_upgrade_tool_is_bound():
 
     assert "this Expert does not include the shell tools" in expert
     assert "request_workspace_upgrade" not in expert
-    assert "call `job_complete` with confidence 0" in expert
-    assert "completion_note" in expert
+    # A job without phases says it with the argument of job_complete.
+    assert "Call `job_complete` with `task_status` set to `could_not_do`." in expert
+    assert "In a strategic phase" not in expert
     assert "such as Engineer" in expert
+
+    phased = _flat(
+        render_instruction_content(md, _CONTAINER_NO_SHELL + ["next_phase_todos"])
+    )
+    assert "call `job_complete` with confidence 0" in phased
+    assert "completion_note" in phased
+    assert "such as Engineer" in phased
 
 
 def test_verify_before_done_does_not_blame_expert_when_shell_helpers_are_bound():
@@ -357,7 +365,7 @@ def test_image_skill_offers_only_the_ways_in_that_are_bound():
     assert "No image model is pinned here" not in full
 
     assert "No image model is pinned here" in virtual
-    assert "Admin → Models → Defaults → Image generation" in virtual
+    assert "Settings → Models → Defaults → Image generation" in virtual
     assert "batch.py" not in virtual
     assert "these need a shell" in virtual
     for rendered in (full, virtual):

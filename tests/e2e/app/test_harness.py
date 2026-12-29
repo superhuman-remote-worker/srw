@@ -9,6 +9,7 @@ import stat
 import subprocess
 import tarfile
 import threading
+from types import SimpleNamespace
 
 import pytest
 import yaml
@@ -2616,6 +2617,60 @@ def _deploy_chart_fixture(tmp_path: Path) -> tuple[harness.StateStore, dict]:
     store = harness.StateStore(tmp_path / "state")
     ledger = store.initialize("20260824-123456-ab12cd34")
     return store, ledger
+
+
+@pytest.mark.parametrize("settled", (True, False))
+def test_the_install_expects_exactly_one_test_of_the_embedding_model(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, settled: bool
+) -> None:
+    store, ledger = _deploy_chart_fixture(tmp_path)
+    requests = []
+
+    class FakePortForward:
+        local_port = 43001
+
+        def __init__(self, **kwargs: object) -> None:
+            assert kwargs["remote_port"] == 8001
+
+        def __enter__(self) -> FakePortForward:
+            return self
+
+        def __exit__(self, *_: object) -> None:
+            pass
+
+    def fake_request(url: str, *, method: str, headers: dict, **request: object):
+        assert headers == {"Authorization": "Bearer control-token"}
+        requests.append((method, url.partition("/control/")[2], request))
+        return 200, json.dumps({"settled": settled}).encode()
+
+    monkeypatch.setattr(harness, "PortForward", FakePortForward)
+    monkeypatch.setattr(harness, "_http_request", fake_request)
+    e2e = harness.ApplicationE2EHarness(store.root, FakeRunner([]))
+    monkeypatch.setattr(
+        e2e,
+        "_load_secrets",
+        lambda _ledger: SimpleNamespace(provider_control_token="control-token"),
+    )
+
+    def install() -> None:
+        with e2e._seed_probe_window(ledger):
+            requests.append("install")
+
+    if settled:
+        install()
+    else:
+        with pytest.raises(harness.HarnessError, match="exactly once"):
+            install()
+    window = "probe-windows/seed-456-ab12cd34"
+    assert requests == [
+        (
+            "POST",
+            f"{window}/arm",
+            {"json_body": {"expected_probes": 1}, "expected": (201,)},
+        ),
+        "install",
+        ("DELETE", window, {}),
+    ]
 
 
 def test_deploy_chart_registers_collabora_repo_before_dependency_build(

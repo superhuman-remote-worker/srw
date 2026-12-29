@@ -7,8 +7,9 @@ from typing import Any
 from shared.expert_reference import ExpertReferenceConflict, resolve_expert_selection
 from shared.network_tiers import NetworkTier
 from shared.orch_surface import formatters as fmt
-from shared.orch_surface.client import AsyncCockpitClient
+from shared.orch_surface.client import AsyncCockpitClient, MutationOutcomeUnknown
 from shared.orch_surface.jobs._utils import (
+    clean_job_id,
     format_action_error,
     resolve_job_id,
     short_id,
@@ -25,9 +26,10 @@ from shared.orch_surface.workspace_choice import (
     workspace_field,
 )
 
-_ALL = frozenset({"mcp", "session", "officer"})
+_ALL = frozenset({"mcp", "session", "officer", "job"})
 _MCP = frozenset({"mcp"})
 _MCP_OFFICER = frozenset({"mcp", "officer"})
+_SUPERVISORS = _MCP_OFFICER | {"job"}
 _EXPLICIT_GATE = (
     "named explicitly by the caller configuration; lane defaults come from the "
     "descriptor caller-default policy (officer_supervision_surface E2)"
@@ -45,12 +47,14 @@ _SERVER_OWNED_OFFICER_CONTEXT_KEYS = frozenset(
     }
 )
 _SERVER_OWNED_CREATE_CONTEXT_KEYS = _SERVER_OWNED_OFFICER_CONTEXT_KEYS | {
+    "creator_job_id",
     "evidence_manifest",
     "pull_request",
     "required_deliverables",
     "deliverable_contract_provenance",
     "prior_deliverable_contract",
     "required_pr_repositories",
+    "approved_phase_boundary",
 }
 
 
@@ -64,7 +68,8 @@ async def approve_job(
 
     MUTATION: This marks the job as completed, writes job_completion.json,
     and deletes job_frozen.json. The job must be in 'pending_review' status.
-    This action cannot be undone.
+    This action cannot be undone. A job that stopped after a phase is not
+    completed: it goes on with the next phase.
 
     Args:
         job_id: Job UUID to approve
@@ -84,7 +89,7 @@ async def approve_job(
     effect="external",
     group="job_control",
     plane="job_control",
-    caller_defaults=_MCP_OFFICER,
+    caller_defaults=_SUPERVISORS,
     grant="explicit",
     gate=_EXPLICIT_GATE,
 )
@@ -123,7 +128,7 @@ async def accept_job_diff(
     effect="external",
     group="job_control",
     plane="job_control",
-    caller_defaults=_MCP_OFFICER,
+    caller_defaults=_SUPERVISORS,
     grant="explicit",
     gate=_EXPLICIT_GATE,
 )
@@ -171,9 +176,13 @@ async def resume_job_with_feedback(
     or when the job had stopped on a model error).
     Use it when the plan itself is wrong; for a mid-run course correction use
     send_message_to_job (non-destructive, lands in the worker's next LLM turn
-    with urgent=true). Completed jobs and jobs terminalized as
-    blocked/undelivered cannot be resumed. If the originally assigned agent is
-    unavailable, the orchestrator auto-selects a ready agent.
+    with urgent=true). A job that stopped for a review needs the feedback; to
+    accept its work, or a finished phase, use approve_job. Completed jobs and
+    jobs terminalized as blocked/undelivered cannot be resumed. A job that has just failed or was
+    cancelled is refused with workspace_cleanup_in_progress until its workspace
+    is cleaned up: nothing has changed, try again in a minute. If the
+    originally assigned agent is unavailable, the orchestrator auto-selects a
+    ready agent.
 
     Args:
         job_id: Job UUID to resume
@@ -194,14 +203,14 @@ async def resume_job_with_feedback(
     effect="external", group="job_control", plane="job_control", caller_defaults=_ALL
 )
 async def cancel_job(client: AsyncCockpitClient, caller: CallerCtx, job_id: str) -> str:
-    """Cancel a running job.
+    """Cancel a running job, or one that is planned for later.
 
     MUTATION: This cancels the job and sends a cancel signal to the agent pod
     if one is assigned. The job must not already be completed or cancelled.
-    In-progress work may be lost.
+    In-progress work may be lost. A planned job then never starts.
 
     Args:
-        job_id: Job UUID to cancel
+        job_id: UUID of the job, or of the planned job, to cancel
 
     Returns:
         Cancellation result
@@ -211,7 +220,29 @@ async def cancel_job(client: AsyncCockpitClient, caller: CallerCtx, job_id: str)
         result = await client.cancel_job(resolved)
         return fmt.format_action_result("cancel", resolved, result)
     except Exception as error:
+        if http_status_of(error) == 404:
+            planned = await _cancel_planned(client, job_id)
+            if planned is not None:
+                return planned
         return format_action_error("cancel", job_id, error)
+
+
+async def _cancel_planned(client: AsyncCockpitClient, job_id: str) -> str | None:
+    """Cancel the planned job of this ID. ``None`` when there is none either."""
+    cleaned = clean_job_id(job_id)
+    try:
+        if len(cleaned) < 36:
+            rows = (await client.list_scheduled_jobs(limit=500))["scheduled_jobs"]
+            matches = [r["id"] for r in rows if r["id"].startswith(cleaned)]
+            if len(cleaned) < 8 or len(matches) != 1:
+                return None
+            cleaned = matches[0]
+        await client.cancel_scheduled_job(cleaned)
+    except Exception as error:
+        if http_status_of(error) in (404, 422):
+            return None
+        return format_action_error("cancel", job_id, error)
+    return f"Planned job {cleaned} is cancelled. It will not start."
 
 
 @descriptor(
@@ -295,7 +326,11 @@ async def create_job(
             instead of retrying the same override.
         context: Additional context dictionary
         project_id: Project UUID to file the job under. Omit to use the
-            caller's own project lineage. Membership is validated
+            caller's own project lineage. Pass it when the work belongs to
+            another project than yours, for example because it is about that
+            project's files or follows up on one of its jobs: a job sees the
+            files, connectors and knowledge of the project it is filed under,
+            and of no other. Membership is validated
             server-side, so only projects the caller can access are accepted.
         priority: Dispatch priority from 0 (low) to 10 (high), default 5
         required_deliverables: Immutable deliverable contract — workspace-
@@ -347,6 +382,8 @@ async def create_job(
     Returns:
         Created job details with ID
     """
+    if caller.kind == "job" and project_id and project_id != caller.lineage_project_id:
+        return "Refusing to create job outside the issuing job's project."
     offending = transport_key_paths(config_override)
     if offending:
         return (
@@ -401,13 +438,13 @@ async def create_job(
             kickoff_message=kickoff_message,
             config_override=config_override,
             context=merged_context,
-            parent_job_id=caller.parent_job_id,
+            parent_job_id=None if caller.kind == "job" else caller.parent_job_id,
             # An explicitly passed project wins over the hidden lineage
             # default (the pre-unification agent-lane create tool accepted it
             # too); the orchestrator validates membership server-side.
             project_id=project_id or caller.lineage_project_id,
             user_id=caller.user_id,
-            thread_id=caller.thread_id,
+            thread_id=None if caller.kind == "job" else caller.thread_id,
             priority=priority,
             required_deliverables=required_deliverables,
             ticket=ticket,
@@ -424,6 +461,86 @@ async def create_job(
         )
     except Exception as error:
         return format_action_error("create", "N/A", error)
+
+
+@descriptor(
+    effect="external",
+    group="job_control",
+    plane="job_control",
+    caller_defaults=_MCP,
+    grant="explicit",
+    gate=_EXPLICIT_GATE,
+)
+async def schedule_job(
+    client: AsyncCockpitClient,
+    caller: CallerCtx,
+    description: str,
+    start_at: str | None = None,
+    start_in: str | None = None,
+    timezone: str | None = None,
+    expert: str | None = None,
+    instructions: str | None = None,
+    project_id: str | None = None,
+    network_tier: NetworkTier | None = None,
+    report_back: bool = True,
+    as_me: bool = False,
+) -> str:
+    """Plan a job that starts once at a later time.
+
+    Use create_job for work that starts now. The job starts by itself, also
+    when this session is closed by then. cancel_job cancels it before.
+
+    Args:
+        description: Natural language task description. The job will not see
+            this conversation, so say everything it needs to know.
+        start_at: Date and clock time, like 2027-01-15T15:00. Write the time as
+            the person said it. No Z, no offset, no conversion to UTC. Give
+            either start_at or start_in.
+        start_in: For "in 3 hours": 45m, 3h, 2d. Do not calculate a date.
+        timezone: Zone of start_at, like Europe/Berlin. Leave it out for the
+            person's own time zone.
+        expert: Which expert runs this job: an ID from list_experts. Omit for
+            the default worker.
+        instructions: Additional inline markdown instructions
+        project_id: Project UUID to file the job under. Omit for the current
+            project.
+        network_tier: The network of the job's workspace. Omit for the default;
+            a job planned by an agent never gets a wider network than the
+            agent's own or its project's.
+        report_back: Whether this session gets a message when the job ends.
+            False for work whose result nobody here waits for.
+        as_me: True plans your own next run: you go on with it then, with your
+            memory, expert and connectors. Leave out expert, project_id and
+            network_tier. False starts a worker that knows only the description.
+
+    Returns:
+        The planned time in words and the ID of the planned job
+    """
+    if caller.kind == "job" and project_id and project_id != caller.lineage_project_id:
+        return "Not planned: a job can plan work only in its own project."
+    try:
+        planned = await client.schedule_job(
+            description,
+            start_at=start_at,
+            start_in=start_in,
+            timezone=timezone,
+            expert=expert,
+            instructions=instructions,
+            project_id=project_id or caller.lineage_project_id,
+            user_id=caller.user_id,
+            thread_id=None if caller.kind == "job" else caller.thread_id,
+            network_tier=network_tier,
+            report_back=report_back,
+            as_me=as_me,
+        )
+    except MutationOutcomeUnknown as error:
+        return format_action_error("schedule", "N/A", error)
+    except Exception as error:
+        reason = str(fmt.error_reason(error))
+        return reason if reason.startswith("Not planned") else f"Not planned: {reason}"
+    # An answer that got lost is asked for again, and by then it can have started.
+    said = "Planned. " if planned.get("state", "planned") == "planned" else ""
+    return f"{said}{planned['message']}\nPlanned job ID: {planned['id']}"
 
 
 @descriptor(
@@ -552,7 +669,7 @@ async def promote_job(
     plane="job_control",
     # Officer default per officer_supervision_surface §3.1: replying on a
     # worker's message thread is a bounded orchestrator action.
-    caller_defaults=_MCP_OFFICER,
+    caller_defaults=_SUPERVISORS,
     grant="explicit",
     gate=_EXPLICIT_GATE,
 )
@@ -571,9 +688,10 @@ async def send_message_to_job(
     delivers into the worker's next LLM turn WITHOUT destroying its
     context (guidance lane, ~≤60s + one turn; strategy
     ``guidance_next_turn``) — only a job with no live run gets resumed
-    to deliver an urgent message. Non-urgent replies are injected at the
-    next tactical→strategic phase boundary. To force a full re-plan
-    instead, use resume_job_with_feedback (destructive).
+    to deliver an urgent message. Non-urgent replies are queued until the
+    worker's next break, a finished to-do or a few minutes at the latest.
+    To force a full re-plan instead, use resume_job_with_feedback
+    (destructive).
 
     Args:
         job_id: Job UUID
@@ -778,7 +896,7 @@ async def acknowledge_job_message(
     effect="external",
     group="job_control",
     plane="job_control",
-    caller_defaults=_MCP_OFFICER,
+    caller_defaults=_SUPERVISORS,
     grant="explicit",
     gate=_EXPLICIT_GATE,
 )

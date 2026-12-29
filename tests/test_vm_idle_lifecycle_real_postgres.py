@@ -456,8 +456,6 @@ async def test_active_child_and_access_hold_release_until_finished_or_expired(
 async def test_access_renewal_and_reply_serialize_with_release_admission(
     db, monkeypatch
 ):
-    from shared.worker_queue import claim_worker_batch
-
     for key, value in {
         "WORKSPACE_IDLE_RELEASE_ENABLED": "true",
         "VM_CREATION_RETRY_ENABLED": "true",
@@ -507,7 +505,10 @@ async def test_access_renewal_and_reply_serialize_with_release_admission(
         release(owner, idle, identity),
     )
     assert not expired_renewal and admitted is not None
-    assert await claim_worker_batch(db, pod_name="access-race-worker") is None
+    assert (
+        await db.fetchval("SELECT state FROM run_queue WHERE unit_id=$1", owner)
+        == "done"
+    )
 
     reply_owner, reply_idle, reply_identity = await seed_wait(db)
     reply, raced = await asyncio.gather(
@@ -517,9 +518,8 @@ async def test_access_renewal_and_reply_serialize_with_release_admission(
         ),
         release(reply_owner, reply_idle, reply_identity),
     )
-    assert reply
     if raced is not None:
-        assert await claim_worker_batch(db, pod_name="reply-race-worker") is None
+        assert not reply
         assert (
             await db.fetchval(
                 "SELECT state FROM run_queue WHERE unit_id=$1",
@@ -528,6 +528,7 @@ async def test_access_renewal_and_reply_serialize_with_release_admission(
             == "done"
         )
     else:
+        assert reply
         assert await store.get_open_for_owner(str(reply_owner)) is None
         assert (
             json.loads(
@@ -589,6 +590,9 @@ async def test_nomination_pages_past_blocked_head_and_wraps(db, monkeypatch):
                 launcher_pod_uid=vm["active_pod_uid"],
                 rootdisk_pvc_uid=vm["rootdisk_pvc_uid"],
             )
+
+        async def vm_takes_its_disk(self, job_id, captured):
+            return False
 
     module = import_module("orchestrator.services.vm_idle_lifecycle")
     service = module.VMIdleLifecycleService(db, Provisioner(), object())
@@ -771,27 +775,35 @@ async def test_reply_queue_cannot_claim_worker_through_releasing_vm(db, monkeypa
         identity=identity,
     )
     monkeypatch.setenv("WORKSPACE_IDLE_RELEASE_ENABLED", "false")
-    assert await db.queue_stateless_job_for_resume(
+    assert not await db.queue_stateless_job_for_resume(
         str(owner), expected_status="waiting_for_reply"
     )
-    # The shared PG fixture can retain earlier orphan queue units after its
-    # jobs-only teardown. Drain them until this owner's queued unit is the
-    # one the real worker claimant rejects; every claim must stay non-runnable.
-    for _ in range(32):
-        assert await claim_worker_batch(db, pod_name="idle-race-worker") is None
-        if (
-            await db.fetchval("SELECT state FROM run_queue WHERE unit_id=$1", owner)
-            == "done"
-        ):
-            break
+    assert await store.request_wake(
+        str(owner),
+        execution_requested=True,
+        expected_route_id=idle.wait_key,
+        context_merge={"queued_feedback": "Continue after the retained wake."},
+    )
+    # Only this owner is under test: a done queue unit cannot be claimed.
+    # Do not consume or drain another retained case's runnable work.
     assert (
         await db.fetchval("SELECT state FROM run_queue WHERE unit_id=$1", owner)
         == "done"
     )
+    assert await claim_worker_batch(db, pod_name="idle-race-worker") is None
     assert (
         await db.fetchval("SELECT phase FROM vm_idle_operations WHERE id=$1", op["id"])
         == "releasing"
     )
+    waiting = await db.fetchrow(
+        "SELECT status,freeze_data,workspace_idle_episode FROM jobs WHERE id=$1", owner
+    )
+    assert waiting["status"] == "waiting_for_reply"
+    assert json.loads(waiting["freeze_data"])["route_id"] == idle.wait_key
+    assert (
+        json.loads(waiting["workspace_idle_episode"])["episode_id"] == idle.episode_id
+    )
+    assert not await store.finish_wake(str(op["id"]))
     await db.execute(
         "INSERT INTO managed_repository_process_zero_receipts "
         "(owner_kind,owner_id,scope,provisioner,runtime_incarnation) "
@@ -814,6 +826,12 @@ async def test_reply_queue_cannot_claim_worker_through_releasing_vm(db, monkeypa
     assert await store.complete_release(str(op["id"]), evidence=evidence)
     state = await store.get_operation(str(op["id"]))
     assert state["wake_requested"] and state["wake_execution_requested"]
+    assert state["wake_ready_at"] is None
+    assert not await store.finish_wake(str(op["id"]))
+    assert (
+        await db.fetchval("SELECT state FROM run_queue WHERE unit_id=$1", owner)
+        == "done"
+    )
 
 
 @pytest.mark.asyncio
@@ -865,6 +883,10 @@ async def test_reconcile_replays_ambiguous_stop_without_publishing_early(
                 ssh_host="10.42.0.91",
                 ssh_port=22,
             )
+
+        async def vm_takes_its_disk(self, job_id, captured):
+            assert captured.vm_uid == identity["vm_uid"]
+            return False
 
         async def release_vm_captured(self, job_id, captured, **kwargs):
             self.calls += 1
@@ -1598,3 +1620,190 @@ async def test_wake_ready_execution_enqueue_and_close_are_one_replayable_commit(
         await db.fetchval("SELECT phase FROM vm_idle_operations WHERE id=$1", op["id"])
         == "ready"
     )
+
+
+@pytest.mark.asyncio
+async def test_an_unreachable_stateless_vm_falls_asleep_on_the_second_try(
+    db, monkeypatch
+):
+    from unittest.mock import AsyncMock
+
+    from orchestrator.services import vm_provisioner
+    from orchestrator.services.vm_workspace_recovery_store import (
+        VMWorkspaceRecoveryStore,
+    )
+    from tests.test_vm_lifecycle_cleanup_real_postgres import ControllerFake
+
+    for key, value in {
+        "WORKSPACE_IDLE_RELEASE_ENABLED": "true",
+        "VM_CREATION_RETRY_ENABLED": "true",
+        "VM_REMOTE_OPERATION_PROTOCOL_ENABLED": "true",
+        "VM_MODE": "same-cluster",
+        "VM_CONTROLLER_URL": "http://controller.invalid",
+        "VM_PERSISTENT_ROOTDISK": "true",
+        "VM_LIFECYCLE_HMAC_SECRET": "x" * 64,
+    }.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setattr(
+        vm_provisioner,
+        "retire_managed_repository_processes",
+        AsyncMock(return_value=False),
+    )
+    await _schema(db)
+    owner, idle, identity = await seed_wait(db)
+    module = import_module("orchestrator.services.vm_idle_lifecycle")
+    operation = await module.VMIdleLifecycleStore(db).admit_release(
+        str(owner),
+        episode_id=idle.episode_id,
+        revision=idle.revision,
+        identity=identity,
+    )
+    # Only this operation: nothing else is nominated.
+    monkeypatch.setenv("WORKSPACE_IDLE_RELEASE_ENABLED", "false")
+    controller = ControllerFake(identity)
+    controller.connect(db)
+    service = module.VMIdleLifecycleService(
+        db, controller, VMWorkspaceRecoveryStore(db)
+    )
+
+    async def one_pass():
+        await db.execute(
+            "UPDATE vm_idle_operations SET retry_after=clock_timestamp() WHERE id=$1",
+            operation["id"],
+        )
+        await service.reconcile_once()
+        return tuple(
+            await db.fetchrow(
+                "SELECT phase,reason FROM vm_idle_operations WHERE id=$1",
+                operation["id"],
+            )
+        )
+
+    assert await one_pass() == ("release_held", "process_zero_unproven")
+    assert controller.deletes == []
+
+    # One pass without an answer about the disk does not take the try back.
+    ask, controller._query_http = controller._query_http, AsyncMock(return_value=None)
+    assert await one_pass() == ("release_held", "process_zero_unproven")
+    controller._query_http = ask
+    assert controller.deletes == []
+
+    assert await one_pass() == ("release_held", "retry_pending")
+    assert controller.deletes == [{"purge_disk": False}]
+    assert await one_pass() == ("release_held", "retry_pending")
+
+    await db.execute(
+        "UPDATE jobs SET context=jsonb_set(context,"
+        "'{vm,stop_without_guest,gone_at}','1000') WHERE id=$1",
+        owner,
+    )
+    assert (await one_pass())[0] == "suspended"
+    assert controller.deletes == [{"purge_disk": False}]
+    assert controller.disk_present
+
+
+@pytest.mark.asyncio
+async def test_a_vm_that_takes_its_disk_is_never_put_to_sleep(db, monkeypatch, caplog):
+    """A VM from before the setting owns its disk: it goes with the VM."""
+    from unittest.mock import AsyncMock
+
+    from orchestrator.services import vm_provisioner
+    from orchestrator.services.vm_workspace_recovery_store import (
+        VMWorkspaceRecoveryStore,
+    )
+    from tests.test_vm_lifecycle_cleanup_real_postgres import ControllerFake
+
+    for key, value in {
+        "WORKSPACE_IDLE_RELEASE_ENABLED": "true",
+        "VM_CREATION_RETRY_ENABLED": "true",
+        "VM_REMOTE_OPERATION_PROTOCOL_ENABLED": "true",
+        "VM_MODE": "same-cluster",
+        "VM_CONTROLLER_URL": "http://controller.invalid",
+        "VM_PERSISTENT_ROOTDISK": "true",
+        "VM_LIFECYCLE_HMAC_SECRET": "x" * 64,
+    }.items():
+        monkeypatch.setenv(key, value)
+    stop_in_the_guest = AsyncMock(return_value=True)
+    monkeypatch.setattr(
+        vm_provisioner, "retire_managed_repository_processes", stop_in_the_guest
+    )
+    await _schema(db)
+    owner, _, identity = await seed_wait(db)
+    module = import_module("orchestrator.services.vm_idle_lifecycle")
+    monkeypatch.setattr(module, "_logged_refusals", set())
+    controller = ControllerFake(identity)
+    controller.connect(db)
+    controller.attest_workspace_runtime = AsyncMock(
+        return_value=SimpleNamespace(
+            workspace_generation=identity["generation"],
+            vm_uid=identity["vm_uid"],
+            vmi_uid=identity["vmi_uid"],
+            launcher_pod_uid=identity["launcher_uid"],
+            rootdisk_pvc_uid=identity["pvc_uid"],
+        )
+    )
+    service = module.VMIdleLifecycleService(
+        db, controller, VMWorkspaceRecoveryStore(db)
+    )
+    ask = controller._query_http
+
+    def owned():
+        controller.owns_disk = True
+
+    def an_old_controller():
+        controller.hides = {"rootdisk_outlives_vm"}
+
+    def no_answer():
+        controller._query_http = AsyncMock(return_value=None)
+
+    def clear():
+        controller.owns_disk, controller.hides = False, set()
+        controller._query_http = ask
+
+    async def vm_status():
+        return await db.fetchval(
+            "SELECT context->'vm'->>'status' FROM jobs WHERE id=$1", owner
+        )
+
+    async def operation():
+        return tuple(
+            await db.fetchrow("SELECT phase,reason FROM vm_idle_operations") or ()
+        )
+
+    doubts = {
+        owned: "disk_goes_with_vm",
+        an_old_controller: "disk_unconfirmed",
+        no_answer: "disk_unconfirmed",
+    }
+    for doubt, reason in doubts.items():
+        module._logged_refusals.clear()
+        caplog.clear()
+        doubt()
+        service._nomination_cursor = None
+        assert await service.nominate() == 0, doubt.__name__
+        assert f"held for job {owner}: {reason}" in caplog.text
+        assert await operation() == () and await vm_status() == "ready"
+        clear()
+
+    # Clear when the VM was chosen, and not any more when it is to be stopped.
+    service._nomination_cursor = None
+    assert await service.nominate() == 1
+    for doubt, reason in doubts.items():
+        doubt()
+        await db.execute("UPDATE vm_idle_operations SET retry_after=clock_timestamp()")
+        assert await service.reconcile_once() == 0
+        assert (await operation())[1] == reason, doubt.__name__
+        assert controller.vm_present and controller.disk_present
+        assert controller.deletes == []
+        # Nothing was begun: neither in the guest nor as a clean-up.
+        stop_in_the_guest.assert_not_awaited()
+        assert not await db.fetchval(
+            "SELECT count(*) FROM vm_workspace_cleanup_admissions "
+            "WHERE completed_at IS NULL"
+        )
+        clear()
+
+    await db.execute("UPDATE vm_idle_operations SET retry_after=clock_timestamp()")
+    assert await service.reconcile_once() == 1
+    assert (await operation())[0] == "suspended"
+    assert controller.deletes == [{"purge_disk": False}] and controller.disk_present

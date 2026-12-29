@@ -90,3 +90,28 @@ Worker transport with a healthy Core-side workspace probe can retain the existin
 container under an operator attention hold with a done, unleased queue. Explicit
 Resume may continue the supported path. VM recovery flags do not qualify
 container recovery or imply identical queue states across backends.
+
+## Open the IDE of a sleeping VM
+
+One click on the IDE button opens a tab, wakes the VM and shows the IDE in that tab.
+The tab waits up to 15 minutes. While it waits, it closes when you leave the page that
+opened it, click the button again, or the job ends.
+
+An API client does the same in three steps:
+
+1. `POST /api/jobs/{job_id}/ide`, or `POST /api/persistent/threads/{thread_id}/ide`
+   for a VM session. While the VM wakes, the answer is `restoring` with an
+   `access_lease_id`.
+2. `GET` the same path with `?lease_id={access_lease_id}` until the answer is no
+   longer `restoring`. `GET` never starts the IDE and never extends the lease.
+3. `ready` with `requires_activation: true` means that the VM is awake and its IDE
+   is not running. `POST` once more with the same `lease_id`. The answer is `active`
+   with the `code_server_url`, or `restoring` while the IDE is not ready yet: go on
+   with step 2.
+
+A `POST` with a `lease_id` starts the IDE on that lease only. It answers `409` while
+the VM still wakes: go on with step 2. It also answers `409` when the lease is closed,
+expired or somebody else's: start again with step 1. `unavailable` with the code
+`ide_access_expired` means that nothing is on its way for the lease, because the lease
+is over, the VM went to sleep again or the job ended. The VM does not go to sleep while
+its IDE starts.

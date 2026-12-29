@@ -34,9 +34,12 @@ func (c *Client) StatusError(request Request, response *Response) error {
 	case string:
 		failure.Message = value
 	case map[string]any:
-		// A manifest issue: {code, message, document, path, source}.
 		failure.ErrCode, _ = value["code"].(string)
 		failure.Message, _ = value["message"].(string)
+		if failure.ErrCode == "operations_refused" {
+			failure.Operations = c.operationErrors(value["errors"])
+		}
+		// A manifest issue can also name a document, path and source.
 		failure.Path, _ = value["path"].(string)
 		failure.File, _ = value["source"].(string)
 		if number, ok := value["document"].(float64); ok {
@@ -74,6 +77,26 @@ func (c *Client) StatusError(request Request, response *Response) error {
 		}
 	}
 	return failure
+}
+
+// Keep only the fields that explain a refusal. The rest can include input text.
+func (c *Client) operationErrors(raw any) []exit.OperationError {
+	items, _ := raw.([]any)
+	var issues []exit.OperationError
+	for _, item := range items {
+		fields, _ := item.(map[string]any)
+		index, ok := fields["index"].(float64)
+		message, _ := fields["message"].(string)
+		if !ok || message == "" {
+			continue
+		}
+		status, _ := fields["status"].(float64)
+		code, _ := fields["code"].(string)
+		issues = append(issues, exit.OperationError{
+			Index: int(index), Status: int(status), Code: c.Redact(code), Message: c.Redact(message),
+		})
+	}
+	return issues
 }
 
 // notTheAPI recognises an answer that something in front of the API gave,
@@ -116,7 +139,7 @@ func (c *Client) notTheAPI(request Request, response *Response, failure *exit.Er
 			answer = fmt.Sprintf("%d (%s)", status, c.Redact(title))
 		}
 	}
-	if !isRead(request.Method) && mayHaveReachedTheAPI(status) {
+	if !request.isRead() && mayHaveReachedTheAPI(status) {
 		failure.Code, failure.Away = exit.Unknown, false
 		failure.Message = fmt.Sprintf("%s %s got %s from %s; the request may have reached the API before that",
 			request.Method, request.Path, answer, from)
@@ -150,7 +173,7 @@ func codeFor(status int) int {
 		return exit.Auth
 	case http.StatusNotFound:
 		return exit.NotFound
-	case http.StatusConflict:
+	case http.StatusConflict, http.StatusPreconditionFailed:
 		return exit.Conflict
 	}
 	return exit.Failed

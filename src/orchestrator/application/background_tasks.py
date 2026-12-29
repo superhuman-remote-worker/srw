@@ -27,6 +27,7 @@ from orchestrator.application import (
     workspace as workspace_composition,
 )
 from orchestrator.application.resources import ApplicationResources, bound
+from orchestrator.database import audit_store as audit_store_module
 from orchestrator.security import auth
 from orchestrator.services import (
     account_retirement,
@@ -42,6 +43,7 @@ from orchestrator.services import (
     container_provisioner as container_provisioner_module,
     cron_dispatcher,
     default_project_knowledge,
+    officer_storage,
     dispatch_watchdog,
     ide_session,
     ide_settings,
@@ -57,6 +59,7 @@ from orchestrator.services import (
     notification_steps,
     officer_watchdog as officer_watchdog_service,
     openrouter_pricing,
+    peer_messages,
     persistent_provisioner as persistent_provisioner_module,
     pinned_k8s_reconciliation as pinned_k8s_reconciliation_service,
     project_loop_advance as project_loop_advance_service,
@@ -65,6 +68,7 @@ from orchestrator.services import (
     project_loop_sweeper,
     retention_sweepers,
     ro_reader_reconciler,
+    scheduled_jobs,
     session_attention as session_attention_operations,
     session_provisioner,
     session_wake,
@@ -72,6 +76,7 @@ from orchestrator.services import (
     stale_agent_detector as stale_agent_detector_service,
     stale_verification_sweeper,
     sudo_gate as sudo_gate_module,
+    upload_retention,
     usage_rollup,
     vm_provisioner as vm_provisioner_module,
     vm_readiness,
@@ -84,6 +89,7 @@ from orchestrator.services.application_tasks import ApplicationTaskSet
 from orchestrator.services.cloud import folder_grants, instance_registry, reload
 from orchestrator.services.container_idle_release import ContainerIdleReleaseService
 from orchestrator.services.infrastructure_metering import bootstrap, ingestion
+from orchestrator.services.job_final_save import JobFinalSaveService
 from orchestrator.services.job_workspace_wake import WakeDependencies
 from orchestrator.services.lifecycle import (
     AgentInstanceManager,
@@ -115,6 +121,7 @@ BACKGROUND_TASK_SHUTDOWN_ORDER: tuple[str, ...] = (
     "sudo_sweeper",
     "thread_events_prune",
     "run_queue_reaper",
+    "session_submissions",
     "stateless_deletion_cost",
     "session_memory_effect",
     "memory_review",
@@ -142,6 +149,7 @@ BACKGROUND_TASK_SHUTDOWN_ORDER: tuple[str, ...] = (
     "ws_sweeper",
     "ide_settings_sweeper",
     "gc_sweeper",
+    "upload_retention",
     "pinned_create_intent_reconciler",
     "pinned_create_fence_gc",
     "imap",
@@ -154,14 +162,20 @@ BACKGROUND_TASK_SHUTDOWN_ORDER: tuple[str, ...] = (
     "cloud_folder_grant_sweep",
     "lifecycle_reconciler",
     "container_idle_release",
+    "job_final_save",
     "main_cloud_authority_retry",
     "main_cloud_listen",
     "automation_cron",
+    "scheduled_jobs",
+    "peer_messages",
     "project_loop_sweeper",
     "stale_verification_sweeper",
     "session_wake_sweeper",
+    "officer_storage",
     "default_project_knowledge_backfill",
     "kb_reindex_sweeper",
+    "kb_embedder",
+    "kb_picture_embedder",
     "knowledge_graph_orphan_sweep",
     "project_deletion_sweep",
     "account_retirement_sweep",
@@ -173,6 +187,7 @@ BACKGROUND_TASK_SHUTDOWN_ORDER: tuple[str, ...] = (
     "infrastructure_usage_rollup",
     "infrastructure_metering_runtime",
     "audit_maintenance",
+    "audit_store_connect",
     "session_lifecycle_bridge",
 )
 
@@ -408,6 +423,15 @@ async def start_background_tasks(
     tasks.start(
         "run_queue_reaper",
         run_queue_reaper_loop(resources.postgres_db, resources.shutdown_event),
+    )
+    from orchestrator.services.session_submissions import reconcile_submissions
+
+    tasks.start(
+        "session_submissions",
+        reconcile_submissions(
+            transport_composition.stateless_input_dependencies(resources),
+            resources.shutdown_event,
+        ),
     )
     # Pod-deletion-cost reconciler (capacity_ux_and_queue_autoscaling.md §2):
     # leader-gated on its OWN advisory lock (STATELESS_DELETION_COST_ID), it
@@ -756,6 +780,13 @@ async def start_background_tasks(
             resources.shutdown_event, snapshots=snapshot_service_module.snapshot_service
         ),
     )
+    # Leader-gated: one replica deletes from the volume they share.
+    tasks.start_leader_gated(
+        "upload_retention",
+        functools.partial(
+            upload_retention.upload_retention_loop, store=resources.postgres_db
+        ),
+    )
     tasks.start_leader_gated(
         "pinned_create_intent_reconciler",
         functools.partial(
@@ -873,7 +904,30 @@ async def start_background_tasks(
             provision_repo=functools.partial(
                 workflows_composition.provision_cron_job_repo, resources
             ),
+            # An officer's wake check that hangs is cancelled by the pass in
+            # this loop (services.officer_loop), with the application's own
+            # job cancel.
+            cancel_job=lambda job_id, **guard: (
+                controls_composition.job_mutation_operations(resources).cancel(
+                    job_id, **guard
+                )
+            ),
         ),
+    )
+    # Jobs planned for a set time. On every replica: the claim of a row and the
+    # job's idempotency key keep two of them from starting one job twice.
+    tasks.start(
+        "scheduled_jobs",
+        scheduled_jobs.scheduled_jobs_loop(
+            resources.shutdown_event,
+            jobs_composition.scheduled_jobs_dependencies(resources),
+        ),
+    )
+    # Messages between running agents: closes the read ones and tells the
+    # sender of one that nobody will read.
+    tasks.start(
+        "peer_messages",
+        peer_messages.sweep_loop(resources.shutdown_event, resources.postgres_db),
     )
     # Safety-net for project self-improvement loops: recover any loop whose
     # current job went terminal without the completion hook advancing it.
@@ -935,6 +989,15 @@ async def start_background_tasks(
         ),
     )
 
+    tasks.start_leader_gated(
+        "officer_storage",
+        lambda stop: officer_storage.officer_storage_loop(
+            stop,
+            dependencies=projects_composition.project_provisioning_dependencies(
+                resources
+            ),
+        ),
+    )
     # Every approved user's default project has its knowledge vault (a bare
     # kb_write lands there): one pass per leadership tenure once the forge
     # answers, then the loop parks. Leader-gated so only one replica creates.
@@ -951,30 +1014,55 @@ async def start_background_tasks(
 
     # Slice-3 KB index freshness sweep: catch out-of-band vault edits (human
     # pushes, recovered partial reindexes) the post-merge trigger can't see.
-    # Leader-gated — two replicas replace-note-chunks'ing the same KB would
-    # interleave delete+insert batches. The store rides the vector pool; the
+    # Leader-gated: one replica compares. The store rides the vector pool; the
     # embedding service is catalog-re-resolved per tick inside the loop.
+    from shared.runtime.services.knowledge_store import KnowledgeStore
+
+    async def _kb_embedding_service() -> Any:
+        return await knowledge_index_operations.build_kb_embedding_service(
+            dependencies=projects_composition.knowledge_index_dependencies(resources)
+        )
+
+    def _wake_embedders():
+        resources.kb_embedder.wake()
+        resources.kb_picture_embedder.wake()
+
     def _kb_sweeper_coro(ev: asyncio.Event):
         from orchestrator.services.kb_reindex import kb_reindex_sweeper_loop
-        from shared.runtime.services.knowledge_store import KnowledgeStore
 
         return kb_reindex_sweeper_loop(
             resources.postgres_db,
             KnowledgeStore(db=resources.vector_db, embedding_service=None),
             resources.gitea_client,
             ev,
-            embedding_service_factory=(
-                lambda: knowledge_index_operations.build_kb_embedding_service(
-                    dependencies=projects_composition.knowledge_index_dependencies(
-                        resources
-                    )
-                )
-            ),
+            embedding_service_factory=_kb_embedding_service,
+            on_stored=_wake_embedders,
         )
 
     tasks.start_leader_gated(
         "kb_reindex_sweeper",
         _kb_sweeper_coro,
+    )
+
+    # Vectors for the notes that writes and sweeps store. Not leader-gated:
+    # every replica embeds what it stored at once, and the claims in the
+    # database keep two of them off the same note.
+    tasks.start(
+        "kb_embedder",
+        resources.kb_embedder.run(
+            KnowledgeStore(db=resources.vector_db, embedding_service=None),
+            resources.shutdown_event,
+            embedding_service_factory=_kb_embedding_service,
+        ),
+    )
+
+    tasks.start(
+        "kb_picture_embedder",
+        resources.kb_picture_embedder.run(
+            projects_composition.knowledge_index_dependencies(resources),
+            resources.kb_file_budget,
+            resources.shutdown_event,
+        ),
     )
 
     # Removes the Neo4j knowledge of deleted projects that the project delete
@@ -1110,6 +1198,18 @@ async def start_background_tasks(
             ),
         )
 
+    # An audit database that was down at startup: its reads come back when it
+    # does, on every replica, instead of at the next orchestrator restart.
+    if resources.audit_db is not None and not resources.audit_store.is_available:
+        tasks.start(
+            "audit_store_connect",
+            audit_store_module.connect_when_reachable(
+                resources.shutdown_event,
+                store=resources.audit_store,
+                audit_db=resources.audit_db,
+            ),
+        )
+
     # Unified instance lifecycle reconciler (drift-based draining and,
     # in future phases, crash recovery + cross-kind primitives). Runs
     # peer to agent_pool_reconciler — pool owns capacity, lifecycle
@@ -1129,7 +1229,7 @@ async def start_background_tasks(
             automatic_enabled=resources.settings.persistent_agent_reconciliation_enabled,
         )
     )
-    # Releases the workspaces of waiting jobs and stateless Sessions without
+    # Releases the workspaces of stateless Sessions, and of waiting jobs without
     # a volume, one at a time: the workspace manager's tick queues the jobs,
     # the attention sleeper the Sessions, this service's worker runs them.
     # All read CONTAINER_IDLE_RELEASE_ENABLED each time, so the worker starts
@@ -1206,6 +1306,15 @@ async def start_background_tasks(
     # running release is cancelled and its record stays for the next one; the
     # next term reuses this service and its queue.
     tasks.start_leader_gated("container_idle_release", container_idle_release.run)
+    # Saves the volumes that ended jobs left behind unsaved, and deletes them.
+    tasks.start_leader_gated(
+        "job_final_save",
+        JobFinalSaveService(
+            db=resources.postgres_db,
+            provisioner=container_provisioner_module.container_provisioner,
+            snapshot_service=snapshot_service_module.snapshot_service,
+        ).run,
+    )
 
     # Main-cloud LISTEN task — reacts to pg_notify when another replica
     # activated the installation Helm describes at its startup

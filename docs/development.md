@@ -64,6 +64,8 @@ For an environment matching the deployed orchestrator or controller, use the
 [role dependency locks](../requirements/README.md), including their Python and
 platform targets. The combined Python 3.12 developer/test environment above uses
 the declarations and shared constraints; it does not combine the role locks.
+CI audits the locks themselves for known vulnerabilities; the same README says how
+to run a lock update and what the audit does not see.
 
 PDF processing also needs Poppler:
 
@@ -85,6 +87,12 @@ $EDITOR .env
 
 Do not commit `.env`, copied values files, kube Secrets, tokens, or private
 deployment overlays.
+
+For [knowledge base files](api.md#files-and-pictures), `KNOWLEDGE_FILE_MAX_MB`
+sets the upload limit. Helm uses `orchestrator.knowledgeFileMaxMb` (1 to 100,
+default 25). The local `scripts/k3d-knowledge-api-gate.py` check expects
+the default and an ingress that passes the oversized request through to SRW
+so it can check the error message.
 
 ## Reach cluster databases
 
@@ -227,10 +235,21 @@ Existing agent pods retain the image and imported code with which they started.
 End the disposable session or job and create another when validating an agent
 image change.
 
+Tilt sometimes misses an edit, most often in the agent image, and still shows
+`srw` as green. The resource `running-source` compares the tree with what runs
+and turns red with the names of the files that did not arrive. You can run the
+same check by hand:
+
+```bash
+scripts/check-running-source.py
+```
+
+To repair it, write one of the named files again with the same bytes. Do not use
+`tilt trigger srw`: it uninstalls the release first.
+
 Common commands:
 
 ```bash
-tilt trigger srw-agent
 tilt args -- --port 10351
 tilt down
 ```
@@ -379,7 +398,13 @@ npm run build
 npm run test:e2e:canvas:no-build
 npm run test:e2e:cloud-review:no-build
 npm run test:e2e:legion:no-build
+npm run test:e2e:job-result:no-build
+npm run test:e2e:live-talk:no-build
 ```
+
+`npm run demo:job-result` serves the built Cockpit with sample jobs at
+`http://127.0.0.1:4176/jobs/review`, without an orchestrator: every state of the
+job result page, for design work and recordings.
 
 CI runs unit tests alongside a single production build, then runs the browser
 gates concurrently against that build artifact. Every gate must pass before
@@ -452,6 +477,76 @@ It needs NetworkPolicy enforced on the k3d node; its preflight checks that.
 Public reach is probed by address. When the cluster resolver cannot reach its
 upstream, the rows about public names come out inconclusive and say so.
 
+For [MCP tool selection](concepts.md#choosing-mcp-tools), the Cockpit
+Playwright tests use a fixture API. They cover the remote and managed forms
+in English and German at desktop and phone widths.
+
+```bash
+cd cockpit
+npm run build
+npx playwright test -c e2e/mcp-tools/playwright.config.ts
+cd ..
+```
+
+Run the managed HTTP and stdio gates **one at a time** on a disposable
+local k3d installation. Wait for worker rollouts to finish and leave room
+for three service pods. Run each script without arguments to see its plan.
+
+```bash
+python scripts/k3d-managed-mcp-gate.py --run --confirm LOCAL-K3D-DISPOSABLE
+python scripts/k3d-managed-mcp-stdio-gate.py --run --confirm LOCAL-K3D-DISPOSABLE
+```
+
+The gates check draft discovery, changes on active leases, direct calls
+and cleanup. For a live browser check, sign in to Cockpit on k3d, save a
+subset and reopen it. Clear the selection, confirm zero, then restore All.
+Check the definitions in a running session's next model request and the
+calls received by the test server after each change. Repeat with a job and
+after reconnecting. The [upgrade guide](../helm/README.md#mcp-tool-selection)
+covers work that predates the upgrade.
+
+Lookups in a live job (a phone or browser conversation whose job asks an MCP
+server) have a gate that also measures how long the person waits. It plays the
+caller and the voice itself, without sound, and runs the MCP server on your
+machine, so the cluster's pods must reach the address you give it:
+
+```bash
+python scripts/k3d-live-mcp-gate.py                              # prints the plan
+python scripts/k3d-live-mcp-gate.py --run --confirm LOCAL-K3D-DISPOSABLE \
+  --advertise-host 192.168.1.20                                  # an address of this machine
+python scripts/k3d-live-mcp-gate.py --compare before.json after.json
+```
+
+To compare a change, run it with `--only measure --label before --out
+before.json`, again with the change deployed, and then with `--compare`. Keep
+`--model`, `--protocol` and `--questions` the same. It needs the phone line
+driver and MCP connectors switched on, and prints how to clean up after an
+interrupted run.
+
+Talks from a page have a gate too. It plays the page, with sound, and the three
+models behind the voice; the sign-in, the voice gateway, the line, the job and
+the databases are the ones of the cluster:
+
+```bash
+python scripts/k3d-browser-talk-gate.py                          # prints the plan
+python scripts/k3d-browser-talk-gate.py --run --confirm LOCAL-K3D-DISPOSABLE \
+  --voice gate-models --one-place-voice gate-one-place \
+  --models-host 172.18.0.1
+python scripts/k3d-browser-talk-gate.py --run --confirm LOCAL-K3D-DISPOSABLE \
+  --only phone --advertise-host 192.168.1.20
+```
+
+`--help` prints the two profiles the gateway's Helm values must hold; their
+address and `--models-host` are the same address of your machine. `--only`
+takes phases by name. The page and the models are written in Python with
+aiohttp alone, so the project's environment is enough.
+
+`--only real` asks a voice with real models 30 questions and compares the times
+with the design's limits. It needs a recording of each question (the plan lists
+the file names and what to say) and the name of the hardware. An interrupted
+run is cleaned up with `--gate-id btg-… --sweep --run --confirm
+LOCAL-K3D-DISPOSABLE`.
+
 The release archives are built by `scripts/release/build_cli.sh VERSION
 COMMIT OUT_DIR` (six archives, `checksums.txt` and the installer). The same
 sources, version, commit and Go toolchain give the same bytes.
@@ -463,6 +558,46 @@ installer against that build. It runs on every push to `main`, and on
 with the Python tests. The k3d gate runs nowhere in CI; run it locally. On
 `main`, `build-cli` builds the archives and the `srw-cli` image for the
 release.
+
+### Mail connector recovery on local k3d
+
+Use the `k3d-srw` context with a healthy Tilt release in `srw`. Check the
+agent image and orchestrator together after a change to mail submission,
+delivery records, or retry handling. A job may land on an existing worker
+after a successful Helm upgrade. Compare the running job pods with the
+image configured for new workers before doing a model rehearsal.
+
+```bash
+kubectl --context k3d-srw -n srw exec deploy/srw-orchestrator -c orchestrator -- printenv PERSISTENT_AGENT_IMAGE
+kubectl --context k3d-srw -n srw get pods -l srw/purpose=job --field-selector=status.phase=Running -o custom-columns=NAME:.metadata.name,IMAGE:.spec.containers[0].image
+```
+
+Drain outdated workers through the normal lifecycle before testing. Wait
+for active work to finish. For the interruption test, the first command
+prints the plan.
+
+```bash
+python scripts/k3d-email-connector-gate.py
+python scripts/k3d-email-connector-gate.py --run --confirm LOCAL-K3D-DISPOSABLE
+```
+
+The test calls `email_send` in disposable pods running the deployed agent
+image. It creates a synthetic user, a leased job and a connector. Mail stays
+inside a local TLS SMTP sink and Dovecot. No model or provider account is
+needed. The test removes its fixtures on exit.
+
+The sink accepts a message before the test deletes the sending pod. The
+replacement repeats the same tool call. Check for one SMTP acceptance and
+one submission row in each case.
+
+| What the server filed | Expected result on retry |
+|---|---|
+| One Sent copy | `sent` |
+| No Sent copy | `unknown` |
+
+An unknown result requires a provider check before any manual resend.
+The test covers recovery within one run. A different job or changed message
+creates a separate submission.
 
 ### VM base reuse in CI
 
@@ -483,6 +618,35 @@ helm lint helm/ -f helm/ci/customer-external-values.yaml
 
 Chart values, templates, and Fleet/deployment overlays are the source of truth;
 do not treat a manual cluster patch as the completed fix.
+
+### Docker trial
+
+To reproduce a failed trial check, use a trusted Linux amd64 host with
+rootful Docker. Check out the commit tested by Actions and download the
+chart from that run's **Artifacts** section. Extract the ZIP and keep the
+chart itself as a `.tgz` file.
+
+| Workflow | Chart artifact | Available for |
+| --- | --- | --- |
+| `develop` | `srw-dev-trial-chart` | 3 days |
+| `main` release | `srw-release-chart` | 7 days |
+
+[Build the image](trial.md#build-the-image) from that package. Add
+`--preloaded` for the offline variant. Install the
+[smoke test dependencies](trial.md#verify-a-local-build), then run the
+same check as CI from the repository root. Set `chart` to the downloaded
+file and `image` to the local tag you built.
+
+```bash
+variant=connected  # or offline
+scripts/release/trial.sh test "$variant" "$image" "$chart" "dist/trial-$variant"
+```
+
+The check compares the embedded chart with the downloaded package before
+starting the browser test. It writes the bundled image inventory to
+`dist/trial-$variant/inventory.txt`. See
+[trial image publication](versioning.md#trial-image-publication) for the
+release checks and distribution settings.
 
 ### Cross-component smoke test
 

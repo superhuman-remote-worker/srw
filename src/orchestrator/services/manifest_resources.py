@@ -8,6 +8,7 @@ from fastapi import HTTPException
 
 from orchestrator.security.access import require_token_scopes
 from orchestrator.security.config_redaction import redact_public_config_override
+from orchestrator.services.config_overrides import refuse_hidden_values
 from orchestrator.security.crypto import encrypt
 from orchestrator.services.connector_secrets import (
     CONNECTOR_SECRET_DETAIL,
@@ -19,6 +20,9 @@ from orchestrator.services.datasource_policy_errors import (
     DatasourceScopeAuthorizationError,
     DatasourcePolicyConflictError,
     DatasourcePolicyValidationError,
+)
+from orchestrator.services.live.voice_sharing import (
+    refuse_manifest_of_a_global_voice,
 )
 from orchestrator.services.manifest_authority import ManifestAuthority
 from orchestrator.services.manifest_resolution import LiveManifestResolver
@@ -59,9 +63,16 @@ def _for_reader(view, full_fidelity):
 
 class ManifestResourceService:
     def __init__(
-        self, db, *, admit_job=None, project_activation=None, delete_project=None
+        self,
+        db,
+        *,
+        admit_job=None,
+        project_activation=None,
+        delete_project=None,
+        provisioning=None,
     ):
         self.db = db
+        self.provisioning = provisioning
         self.store = ManifestStore(db)
         self.admit_job = admit_job
         self.project_activation = project_activation
@@ -102,6 +113,11 @@ class ManifestResourceService:
         return _for_reader(view, await self.full_fidelity(row, user))
 
     async def resolve(self, documents, user, *, request=None, default_scope=None):
+        # What a reader below owner exported holds marks for hidden values.
+        for doc in documents:
+            refuse_hidden_values(
+                doc, field=f"{doc['kind']}/{doc['metadata'].get('name')}"
+            )
         authority = ManifestAuthority(self.db, user, request=request)
         resolver = LiveManifestResolver(self.store, authority)
         return await resolver.prepare(documents, default_scope=default_scope)
@@ -179,6 +195,7 @@ class ManifestResourceService:
                 "planRevision": plan_revision,
             }
         )
+        storage_projects = []
         async with self.db.transaction_scope():
             await self.store.lock_catalog()
             if idempotency_key:
@@ -233,6 +250,8 @@ class ManifestResourceService:
                 )
                 old_rows[key] = old
                 identities[key] = old["id"] if old else uuid4()
+                if old and old["document"] != resolver.prepared[key]["document"]:
+                    await refuse_manifest_of_a_global_voice(self.db, old, user)
             # All validation precedes project/domain identity materialization.
             for project_id, project in resolver.projects.items():
                 prepared = resolver.prepared[resource_key(project)]
@@ -406,6 +425,24 @@ class ManifestResourceService:
                     self.db, row, author=str(user["id"])
                 )
 
+                from orchestrator.services.manifest_officers import reconcile_officers
+
+                await reconcile_officers(self.db, row, old_rows[key], user, request)
+                if self.provisioning is not None:
+                    from orchestrator.services import officer_storage
+
+                    old = old_rows[key]
+                    if row["document"]["spec"].get("officers"):
+                        if await officer_storage.prepare(
+                            self.provisioning, str(project_id)
+                        ):
+                            # The connector write publishes its Project revision under
+                            # this same catalog lock. Save it in the operation receipt.
+                            saved[key] = (await self.store.by_id(row["id"]), True)
+                        storage_projects.append(project_id)
+                    elif old and old["document"]["spec"].get("officers"):
+                        storage_projects.append(project_id)
+
             executions = {}
             for key, (row, _) in saved.items():
                 if row["kind"] != "Job":
@@ -467,13 +504,17 @@ class ManifestResourceService:
                 request_revision,
                 json.dumps(result),
             )
-            return {
+            response = {
                 **result,
                 "resources": [
                     await self.reader_view(row, user, changed=changed)
                     for row, changed in saved.values()
                 ],
             }
+
+        for project_id in storage_projects:
+            await officer_storage.drain(self.provisioning, project_id=project_id)
+        return response
 
     async def get(self, resource_id, user, *, request=None):
         row = await self.store.by_id(resource_id)

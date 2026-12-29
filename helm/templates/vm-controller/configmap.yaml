@@ -54,6 +54,11 @@ data:
             srw.io/component: agent-workspace
             srw.io/network-tier: "${NETWORK_TIER}"
         spec:
+          # How long the guest may take to shut down before KubeVirt kills it.
+          # Without it KubeVirt gives 30 s, which can cost the files that the
+          # guest has not written to its disk yet. The orchestrator counts with
+          # the same time (_GUEST_SHUTDOWN_S in vm_provisioner.py).
+          terminationGracePeriodSeconds: 180
           readinessProbe:
             tcpSocket:
               port: 22

@@ -27,6 +27,7 @@ from psycopg.rows import dict_row
 from psycopg_pool import AsyncConnectionPool, PoolTimeout
 
 from agent.api.lease_context import LeaseLostError, current_lease
+from agent.core.checkpoint_schema import ensure_checkpoint_schema
 
 logger = logging.getLogger(__name__)
 
@@ -317,7 +318,7 @@ async def make_fenced_checkpointer(
     )
     async with _pool_lock:
         if not _schema_ready:
-            await saver.setup()
+            await ensure_checkpoint_schema(saver, url)
             _schema_ready = True
             logger.info("Postgres checkpoint schema ensured for stateless workers")
     return saver

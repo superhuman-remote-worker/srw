@@ -8,11 +8,17 @@ pre-E1 S1/S2 output — that gate deliberately does not apply here.
 
 from __future__ import annotations
 
+import inspect
 from datetime import datetime, timedelta, timezone
+from typing import get_args
 
 import httpx
 import pytest
 
+from orchestrator.database.postgres import (
+    JOB_STATUS_FILTER_VALUES,
+    KNOWN_JOB_ORIGINS,
+)
 from shared.orch_surface.client import AsyncCockpitClient
 from shared.orch_surface.jobs import CallerCtx, get_descriptor, make_bound_handler
 from shared.orch_surface.jobs.envelope import (
@@ -207,7 +213,8 @@ class TestListJobs:
         observed: list[int] = []
 
         async def handler(request: httpx.Request) -> httpx.Response:
-            observed.append(int(request.url.params["limit"]))
+            if request.url.path == "/api/jobs":
+                observed.append(int(request.url.params["limit"]))
             return httpx.Response(200, json=[])
 
         client = _client(handler)
@@ -312,6 +319,71 @@ class TestListJobs:
         assert output == (
             "No jobs found with status='failed' (archived-project jobs excluded)."
         )
+
+    @pytest.mark.asyncio
+    async def test_filters_and_offset_reach_the_server_and_the_rendering(self):
+        observed: list[dict[str, str]] = []
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/api/scheduled-jobs":
+                return httpx.Response(
+                    200, json={"scheduled_jobs": [], "has_more": False}
+                )
+            observed.append(dict(request.url.params))
+            offset = int(request.url.params.get("offset", 0))
+            return httpx.Response(
+                200,
+                json={
+                    "jobs": [FULL_JOB] if offset < 41 else [],
+                    "total": 41,
+                    "total_is_capped": False,
+                    "has_more": False,
+                    "limit": 20,
+                    "offset": offset,
+                    "filters": {
+                        "status": ["waiting"],
+                        "origin": ["subjob"],
+                        "project_id": [FULL_JOB["project_id"]],
+                        "search": "report",
+                    },
+                },
+            )
+
+        client = _client(handler)
+        filters = {
+            "status": "waiting",
+            "origin": "subjob",
+            "project_id": FULL_JOB["project_id"],
+            "search": "report",
+        }
+        try:
+            await _invoke("list_jobs", client)()
+            page = await _invoke("list_jobs", client)(offset=40, **filters)
+            beyond = await _invoke("list_jobs", client)(offset=60, **filters)
+        finally:
+            await client.close()
+
+        # Nothing the caller did not ask for is sent.
+        assert observed[0] == {"limit": "20"}
+        assert observed[1] == {"limit": "20", "offset": "40", **filters}
+        assert "Found 1 of 41 job(s) from offset 40 with status='waiting'" in page
+        assert "origin='subjob'" in page
+        # A page past the end is not "no such jobs".
+        assert beyond.startswith("No jobs at offset 60; 41 job(s) match")
+
+    def test_every_status_and_origin_the_server_filters_by_is_offered(self):
+        parameters = inspect.get_annotations(
+            get_descriptor("list_jobs").handler, eval_str=True
+        )
+
+        def choices(name):
+            literal, none = get_args(parameters[name])
+            assert none is type(None)
+            return set(get_args(literal))
+
+        # planned is not a job's status: it lists the jobs still to start.
+        assert choices("status") == {"planned", *JOB_STATUS_FILTER_VALUES}
+        assert choices("origin") == set(KNOWN_JOB_ORIGINS)
 
     @pytest.mark.asyncio
     async def test_a_bare_array_from_an_older_orchestrator_still_renders(self):
@@ -561,3 +633,59 @@ class TestProgressAndSummaryHonesty:
         assert "Liveness ===" in output or "=== Liveness ===" in output
         # Never render the summary itself as an empty/failed read.
         assert "Status: pending_review" in output or "pending_review" in output
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("upgraded", [False, True])
+@pytest.mark.parametrize("tool", ["list_job_files", "get_job_file"])
+async def test_virtual_job_files_do_not_claim_a_git_revision(tool, upgraded):
+    paths = []
+
+    async def handler(request):
+        paths.append(request.url.path)
+        if request.url.path.endswith("/repo/file"):
+            return httpx.Response(
+                200,
+                json={
+                    "path": "output/report.md",
+                    "content": "# Report",
+                    "encoding": "utf-8",
+                    "size": 8,
+                },
+            )
+        if request.url.path.endswith("/repo/contents"):
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "name": "report.md",
+                        "path": "output/report.md",
+                        "type": "file",
+                        "size": 8,
+                    }
+                ],
+            )
+        return httpx.Response(
+            200,
+            json={
+                "id": JOB_ID,
+                "file_source": "git" if upgraded else "storage",
+                "workspace_contract": {
+                    "assigned_backend": "virtual",
+                    "effective_backend": "virtual",
+                },
+            },
+        )
+
+    client = _client(handler)
+    try:
+        args = {"job_id": JOB_ID}
+        if tool == "get_job_file":
+            args["file_path"] = "output/report.md"
+        output = await _invoke(tool, client)(**args)
+    finally:
+        await client.close()
+    # A job moved to a container keeps its virtual request but reads from Git.
+    assert ("current virtual workspace; no Git revision" in output) is not upgraded
+    assert any(path.endswith("/repo/commits") for path in paths) is upgraded
+    assert "[repo head:" not in output

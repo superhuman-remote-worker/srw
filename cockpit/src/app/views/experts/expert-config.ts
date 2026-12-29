@@ -1,4 +1,4 @@
-import {deepMergeConfig, omitKeys, pickKeys} from '../agent-settings/config-merge';
+import {clearNulledLlm, deepMergeConfig, omitKeys, pickKeys} from '../agent-settings/config-merge';
 
 /**
  * Top-level config keys owned by the structured editor controls
@@ -63,7 +63,7 @@ export function splitExpertConfig(
  *  1. `managedBase` — the expert's own managed values, so anything a control
  *     leaves untouched (and re-emits as `{}`) survives the round-trip.
  *  2. `groupOverrides` — the structured controls' edits, which win on changed
- *     leaves over the stale base.
+ *     leaves over the stale base. An `llm` key they hold as `null` is removed.
  *  3. `rawFlap` — the hand-edited unmanaged remainder, applied last so a power
  *     user can still override anything (it should only carry unmanaged keys).
  * Deep-merge recurses objects and replaces arrays/scalars, so an unowned subkey
@@ -82,7 +82,7 @@ export function assembleExpertConfig(
   const managedBase = pickKeys(fragment, MANAGED_CONFIG_KEYS);
   const replaced = REPLACED_CONFIG_KEYS.filter((k) => k in groupOverrides);
   const mergeBase = replaced.length ? omitKeys(managedBase, replaced) : managedBase;
-  return deepMergeConfig(deepMergeConfig(mergeBase, groupOverrides), rawFlap);
+  return deepMergeConfig(clearNulledLlm(deepMergeConfig(mergeBase, groupOverrides), groupOverrides), rawFlap);
 }
 
 // ---- Skills ----------------------------------------------------------------

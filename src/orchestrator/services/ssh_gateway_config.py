@@ -1,10 +1,9 @@
 """Configuration and cryptographic policy for the SSH gateway.
 
 Every algorithm list here is pinned rather than inherited. asyncssh's defaults
-are meaningfully weaker than OpenSSH 10.2's: they include
-diffie-hellman-group14-sha1, hmac-sha1, umac-64-etm@openssh.com, and register
-``ssh-rsa`` with ``default=True``. Every string below was checked against the
-installed asyncssh 2.24.0's own algorithm registries (``asyncssh.kex.get_kex_algs()``,
+are weaker than OpenSSH 10.2's: they include diffie-hellman-group14-sha1,
+hmac-sha1 and umac-64-etm@openssh.com. Every string below was checked against the
+installed asyncssh 2.25.0's own algorithm registries (``asyncssh.kex.get_kex_algs()``,
 ``asyncssh.mac.get_mac_algs()``, ``asyncssh.encryption.get_encryption_algs()``,
 ``asyncssh.public_key.get_public_key_algs()``) rather than assumed from the
 spelling in a design doc — see tests/test_ssh_gateway_config.py's
@@ -13,24 +12,15 @@ coroutine ``asyncssh.run_server`` uses to parse these kwargs
 (``SSHServerConnectionOptions.construct``, confirmed by reading
 ``connection.py``'s ``run_server`` source), unmocked.
 
-CORRECTION (fix round 2): pinning ``signature_algs`` does NOT stop a SHA-1
-``ssh-rsa`` signature from authenticating -- an earlier version of this
-docstring claimed otherwise, and that was wrong. Server-side,
-``signature_algs`` is consulted only for ``_select_algs``'s config-name
-validation and to build the advisory ``server-sig-algs`` extension sent to
-the client (``connection.py:1992``); a client that ignores that hint
-authenticates anyway, because ``SSHServerConnection.validate_public_key``
-calls ``key.verify()`` directly (``connection.py:6217``) and
-``SSHKey.verify()`` checks only the connecting KEY's own fixed
-``all_sig_algorithms`` (``public_key.py:587``), never
-``options.signature_algs``. Confirmed empirically: an RSA key accepts and
-verifies a ``ssh-rsa``-signed blob even with SIGNATURE_ALGS excluding it
-entirely (see `test_unnarrowed_rsa_key_accepts_sha1_as_the_negative_control`
-in tests/test_ssh_gateway_config.py). Pinning ``signature_algs`` here is
-still correct config hygiene, just not what excludes a SHA-1 RSA
-*authentication* signature -- ``narrow_signature_algorithms()`` below,
-applied to a specific connecting key, is what actually does that, and it is
-inert until a caller invokes it (see its own docstring).
+Pinning ``signature_algs`` is what refuses a SHA-1 ``ssh-rsa`` authentication
+signature. asyncssh enforces the list on a server since 2.25.0
+(``SSHServerConnection.validate_public_key`` checks the offered algorithm and
+the signature's own algorithm against it); up to 2.24.2 it was only a hint to
+the client, and a client that ignored it authenticated with SHA-1.
+``narrow_signature_algorithms()`` below, which the gateway applies to every
+connecting key, dates from then and stays as the second layer: it holds even if
+the list is lost from ``server_options``. Both are pinned by
+tests/test_ssh_gateway_config.py.
 
 ``SERVER_HOST_KEY_ALGS`` is the one list in this module that ``server_options``
 below does NOT hand to asyncssh, and that is not an oversight. Read its own
@@ -81,62 +71,19 @@ MAC_ALGS = (
 # Ed25519 only. RSA is deliberately not offered as a fallback -- see why
 # below -- so there is exactly one entry.
 #
-# UNLIKE the four lists above, this one is never passed to asyncssh. Verified
-# by reading connection.py's SSHServerConnectionOptions.prepare() signature
-# (installed 2.24.0) end to end: it has no `server_host_key_algs` parameter at
-# all. That name exists only on SSHClientConnectionOptions and the
-# client-facing probe functions (`connect`, `get_server_host_key`,
-# `get_server_auth_methods`), where it means "host-key algorithms the CLIENT
-# will accept FROM a server" — the reverse of what a server-side policy needs.
-# Confirmed empirically, not just by reading: calling
-# ``SSHServerConnectionOptions.construct(None, config=(), server_host_key_algs=[...])``
-# raises ``TypeError: prepare() got an unexpected keyword argument
-# 'server_host_key_algs'``. See test_server_options_does_not_pass_server_host_key_algs.
+# UNLIKE the four lists above, this one is not passed to asyncssh. A server has
+# taken a `server_host_key_algs` option only since 2.25.0, and it is not needed:
+# `_require_ed25519_host_key` below refuses every other key type at startup, so
+# an Ed25519 key is all the listener can ever offer.
 #
-# The name is not a typo or invention: it is real, working asyncssh API, and
-# this exact codebase already uses it correctly on the CLIENT side —
-# `canvas_ssh.py:359-369`'s `asyncssh.connect(..., known_hosts=EMPTY_KNOWN_HOSTS,
-# server_host_key_algs=["ssh-ed25519"])`, matching the spec's §3.3, pins which
-# of a *workspace's* host key types the gateway will accept when it dials out
-# as a client. That is a different connection, a different options class, and
-# a different list (one workspace host key to disambiguate from its own RSA
-# key) than this constant, which is the gateway's OWN inbound identity as
-# seen by connecting users. The likely origin of this task's brief passing it
-# into `server_options()` is conflating those two uses of the same name.
+# Do not confuse it with the CLIENT option of the same name, "host-key
+# algorithms this client accepts FROM a server", which the gateway passes when it
+# dials a workspace (ssh_gateway_server.connect_upstream, canvas_ssh).
 #
-# WHY THIS LIST HAS ONE ENTRY, NOT AN ED25519+RSA-FALLBACK PAIR: a server's
-# host-key algorithm set is derived entirely from the *type* of key material
-# handed to `server_host_keys`, with no per-key filter available anywhere in
-# asyncssh's options layer — an Ed25519 key contributes exactly
-# `ssh-ed25519`, but an RSA key contributes its FULL `RSAKey.sig_algorithms`
-# tuple: `rsa-sha2-256`, `rsa-sha2-512`, four `ssh-rsa-shaNNN@ssh.com`
-# variants, AND legacy SHA-1 `ssh-rsa` — verified empirically against a real
-# generated RSA host key
-# (tests/test_ssh_gateway_config.py::test_load_config_rejects_a_non_ed25519_host_key).
-# `signature_algs` does NOT filter this; it governs client authentication
-# signatures only (confirmed by reading `SSHServerConnection.__init__`, where
-# `self._server_host_key_algs = list(options.server_host_keys.keys())` is
-# built straight from loaded key material with no reference to
-# `options.signature_algs`). Since nothing below this layer can keep an RSA
-# host key from re-admitting SHA-1 `ssh-rsa` once loaded, this policy is
-# enforced one layer up instead: `load_config`'s `_require_ed25519_host_key`
-# opens and parses every configured host key and refuses anything whose
-# algorithm is not `ssh-ed25519`, before any key ever reaches
-# `server_options()`/`run_server`. That is why RSA is not offered as a
-# fallback host key at all -- there is no lever anywhere in the options
-# layer to keep only its SHA-2 variants for a host key, unlike a specific
-# *connecting user's* authentication key, where `narrow_signature_
-# algorithms()` (below) can narrow that one key instance to keep
-# `rsa-sha2-256`/`rsa-sha2-512` while dropping `ssh-rsa` -- a per-connection
-# operation with no host-key equivalent, since the server's host-key set is
-# fixed for the life of the process, not chosen fresh per connection.
-# CORRECTION (fix round 2): an earlier version of this comment claimed
-# `signature_algs` itself is what lets RSA survive on the auth side. It does
-# not enforce that or anything else against an inbound signature -- see the
-# module docstring's correction and `narrow_signature_algorithms`'s
-# docstring for what actually does. OpenSSH has supported Ed25519 host keys
-# since 6.5 (2014) and JetBrains's own SSH stack does too, so dropping RSA
-# here excludes no client this gateway must serve in 2026.
+# WHY THIS LIST HAS ONE ENTRY, NOT AN ED25519+RSA-FALLBACK PAIR: OpenSSH has
+# supported Ed25519 host keys since 6.5 (2014) and JetBrains's own SSH stack does
+# too, so an RSA fallback would serve no client this gateway must serve, and it
+# would bring RSA's several signature algorithms with it.
 SERVER_HOST_KEY_ALGS = ("ssh-ed25519",)
 
 _SIGNATURE_ALGS_BYTES = frozenset(alg.encode("ascii") for alg in SIGNATURE_ALGS)
@@ -145,35 +92,17 @@ _SIGNATURE_ALGS_BYTES = frozenset(alg.encode("ascii") for alg in SIGNATURE_ALGS)
 def narrow_signature_algorithms(key: asyncssh.SSHKey) -> None:
     """Narrow ``key``'s own signature algorithms to intersect with SIGNATURE_ALGS.
 
-    INERT UNTIL A CALLER INVOKES IT -- nothing in this codebase calls this
-    yet. ``signature_algs`` (the config kwarg server_options() hands to
-    ``asyncssh.run_server``) does NOT gate which signature algorithm
-    asyncssh accepts when verifying an inbound client authentication
-    signature; see the module docstring's fix-round-2 correction for the
-    full citation trail. In short: ``SSHServerConnection.validate_public_key``
-    (``connection.py:6199``) calls ``key.verify()`` directly
-    (``connection.py:6217``), and ``SSHKey.verify()`` (``public_key.py:580``)
-    checks only ``sig_algorithm in self.all_sig_algorithms`` -- the KEY's
-    own fixed, per-type set, never ``options.signature_algs``. For RSA,
-    ``all_sig_algorithms`` always includes legacy SHA-1 ``ssh-rsa``
-    (``rsa.py:98-107``), so a plain RSA key accepts and verifies a
-    ``ssh-rsa``-signed authentication blob no matter what SIGNATURE_ALGS
-    says -- confirmed empirically, see
-    ``test_unnarrowed_rsa_key_accepts_sha1_as_the_negative_control``.
-
-    The only way to actually refuse a SHA-1 RSA signature is to narrow the
-    KEY OBJECT itself, per connection, before it is used to verify
-    anything -- which is what this function does: it mutates
-    ``sig_algorithms``/``all_sig_algorithms`` on the given instance,
-    shadowing the class attribute so every other instance of the same key
-    type (and the class itself) is unaffected. Task 6's connecting-key
-    resolution (wherever this plan's gateway resolves a client's key before
-    ``validate_public_key`` verifies it) is the intended call site -- that
-    wiring is carried forward, not built here.
+    ``GatewaySSHServer.validate_public_key`` calls this for every key a client
+    offers. ``SSHKey.verify()`` checks only the KEY's own ``all_sig_algorithms``,
+    which for RSA includes legacy SHA-1 ``ssh-rsa``. Since asyncssh 2.25.0 the
+    listener's ``signature_algs`` refuses that signature first; up to 2.24.2
+    this function was the only thing that did. It mutates
+    ``sig_algorithms``/``all_sig_algorithms`` on the given instance, shadowing
+    the class attribute, so no other key is affected.
 
     RISK, made loud rather than silent: this relies on
     ``all_sig_algorithms``/``sig_algorithms`` being plain, writable instance
-    attributes, which is true in the installed 2.24.0 but is not a
+    attributes, which is true in the installed 2.25.0 but is not a
     documented contract. If a future asyncssh makes them read-only (or
     otherwise silently drops the assignment), this raises ``AssertionError``
     immediately rather than letting a caller believe SHA-1 was excluded
@@ -485,8 +414,7 @@ def server_options(config: GatewayConfig) -> dict:
 
     Every entry that looks redundant is disabling an asyncssh default that is
     wrong for a multi-tenant internet-facing gateway. There is no
-    `server_host_key_algs` entry here — see SERVER_HOST_KEY_ALGS's comment
-    above for why passing one would crash the first connection.
+    `server_host_key_algs` entry here — see SERVER_HOST_KEY_ALGS's comment.
     """
     return {
         "server_host_keys": list(config.host_key_paths),
@@ -510,11 +438,18 @@ def server_options(config: GatewayConfig) -> dict:
         # happens not to override, not a policy this file states. Pinning
         # them here means a later subclass adding one of those methods for
         # an unrelated reason cannot silently enable password/kbdint/
-        # host-based auth on an internet-facing listener that has no
-        # MaxAuthTries (asyncssh ships no auth-attempt limiter at all).
+        # host-based auth on an internet-facing listener.
         "password_auth": False,
         "kbdint_auth": False,
         "host_based_auth": False,
+        # asyncssh's and OpenSSH's default, stated so that it cannot move with
+        # an update. A client with many keys is not affected: the gateway
+        # accepts the first well-formed key and authorizes it at channel open.
+        "max_auth_tries": 6,
+        # Default 10 since asyncssh 2.25.0, below max_channels_per_connection.
+        # The cap is the gateway's own (GatewaySSHServer.session_requested):
+        # one number, configurable, with a refusal that says which limit it was.
+        "max_sessions": None,
         # Default 120s; every pre-auth connection holds a socket for that long.
         "login_timeout": config.login_timeout,
         # Default 0 (disabled).

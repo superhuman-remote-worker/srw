@@ -77,6 +77,10 @@ class RuntimeActorContext:
     refresh_credential: str | None = None
     access_expires_at: datetime | None = None
     refresh_expires_at: datetime | None = None
+    # The grant ID stays on the server. The agent gets only a tool selection
+    # hint, never a choice of which officer it can read or change.
+    grant_id: str | None = None
+    officer_memory: str | None = None
 
     def __post_init__(self) -> None:
         if self.caller_kind not in RUNTIME_ACTOR_KINDS:
@@ -103,6 +107,9 @@ class RuntimeActorContext:
         try:
             return cls(
                 caller_kind=str(payload["caller_kind"]),
+                officer_memory=payload.get("officer_memory")
+                if payload.get("officer_memory") in ("read", "write")
+                else None,
                 project_id=_optional_text(payload.get("project_id")),
                 project_role=_optional_text(payload.get("project_role")),
                 thread_id=_optional_text(payload.get("thread_id")),
@@ -126,6 +133,8 @@ class RuntimeActorContext:
             "user_id": self.user_id,
         }
         if include_credentials:
+            if self.officer_memory:
+                payload["officer_memory"] = self.officer_memory
             payload.update(
                 {
                     "access_credential": self.access_credential,

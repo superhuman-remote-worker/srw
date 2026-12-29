@@ -78,6 +78,9 @@ interface OfficeLaunch {
       min-height: 320px;
       border: 0;
       background: white;
+      /* Not the Cockpit's scheme: a page that supports dark would drop its own
+         backdrop and put light text on this white. */
+      color-scheme: normal;
     }
   `,
 })

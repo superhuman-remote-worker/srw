@@ -8,6 +8,8 @@ the parent root). Uses FilesystemTestBackend as the parent.
 
 from pathlib import Path
 
+import pytest
+
 from agent.core.backends.subdir import SubdirBackend
 
 from tests._fs_backend import FilesystemTestBackend
@@ -32,6 +34,37 @@ class TestSubdirBackend:
         assert parent.exists("wt/a.txt")
         assert sub.exists("a.txt")
         assert not parent.exists("a.txt")
+
+    @pytest.mark.parametrize(
+        "call",
+        [
+            lambda sub, path: sub.read_file(path),
+            lambda sub, path: sub.write_file(path, "x"),
+            lambda sub, path: sub.append_file(path, "x"),
+            lambda sub, path: sub.exists(path),
+            lambda sub, path: sub.delete_file(path),
+            lambda sub, path: sub.delete_directory(path),
+            lambda sub, path: sub.list_dir(path),
+            lambda sub, path: sub.search_files("p", path),
+            lambda sub, path: sub.walk(path),
+            lambda sub, path: sub.move("own.txt", path),
+            lambda sub, path: sub.copy(path, "own.txt"),
+            lambda sub, path: sub.resolve_path(path),
+        ],
+    )
+    @pytest.mark.parametrize("path", ["../plan.md", "a/../../plan.md", "/../plan.md"])
+    def test_the_parents_files_are_out_of_reach(self, tmp_path, call, path):
+        parent, sub, _ = _mk(tmp_path)
+        parent.write_file("plan.md", "the parent's plan")
+        sub.write_file("own.txt", "own")
+        with pytest.raises(ValueError, match="escapes workspace boundary"):
+            call(sub, path)
+        assert parent.read_file("plan.md") == "the parent's plan"
+
+    def test_dots_that_stay_inside_still_work(self, tmp_path):
+        _, sub, _ = _mk(tmp_path)
+        sub.write_file("a/../..notes.md", "x")
+        assert sub.read_file("./..notes.md") == "x"
 
     def test_read_roundtrip(self, tmp_path):
         _, sub, _ = _mk(tmp_path)

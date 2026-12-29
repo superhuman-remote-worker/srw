@@ -91,6 +91,7 @@ def _recover(db, job, runner, provisioner, *, read=True):
         cleanup_service=provisioner,
         trigger_dispatch=Mock(),
         probe=AsyncMock(return_value=False),
+        workspace_has_ended=AsyncMock(return_value=True),
         completion_command_id=runner.command_id,
         completion_finalizing_by=runner.owner,
         read_termination=read_termination if read else AsyncMock(return_value=None),

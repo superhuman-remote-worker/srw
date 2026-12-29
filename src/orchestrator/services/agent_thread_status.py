@@ -641,8 +641,7 @@ async def update_thread_status(
                 # Agent-initiated `ended` (idle timeout, watchdog, WS
                 # disconnect) is almost always recoverable, not a user-intent
                 # delete — preserve the workspace via S3 snapshot so /resume
-                # can restore it. The user-facing DELETE handler still uses
-                # _release_thread_resources for true destruction.
+                # can restore it. Only the user-facing DELETE destroys it.
                 # See knowledge-base/knowledge/issues/persistent_session_permission_check_race.md.
                 asyncio.create_task(dependencies.suspend_thread_resources(thread_id))
                 # A conference ending by idle-archive concludes the meeting

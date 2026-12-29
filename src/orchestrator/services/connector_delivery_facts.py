@@ -94,6 +94,7 @@ STDIO_RETIRED = "stdio_retired"
 OVER_PER_EXECUTION_LIMIT = "over_per_execution_limit"
 DELIVERED_BY_MOUNT = "delivered_by_mount"
 DELIVERED_AS_CHECKOUT = "delivered_as_checkout"
+DELIVERED_AS_MEMORY = "delivered_as_memory"
 NO_ENTRY = "no_entry"
 #: A driver's own refusal that none of the above names (a driver added later).
 RUNTIME_NOT_ALLOWED = "runtime_not_allowed"
@@ -103,6 +104,7 @@ NOT_DELIVERED: tuple[str, ...] = (
     OVER_PER_EXECUTION_LIMIT,
     DELIVERED_BY_MOUNT,
     DELIVERED_AS_CHECKOUT,
+    DELIVERED_AS_MEMORY,
     NO_ENTRY,
     RUNTIME_NOT_ALLOWED,
 )
@@ -187,6 +189,8 @@ def withheld_reason(driver: Any, row: Mapping[str, Any], gates: Any) -> str:
         return DELIVERED_BY_MOUNT
     if "cloud_checkout" in forms:
         return DELIVERED_AS_CHECKOUT
+    if "memory" in forms:
+        return DELIVERED_AS_MEMORY
     if row.get("type") == MCP_SPEC.legacy_type:
         credentials = parsed_credentials(row)
         if not isinstance(credentials, Mapping):
@@ -560,6 +564,7 @@ def finish_connector_facts(
 __all__ = [
     "CONNECTOR",
     "DELIVERED_AS_CHECKOUT",
+    "DELIVERED_AS_MEMORY",
     "DELIVERED_BY_MOUNT",
     "DEPLOYMENT_GATE_OFF",
     "DESCRIPTION_SOURCES",

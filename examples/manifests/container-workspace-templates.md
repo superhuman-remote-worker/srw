@@ -147,6 +147,25 @@ With nothing configured, Jobs get a container from `container-full` and Sessions
 get `virtual`. `container-full` has the installation image and the installation
 sizes, so this is what work got before defaults existed.
 
+#### Which Sessions leave Virtual
+
+A Session nobody chose a workspace for starts on the container template instead
+of `virtual` when it could not do its work there:
+
+- **Its Expert has shell tools**, and the installation, not the Project, said
+  `virtual`. The bundled Assistant has them, so a new chat starts on a
+  container and its first command runs at once. A Project whose Sessions mode is
+  `virtual` keeps its Sessions there. The installation's `virtual` can't be told
+  from the shipped value, so an installation that wants chats without containers
+  takes the shell from the Expert, or withholds the container or shell grant.
+- **Its connectors include a cloud folder that `virtual` can't serve**, whichever
+  layer said `virtual`.
+
+Both need a container the user is allowed to have: the container provisioner,
+the container grant and, for the first, the shell grant. Otherwise the Session
+stays on `virtual`, and the agent asks to upgrade when the work needs a shell. A
+workspace named in the request always wins.
+
 The defaults are applied once, when the work is admitted. Changing them later
 doesn't move running work. The Job or Session records which layer gave each
 answer, in `context.workspace_sources` (Jobs) or `metadata.workspace_sources`
@@ -156,8 +175,8 @@ answer, in `context.workspace_sources` (Jobs) or `metadata.workspace_sources`
 {"tier": "project", "template": "project", "template_name": "container-minimal"}
 ```
 
-The tier comes from `explicit`, `project`, `installation` or `upgrade`; the
-template from `explicit`, `project`, `installation` or `builtin`. Admission
+The tier comes from `explicit`, `project`, `installation` or `upgrade`, or, for a
+Session that left Virtual, `expert_shell` or `cloud_connectors`; the template from `explicit`, `project`, `installation` or `builtin`. Admission
 writes this record; a value sent by the caller is dropped. `GET /api/jobs/{id}`
 returns it inside `context`, and `GET /api/persistent/threads/{id}` inside
 `metadata`.
@@ -375,7 +394,7 @@ step by step.
 | The image provides | SRW needs it for |
 | --- | --- |
 | The `agent-host` user (uid 1000, shell bash) | every login |
-| sshd on port 30022 with SRW's key, certificate and principals settings; `ssh-keygen`; the sftp server | readiness, file tools, host identity |
+| sshd on port 30022 with SRW's key, certificate and principals settings; `/usr/bin/ssh-keygen`; the sftp server | readiness, file tools, host identity |
 | An entrypoint that installs the key from `/tmp/ssh-pubkey`, generates host keys and starts sshd | readiness |
 | `tmux`, `bash`, `flock`, `timeout`, `mktemp`, `grep`, `awk`, `sed` | shell tools and attach |
 | `python3`, also at `/usr/bin/python3` | ending a workspace, installing credentials (always `/usr/bin/python3`), restoring snapshots |

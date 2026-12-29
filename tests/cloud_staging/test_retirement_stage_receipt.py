@@ -162,3 +162,64 @@ def test_retirement_stage_receipt_rejects_source_identity_drift(mutate):
         False,
         None,
     )
+
+
+def _validate(retirement, thread, row):
+    return _retirement_stage_event_from_receipt(
+        retirement,
+        thread,
+        row,
+        never_delivered_protected_reader_shape=(
+            controls_composition.pinned_retirement_operations(
+                orchestrator.main.app.state.resources
+            ).never_delivered_protected_reader_shape
+        ),
+    )
+
+
+def _first_epoch_fixture(kind):
+    """A receipt from the first stage of a life, where the captured epoch is 0."""
+    retirement, thread, row = deepcopy(_receipt_fixture())
+    protected = retirement["context"]["protected_ro"]
+    receipt = thread["runtime_retirement_stage_receipt"]
+    protected["staged_epoch"] = receipt["expected_staged_epoch"] = 0
+    receipt["kind"] = kind
+    if kind == "unchanged":
+        protected["staged_summary"] = deepcopy(receipt["staged_summary"])
+        receipt["staged_epoch"] = row["staged_epoch"] = 0
+    else:
+        receipt["staged_epoch"] = row["staged_epoch"] = 1
+        receipt["staged_summary"] = row["staged_summary"] = None
+    return retirement, thread, row
+
+
+@pytest.mark.parametrize(("kind", "staged_epoch"), [("empty", 1), ("unchanged", 0)])
+def test_retirement_stage_receipt_accepts_the_first_epoch(kind, staged_epoch):
+    valid, event = _validate(*_first_epoch_fixture(kind))
+
+    assert valid is True
+    assert event["staged_epoch"] == staged_epoch
+
+
+@pytest.mark.parametrize("value", [None, "", "zero", False, -1])
+@pytest.mark.parametrize("kind", ["empty", "unchanged"])
+@pytest.mark.parametrize("target", ["expected_staged_epoch", "staged_epoch", "row"])
+def test_retirement_stage_receipt_rejects_a_malformed_epoch(kind, target, value):
+    retirement, thread, row = _first_epoch_fixture(kind)
+    if target == "row":
+        row["staged_epoch"] = value
+    else:
+        thread["runtime_retirement_stage_receipt"][target] = value
+
+    assert _validate(retirement, thread, row) == (False, None)
+
+
+@pytest.mark.parametrize("target", ["expected_staged_epoch", "staged_epoch", "row"])
+def test_retirement_stage_receipt_rejects_a_missing_epoch(target):
+    retirement, thread, row = _first_epoch_fixture("unchanged")
+    if target == "row":
+        del row["staged_epoch"]
+    else:
+        del thread["runtime_retirement_stage_receipt"][target]
+
+    assert _validate(retirement, thread, row) == (False, None)

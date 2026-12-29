@@ -11,11 +11,13 @@ Environment variables:
     SMTP_USE_TLS           — Use STARTTLS (default: true)
     SMTP_TRUST_SELF_SIGNED — Accept self-signed certs (default: false)
     SMTP_FROM              — Sender email address (default: noreply@example.com)
+    SMTP_TIMEOUT_SECONDS   — Longest time one send may take (default: 20, 0: no limit)
     COCKPIT_EXTERNAL_URL   — Cockpit URL for deep links in emails (default: http://localhost:4200)
     AGENT_EMAIL            — Agent email for IMAP reply routing (e.g., agent@example.com)
     MAIL_DOMAIN            — Mail domain for Message-ID generation (e.g., example.com)
 """
 
+import asyncio
 import logging
 import os
 import ssl
@@ -54,6 +56,10 @@ def _is_undeliverable_recipient(addr: str) -> bool:
 class EmailService:
     """Async SMTP email sender."""
 
+    # A job's end waits for its e-mail, so a mail server that does not answer
+    # must not hold it. 0: no limit.
+    timeout_seconds: float = 20.0
+
     def __init__(self) -> None:
         self.host = os.getenv("SMTP_HOST", "")
         self.port = int(os.getenv("SMTP_PORT", "587"))
@@ -68,6 +74,7 @@ class EmailService:
             "yes",
         )
         self.from_address = os.getenv("SMTP_FROM", "noreply@example.com")
+        self.timeout_seconds = float(os.getenv("SMTP_TIMEOUT_SECONDS", "20"))
         self.cockpit_url = os.getenv(
             "COCKPIT_EXTERNAL_URL", "http://localhost:4200"
         ).rstrip("/")
@@ -148,15 +155,33 @@ class EmailService:
 
         try:
             tls_context = self._get_tls_context()
-            await aiosmtplib.send(
-                msg,
-                hostname=self.host,
-                port=self.port,
-                username=self.user or None,
-                password=self.password or None,
-                start_tls=self.use_tls,
-                tls_context=tls_context,
+            sending = asyncio.ensure_future(
+                aiosmtplib.send(
+                    msg,
+                    hostname=self.host,
+                    port=self.port,
+                    username=self.user or None,
+                    password=self.password or None,
+                    start_tls=self.use_tls,
+                    tls_context=tls_context,
+                )
             )
+            try:
+                # ``asyncio.timeout`` would not do: a cancelled send still says
+                # QUIT and waits up to a minute for the answer.
+                await asyncio.wait({sending}, timeout=self.timeout_seconds or None)
+            finally:
+                timed_out = not sending.done()
+                sending.cancel()
+            if timed_out:
+                logger.warning(
+                    "Email to %s not sent: the mail server did not take it within "
+                    "%g s (SMTP_TIMEOUT_SECONDS)",
+                    recipients,
+                    self.timeout_seconds,
+                )
+                return False
+            await sending
             logger.info(f"Email sent to {recipients}: {subject}")
             return True
         except Exception as e:

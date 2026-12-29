@@ -21,6 +21,8 @@ class ClaimedUnit:
     watermarks *as read atomically at claim time* — the caller compares them
     BEFORE invoking the LLM (skip-if-answered, §5.1) and passes the input
     watermark it actually answered back to ``complete_unit``.
+    ``last_wait_seconds`` is how long the row's last release made it wait
+    (0 for fresh work); the wait after a transient failure grows from it.
     """
 
     unit_id: UUID
@@ -33,6 +35,7 @@ class ClaimedUnit:
     leased_until: datetime
     control_input_seq: int = 0
     control_consumed_seq: int = 0
+    last_wait_seconds: float = 0.0
 
 
 @dataclass(frozen=True, slots=True)

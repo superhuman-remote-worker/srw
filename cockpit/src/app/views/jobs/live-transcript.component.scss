@@ -1,0 +1,128 @@
+@use '../../../styles/shape-recipes' as shape;
+
+:host {
+  display: block;
+  min-width: 0;
+}
+
+p {
+  margin: 0;
+}
+
+.session-transcript {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  max-height: var(--live-transcript-height, 420px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  overflow-anchor: none;
+  padding: 20px;
+
+  &:focus-visible {
+    outline: 2px solid var(--accent-color);
+    outline-offset: -3px;
+  }
+}
+
+.transcript-bubble {
+  @include shape.surface;
+
+  align-self: flex-start;
+  max-width: min(85%, 65ch);
+  padding: 10px 14px;
+  background: var(--surface-2);
+
+  p {
+    font-size: 14px;
+    line-height: 1.65;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+}
+
+.transcript-bubble--right {
+  align-self: flex-end;
+  background: var(--user-bubble);
+  color: var(--user-bubble-text);
+}
+
+.speaker-label {
+  display: block;
+  margin-bottom: 4px;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.backoffice-card {
+  @include shape.surface;
+
+  padding: 12px 14px;
+  border: 1px solid var(--border-color);
+  border-left: 3px solid var(--accent-color);
+  background: var(--surface-1);
+
+  &[data-state='answered'] {
+    border-left-color: var(--success);
+  }
+
+  p {
+    font-size: 13px;
+    line-height: 1.6;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+}
+
+.backoffice-heading {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 6px;
+  font-size: 12px;
+
+  .material-symbols-outlined {
+    font-size: 18px;
+    color: var(--text-secondary);
+  }
+
+  app-badge {
+    margin-left: auto;
+  }
+}
+
+.backoffice-response {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border-color);
+}
+
+.system-line,
+.transcript-empty {
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+
+.system-line--error {
+  color: var(--danger);
+}
+
+.jump-latest {
+  display: flex;
+  justify-content: center;
+  padding: 0 20px 14px;
+}
+
+@media (width <= 768px) {
+  .session-transcript {
+    padding: 14px 12px;
+    max-height: var(--live-transcript-height, 360px);
+  }
+
+  .transcript-bubble {
+    max-width: 92%;
+  }
+}

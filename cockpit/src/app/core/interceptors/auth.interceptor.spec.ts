@@ -1,7 +1,7 @@
 import {describe, expect, it, vi} from 'vitest';
 import {Injector, runInInjectionContext} from '@angular/core';
 import {HttpRequest, HttpResponse} from '@angular/common/http';
-import {of} from 'rxjs';
+import {of, throwError} from 'rxjs';
 import {SessionService} from '../services/session.service';
 import {environment} from '../environment';
 import {authInterceptor} from './auth.interceptor';
@@ -46,6 +46,25 @@ function forwarded(next: ReturnType<typeof setup>['next']): HttpRequest<unknown>
 
 describe('authInterceptor', () => {
   const apiUrl = (path: string) => `${environment.apiUrl}${path}`;
+
+  it('offers login again after cancelling beforeunload and coalesces simultaneous 401s', async () => {
+    const {run, next, session} = setup();
+    next.mockReturnValue(throwError(() => ({status: 401})));
+    const fail = () => run(new HttpRequest('GET', apiUrl('/jobs'))).subscribe({error: () => undefined});
+    const cancelLeave = async () => {
+      const event = new Event('beforeunload', {cancelable: true});
+      event.preventDefault();
+      window.dispatchEvent(event);
+      await new Promise(resolve => setTimeout(resolve, 0));
+    };
+    fail();
+    fail();
+    expect(session.login).toHaveBeenCalledOnce();
+    await cancelLeave();
+    fail();
+    expect(session.login).toHaveBeenCalledTimes(2);
+    await cancelLeave();
+  });
 
   it('sets withCredentials on orchestrator requests', () => {
     const {run, next} = setup();

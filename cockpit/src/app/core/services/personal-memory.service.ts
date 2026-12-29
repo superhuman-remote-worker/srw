@@ -13,14 +13,15 @@ export type MemoryUnavailableReason =
   | 'legacy_vault'
   | 'foreign_vault'
   | 'file_missing'
-  | 'file_unreadable';
+  | 'file_unreadable'
+  | 'deleted';
 
-/** `GET /api/me/memory`: the caller's note, its size and limits. */
-export interface PersonalMemoryNote {
+/** The text of one memory, a person's own or a project's, with its size and
+ *  limits. */
+export interface MemoryNote {
   available: boolean;
   reason: MemoryUnavailableReason | null;
   reason_text: string | null;
-  paused: boolean;
   content: string;
   blob: string | null;
   used: {lines: number; characters: number};
@@ -31,12 +32,20 @@ export interface PersonalMemoryNote {
   vault_url: string | null;
 }
 
-/** The answer to an edit: the note, plus the result text and its lines. */
-export interface PersonalMemoryEditResult extends PersonalMemoryNote {
+/** `GET /api/me/memory`: the caller's own note. */
+export interface PersonalMemoryNote extends MemoryNote {
+  paused: boolean;
+}
+
+/** What an edit adds to its answer: the result text and its lines. */
+export interface MemoryEditOutcome {
   result: string;
   added: string[];
   removed: string[];
 }
+
+/** The answer to an edit: the note, plus the result text and its lines. */
+export type PersonalMemoryEditResult = PersonalMemoryNote & MemoryEditOutcome;
 
 /** One line change, as the agent's memory tools send it. */
 export type MemoryOperation =
@@ -51,11 +60,22 @@ export interface MemoryHistoryEntry {
   writer: 'agent' | 'review' | 'user' | 'system' | null;
   action: string | null;
   session_id: string | null;
+  /** The job that wrote it; only in a project's memory. */
+  job_id?: string | null;
   seq: number | null;
   outside: boolean;
 }
 
-/** The four sections a line goes under, in the note's order. */
+/** Where a memory's text comes from and goes to: what the editor needs of a
+ *  person's own note and of a project's memory alike. */
+export interface MemorySource<T extends MemoryNote = MemoryNote> {
+  get(): Promise<T>;
+  edit(operations: MemoryOperation[], baseBlob: string | null): Promise<T & MemoryEditOutcome>;
+  history(page?: number): Promise<{page: number; entries: MemoryHistoryEntry[]}>;
+  version(commit: string): Promise<{commit: string; content: string}>;
+  restore(commit: string | null): Promise<T>;
+}
+
 /** A memory review of one session ("Save to memory"), personal_memory.md §4.6. */
 export interface MemoryReviewRequest {
   request_id: string;
@@ -79,6 +99,7 @@ export const MEMORY_REVIEW_REFUSALS = [
   'not_available',
 ] as const;
 
+/** The four sections a line goes under, in the note's order. */
 export const MEMORY_SECTIONS = [
   'About the user',
   'How they want things done',
@@ -93,7 +114,7 @@ export const MEMORY_SECTIONS = [
  * never renders as an empty note.
  */
 @Injectable({providedIn: 'root'})
-export class PersonalMemoryService {
+export class PersonalMemoryService implements MemorySource<PersonalMemoryNote> {
   private readonly http = inject(HttpClient);
   private readonly baseUrl = environment.apiUrl;
 

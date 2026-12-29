@@ -14,6 +14,8 @@ import type {ThreadUploadedFile, ThreadUploadEvent} from '../models/file.model';
 import type {Job, JobCreateRequest} from '../models/api.model';
 import {WorkspaceTemplateDocument} from '../models/workspace-template.model';
 import jobListPage from '../models/fixtures/job-list-page.json';
+import de from '../../../assets/i18n/de-DE.json';
+import en from '../../../assets/i18n/en.json';
 
 describe('ApiService.createJob public wire contract', () => {
   let api: ApiService;
@@ -56,6 +58,16 @@ describe('ApiService.createJob public wire contract', () => {
     await expect(pending).resolves.toEqual(response);
   });
 
+  it.each(['job', 'session'])('posts an IDE activation with the original %s lease', async (kind) => {
+    const pending = firstValueFrom(kind === 'job' ? api.startIdeSession('owner', 'original-lease') : api.startThreadIdeSession('owner', 'original-lease'));
+    const request = httpMock.expectOne(item => item.url.endsWith('/owner/ide'));
+    expect(request.request.method).toBe('POST');
+    expect(request.request.params.get('lease_id')).toBe('original-lease');
+    expect(request.request.body).toEqual({});
+    request.flush({status: 'active', access_lease_id: 'original-lease'});
+    await expect(pending).resolves.toMatchObject({access_lease_id: 'original-lease'});
+  });
+
   it('propagates structured refusal details without retrying or replacing them', async () => {
     const detail = {code: 'contract_conflict', message: 'Review the contract', paths: ['output/report.txt']};
     const pending = firstValueFrom(api.createJob({description: 'Rejected draft', datasource_ids: []}));
@@ -65,6 +77,115 @@ describe('ApiService.createJob public wire contract', () => {
     request.flush({detail}, {status: 409, statusText: 'Conflict'});
     await rejected;
     httpMock.expectNone((item) => item.url.endsWith('/jobs'));
+  });
+});
+
+describe('ApiService job decisions', () => {
+  it.each([
+    ['approveJob', 'approve', (api: ApiService, options: object) => api.approveJob('job-1', undefined, options)],
+    ['resumeJob', 'resume', (api: ApiService, options: object) => api.resumeJob('job-1', undefined, undefined, options)],
+    ['upgradeJobToVm', 'upgrade-to-vm', (api: ApiService, options: object) => api.upgradeJobToVm('job-1', options)],
+  ] as const)('%s hands the refusal to who asked for it, else says it in a toast', async (_name, path, send) => {
+    const toast = {success: vi.fn(), danger: vi.fn()};
+    TestBed.resetTestingModule();
+    TestBed.configureTestingModule({providers: [
+      ApiService, provideHttpClient(), provideHttpClientTesting(),
+      {provide: AppToastService, useValue: toast},
+      {provide: TranslocoService, useValue: {translate: (key: string) => key}},
+      {provide: ErrorMessageService, useValue: {translate: (error: HttpErrorResponse) => error.error.detail}},
+    ]});
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const http = TestBed.inject(HttpTestingController);
+    const answer = (options: object) => {
+      const pending = firstValueFrom(send(TestBed.inject(ApiService), options));
+      http.expectOne((item) => item.url.endsWith(`/jobs/job-1/${path}`))
+        .flush({detail: 'Merge it first.'}, {status: 403, statusText: 'Forbidden'});
+      return pending;
+    };
+    const refused = vi.fn();
+    await expect(answer({refused})).resolves.toBeNull();
+    expect(refused).toHaveBeenCalledWith('Merge it first.');
+    expect(toast.danger).not.toHaveBeenCalled();
+
+    await expect(answer({})).resolves.toBeNull();
+    expect(toast.danger).toHaveBeenCalledWith('Merge it first.');
+  });
+});
+
+describe('ApiService.resumeJob with files that are not saved', () => {
+  it('hands the refusal to the caller, sends the choice, and shows any other error', () => {
+    const error = vi.fn();
+    TestBed.resetTestingModule();
+    TestBed.configureTestingModule({providers: [
+      ApiService, provideHttpClient(), provideHttpClientTesting(),
+      {provide: AppToastService, useValue: {error, danger: error, show: error}},
+      {provide: TranslocoService, useValue: {translate: (key: string) => key}},
+      {provide: ErrorMessageService, useValue: {translate: () => 'message', from: () => 'message', forError: () => 'message'}},
+    ]});
+    const api = TestBed.inject(ApiService);
+    const http = TestBed.inject(HttpTestingController);
+    const unsaved = vi.fn();
+    const answers: unknown[] = [];
+
+    api.resumeJob('job-1', undefined, undefined, {unsaved}).subscribe((answer) => answers.push(answer));
+    const first = http.expectOne((item) => item.url.endsWith('/jobs/job-1/resume'));
+    expect(first.request.body).toEqual({});
+    first.flush({detail: {code: 'workspace_files_not_saved', message: 'Not saved'}}, {status: 409, statusText: 'Conflict'});
+    expect(unsaved).toHaveBeenCalledTimes(1);
+    expect(error).not.toHaveBeenCalled();
+
+    api.resumeJob('job-1', undefined, undefined, {discard: true, unsaved}).subscribe((answer) => answers.push(answer));
+    const second = http.expectOne((item) => item.url.endsWith('/jobs/job-1/resume'));
+    expect(second.request.body).toEqual({discard_unsaved_files: true});
+    second.flush({detail: 'Workspace cleanup is still pending'}, {status: 409, statusText: 'Conflict'});
+    expect(unsaved).toHaveBeenCalledTimes(1);
+    expect(error).toHaveBeenCalledTimes(1);
+    expect(answers).toEqual([null, null]);
+    http.verify();
+  });
+});
+
+describe('the texts of a refused Resume', () => {
+  it.each([['en', en], ['de-DE', de]])('ask for nothing that cannot be done (%s)', (_lang, texts) => {
+    // A job cancelled after a phase is refused too, and cannot be approved.
+    expect(texts.errors.code.feedback_required).not.toMatch(/approve|genehmig/i);
+    // For a person, who has no request body.
+    expect(texts.errors.code.workspace_files_not_saved).toBeTruthy();
+    expect(texts.errors.code.workspace_files_not_saved).not.toContain('discard_unsaved_files');
+  });
+});
+
+describe('ApiService.resumeJob while the last workspace is cleaned up', () => {
+  it.each([
+    ['en', en, 'still being cleaned up. Try again in a minute.'],
+    ['de', de, 'wird noch aufgeräumt. Versuchen Sie es in einer Minute noch einmal.'],
+  ])('says so in %s and offers nothing else', (_language, texts, sentence) => {
+    const danger = vi.fn();
+    const translate = (key: string) =>
+      key.split('.').reduce<unknown>((node, part) => (node as Record<string, unknown> | undefined)?.[part], texts) ?? key;
+    TestBed.resetTestingModule();
+    TestBed.configureTestingModule({providers: [
+      ApiService, ErrorMessageService, provideHttpClient(), provideHttpClientTesting(),
+      {provide: AppToastService, useValue: {danger, success: vi.fn()}},
+      {provide: TranslocoService, useValue: {translate}},
+    ]});
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const http = TestBed.inject(HttpTestingController);
+    const unsaved = vi.fn();
+    const answers: unknown[] = [];
+
+    TestBed.inject(ApiService).resumeJob('job-1', 'go on', undefined, {unsaved})
+      .subscribe((answer) => answers.push(answer));
+    http.expectOne((item) => item.url.endsWith('/jobs/job-1/resume')).flush(
+      {detail: {code: 'workspace_cleanup_in_progress', message: 'server text'}},
+      {status: 409, statusText: 'Conflict'},
+    );
+
+    expect(answers).toEqual([null]);
+    expect(unsaved).not.toHaveBeenCalled();
+    expect(danger).toHaveBeenCalledTimes(1);
+    expect(danger.mock.calls[0][0]).toContain(sentence);
+    http.verify();
   });
 });
 
@@ -236,6 +357,46 @@ describe('ApiService.getJobPullRequestStatus', () => {
       thread_id: 'thread-review',
       status: 'created',
     });
+  });
+});
+
+describe('ApiService: a stored voice', () => {
+  let api: ApiService;
+  let http: HttpTestingController;
+  beforeEach(() => {
+    TestBed.resetTestingModule();
+    TestBed.configureTestingModule({providers: [
+      ApiService, provideHttpClient(), provideHttpClientTesting(), {provide: AppToastService, useValue: {}},
+      {provide: TranslocoService, useValue: {translate: (k: string) => k}}, {provide: ErrorMessageService, useValue: {}},
+    ]});
+    api = TestBed.inject(ApiService);
+    http = TestBed.inject(HttpTestingController);
+  });
+  afterEach(() => http.verify());
+
+  it('shares it with nothing but the switch, and reads the version that leaves', async () => {
+    const shared = firstValueFrom(api.shareVoice('x-41', true));
+    const request = http.expectOne((r) => r.method === 'PUT' && r.url.endsWith('/experts/x-41'));
+    expect(request.request.body).toEqual({is_global: true});
+    request.flush({id: 'x-41', manifest_resource_version: 23});
+    expect(await shared).toBe(23);
+    const back = firstValueFrom(api.shareVoice('x-41', false));
+    const second = http.expectOne((r) => r.method === 'PUT');
+    expect(second.request.body).toEqual({is_global: false});
+    second.flush({id: 'x-41'});
+    expect(await back).toBeNull();
+  });
+
+  it('reads whose it is and whether everybody may use it, and calls it private where nobody says', async () => {
+    const read = async (answer: object) => {
+      const details = firstValueFrom(api.getVoiceDetails('x-41'));
+      http.expectOne((r) => r.url.endsWith('/experts/x-41')).flush(answer);
+      return details;
+    };
+    const live = {engine: {model: 'cascade-41'}, prompt: 'Calm.'};
+    expect(await read({is_global: true, owner_id: 'u-7', uses: [], voice_warnings: ['Off.'], config: {driver: 'live', live}}))
+      .toEqual({uses: [], warnings: ['Off.'], shared: true, owner: 'u-7', live});
+    expect(await read({})).toEqual({uses: null, warnings: [], shared: false, owner: null, live: null});
   });
 });
 

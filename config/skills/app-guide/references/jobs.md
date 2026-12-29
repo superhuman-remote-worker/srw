@@ -18,6 +18,24 @@ result when the job checks in or finishes. A job can use a full isolated
 workspace, lightweight cloud files, or no filesystem at all. Do not assume
 that every job has git, shell access, an IDE, or files.
 
+## Open a job's files
+
+Select the job in the workspace files panel to browse and read its files.
+Deliverables and file links in the summary, such as `output/report.md`,
+download the file. A virtual workspace shows current stored files, including
+those from finished jobs. Jobs with Git show the last push. A job that
+upgraded from virtual to a container uses that same Git view.
+
+The MCP tools `list_job_files` and `get_job_file`, and the CLI commands
+`srw files JOB` and `srw cp JOB:PATH DEST`, read the same files. Virtual
+files have no Git history, so omit `ref` for those jobs. A virtual file can
+be up to 50 MiB. Framework files stay hidden. No visible files says
+"No files here yet."; storage failure says the files could not be loaded.
+
+Virtual files remain accessible after the job ends, until the job is
+deleted. Snapshot expiry does not remove them. This needs durable object
+storage; a development workspace held only in memory cannot be opened here.
+
 ## Create a job
 
 Open **Jobs → New Job**. A session can create one for you only when its actual
@@ -39,7 +57,8 @@ those tools. The form includes:
   so Partial, Guided and Dependent act like Review there.
 - **Priority** — **Low (backfill)**, **Normal (default)**, or **High (preempts
   lower)**.
-- **Expert** — a worker expert; session experts are not eligible for jobs.
+- **Expert** — worker experts appear by default. **Show all experts** also
+  offers session profiles for a job.
 - Project cloud access, when the selected project has cloud storage.
 - **Agent Settings** — autonomy, models, tool categories, selected connectors,
   custom instructions, memory, quality helpers, and limits.
@@ -111,6 +130,34 @@ for example "No internet (project default)". In the API and in a session's `crea
 field is `network_tier` (`no-internet`, `internet-only` or `home-allowed`); `srw run` takes
 `--network`.
 
+### Start a job later
+
+A job can start once at a set time, for example "tomorrow at 15:00". In New Job,
+open **Start later** next to **Create Job** and pick the date, the time and the
+time zone. The zone is the person's own unless they pick another; it is set in
+**Settings**.
+
+- Planned jobs stand above the job list under **Upcoming**, with their time, the
+  task and who planned them. There the time and the task can be changed, or the
+  planned job cancelled. A planned job is no job yet and doesn't show in the list
+  below.
+- The settings are checked when the job is planned and again when it starts. The
+  job starts as the person it belongs to, with the access they have then.
+- When SRW was down at that time, the job starts once as soon as SRW is back, and
+  its task says that it is late.
+- When it can't start, for example because its project was archived, it stays
+  under **Upcoming** with the reason, and a message goes to the **Inbox**.
+- Work that repeats needs an **automation** instead. A live job can't be planned.
+
+A session or a job can plan one only when `schedule_job` is in its tool list. That
+tool is off by default; an expert gets it by name in `tools.job_control`. A
+planned job that plans the next one needs the unattended work grant. `srw run`
+takes `--at` and `--in`; the API is `/api/scheduled-jobs`.
+
+A run of an officer under **Upcoming** can wait after its time has come: the
+officer does one run at a time, may be on hold or at its daily limit. The row says
+which. It starts when the officer is free.
+
 ## Choose the review cadence
 
 Autonomy controls normal phase-boundary check-ins. It does not bypass tool
@@ -153,6 +200,11 @@ todos, archives, inputs, notes, and `output/` deliverables. A job without
 phases does its task directly, without `plan.md` or todos, and leaves its
 deliverables in `output/`. The exact files depend on the expert and task.
 
+The agent of a job without phases can keep a short list of its own steps. Open
+the job's row under **Jobs** to see it as **Task list**, up to date while the
+job runs. Not every job has one: the agent decides whether it needs a list, and
+the **Task List** tool group can be switched off.
+
 Use **View** for the durable job record. **Workspace** appears when a repository
 URL is available, and **IDE** appears only for eligible live, snapshotted, or
 repository-backed root jobs. Git commits and phase tags exist only when the
@@ -164,9 +216,11 @@ gain git merely because they are jobs.
 Reviews, agent messages, and permission requests appear in the **Inbox** and
 the relevant job view. Depending on the reason, you can:
 
-- **Approve** a finished result or **Continue** a phase-boundary check-in.
-- **Continue with feedback** to resume with corrections; failed and paused
-  jobs can also be resumed when their underlying blocker is resolved.
+- **Approve** a finished result, or **Approve and continue** when the job
+  stopped after a phase.
+- **Continue with feedback** to send a job in review back with corrections; it
+  needs the text. Failed and paused jobs can also be resumed without feedback
+  when their underlying blocker is resolved.
 - Reply to blocking agent messages.
 - Approve or deny the exact privileged command requested.
 - Approve a requested workspace/VM upgrade, or continue without it when that
@@ -182,8 +236,8 @@ workspace.
 ## Find and reuse the result
 
 - The review records the agent summary, confidence, and declared
-  deliverables. File deliverables live under `output/` only when the job had a
-  file-capable workspace.
+  deliverables; clicking a file there downloads it. File deliverables live
+  under `output/` only when the job had a file-capable workspace.
 - Citations are available when the agent used the citation system.
 - Project knowledge notes may be written when knowledge curation and its
   backing services are enabled; this is not guaranteed for every job.
@@ -200,5 +254,5 @@ should be described as running for every job. When Critic is enabled, the job
 can enter **Reviewing** and cycle through feedback rounds before reaching you.
 When Scholar is enabled, the parent can wait while the research pre-pass runs.
 
-Scheduled jobs have additional trigger, catch-up, retry, connector, and safety
-rules. Route those questions to the focused **Automations** guide.
+Jobs on a repeating schedule have additional trigger, catch-up, retry, connector,
+and safety rules. Route those questions to the focused **Automations** guide.

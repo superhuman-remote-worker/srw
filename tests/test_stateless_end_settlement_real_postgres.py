@@ -564,6 +564,7 @@ async def test_detector_finishes_acknowledged_end_after_physical_cleanup(
         database.list_retryable_stateless_end_settlements
     )
     store.get_thread = database.get_thread
+    store.acquire = database.acquire
     await detector.stale_agent_detector(
         shutdown,
         dependencies=_detector_dependencies(
@@ -988,13 +989,25 @@ async def test_settlement_selector_pages_exact_authority_and_excludes_unacknowle
         == []
     )
     assert await database.list_retryable_initial_creation_retirements() == []
-    await database.execute(
-        "UPDATE threads SET metadata=jsonb_set(metadata, "
-        "'{_stateless_claim_retirement,remote_retired}','false'::jsonb) "
-        "WHERE id=$1::uuid",
-        case.thread_id,
-    )
-    assert await database.list_retryable_stateless_end_settlements() == []
+    # Its shell has stopped, its files are on a volume and its Pod is deleted.
+    needs = ("needs_shell", "needs_snapshot", "workspace_gone")
+    assert [rows[0][need] for need in needs] == [False, False, True]
+
+    async def unacknowledged(stage):
+        await database.execute(
+            "UPDATE threads SET metadata=jsonb_set(metadata, "
+            "ARRAY['_stateless_claim_retirement',$2],'false'::jsonb) "
+            "WHERE id=$1::uuid",
+            case.thread_id,
+            stage,
+        )
+        return await database.list_retryable_stateless_end_settlements()
+
+    # An End that died before its shell stage is nominated for it; one that
+    # did not retire its residents is not.
+    (row,) = await unacknowledged("remote_retired")
+    assert row["needs_shell"] is True
+    assert await unacknowledged("residents_retired") == []
 
 
 @pytest.mark.asyncio

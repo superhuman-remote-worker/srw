@@ -10,14 +10,17 @@ behind its front. Its entry carries the endpoint URL and a lease token,
 which is the client's bearer; the upstream credential never reaches this
 process. The pod may still be starting when a session binds it, so the
 connect first waits for the front's ``/readyz`` (up to
-:data:`MANAGED_MCP_START_TIMEOUT`), and a pod replaced mid-session (a lost
-pod, a re-pin, a new credential generation) is reconnected transparently
-within a budget (:data:`MANAGED_MCP_RECONNECTS` per
-:data:`MANAGED_MCP_RECONNECT_WINDOW`) instead of the single reconnect a
-remote server gets. When the front refuses the lease (it was revoked or
-expired: a 401, or :data:`LEASE_ENDED_CODE` on a call in flight), the agent
-is told so in plain words and nothing reconnects until the entry carries
-another lease.
+:data:`MANAGED_MCP_START_TIMEOUT`). When the front refuses the lease (it was
+revoked or expired: a 401, or :data:`LEASE_ENDED_CODE` on a call in flight),
+the agent is told so in plain words and nothing reconnects until the entry
+carries another lease.
+
+Any server that goes away while the job or session lives on (a restart, a
+lost pod, a re-pin, a new credential generation) is reconnected by the call
+that notices it, within a budget: :data:`MCP_RECONNECTS` per
+:data:`MCP_RECONNECT_WINDOW`. When nothing answers at once, that call tries
+a second time after :data:`MCP_RECONNECT_PAUSE`; a server gone for longer is
+tried again on the next call.
 
 Every call goes through one path, :meth:`MCPManager._call_session`, and
 every result through one converter, :func:`_render_result`. Text reaches the
@@ -56,15 +59,17 @@ import logging
 import re
 import time
 from collections import deque
-from collections.abc import Awaitable, Callable, Iterator
+from collections.abc import Awaitable, Callable, Iterator, Mapping
 from contextlib import AsyncExitStack, contextmanager
 from contextvars import Context, ContextVar, copy_context
 from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import urlsplit
 
+from agent.tools.mcp.policy import Selection
 from agent.tools.mcp.naming import mcp_server_slug, namespace_mcp_tool
 from agent.tools.mcp.schema import model_safe_schema
+from shared.mcp_selection import IncompleteCatalog, mcp_tool_effect
 from shared.mcp_questions import (
     ACCEPT,
     FACTORY_DEFAULT,
@@ -94,9 +99,13 @@ MCP_CALL_TIMEOUT = 60.0
 MANAGED_MCP_START_TIMEOUT = 180.0
 #: Connect, initialize and list tools once the pod is ready.
 MANAGED_MCP_CONNECT_TIMEOUT = 30.0
-#: Reconnects a managed server may use in a sliding window.
-MANAGED_MCP_RECONNECTS = 3
-MANAGED_MCP_RECONNECT_WINDOW = 600.0
+#: Reconnects a server may use in a sliding window. One counts once, however
+#: often it had to be tried.
+MCP_RECONNECTS = 3
+MCP_RECONNECT_WINDOW = 600.0
+#: The wait before a reconnect's second try, for a server that is just
+#: starting again. Short: a person may be waiting for this call's answer.
+MCP_RECONNECT_PAUSE = 2.0
 _READY_POLL_SECONDS = (1.0, 2.0, 3.0, 5.0)
 _TRANSPORTS = REMOTE_TRANSPORTS
 #: JSON-RPC errors that mean the session is gone, not that a tool failed:
@@ -196,6 +205,7 @@ class _CallState:
     tool_name: str
     agent_tool: str | None
     tool_call_id: str | None
+    revision: int = 0
     started: float = field(default_factory=time.monotonic)
     paused_total: float = 0.0
     paused_since: float | None = None
@@ -257,26 +267,6 @@ def _managed_spec(ds: dict[str, Any]) -> bool:
 
     spec = spec_for_type(ds.get("type"))
     return spec is not None and managed_mcp_driver(spec)
-
-
-def mcp_tool_effect(annotations: Any, managed_block: Any = None, name: str = "") -> str:
-    """The permission effect of one MCP tool (tool_permission_tiers.md, D11).
-
-    A managed server's driver spec classes its tools, and only that decides:
-    the tools it names as reads are ``read``, the rest act on the upstream
-    service. Any other server's annotation hints are mapped as Codex maps
-    them; a missing hint takes the MCP default (destructive, open world).
-    """
-    from shared.permission_modes import EXTERNAL, READ, WRITE
-
-    if managed_block is not None:
-        return READ if managed_block.tool_class(name) == READ else EXTERNAL
-    hints = annotations if isinstance(annotations, dict) else {}
-    if hints.get("readOnlyHint") is True:
-        return READ
-    if hints.get("destructiveHint") is False and hints.get("openWorldHint") is False:
-        return WRITE
-    return EXTERNAL
 
 
 def _managed_block(ds: dict[str, Any]) -> Any:
@@ -371,6 +361,14 @@ class _ServerHandle:
     ds: dict[str, Any]
     config: MCPServerConfig | None
     slug: str
+    selection: Selection = field(init=False)
+    aliases: dict[str, str] = field(default_factory=dict)
+    listed_revision: int = -1
+    listed_at: float = 0
+
+    def __post_init__(self):
+        self.selection = Selection(self.ds)
+
     status: str = "pending"
     tools: list[Any] = field(default_factory=list)
     session: Any = None
@@ -378,8 +376,7 @@ class _ServerHandle:
     ready: asyncio.Event = field(default_factory=asyncio.Event)
     shutdown: asyncio.Event = field(default_factory=asyncio.Event)
     restart_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
-    reconnected_once: bool = False
-    #: When a managed server reconnected, within the budget's window.
+    #: When the server was reconnected, within the budget's window.
     reconnects: deque[float] = field(default_factory=deque)
     #: The headers (its bearer) a managed server's front refused as a dead
     #: lease; ``None`` while none was refused.
@@ -423,9 +420,14 @@ class MCPManager:
         self,
         ds_configs: list[dict[str, Any]],
         questions: QuestionHandler | None = None,
+        request_meta: Mapping[str, str] | None = None,
     ):
+        #: Sent in the ``_meta`` of every call and resource read.
+        self._request_meta = dict(request_meta or {})
         self._handles: list[_ServerHandle] = []
         self._closing = False
+        self._refresh_lock = asyncio.Lock()
+        self._listener = None
         self._questions = questions
         taken_slugs: set[str] = set()
 
@@ -574,6 +576,7 @@ class MCPManager:
                 )
                 handle.session = client
 
+                await handle.selection.refresh()
                 listed = await _list_all_tools(client)
                 logger.info(
                     "MCP server %s connected over protocol %s with %d tools",
@@ -585,6 +588,8 @@ class MCPManager:
                     client
                 )
                 handle.tools = self._wrap_tools(handle, listed)
+                handle.listed_revision = handle.selection.revision
+                handle.listed_at = time.monotonic()
                 handle.refused_lease = None
                 handle.status = "connected"
                 handle.ready.set()
@@ -611,6 +616,70 @@ class MCPManager:
             handle.session = None
             handle.ready.set()
 
+    def replace(self, previous):
+        """Keep connector slugs and alias reservations across a live reattach.
+        Retired wrappers can finish an in-flight call, but cannot start another."""
+        previous._closing = True
+        reserved = getattr(previous, "_reserved", {})
+        for old in previous._handles:
+            if key := old.ds.get("datasource_id"):
+                reserved[key] = (old.slug, dict(old.aliases))
+        self._reserved = reserved
+        slugs = {s for s, _ in reserved.values()}
+        taken = {name for _, aliases in reserved.values() for name in aliases.values()}
+        for handle in self._handles:
+            key = handle.ds.get("datasource_id")
+            if key in reserved:
+                handle.slug, handle.aliases = reserved[key]
+            else:
+                handle.slug = self._unique_slug(handle.name, slugs)
+                handle.aliases = {}
+            slugs.add(handle.slug)
+            for tool in handle.tools:
+                original = tool.metadata["mcp_tool_name"]
+                if original not in handle.aliases:
+                    handle.aliases[original] = namespace_mcp_tool(
+                        handle.slug, original, taken
+                    )
+                tool.name = handle.aliases[original]
+                taken.add(tool.name)
+                tool.metadata["mcp_server_slug"] = handle.slug
+        self.annotate_configs()
+
+    def listen(self, database):
+        """One listener for this runtime and its children. Admission reads
+        remain authoritative during reconnects and where LISTEN is unavailable."""
+        if self._listener is None and not self._closing:
+            self._listener = asyncio.create_task(
+                self._listen(database), name="mcp-selection"
+            )
+
+    def selection_changed(self, conn, pid, channel, payload):
+        connector, _, revision = payload.partition(":")
+        if revision.isascii() and revision.isdecimal() and len(revision) <= 16:
+            for handle in self._handles:
+                if connector and handle.ds.get("datasource_id") == connector:
+                    handle.selection.invalidate(int(revision))
+
+    async def _listen(self, database):
+        while not self._closing:
+            try:
+                async with database.acquire() as conn:
+                    await conn.add_listener("mcp_selection", self.selection_changed)
+                    try:
+                        while not self._closing and not conn.is_closed():
+                            await asyncio.sleep(10)
+                    finally:
+                        if not conn.is_closed():
+                            await conn.remove_listener(
+                                "mcp_selection", self.selection_changed
+                            )
+            except Exception:
+                logger.warning(
+                    "MCP selection notifications unavailable. Checking on use."
+                )
+                await asyncio.sleep(10)
+
     def close(self) -> None:
         """Schedule async teardown when called through the sync close protocol."""
         self._closing = True
@@ -630,8 +699,97 @@ class MCPManager:
         for handle in self._handles:
             handle.shutdown.set()
         tasks = [handle.task for handle in self._handles if handle.task is not None]
+        if self._listener is not None:
+            self._listener.cancel()
+            tasks.append(self._listener)
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
+
+    @property
+    def live_selection(self):
+        return any(not h.selection.local for h in self._handles)
+
+    def selection_snapshot(self):
+        # Include the actual schema and effect, so changing a definition
+        # under an existing name also refreshes permission and provider data.
+        return tuple(
+            (
+                h.slug,
+                h.selection.revision,
+                h.listed_revision,
+                h.status,
+                self._closing,
+                h.offers_resources,
+                tuple(
+                    (t.name, t.description, t.args_schema, t.metadata["effect"])
+                    for t in h.tools
+                    if h.selection.allows(t.metadata["mcp_tool_name"])
+                ),
+            )
+            for h in self._handles
+        )
+
+    async def refresh_tools(self):
+        """Only an authoritative listing can expand a binding. A failed
+        refresh can still narrow it. Keep independent connectors usable."""
+
+        async def refresh(h):
+            if h.selection.local or not h.config:
+                return
+            fresh = await h.selection.refresh()
+            if time.monotonic() >= h.selection.deadline:
+                h.tools = []
+                h.listed_revision = -1
+                return
+            if not fresh or self._closing:
+                return
+            if (
+                self._is_live(h)
+                and h.listed_revision == h.selection.revision
+                and time.monotonic() - h.listed_at < 25
+            ):
+                return
+            revision = h.selection.revision
+            client = h.session
+            try:
+                if not self._is_live(h):
+                    await self._restart_server(h)
+                    return
+                listed = await _list_all_tools(client, refresh=True)
+                if (
+                    not self._closing
+                    and client is h.session
+                    and revision == h.selection.revision
+                ):
+                    h.tools = self._wrap_tools(h, listed)
+                    h.listed_revision = revision
+                    h.listed_at = time.monotonic()
+            except Exception as exc:
+                logger.warning(
+                    "MCP tool list unavailable for %s: %s", h.slug, type(exc).__name__
+                )
+                ended = h.managed and _lease_ended(exc)
+                alive = not ended and (
+                    _tool_level(exc) or isinstance(exc, IncompleteCatalog)
+                )
+                if alive and h.listed_revision == h.selection.revision:
+                    # The server answers, only not with a whole list. The
+                    # tools listed before stay: the selection is current and
+                    # is asked again before every call.
+                    return
+                h.tools = []
+                h.listed_revision = -1
+                if not alive:
+                    # The session is dead. Without tools no call would find
+                    # that out, so nothing else would reconnect it.
+                    _mark_failed(h, exc)
+                    await self._restart_server(h, dead=client)
+
+        async with self._refresh_lock:
+            if self._closing:
+                return
+            await asyncio.gather(*(refresh(h) for h in self._handles))
+            self.annotate_configs()
 
     def get_langchain_tools(
         self,
@@ -655,6 +813,9 @@ class MCPManager:
             for handle in self._handles
             if handle.status == "connected"
             for tool in handle.tools
+            if not self._closing
+            and handle.selection.allows(tool.metadata["mcp_tool_name"])
+            and handle.listed_revision == handle.selection.revision
         ]
         if sees_images is not None:
             handles = {handle.slug: handle for handle in self._handles}
@@ -680,7 +841,23 @@ class MCPManager:
         """Attach non-secret discovery status to the original datasource dicts."""
         for handle in self._handles:
             handle.ds["_mcp_status"] = handle.status
-            handle.ds["_mcp_tools"] = [tool.name for tool in handle.tools]
+            if (
+                handle.status == "connected"
+                and not handle.selection.local
+                and (
+                    time.monotonic() >= handle.selection.deadline
+                    or handle.selection.revision != handle.listed_revision
+                )
+            ):
+                handle.ds["_mcp_status"] = (
+                    "unavailable: tool selection refresh required"
+                )
+            handle.ds["_mcp_tools"] = [
+                tool.name
+                for tool in handle.tools
+                if handle.listed_revision == handle.selection.revision
+                and handle.selection.allows(tool.metadata["mcp_tool_name"])
+            ]
 
     def _resource_tools(
         self,
@@ -831,14 +1008,20 @@ class MCPManager:
         """
         from langchain_core.tools import StructuredTool
 
-        taken = {
-            tool.name for other_handle in self._handles for tool in other_handle.tools
-        }
+        taken = {alias for h in self._handles for alias in h.aliases.values()}
+        for _, aliases in getattr(self, "_reserved", {}).values():
+            taken.update(aliases.values())
         managed_block = _managed_block(handle.ds) if handle.managed else None
         wrapped = []
         for tool in listed:
-            namespaced_name = namespace_mcp_tool(handle.slug, tool.name, taken)
+            if tool.name not in handle.aliases:
+                handle.aliases[tool.name] = namespace_mcp_tool(
+                    handle.slug, tool.name, taken
+                )
+            namespaced_name = handle.aliases[tool.name]
             taken.add(namespaced_name)
+            if not handle.selection.allows(tool.name):
+                continue
             annotations = (
                 tool.annotations.model_dump(by_alias=True, exclude_none=True)
                 if tool.annotations is not None
@@ -856,6 +1039,7 @@ class MCPManager:
                         "mcp_server": handle.name,
                         "mcp_server_slug": handle.slug,
                         "mcp_tool_name": tool.name,
+                        "mcp_revision": handle.selection.revision,
                         "effect": mcp_tool_effect(
                             annotations, managed_block, tool.name
                         ),
@@ -875,26 +1059,20 @@ class MCPManager:
 
     @staticmethod
     def _may_reconnect(handle: _ServerHandle) -> bool:
-        """A remote server reconnects once per runtime; a managed
-        one within its budget, since its pod is replaced on a re-pin, a lost
-        pod or a credential change while the session lives on."""
-        if not handle.managed:
-            return not handle.reconnected_once
+        """Whether the budget has a reconnect left. A server that keeps going
+        away would otherwise cost every call another wait."""
         now = time.monotonic()
-        while (
-            handle.reconnects
-            and now - handle.reconnects[0] > MANAGED_MCP_RECONNECT_WINDOW
-        ):
+        while handle.reconnects and now - handle.reconnects[0] > MCP_RECONNECT_WINDOW:
             handle.reconnects.popleft()
-        return len(handle.reconnects) < MANAGED_MCP_RECONNECTS
+        return len(handle.reconnects) < MCP_RECONNECTS
 
-    async def _restart_server(
-        self,
-        handle: _ServerHandle,
-        *,
-        force: bool = False,
-    ) -> bool:
-        """Reconnect a server, within what it may still use."""
+    async def _restart_server(self, handle: _ServerHandle, *, dead: Any = None) -> bool:
+        """Reconnect a server, within what it may still use.
+
+        ``dead`` is the session a call just failed on. Calls that ran at the
+        same time fail together: the first of them reconnects, the others
+        find another session here and use it.
+        """
         async with handle.restart_lock:
             if self._closing:
                 return False
@@ -902,49 +1080,64 @@ class MCPManager:
                 # The same dead lease would be refused again: no reconnect,
                 # no budget spent.
                 return False
-            if not self._may_reconnect(handle):
-                return self._is_live(handle)
-            if not force and self._is_live(handle):
+            if self._is_live(handle) and handle.session is not dead:
                 return True
-
-            old_task = handle.task
-            handle.shutdown.set()
-            if old_task is not None and not old_task.done():
-                try:
-                    # The old transport's own teardown, never a pod start.
-                    await asyncio.wait_for(
-                        asyncio.shield(old_task),
-                        timeout=MCP_CONNECT_TIMEOUT,
-                    )
-                except TimeoutError:
-                    old_task.cancel()
-                    await asyncio.gather(old_task, return_exceptions=True)
-            if handle.refused_lease is not None and not _lease_renewed(handle):
-                # The old connection ended on a refused lease, which its
-                # teardown has now recorded.
+            if not self._may_reconnect(handle):
                 return False
-
-            handle.reconnected_once = True
             handle.reconnects.append(time.monotonic())
 
-            try:
-                handle.config = parse_mcp_config(handle.ds)
-            except ValueError as exc:
-                handle.status = f"unavailable: invalid config ({exc})"
-                handle.tools = []
+            started = time.monotonic()
+            if await self._reopen(handle):
+                return True
+            if handle.refused_lease is not None and not _lease_renewed(handle):
+                # The connection ended on a refused lease, not on a server
+                # that went away: nothing to try again, no budget spent.
+                handle.reconnects.pop()
                 return False
+            if time.monotonic() - started >= MCP_RECONNECT_PAUSE:
+                # That try already gave the server the time (a pod's start, a
+                # server that accepts and stays silent).
+                return False
+            await asyncio.sleep(MCP_RECONNECT_PAUSE)
+            return not self._closing and await self._reopen(handle)
 
-            handle.status = "pending"
+    async def _reopen(self, handle: _ServerHandle) -> bool:
+        """Close the server's connection and open another one: one try."""
+        old_task = handle.task
+        handle.shutdown.set()
+        if old_task is not None and not old_task.done():
+            try:
+                # The old transport's own teardown, never a pod start.
+                await asyncio.wait_for(
+                    asyncio.shield(old_task),
+                    timeout=MCP_CONNECT_TIMEOUT,
+                )
+            except TimeoutError:
+                old_task.cancel()
+                await asyncio.gather(old_task, return_exceptions=True)
+        if handle.refused_lease is not None and not _lease_renewed(handle):
+            # The old connection ended on a refused lease, which its
+            # teardown has now recorded.
+            return False
+
+        try:
+            handle.config = parse_mcp_config(handle.ds)
+        except ValueError as exc:
+            handle.status = f"unavailable: invalid config ({exc})"
             handle.tools = []
-            handle.session = None
-            handle.ready = asyncio.Event()
-            handle.shutdown = asyncio.Event()
-            handle.task = asyncio.create_task(
-                self._run_server(handle),
-                name=f"mcp-owner-{handle.slug}-reconnect",
-            )
-            await self._await_ready(handle)
-            return self._is_live(handle)
+            return False
+
+        handle.status = "pending"
+        handle.tools = []
+        handle.session = None
+        handle.ready = asyncio.Event()
+        handle.shutdown = asyncio.Event()
+        handle.task = asyncio.create_task(
+            self._run_server(handle),
+            name=f"mcp-owner-{handle.slug}-reconnect",
+        )
+        await self._await_ready(handle)
+        return self._is_live(handle)
 
     async def _call_session(
         self,
@@ -954,6 +1147,7 @@ class MCPManager:
         sees_images: Callable[[], bool] | None = None,
         *,
         operation: str = _CALL_TOOL,
+        revision: int = 0,
         save_file: Callable[[str, bytes, bool], str] | None = None,
     ) -> str:
         """Send one request on the server's current session, within the call
@@ -967,14 +1161,23 @@ class MCPManager:
             tool_name=tool_name,
             agent_tool=running[0] if running else None,
             tool_call_id=running[1] if running else None,
+            revision=revision,
         )
         handle.calls.append(state)
         token = _ACTIVE_CALL.set(state)
         try:
             if operation == _CALL_TOOL:
-                request = _send_tool_call(session, tool_name, arguments)
+                request = _send_tool_call(
+                    session,
+                    tool_name,
+                    arguments,
+                    self._request_meta,
+                    authorize=lambda: self._authorize(handle, tool_name, revision),
+                )
             else:
-                request = session.read_resource(arguments["uri"])
+                request = session.read_resource(
+                    arguments["uri"], meta=self._request_meta or None
+                )
             try:
                 result = await _within_call_timeout(state, self._raced(handle, request))
             except TimeoutError:
@@ -1004,6 +1207,23 @@ class MCPManager:
             text = _render_result(handle, tool_name, result, _asks_yes(sees_images))
         return _with_notes(state.notes, text)
 
+    async def _authorize(self, handle, name, revision):
+        if handle.selection.local and not self._closing:
+            return
+        if (
+            self._closing
+            or not await handle.selection.refresh()
+            or self._closing
+            or (
+                revision != handle.selection.revision
+                or not handle.selection.allows(name)
+                or name not in {t.metadata["mcp_tool_name"] for t in handle.tools}
+            )
+        ):
+            raise _InputRefused(
+                "MCP tool selection changed or unavailable. Refresh before trying again."
+            )
+
     def _elicitation_callback(self, handle: _ServerHandle):
         """The SDK callback for this server's questions, in both protocol
         eras: a 2026-07-28 server's "input required" answer and a
@@ -1018,7 +1238,14 @@ class MCPManager:
                 # stream, outside the call's task: it belongs to the one
                 # call in flight, if there is only one.
                 state = handle.calls[0] if len(handle.calls) == 1 else None
+            if not handle.selection.local and state is None:
+                return types.ElicitResult(action="decline")
             answer = await self._answer_question(handle, state, params)
+            if state is not None and not handle.selection.local:
+                try:
+                    await self._authorize(handle, state.tool_name, state.revision)
+                except _InputRefused:
+                    return types.ElicitResult(action="decline")
             if state is not None and answer.note:
                 state.notes.append(answer.note)
             logger.info(
@@ -1182,10 +1409,12 @@ class MCPManager:
     ):
         """Bound calls, reconnect a dead session, and return string errors.
 
-        Only a session that died reconnects and retries the call. A server
-        that answered, even with an error, keeps its session, and the call is
-        never sent again: it reached the tool, which may have acted.
+        A connector with a live policy can reconnect before sending a call.
+        Never replay its call after a transport failure with an unknown outcome.
+        Local clients keep their existing reconnect behaviour.
         """
+
+        revision = handle.selection.revision
 
         async def call_session(kwargs: dict[str, Any]) -> str:
             return await self._call_session(
@@ -1194,6 +1423,7 @@ class MCPManager:
                 kwargs,
                 sees_images,
                 operation=operation,
+                revision=revision,
                 save_file=save_file,
             )
 
@@ -1204,6 +1434,10 @@ class MCPManager:
             )
 
         async def _call(**kwargs):
+            if self._closing or (
+                operation == _CALL_TOOL and revision != handle.selection.revision
+            ):
+                return _tool_error(handle, tool_name, "MCP tool selection changed")
             if not self._is_live(handle):
                 if not await self._restart_server(handle):
                     detail = (
@@ -1219,6 +1453,7 @@ class MCPManager:
                 except Exception as exc:
                     return failed(exc)
 
+            session = handle.session
             try:
                 return await call_session(kwargs)
             except asyncio.CancelledError:
@@ -1232,8 +1467,13 @@ class MCPManager:
                     # refused too), or the server answered with an error (the
                     # session is alive and the call reached it).
                     return failed(exc)
-                handle.status = f"unavailable: {type(exc).__name__}"
-                if await self._restart_server(handle, force=True):
+                if not handle.selection.local and operation == _CALL_TOOL:
+                    # A lost response is not evidence that the upstream never acted.
+                    return failed(exc)
+                if handle.session is session or handle.session is None:
+                    # Not when a call beside this one has reconnected already.
+                    handle.status = f"unavailable: {type(exc).__name__}"
+                if await self._restart_server(handle, dead=session):
                     try:
                         return await call_session(kwargs)
                     except asyncio.CancelledError:
@@ -1438,15 +1678,21 @@ def _tool_error(handle: _ServerHandle, tool_name: str, detail: str) -> str:
     It starts with ``Error:``, which is how a Session tells a failed call
     from a result. It names the server and the tool, carries the server's
     own words when it answered, and only says to give up on the server
-    when the server is no longer usable. Transport errors are reported by
-    type only, so no URL or credential is echoed.
+    when the server is no longer usable: while it may still be reconnected,
+    the model is told that the next call does so. Transport errors are
+    reported by type only, so no URL or credential is echoed.
     """
     detail = detail.rstrip()
     if not detail.endswith((".", "!", "?", "]", ")")):
         detail += "."
     message = f"Error: MCP tool {handle.name}/{tool_name} failed: {detail}"
     if handle.status != "connected":
-        message += " Continue without this server's tools."
+        if handle.refused_lease is None and MCPManager._may_reconnect(handle):
+            message += (
+                " The server cannot be reached right now; the next call tries it again."
+            )
+        else:
+            message += " Continue without this server's tools."
     return message
 
 
@@ -1454,17 +1700,9 @@ async def _list_all_tools(client: Any, *, refresh: bool = False) -> list[Any]:
     """Every tool a server lists, across pages. The client keeps what it
     needs to call them on a 2026-07-28 connection (``Mcp-Param`` headers);
     ``refresh`` reads past its cache."""
-    tools: list[Any] = []
-    cursor = None
-    for _ in range(_MAX_TOOL_PAGES):
-        page = await client.list_tools(
-            cursor=cursor, cache_mode="refresh" if refresh else "use"
-        )
-        tools.extend(page.tools)
-        cursor = page.next_cursor
-        if not cursor:
-            break
-    return tools
+    from shared.mcp_selection import list_catalog
+
+    return await list_catalog(client, refresh=refresh, max_pages=_MAX_TOOL_PAGES)
 
 
 _CALL_RESULT: Any = None
@@ -1482,7 +1720,13 @@ def _call_result_type() -> Any:
     return _CALL_RESULT
 
 
-async def _send_tool_call(client: Any, name: str, arguments: dict[str, Any]) -> Any:
+async def _send_tool_call(
+    client: Any,
+    name: str,
+    arguments: dict[str, Any],
+    meta: Mapping[str, str] | None = None,
+    authorize: Callable[[], Awaitable[None]] | None = None,
+) -> Any:
     """Send ``tools/call`` and return the server's result as it came.
 
     The SDK's ``call_tool`` validates ``structuredContent`` against the
@@ -1509,6 +1753,8 @@ async def _send_tool_call(client: Any, name: str, arguments: dict[str, Any]) -> 
     session = client.session
 
     async def send(responses: Any = None, state: str | None = None) -> Any:
+        if authorize:
+            await authorize()
         return await session.send_request(
             types.CallToolRequest(
                 params=types.CallToolRequestParams(
@@ -1516,6 +1762,7 @@ async def _send_tool_call(client: Any, name: str, arguments: dict[str, Any]) -> 
                     arguments=arguments,
                     input_responses=responses,
                     request_state=state,
+                    meta=dict(meta) if meta else None,
                 ),
             ),
             _call_result_type(),

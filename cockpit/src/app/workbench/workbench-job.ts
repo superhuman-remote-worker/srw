@@ -31,8 +31,8 @@ export function rememberJob(jobId: string | null): void {
  * The workbench opened without a job in its URL (the account menu's
  * "Workbench", a typed `/workbench`) goes to the job it should show:
  *
- * - the job that is selected, if one is: the Jobs list's "Open in Workbench"
- *   and the review queue select a job before the reader comes here;
+ * - the job that is selected, if one is: the Jobs list's subjob links and the
+ *   review queue select a job before the reader comes here;
  * - else the job the workbench showed last.
  *
  * The redirect is part of the navigation that opens the page, so the URL

@@ -18,10 +18,11 @@ step 1 (2026-06-11):
 from tests import _b09_control_seams as control_seams
 
 import asyncio
-from contextlib import asynccontextmanager
+from contextlib import ExitStack, asynccontextmanager, contextmanager, nullcontext
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import asyncpg
 import pytest
 
 from orchestrator.services import (  # noqa: E402
@@ -62,14 +63,10 @@ from orchestrator.schemas import job_create as job_create_module
 from orchestrator.schemas import thread_admission as thread_admission_module
 from orchestrator.security import access as access_module
 from orchestrator.services import agent_cloud_mounts as agent_cloud_mounts_module
-from orchestrator.services import agent_provisioner as agent_provisioner_module
 from orchestrator.services import container_provisioner as container_provisioner_module
 from orchestrator.services import deployment_gates as deployment_gates_module
 from orchestrator.services import dispatch_credentials as dispatch_credentials_module
 from orchestrator.services import officer_conference as officer_conference_module
-from orchestrator.services import (
-    persistent_provisioner as persistent_provisioner_module,
-)
 from orchestrator.services import (
     pinned_agent_authority as pinned_agent_authority_module,
 )
@@ -103,7 +100,6 @@ from orchestrator.services import thread_retirement as thread_retirement_module
 from orchestrator.services import (
     thread_workspace_delivery as thread_workspace_delivery_module,
 )
-from orchestrator.services import vm_provisioner as vm_provisioner_module
 from orchestrator.services import workspace_tier_policy as workspace_tier_policy_module
 import fastapi as fastapi_module
 import functools
@@ -255,6 +251,64 @@ def _patch_session_runtime_actor_mint():
         "mint_thread_runtime_actor",
         AsyncMock(return_value=actor),
     ):
+        yield
+
+
+@contextmanager
+def _sessions_resolve(*, experts_enabled=True, record=None):
+    """The store answers what the real session resolver asks, which the
+    unconnected application store cannot. ``record`` is the session's stored
+    configuration; without one the resolver builds the bundled base."""
+    from orchestrator.services import grant_enforcement, workspace_defaults_resolution
+    from orchestrator.services.expert_catalog import ExpertCatalogService
+
+    def unchanged(value, *_args, **_kwargs):
+        return value
+
+    answers = [
+        (session_config_resolution_module, "resolve_session_account_defaults", {}),
+        (ExpertCatalogService, "gather_in_scope_skills", {}),
+        (
+            workspace_defaults_resolution,
+            "resolve_workspace_defaults",
+            SimpleNamespace(mode="container"),
+        ),
+        (thread_project_authorization_module, "thread_has_knowledge_scope", False),
+        (grant_enforcement, "user_experts_enabled", True),
+        # An admin's run: checks nothing. A test of the grants sets its own.
+        (grant_enforcement, "resolve_runner_grants", None),
+        (session_config_resolution_module, "read_execution", record),
+    ]
+    with ExitStack() as patches:
+        for owner, name, answer in answers:
+            patches.enter_context(
+                patch.object(owner, name, AsyncMock(return_value=answer))
+            )
+        for name in (
+            "seed_registry_model_overrides",
+            "inject_thread_dispatch_credentials",
+        ):
+            patches.enter_context(
+                patch.object(
+                    dispatch_credentials_module, name, AsyncMock(side_effect=unchanged)
+                )
+            )
+        patches.enter_context(
+            patch.object(
+                preparation_composition,
+                "capture_session_delivery",
+                AsyncMock(
+                    side_effect=lambda _db, _thread, resolved, *_a, **_k: resolved
+                ),
+            )
+        )
+        patches.enter_context(
+            patch.object(
+                deployment_gates_module,
+                "is_experts_db_enabled",
+                return_value=experts_enabled,
+            )
+        )
         yield
 
 
@@ -1293,6 +1347,187 @@ class TestSendSessionAttachPayload:
             else:
                 assert await attach is None
 
+    async def _attach_with_own_model(self, model, *, fault=None, experts_enabled=True):
+        """Attach a session whose own settings name ``model``, with the real
+        resolver and the real grant check. Its owner may use ``allowed-model``
+        only. With experts switched off it has no stored configuration.
+        ``fault`` names one call of the attach and the error it raises."""
+        from uuid import uuid4
+
+        from orchestrator.services import grant_enforcement
+        from orchestrator.services import manifest_execution_snapshot as snapshots
+
+        config = {"llm": {"model": model}, "workspace": {"backend": "sandbox"}}
+        record = snapshots.rendered_srw_snapshot(
+            {"agent": config, "prompts": {}},
+            config,
+            work_kind="Session",
+            work_id=self.thread_id,
+            owner_id="owner-1",
+            project_ids=[],
+            config_name="session_base",
+            description="Session",
+            datasource_ids=[],
+            policy_revisions={},
+            image="installed",
+            dependencies=[],
+        )
+        record.update(id=uuid4(), generation=1)
+        with (
+            _sessions_resolve(
+                experts_enabled=experts_enabled,
+                record=record if experts_enabled else None,
+            ),
+            patch.object(
+                orch_main.app.state.resources.postgres_db,
+                "get_thread",
+                AsyncMock(return_value=self._thread(user_id="owner-1")),
+            ),
+            patch.object(
+                thread_mount_rows_module,
+                "thread_project_ids",
+                AsyncMock(return_value=[]),
+            ),
+            patch.object(
+                thread_project_authorization_module,
+                "revalidate_thread_project_ids",
+                AsyncMock(return_value=[]),
+            ),
+            patch.object(
+                thread_datasource_authorization_module,
+                "resolve_authorized_thread_datasources",
+                AsyncMock(return_value=[]),
+            ),
+            patch.object(
+                grant_enforcement,
+                "resolve_runner_grants",
+                AsyncMock(return_value={"model_selection": ["allowed-model"]}),
+            ),
+            patch.object(fault[0], fault[1], AsyncMock(side_effect=fault[2]))
+            if fault
+            else nullcontext(),
+        ):
+            return await session_attach_payload.assemble_session_attach_payload(
+                self.thread_id,
+                config_override=config,
+                dependencies=preparation_composition.session_attach_payload_dependencies(
+                    orch_main.app.state.resources
+                ),
+            )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("owner", "call", "stored", "model"),
+        [
+            (
+                orch_main.app.state.resources.postgres_db,
+                "get_thread",
+                True,
+                "other-model",
+            ),
+            (
+                thread_project_authorization_module,
+                "revalidate_thread_project_ids",
+                True,
+                "other-model",
+            ),
+            (session_config_resolution_module, "read_execution", True, "other-model"),
+            (
+                session_config_resolution_module,
+                "resolve_session_account_defaults",
+                False,
+                "other-model",
+            ),
+            # These two come after the grant check.
+            (runtime_actor_module, "mint_thread_runtime_actor", True, "allowed-model"),
+            (session_attach_payload, "delivered_network", True, "allowed-model"),
+        ],
+        ids=[
+            "session",
+            "access",
+            "stored-configuration",
+            "configuration-of-an-old-session",
+            "agent-credentials",
+            "network",
+        ],
+    )
+    async def test_attach_tells_an_outage_from_a_refusal(
+        self, owner, call, stored, model
+    ):
+        """Whatever a step meets, the session's own settings are never
+        delivered unchecked. An outage is reported as one, so that it does not
+        use up the session's tries; any other error stays a refusal."""
+
+        async def attach(error):
+            return await self._attach_with_own_model(
+                model, fault=(owner, call, error), experts_enabled=stored
+            )
+
+        for outage in (
+            asyncpg.ConnectionDoesNotExistError("connection was closed"),
+            asyncpg.TooManyConnectionsError("too many clients already"),
+            TimeoutError(),
+        ):
+            with pytest.raises(session_attach_payload.SessionAttachUnavailable):
+                await attach(outage)
+        assert await attach(ValueError("broken")) is None
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "error",
+        [
+            session_attach_payload.SessionAttachUnavailable(),
+            asyncpg.ConnectionDoesNotExistError("connection was closed"),
+        ],
+        ids=["a-reported-outage", "an-error-of-a-later-read"],
+    )
+    async def test_a_pinned_attach_treats_a_failed_assembly_as_a_refusal(self, error):
+        """Nothing is sent and the reservation is released, as after a refusal."""
+        with (
+            patch.object(
+                orch_main.app.state.resources.postgres_db,
+                "get_thread",
+                AsyncMock(return_value=self._thread()),
+            ),
+            patch.object(
+                session_attach_payload,
+                "assemble_session_attach_payload",
+                AsyncMock(side_effect=error),
+            ),
+            patch.object(httpx, "AsyncClient", _FakeAsyncClient),
+        ):
+            ok = await session_attach_binding_module.send_session_attach(
+                {"id": self.agent_id, "pod_ip": "10.0.0.1", "pod_port": 8001},
+                self.thread_id,
+                dependencies=sessions_composition.session_attach_binding_dependencies(
+                    orch_main.app.state.resources
+                ),
+            )
+            release = session_attach_binding_module.release_session_attach_binding
+
+        assert ok is False
+        assert _FakeAsyncClient.calls == []
+        release.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_attach_checks_the_model_of_a_configuration_it_can_read(self):
+        """The controls of the refusal above: the same session."""
+        from orchestrator.services.model_availability import ModelUnavailable
+
+        with pytest.raises(ModelUnavailable) as refused:
+            await self._attach_with_own_model("other-model")
+        assert [entry.model for entry in refused.value.entries] == ["other-model"]
+
+        payload = await self._attach_with_own_model("allowed-model")
+        assert payload["resolved_config"]["agent"]["llm"]["model"] == "allowed-model"
+
+    @pytest.mark.asyncio
+    async def test_attach_with_experts_switched_off_is_delivered(self):
+        payload = await self._attach_with_own_model(
+            "allowed-model", experts_enabled=False
+        )
+        assert payload["resolved_config"]["agent"]["llm"]["model"] == "allowed-model"
+
     # The keyword parameters of ``agent.api.persistent_app._attach_session``
     # in the deployed agent images, frozen on purpose. The stateless executor
     # calls ``pa._attach_session(**claim_bundle["attach"])`` and the function
@@ -1353,7 +1588,7 @@ class TestSendSessionAttachPayload:
             patch.object(
                 session_config_resolution_module,
                 "resolve_session_config",
-                AsyncMock(return_value=None),
+                AsyncMock(return_value={"agent": {}}),
             ),
         ):
             payload = await session_attach_payload.assemble_session_attach_payload(
@@ -1372,12 +1607,10 @@ class TestSendSessionAttachPayload:
         )
 
     @pytest.mark.asyncio
-    async def test_attach_materializes_scalars_in_legacy_config_fallback(self):
-        thread = self._thread(
-            user_id="owner-1",
-            permission_mode="auto_accept",
-            narration_mode="auto",
-        )
+    async def test_attach_without_a_resolved_configuration_is_refused(self):
+        """A resolver that says nothing at all is no permission to deliver the
+        session's own settings, which nobody checked."""
+        thread = self._thread(user_id="owner-1")
         with (
             patch.object(
                 orch_main.app.state.resources.postgres_db,
@@ -1418,11 +1651,7 @@ class TestSendSessionAttachPayload:
                 ),
             )
 
-        assert payload["resolved_config"] is None
-        assert payload["config_override"]["interactive"] == {
-            "permission_mode": "auto_accept",
-            "narration_mode": "auto",
-        }
+        assert payload is None
 
     @pytest.mark.asyncio
     async def test_virtual_binding_generation_is_not_a_physical_attach_identity(self):
@@ -1471,7 +1700,7 @@ class TestSendSessionAttachPayload:
             patch.object(
                 session_config_resolution_module,
                 "resolve_session_config",
-                AsyncMock(return_value=None),
+                AsyncMock(return_value={"agent": {}}),
             ),
         ):
             payload = await session_attach_payload.assemble_session_attach_payload(
@@ -1492,9 +1721,9 @@ class TestSendSessionAttachPayload:
         self, monkeypatch, backend
     ):
         """/prepare's warm attach sends ``{}`` (dev, 2026-10-18). A virtual
-        Session must still reach its agent with its object-store mounts, in the
-        resolver's input and in the fallback override alike; any other tier
-        stays as the caller sent it."""
+        Session must still reach its agent with its object-store mounts, which
+        the resolver gets as its input; any other tier stays as the caller
+        sent it."""
         monkeypatch.setattr(
             "orchestrator.services.virtual_workspace.virtual_workspace_rclone_spec",
             lambda: {"type": "s3", "root": "srw-workspaces", "config": {}},
@@ -1511,7 +1740,7 @@ class TestSendSessionAttachPayload:
                 },
             },
         )
-        resolve = AsyncMock(return_value=None)
+        resolve = AsyncMock(return_value={"agent": {}})
         with (
             patch.object(
                 orch_main.app.state.resources.postgres_db,
@@ -1537,7 +1766,7 @@ class TestSendSessionAttachPayload:
                 session_config_resolution_module, "resolve_session_config", resolve
             ),
         ):
-            payload = await session_attach_payload.assemble_session_attach_payload(
+            await session_attach_payload.assemble_session_attach_payload(
                 self.thread_id,
                 config_override={},
                 dependencies=preparation_composition.session_attach_payload_dependencies(
@@ -1552,7 +1781,6 @@ class TestSendSessionAttachPayload:
         (mount,) = sent["workspace"]["mounts"]
         assert mount["prefix"] == f"threads/{self.thread_id}/"
         assert sent["workspace"]["backend"] == "virtual"
-        assert payload["config_override"]["workspace"]["mounts"] == [mount]
 
     @pytest.mark.asyncio
     async def test_remote_binding_still_requires_a_physical_runtime_pair(self):
@@ -1598,7 +1826,7 @@ class TestSendSessionAttachPayload:
             patch.object(
                 session_config_resolution_module,
                 "resolve_session_config",
-                AsyncMock(return_value=None),
+                AsyncMock(return_value={"agent": {}}),
             ),
         ):
             payload = await session_attach_payload.assemble_session_attach_payload(
@@ -1626,9 +1854,7 @@ class TestSendSessionAttachPayload:
                 "thread_project_ids",
                 AsyncMock(return_value=[]),
             ),
-            patch.object(
-                deployment_gates_module, "is_experts_db_enabled", return_value=False
-            ),
+            _sessions_resolve(experts_enabled=False),
             patch.object(httpx, "AsyncClient", _FakeAsyncClient),
         ):
             ok = await session_attach_binding_module.send_session_attach(
@@ -1689,9 +1915,7 @@ class TestSendSessionAttachPayload:
                 "thread_project_ids",
                 AsyncMock(return_value=[]),
             ),
-            patch.object(
-                deployment_gates_module, "is_experts_db_enabled", return_value=False
-            ),
+            _sessions_resolve(experts_enabled=False),
             patch.object(httpx, "AsyncClient", _FakeAsyncClient),
         ):
             await session_attach_binding_module.send_session_attach(
@@ -1880,9 +2104,7 @@ class TestSendSessionAttachPayload:
                 "resolve_datasources_for_thread",
                 resolver,
             ),
-            patch.object(
-                deployment_gates_module, "is_experts_db_enabled", return_value=False
-            ),
+            _sessions_resolve(experts_enabled=False),
             patch.object(httpx, "AsyncClient", _FakeAsyncClient),
         ):
             ok = await session_attach_binding_module.send_session_attach(
@@ -1978,9 +2200,7 @@ class TestSendSessionAttachPayload:
                 "resolve_datasources_for_thread",
                 AsyncMock(return_value=[selected_row]),
             ),
-            patch.object(
-                deployment_gates_module, "is_experts_db_enabled", return_value=False
-            ),
+            _sessions_resolve(experts_enabled=False),
             patch.object(httpx, "AsyncClient", _FakeAsyncClient),
         ):
             ok = await session_attach_binding_module.send_session_attach(
@@ -2066,9 +2286,7 @@ class TestSendSessionAttachPayload:
                 "resolve_datasources_for_thread",
                 AsyncMock(return_value=[row]),
             ),
-            patch.object(
-                deployment_gates_module, "is_experts_db_enabled", return_value=False
-            ),
+            _sessions_resolve(experts_enabled=False),
             patch.object(httpx, "AsyncClient", _FakeAsyncClient),
         ):
             ok = await session_attach_binding_module.send_session_attach(
@@ -2086,7 +2304,7 @@ class TestSendSessionAttachPayload:
         payload = _FakeAsyncClient.calls[0]["json"]
         (entry,) = payload["datasources"]
         assert entry["project_read_only"] is True
-        assert payload["config_override"]["tools"]["sql"] == [
+        assert payload["resolved_config"]["agent"]["tools"]["sql"] == [
             "sql_query",
             "sql_export",
             "sql_schema",
@@ -2140,9 +2358,7 @@ class TestSendSessionAttachPayload:
                 "resolve_authorized_thread_datasources",
                 AsyncMock(return_value=[row]),
             ),
-            patch.object(
-                deployment_gates_module, "is_experts_db_enabled", return_value=False
-            ),
+            _sessions_resolve(experts_enabled=False),
         ):
             payload = await session_attach_payload.assemble_session_attach_payload(
                 self.thread_id,
@@ -2153,7 +2369,7 @@ class TestSendSessionAttachPayload:
 
         (entry,) = payload["datasources"]
         assert entry["project_read_only"] is True
-        assert payload["config_override"]["tools"]["webdav"] == [
+        assert payload["resolved_config"]["agent"]["tools"]["webdav"] == [
             "webdav_list",
             "webdav_read",
             "webdav_info",
@@ -3022,9 +3238,7 @@ class TestColdSessionDatasourceDelivery:
                 "resolve_datasources_for_thread",
                 AsyncMock(return_value=[]),
             ),
-            patch.object(
-                deployment_gates_module, "is_experts_db_enabled", return_value=False
-            ),
+            _sessions_resolve(experts_enabled=False),
             patch.object(httpx, "AsyncClient", _FakeAsyncClient),
         ):
             ok = await session_attach_binding_module.send_session_attach(
@@ -3109,116 +3323,6 @@ class TestLoadExpertConfig:
             _load_expert_config("no-such-config-xyz")
 
 
-class TestDetachAgentSession:
-    """B11 k8s route: detach-then-delete preconditions and outcomes."""
-
-    def _db(self, thread, agent_row):
-        return SimpleNamespace(
-            get_thread=AsyncMock(return_value=thread),
-            fetchrow=AsyncMock(return_value=agent_row),
-        )
-
-    @pytest.mark.asyncio
-    async def test_no_bound_agent_skips_without_http(self):
-        db = self._db({"id": "t1", "agent_id": None}, None)
-        with (
-            patch.object(orch_main.app.state.resources, "postgres_db", db),
-            patch.object(httpx, "AsyncClient", _FakeAsyncClient),
-        ):
-            assert await control_seams.detach_agent_session("t1") is False
-        assert _FakeAsyncClient.calls == []
-
-    @pytest.mark.asyncio
-    async def test_non_session_agent_skips_without_http(self):
-        """Offline/ready agents (the orphan-reaper case) must not stall."""
-        db = self._db(
-            {"id": "t1", "agent_id": "a1"},
-            {"pod_ip": "10.0.0.2", "pod_port": 8001, "status": "ready"},
-        )
-        with (
-            patch.object(orch_main.app.state.resources, "postgres_db", db),
-            patch.object(httpx, "AsyncClient", _FakeAsyncClient),
-        ):
-            assert await control_seams.detach_agent_session("t1") is False
-        assert _FakeAsyncClient.calls == []
-
-    @pytest.mark.asyncio
-    async def test_live_session_agent_detaches(self):
-        thread = {
-            "id": _ATTACH_THREAD_ID,
-            "agent_id": _ATTACH_AGENT_ID,
-            "execution_lane": "pinned",
-            "status": "active",
-            "runtime_generation": _ATTACH_RUNTIME_GENERATION,
-            "runtime_attach_token": _ATTACH_TOKEN,
-            "runtime_retirement_token": None,
-        }
-        db = self._db(
-            thread,
-            {"pod_ip": "10.0.0.2", "pod_port": 8001, "status": "session"},
-        )
-        db.get_pinned_session_binding = AsyncMock(
-            return_value=SimpleNamespace(
-                agent_status="session",
-                pod_namespace="srw",
-                pod_ip="10.0.0.2",
-                pod_port=8001,
-                session_identity_fingerprint="sha256:" + "a" * 64,
-            )
-        )
-        with (
-            patch.object(orch_main.app.state.resources, "postgres_db", db),
-            patch.object(httpx, "AsyncClient", _FakeAsyncClient),
-        ):
-            assert await control_seams.detach_agent_session(_ATTACH_THREAD_ID) is True
-        assert _FakeAsyncClient.calls[0]["url"] == "http://10.0.0.2:8001/session/detach"
-
-    @pytest.mark.asyncio
-    async def test_http_failure_is_contained(self):
-        """Teardown must proceed even when the agent is unreachable."""
-        _FakeAsyncClient.raise_on_post = ConnectionError("refused")
-        db = self._db(
-            {"id": "t1", "agent_id": "a1"},
-            {"pod_ip": "10.0.0.2", "pod_port": 8001, "status": "session"},
-        )
-        with (
-            patch.object(orch_main.app.state.resources, "postgres_db", db),
-            patch.object(httpx, "AsyncClient", _FakeAsyncClient),
-        ):
-            assert await control_seams.detach_agent_session("t1") is False
-
-    @pytest.mark.asyncio
-    async def test_release_runs_detach_before_workspace_cleanup(self):
-        """Ordering pin: the agent must get its terminate (git push needs
-        the workspace alive) before the workspace archive/cleanup step."""
-        order: list = []
-
-        async def _detach(thread_id, timeout=150.0, **_kwargs):
-            order.append("detach")
-            return True
-
-        async def _archive(thread_id, entity_type, *, reclaim_volume=True, **_kwargs):
-            order.append("workspace")
-
-        provisioner = SimpleNamespace(
-            is_available=True,
-            delete_agent_pod_by_thread=AsyncMock(
-                side_effect=lambda tid: order.append("pod") or True
-            ),
-        )
-        with (
-            patch.object(thread_retirement_module, "detach_agent_session", _detach),
-            patch.object(
-                thread_retirement_module,
-                "archive_and_cleanup_workspace",
-                _archive,
-            ),
-            patch.object(agent_provisioner_module, "agent_provisioner", provisioner),
-        ):
-            await control_seams.release_thread_resources("t1")
-        assert order == ["detach", "workspace", "pod"]
-
-
 class TestEndedSessionKeepsItsVolume:
     """THE session-durability invariant, end to end: **an ended thread is
     RESUMABLE**, so ending or idling a session must never delete its workspace
@@ -3226,15 +3330,11 @@ class TestEndedSessionKeepsItsVolume:
 
     Now that session workspaces are PVC-backed, every teardown path that used to
     be a harmless pod delete is a potential data-destruction path. Three callers
-    reach the same teardown for entirely different reasons: the user-facing
-    DELETE (soft end vs ?permanent=true), the agent's idle-archive after 30 idle
-    minutes, and the stale-agent sweeper when a pod merely goes offline. Only
-    the first of those, with ?permanent=true, means "destroy this user's data" —
-    and ``resume_thread`` requires exactly the 'ended' status the other two
-    write. The whole chain is pinned here (end_thread →
-    _release_thread_resources → _archive_and_cleanup_workspace →
-    release_workspace) because a default flipped at any one link silently
-    deletes workspaces at the far end.
+    end a session for entirely different reasons: the user-facing DELETE (soft
+    end vs ?permanent=true), the agent's idle-archive after 30 idle minutes, and
+    the stale-agent sweeper when a pod merely goes offline. Only the first of
+    those, with ?permanent=true, means "destroy this user's data" — and
+    ``resume_thread`` requires exactly the 'ended' status the other two write.
     """
 
     thread_id = "50000000-0000-4000-8000-000000000001"
@@ -3507,11 +3607,6 @@ class TestEndedSessionKeepsItsVolume:
             patch.object(
                 officer_conference_module, "conclude_conference_if_any", AsyncMock()
             ),
-            patch.object(
-                thread_retirement_module,
-                "release_thread_resources",
-                AsyncMock(),
-            ) as release,
             patch.object(orch_main.app.state.resources, "postgres_db", db),
             patch.object(
                 snapshot_service_module,
@@ -3531,7 +3626,6 @@ class TestEndedSessionKeepsItsVolume:
 
         assert exc.value.status_code == 409
         db.begin_stateless_thread_workspace_retirement.assert_not_awaited()
-        release.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_waiting_duplicate_end_does_not_retire_freshly_resumed_thread(self):
@@ -3551,7 +3645,6 @@ class TestEndedSessionKeepsItsVolume:
         }
         resumed = {**initial, "status": "created"}
         begin = AsyncMock(return_value=True)
-        release = AsyncMock()
         db = SimpleNamespace(
             begin_stateless_thread_workspace_retirement=begin,
             finish_stateless_thread_workspace_retirement=AsyncMock(return_value=True),
@@ -3579,11 +3672,6 @@ class TestEndedSessionKeepsItsVolume:
             patch.object(
                 officer_conference_module, "conclude_conference_if_any", AsyncMock()
             ),
-            patch.object(
-                thread_retirement_module,
-                "release_thread_resources",
-                release,
-            ),
             patch.object(orch_main.app.state.resources, "postgres_db", db),
             pytest.raises(HTTPException) as exc,
         ):
@@ -3593,176 +3681,6 @@ class TestEndedSessionKeepsItsVolume:
 
         assert exc.value.status_code == 409
         begin.assert_not_awaited()
-        release.assert_not_awaited()
-
-    @pytest.mark.asyncio
-    async def test_release_defaults_to_keeping_the_volume(self):
-        """The default is the safe one, so a caller that forgets the argument
-        leaks a volume (recoverable) rather than destroying one (not).
-
-        The two live callers both pass it explicitly today — end_thread forwards
-        ?permanent, the stale-agent sweeper hardcodes False — so this pins the
-        fallback the next caller will inherit. It matters because that caller is
-        most likely another "the agent went offline" path, which says nothing
-        about the user's intent to keep their files."""
-        captured: dict = {}
-
-        async def _archive(thread_id, entity_type, *, reclaim_volume=True, **_kwargs):
-            captured["entity_type"] = entity_type
-            captured["reclaim_volume"] = reclaim_volume
-
-        with (
-            patch.object(
-                thread_retirement_module,
-                "detach_agent_session",
-                AsyncMock(),
-            ),
-            patch.object(
-                thread_retirement_module,
-                "archive_and_cleanup_workspace",
-                _archive,
-            ),
-            patch.object(
-                agent_provisioner_module,
-                "agent_provisioner",
-                SimpleNamespace(is_available=False),
-            ),
-            patch.object(
-                persistent_provisioner_module,
-                "persistent_provisioner",
-                SimpleNamespace(is_available=False),
-            ),
-        ):
-            await control_seams.release_thread_resources("t1")
-
-        assert captured == {"entity_type": "threads", "reclaim_volume": False}
-
-    @pytest.mark.asyncio
-    async def test_release_forwards_an_explicit_reclaim(self):
-        captured: dict = {}
-
-        async def _archive(thread_id, entity_type, *, reclaim_volume=True, **_kwargs):
-            captured["reclaim_volume"] = reclaim_volume
-
-        with (
-            patch.object(
-                thread_retirement_module,
-                "detach_agent_session",
-                AsyncMock(),
-            ),
-            patch.object(
-                thread_retirement_module,
-                "archive_and_cleanup_workspace",
-                _archive,
-            ),
-            patch.object(
-                agent_provisioner_module,
-                "agent_provisioner",
-                SimpleNamespace(is_available=False),
-            ),
-            patch.object(
-                persistent_provisioner_module,
-                "persistent_provisioner",
-                SimpleNamespace(is_available=False),
-            ),
-        ):
-            await control_seams.release_thread_resources("t1", reclaim_volume=True)
-
-        assert captured["reclaim_volume"] is True
-
-    @pytest.mark.asyncio
-    async def test_archive_forwards_the_decision_to_the_provisioner(self):
-        """The last link: the flag has to survive all the way to the k8s call
-        that actually deletes the PVC, keyed on the session owner."""
-        # Same import path main.py uses — `services.*` and `orchestrator.services.*`
-        # load as distinct modules, and the dataclass equality below needs the
-        # class identity to match.
-        from orchestrator.services.workspace_lifecycle import WorkspaceOwner
-
-        for reclaim in (False, True):
-            thread = {
-                "id": "t1",
-                "metadata": {"workspace_container": {"status": "ready"}},
-            }
-            provisioner = SimpleNamespace(
-                is_available=True,
-                capture_terminal_workspace_identity=AsyncMock(
-                    return_value=SimpleNamespace(
-                        pod_uid="pod-uid", pvc_uid="pvc-uid", service_uid="svc-uid"
-                    )
-                ),
-                release_workspace=AsyncMock(return_value=True),
-            )
-            with (
-                patch.object(
-                    orch_main.app.state.resources,
-                    "postgres_db",
-                    SimpleNamespace(get_thread=AsyncMock(return_value=thread)),
-                ),
-                patch.object(
-                    container_provisioner_module, "container_provisioner", provisioner
-                ),
-                patch.object(
-                    vm_provisioner_module,
-                    "vm_provisioner",
-                    SimpleNamespace(is_available=False),
-                ),
-            ):
-                await control_seams.archive_and_cleanup_workspace(
-                    "t1", entity_type="threads", reclaim_volume=reclaim
-                )
-
-            provisioner.release_workspace.assert_awaited_once_with(
-                WorkspaceOwner.session("t1"),
-                reclaim_volume=reclaim,
-                teardown_identity=(
-                    provisioner.capture_terminal_workspace_identity.return_value
-                ),
-                strict=True,
-            )
-
-    @pytest.mark.asyncio
-    async def test_archive_refuses_false_kubernetes_teardown_result(self):
-        from orchestrator.services.workspace_lifecycle import WorkspaceOwner
-
-        thread = {
-            "id": "t1",
-            "metadata": {"workspace_container": {"status": "ready"}},
-        }
-        identity = SimpleNamespace(
-            pod_uid="pod-uid", pvc_uid="pvc-uid", service_uid="svc-uid"
-        )
-        provisioner = SimpleNamespace(
-            is_available=True,
-            capture_terminal_workspace_identity=AsyncMock(return_value=identity),
-            release_workspace=AsyncMock(return_value=False),
-        )
-        with (
-            patch.object(
-                orch_main.app.state.resources,
-                "postgres_db",
-                SimpleNamespace(get_thread=AsyncMock(return_value=thread)),
-            ),
-            patch.object(
-                container_provisioner_module, "container_provisioner", provisioner
-            ),
-            patch.object(
-                vm_provisioner_module,
-                "vm_provisioner",
-                SimpleNamespace(is_available=False),
-            ),
-        ):
-            with pytest.raises(RuntimeError, match="exact teardown is incomplete"):
-                await control_seams.archive_and_cleanup_workspace(
-                    "t1", entity_type="threads", reclaim_volume=False
-                )
-
-        provisioner.release_workspace.assert_awaited_once_with(
-            WorkspaceOwner.session("t1"),
-            reclaim_volume=False,
-            teardown_identity=identity,
-            strict=True,
-        )
 
 
 @pytest.fixture(autouse=True)

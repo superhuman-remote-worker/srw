@@ -18,7 +18,7 @@ const LOCALE = process.env['VISUAL_WALK_LOCALE'] || 'en-US';
 const ACCENT = process.env['VISUAL_WALK_ACCENT'] || 'tyrian';
 const OUT = join(process.cwd(), 'playwright-report', 'visual-walk', LABEL);
 
-const ROUTES = ['/', '/jobs', '/projects', '/settings', '/datasources', '/admin/users', '/experts'];
+const ROUTES = ['/', '/jobs', '/projects', '/settings', '/datasources', '/admin/users', '/experts', '/voice-pipelines', '/voice-pipelines/new'];
 const THEMES = ['travertine', 'senate'] as const;
 const VIEWPORTS = [
   {name: 'desktop', width: 1440, height: 900},

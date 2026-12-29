@@ -49,6 +49,7 @@ SUPPORTED_SCENARIOS = frozenset(
         "search-job",
         "fetch-job",
         "worker-job",
+        "delivery-job",
         "workspace-command-worker",
         "retained-sentinel-worker",
         "prepared-workspace-job",
@@ -65,6 +66,9 @@ _MAX_UNSCOPED_DIAGNOSTICS: Final = 4096
 # session attach (and worker memory initialisation), without any run
 # correlation. Only this exact request shape can be absorbed by a probe window.
 STARTUP_PROBE_INPUT: Final = "dimension probe"
+#: What the model catalog sends before an embedding model becomes a default.
+CATALOG_PROBE_INPUT: Final = "ping"
+_STARTUP_PROBE_INPUTS: Final = (STARTUP_PROBE_INPUT, CATALOG_PROBE_INPUT)
 _STARTUP_PROBE_KEYS: Final = frozenset({"model", "input", "encoding_format"})
 _STARTUP_PROBE_FORMATS: Final = frozenset({"base64", "float"})
 _MAX_PROBE_WINDOWS: Final = 256
@@ -85,6 +89,7 @@ class ArmScenarioRequest(BaseModel):
         "search-job",
         "fetch-job",
         "worker-job",
+        "delivery-job",
         "workspace-command-worker",
         "retained-sentinel-worker",
         "prepared-workspace-job",
@@ -892,6 +897,7 @@ class ScenarioStore:
                 and decision.scenario
                 in {
                     "worker-job",
+                    "delivery-job",
                     "prepared-workspace-job",
                     "retained-sentinel-worker",
                     "workspace-command-worker",
@@ -1206,6 +1212,7 @@ def create_inference_app(
                     )
             elif structured_name is None and state["scenario"] in {
                 "worker-job",
+                "delivery-job",
                 "workspace-command-worker",
                 "retained-sentinel-worker",
                 "prepared-workspace-job",
@@ -1218,7 +1225,11 @@ def create_inference_app(
                     "job_complete",
                     "run_command",
                 }:
-                    if state["scenario"] == "prepared-workspace-job":
+                    if state["scenario"] == "delivery-job":
+                        tool_call = _delivery_job_tool_call(
+                            state["worker_job_tool_steps"], run_id
+                        )
+                    elif state["scenario"] == "prepared-workspace-job":
                         tool_call = _prepared_workspace_tool_call(
                             state["worker_job_tool_steps"], run_id, messages
                         )
@@ -1664,13 +1675,15 @@ def _observed_at() -> str:
 
 
 def _is_startup_probe(payload: dict[str, Any]) -> bool:
-    """The exact uncorrelated request ``verify_dimensions()`` makes."""
+    """An exact uncorrelated request of ``verify_dimensions()`` or the catalog."""
 
     raw_input = payload.get("input")
+    if isinstance(raw_input, list) and len(raw_input) == 1:
+        raw_input = raw_input[0]
     return bool(
         set(payload) <= _STARTUP_PROBE_KEYS
         and payload.get("model") == EMBEDDING_MODEL_ID
-        and (raw_input == STARTUP_PROBE_INPUT or raw_input == [STARTUP_PROBE_INPUT])
+        and raw_input in _STARTUP_PROBE_INPUTS
         and payload.get("encoding_format", "float") in _STARTUP_PROBE_FORMATS
     )
 
@@ -1729,6 +1742,7 @@ _MODELLED_SCHEMAS: Final = frozenset(
     {
         None,
         "ConversationTitle",
+        "JobTitle",
         "ExtractedMemories",
         "ConversationCheckpoint",
         "CurationResult",
@@ -1780,6 +1794,8 @@ def _structured_output_name(payload: dict[str, Any]) -> str | None:
 
 
 def _structured_content(schema_name: str, run_id: str) -> str:
+    if schema_name == "JobTitle":
+        return json.dumps({"title": f"Trial delivery {run_id}"})
     if schema_name == "ConversationTitle":
         return json.dumps(
             {"title": f"E2E-{run_id} deterministic assistant reply session"},
@@ -2246,6 +2262,31 @@ def _retained_sentinel_tool_call(
                 "Retained sentinel command did not return the required proof.",
             )
     return _worker_job_tool_call(step if step < 6 else step - 1, run_id)
+
+
+def _delivery_job_tool_call(step: int, run_id: str) -> ToolCallSpec:
+    """Drive a direct task with a verifiable file in the job repository."""
+    if step == 0:
+        return ToolCallSpec(
+            name="write_file",
+            arguments=json.dumps(
+                {"path": "trial.txt", "content": f"SRW delivery {run_id}\n"}
+            ),
+        )
+    if step == 1:
+        return ToolCallSpec(
+            name="read_file", arguments=json.dumps({"path": "trial.txt"})
+        )
+    return ToolCallSpec(
+        name="job_complete",
+        arguments=json.dumps(
+            {
+                "summary": f"Created trial.txt for E2E-{run_id}.",
+                "deliverables": ["trial.txt"],
+                "confidence": 1.0,
+            }
+        ),
+    )
 
 
 def _worker_job_tool_call(step: int, run_id: str) -> ToolCallSpec:

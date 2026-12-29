@@ -28,6 +28,11 @@ class SessionWorkspaceObservationYielded(RuntimeError):
     """A Session creator yielded its locks without failing or becoming Ready."""
 
 
+class WorkspaceVolumeInUse(RuntimeError):
+    """The Pod that saves a Job's volume is still on it, so the resumed Job
+    has no workspace yet. The caller's next pass asks again."""
+
+
 class WorkspaceNetworkUnavailable(RuntimeError):
     """The network a workspace must run on can't be settled now.
 
@@ -185,7 +190,7 @@ async def _create(
             pinned_runtime_lock_held=pinned_runtime_lock_held,
             fail_on_exited_container=fail_on_exited_container,
         )
-    except SessionWorkspaceObservationYielded:
+    except (SessionWorkspaceObservationYielded, WorkspaceVolumeInUse):
         return EnsureResult(EnsureOutcome.PENDING, status="pending")
 
 

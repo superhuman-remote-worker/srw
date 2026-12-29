@@ -30,6 +30,30 @@ function createService(mockHttp?: any) {
 }
 
 describe('AdminProvidersService', () => {
+  it('names a stored voice or a model for the voice of the installation', () => {
+    const {service, http} = createService();
+    service.setDefault('live_voice', {expert: 'x-41'}).subscribe();
+    service.setDefault('live_voice_fallback', {model: 'cascade-cpu'}).subscribe();
+    service.setDefault('chat', 'gemma-4-12b-it').subscribe();
+    expect(http.put.mock.calls.map(([url, body]: [string, unknown]) => [url.split('/admin/')[1], body])).toEqual([
+      ['providers/defaults/live_voice', {expert: 'x-41'}],
+      ['providers/defaults/live_voice_fallback', {model: 'cascade-cpu'}],
+      ['providers/defaults/chat', {model: 'gemma-4-12b-it'}],
+    ]);
+    service.getDefaultVoices().subscribe();
+    expect(http.get).toHaveBeenLastCalledWith(expect.stringMatching(/\/admin\/providers\/defaults\/live-voices$/));
+  });
+
+  it('previews without a write, then sends both search defaults in one PUT', () => {
+    const {service, http} = createService();
+    const url = expect.stringContaining('/admin/providers/embedding');
+    service.embeddingChoice('n', 'p').subscribe();
+    expect(http.get).toHaveBeenCalledWith(url, {params: {text: 'n', pictures: 'p'}});
+    expect(http.put).not.toHaveBeenCalled();
+    service.saveEmbeddingChoice('n', null).subscribe();
+    expect(http.put).toHaveBeenCalledExactlyOnceWith(url, {text: 'n', pictures: null});
+  });
+
   describe('system api keys', () => {
     it('loads keys from /admin/providers/keys', () => {
       const http = {

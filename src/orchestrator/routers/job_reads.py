@@ -7,10 +7,10 @@ startup. Main retains forwarding functions only for existing direct callers.
 
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, Awaitable, Callable
+from typing import Annotated, Any, Awaitable, Callable, Literal
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 
 from orchestrator.schemas.job_list import JOB_LIST_RESPONSES
 from orchestrator.security.access import require_job_access, require_project_member
@@ -54,7 +54,8 @@ async def list_jobs(
         default=None,
         description=(
             "Where the job came from (repeatable): user, session, automation, "
-            "loop, officer, subjob, lifecycle, bench. No server-side default — "
+            "wake_check (an officer's scheduled check), telephony, loop, "
+            "officer, subjob, lifecycle, bench. No server-side default — "
             "omit it and every origin is returned."
         ),
     ),
@@ -168,12 +169,25 @@ async def get_job(
     request: Request,
     job_id: str,
     *,
+    include: Annotated[
+        list[Literal["resolved_config"]] | None,
+        Query(
+            description=(
+                "Large fields to add (repeatable). `resolved_config` is the "
+                "complete configuration the job was admitted with, without "
+                "credentials; it can be several hundred kilobytes."
+            ),
+        ),
+    ] = None,
     dependencies: JobReadsDependencies = Depends(get_job_reads_dependencies),
 ) -> dict[str, Any]:
     """Get a single job by ID."""
     _, job = await dependencies.require_job_access(request, dependencies.store, job_id)
     result = await job_reads.read_job(
-        job_id=job_id, authorized_job=job, dependencies=dependencies.reads
+        job_id=job_id,
+        authorized_job=job,
+        dependencies=dependencies.reads,
+        include_resolved_config="resolved_config" in (include or ()),
     )
     if job.get("status") not in {"completed", "failed", "cancelled"}:
         states = await read_vm_idle_states(
@@ -185,8 +199,8 @@ async def get_job(
         result["workspace_lifecycle"] = states.get(job_id) or result.get(
             "workspace_lifecycle"
         )
-    else:
-        result["workspace_lifecycle"] = None
+    # A finished job keeps the projection's answer: null, or the workspace that
+    # is kept because its files could not be saved.
     creations = await dependencies.store.container_workspace_creation_views(
         "job", [job_id]
     )
@@ -259,13 +273,20 @@ async def list_project_jobs(
     request: Request,
     project_id: str,
     status: str | None = Query(default=None),
+    origin: list[str] | None = Query(default=None),
     limit: int = Query(default=100, ge=1, le=500),
     *,
     dependencies: JobReadsDependencies = Depends(get_job_reads_dependencies),
 ) -> list[dict[str, Any]]:
     """List jobs belonging to a project."""
     await dependencies.require_project_member(request, dependencies.store, project_id)
+    origins = list(dict.fromkeys(origin)) if isinstance(origin, list) else None
+    if origins and any(
+        value not in dependencies.queries.known_origins for value in origins
+    ):
+        raise HTTPException(422, "Unknown job origin")
     return await job_reads.read_project_jobs(
+        origins=origins,
         project_id=project_id,
         status=status,
         limit=limit,

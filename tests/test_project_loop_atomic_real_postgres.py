@@ -352,6 +352,7 @@ async def test_vector_ttl_turn_ledger_survives_response_loss(db):
             CREATE TABLE IF NOT EXISTS knowledge_index (
                 id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
                 project_id uuid NOT NULL,
+                note_type text NOT NULL,
                 status text NOT NULL,
                 remaining_cycles int
             )
@@ -362,8 +363,9 @@ async def test_vector_ttl_turn_ledger_survives_response_loss(db):
         await conn.execute(migration)
         await conn.execute(migration)
         await conn.execute(
-            "INSERT INTO knowledge_index (project_id,status,remaining_cycles) "
-            "VALUES ($1,'active',3)",
+            "INSERT INTO knowledge_index "
+            "(project_id,note_type,status,remaining_cycles) "
+            "VALUES ($1,'goal','active',3)",
             project_id,
         )
 

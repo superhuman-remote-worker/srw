@@ -270,16 +270,23 @@ def _running_never_ready(pod):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("pod_state", ["running", "never-started"])
-async def test_a_failed_job_whose_pod_has_not_stopped_keeps_its_runtime_held(
+async def test_a_failed_job_whose_pod_has_not_stopped_keeps_it_with_files(
     db, monkeypatch, pod_state
 ):
-    """Only exact process-zero evidence lets a failed Job's creation hand off."""
+    """Somebody may have worked in it. Only exact process-zero evidence lets this
+    Job's creation hand off."""
 
     job, _owner, cluster, provider, runtime_uid = await fixtures._interrupted_pull(
         db, monkeypatch
     )
     if pod_state == "running":
         _running_never_ready(cluster.objects["pod"])
+    await db.execute(
+        "UPDATE jobs SET context = context || jsonb_build_object("
+        "'_workspace_dispatch_authority', jsonb_build_object("
+        "'lease_expires_at', now() + interval '3 minutes')) WHERE id=$1",
+        job,
+    )
     await db.update_job_status(
         str(job), status="failed", error_message="failed for another reason"
     )
@@ -297,6 +304,29 @@ async def test_a_failed_job_whose_pod_has_not_stopped_keeps_its_runtime_held(
     assert set(cluster.objects) == {"pvc", "service", "pod"}
     assert cluster.pod_deletes == 0
     assert (await _reservation(db, job))["settled_at"] is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pod_state", ["running", "never-started"])
+async def test_a_failed_job_nobody_worked_for_gives_its_pod_back(
+    db, monkeypatch, pod_state
+):
+    job, _owner, cluster, provider, _runtime = await fixtures._interrupted_pull(
+        db, monkeypatch
+    )
+    if pod_state == "running":
+        _running_never_ready(cluster.objects["pod"])
+    await db.update_job_status(
+        str(job), status="failed", error_message="failed for another reason"
+    )
+
+    counts = await provider.reconcile_pending_workspace_creation_reservations(limit=25)
+    assert counts["handed_off"] == 1
+    assert (await provider.reconcile_pending_workspace_cleanup_intents(limit=25))[
+        "settled"
+    ] == 1
+    assert cluster.objects == {}
+    assert await fixtures._open_authority(db, job) == {"reservations": 0, "intents": 0}
 
 
 @pytest.mark.asyncio

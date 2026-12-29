@@ -6,12 +6,16 @@ import json
 import os
 from uuid import UUID
 
+from shared.vm_creation_retry import PREVIOUS_VM_WAIT, RETAINED_DISK_GONE
+from shared.vm_disk_unusable import DISK_UNUSABLE, DISK_UNUSABLE_TEXT
+
 
 _MESSAGES = {
     "creation_configuration_pending": "Waiting to resolve VM configuration.",
     "creation_configuration_unproven": "VM creation paused because its configuration could not be verified.",
     "capacity_wait": "Waiting for VM capacity.",
     "controller_count_wait": "Waiting for the VM controller count limit.",
+    PREVIOUS_VM_WAIT: "Waiting for the previous VM of this workspace to shut down.",
     "resource_wait": "Waiting for VM workspace resources.",
     "resource_unavailable": "VM resource admission could not be verified.",
     "golden_wait": "Waiting for the VM base disk.",
@@ -23,6 +27,8 @@ _MESSAGES = {
     "controller_unavailable": "VM creation is waiting for the controller to become available.",
     "vm_creation_retry_pending": "VM creation is queued for reconciliation.",
     "vm_creation_retry_blocked": "VM creation paused because its result could not be verified.",
+    RETAINED_DISK_GONE: "VM creation stopped because the workspace disk cannot be found.",
+    DISK_UNUSABLE: DISK_UNUSABLE_TEXT,
     "creation_evidence_unproven": "VM creation needs attention because its history could not be verified.",
     "job_admission_expired": "VM creation stopped because the original job deadline elapsed.",
     "execution_manifest_changed": "VM creation paused because the admitted execution changed.",
@@ -38,6 +44,8 @@ _STATES = {
     "cancel_requested",
 }
 _RETRYABLE = {
+    # An operator may have brought the disk back.
+    DISK_UNUSABLE,
     "controller_unavailable",
     "creation_configuration_unproven",
     "vm_creation_retry_blocked",
@@ -112,6 +120,14 @@ def _owner_wait(raw, reason):
     if reason == "controller_count_wait":
         return {
             "kind": "count",
+            "since": None,
+            "size_nonfit": False,
+            "guest_vcpus": None,
+            "guest_memory_bytes": None,
+        }
+    if reason == PREVIOUS_VM_WAIT:
+        return {
+            "kind": "previous_vm",
             "since": None,
             "size_nonfit": False,
             "guest_vcpus": None,

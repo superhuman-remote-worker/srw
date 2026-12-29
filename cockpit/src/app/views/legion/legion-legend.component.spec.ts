@@ -51,6 +51,8 @@ describe('LegionLegendComponent', () => {
     const root = fixture.nativeElement as HTMLElement;
     expect(button(root).getAttribute('aria-label')).toBe('Legend');
     expect(button(root).getAttribute('aria-expanded')).toBe('false');
+    // The card it controls is not in the page yet.
+    expect(button(root).hasAttribute('aria-controls')).toBe(false);
     expect(root.querySelector('.legend-card')).toBeNull();
   });
 
@@ -68,7 +70,7 @@ describe('LegionLegendComponent', () => {
     const swatches = [...card.querySelectorAll<HTMLElement>('.legend-swatch')].map((s) => s.style.background);
     expect(swatches[1]).toBe('rgb(59, 130, 246)');
     expect(text(card)).toContain('A ring: working, or waiting for you');
-    expect(text(card)).toContain("The dot alone in a frame's first row is the project's officer.");
+    expect(text(card)).toContain("Each officer has a dot at the top of the project’s frame.");
     expect(text(card)).toContain('One dot is one job, automation or session. Click a dot to open it.');
 
     button(root).click();

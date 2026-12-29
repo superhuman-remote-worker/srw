@@ -735,7 +735,7 @@ class TestRestoreFromCheckpoint:
 
     @pytest.mark.asyncio
     async def test_path_a_restores_summary_and_tail_only(self):
-        """Checkpoint with ``boundary_turn`` → ``[SystemMessage(summary)] +
+        """Checkpoint with ``boundary_seq`` → ``[SystemMessage(summary)] +
         tail rows``; the pre-boundary history is never re-loaded."""
         from agent.api import persistent_app as pa
 
@@ -748,6 +748,7 @@ class TestRestoreFromCheckpoint:
             return_value={
                 "summary": "We did A, B, C.",
                 "boundary_turn": 5,
+                "boundary_seq": 40,
                 "turn_number": 6,
             }
         )
@@ -776,12 +777,11 @@ class TestRestoreFromCheckpoint:
         ):
             await pa._restore_session_messages()
 
-        # The tail loader must be called with since_turn=boundary_turn.
+        # A turn-only cursor cannot safely resume a mid-turn compaction.
         get_history.assert_awaited_once()
         kwargs = get_history.await_args.kwargs
-        assert kwargs.get("since_turn") == 5, (
-            f"Path A must pass since_turn=boundary_turn; kwargs={kwargs}"
-        )
+        assert kwargs.get("seq_gt") == 40
+        assert kwargs.get("since_turn") is None
 
         # First in-memory message is the summary hand-back (a marked
         # HumanMessage); the marker lets a later live compaction merge this
@@ -865,7 +865,7 @@ class TestRestoreFromCheckpoint:
         kwargs = get_history.await_args.kwargs
         assert kwargs.get("since_turn") is None
         assert kwargs.get("newest_first") is True
-        assert kwargs.get("limit") == pa._resume_message_limit
+        assert kwargs.get("limit") == pa._resume_message_limit + 1
 
     @pytest.mark.asyncio
     async def test_path_b_records_resume_checkpoint_when_compacted(self):
@@ -991,7 +991,7 @@ class TestRestoreFromCheckpoint:
             return_value={
                 "summary": "old recap of q1-q5",
                 "boundary_turn": 5,
-                "boundary_seq": None,
+                "boundary_seq": 40,
                 "turn_number": 5,
             }
         )
@@ -1995,8 +1995,7 @@ class TestRecordCompactionBoundarySeq:
 
 
 class TestRestorePathACursor:
-    """Path A prefers the message-granular seq cursor, falling back to the turn
-    cursor only for old summary rows that predate boundary_seq."""
+    """Path A requires a message-granular cursor."""
 
     def _restore_env(self, ckpt):
         from agent.api import persistent_app as pa
@@ -2033,7 +2032,7 @@ class TestRestorePathACursor:
         assert kwargs.get("since_turn") is None, "must not use the turn cursor"
 
     @pytest.mark.asyncio
-    async def test_falls_back_to_turn_cursor_without_boundary_seq(self):
+    async def test_rebuilds_without_ambiguous_turn_cursor(self):
         ckpt = {
             "summary": "S",
             "boundary_turn": 3,
@@ -2048,7 +2047,9 @@ class TestRestorePathACursor:
         ):
             await pa._restore_session_messages()
         kwargs = mock_agent.postgres_conn.get_thread_messages_history.call_args.kwargs
-        assert kwargs.get("since_turn") == 3, "old rows resume on the turn cursor"
+        assert kwargs.get("since_turn") is None
+        assert kwargs.get("limit") == pa._resume_message_limit + 1
+        assert not mock_session.messages
         assert kwargs.get("seq_gt") is None
 
     @pytest.mark.asyncio
@@ -2766,8 +2767,79 @@ class TestPollWorkspaceReady:
                 session_runtime_generation=None,
             )
         client.get_thread_workspace.assert_called_once_with(
-            "tid", raise_on_denied=True, raise_on_snapshot_change=True
+            "tid",
+            raise_on_denied=True,
+            raise_on_snapshot_change=True,
+            raise_on_unreachable=True,
         )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("require_vm", [False, True])
+    async def test_reads_again_while_the_orchestrator_is_unreachable(self, require_vm):
+        """An orchestrator restart is not "this thread has no workspace": a pod
+        that boots during a rollout waits for the answer."""
+        from agent.api.orchestrator_client import WorkspaceReadUnavailable
+
+        client = AsyncMock()
+        client.get_thread_workspace.side_effect = [
+            WorkspaceReadUnavailable("ConnectError"),
+            WorkspaceReadUnavailable("HTTP 503"),
+            {
+                "status": "ready",
+                "pod_ip": "1.2.3.4",
+                **({"vm_status": "ready", "vm_ssh_host": "vm"} if require_vm else {}),
+            },
+        ]
+
+        with patch("agent.api.session_workspace.asyncio.sleep", new_callable=AsyncMock):
+            result = await poll_workspace_ready(
+                client,
+                "tid",
+                timeout=30,
+                require_vm=require_vm,
+                session_runtime_generation=None,
+            )
+
+        assert result["remote"]["host"] == ("vm" if require_vm else "1.2.3.4")
+        assert client.get_thread_workspace.await_count == 3
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("require_vm", [False, True])
+    async def test_an_outage_past_the_budget_names_the_orchestrator(self, require_vm):
+        """The attach's exit reason says who did not answer. A live workspace
+        upgrade does not ask for that and keeps getting None."""
+        from agent.api.orchestrator_client import WorkspaceReadUnavailable
+        from agent.api.persistent_app import WorkspaceNotReady
+
+        clock = {"now": 0.0}
+
+        async def sleep(seconds):
+            clock["now"] += seconds
+
+        async def poll(**kwargs):
+            client = AsyncMock()
+            client.get_thread_workspace.side_effect = WorkspaceReadUnavailable(
+                "ConnectError"
+            )
+            return await poll_workspace_ready(
+                client,
+                "tid",
+                timeout=120,
+                require_vm=require_vm,
+                session_runtime_generation=None,
+                **kwargs,
+            )
+
+        with (
+            patch("agent.api.session_workspace.asyncio.sleep", sleep),
+            patch("time.monotonic", lambda: clock["now"]),
+        ):
+            with pytest.raises(
+                WorkspaceNotReady,
+                match="orchestrator was unreachable for 120s .*ConnectError",
+            ):
+                await poll(raise_on_unreachable=True)
+            assert await poll() is None
 
     @pytest.mark.asyncio
     async def test_reads_again_when_the_workspace_changed_during_a_read(self):
@@ -7336,6 +7408,30 @@ class TestHandlePersistentWebsocketReadiness:
             current_lease.reset(lease_context)
 
     @pytest.mark.asyncio
+    async def test_the_error_of_a_turn_leaves_without_a_credential(self):
+        """The two frames that the chat shows, and the row it reads later."""
+        from agent.api import persistent_app as pa
+
+        conn = SimpleNamespace(save_thread_message=AsyncMock())
+        session = SimpleNamespace(turn_count=5, postgres_conn=conn)
+        with (
+            patch("agent.api.persistent_app._session", session),
+            patch("agent.api.persistent_app._session_identity._thread_id", "t-1"),
+            patch("agent.api.persistent_app._turn_event_open", True),
+            patch("agent.api.persistent_app._broadcast") as broadcast,
+        ):
+            await pa._loop_on_error(
+                "401: Incorrect API key provided: Zq81mRt5vKw0. Check it.", turn_id=5
+            )
+
+        shown = "401: Incorrect API key provided: [REDACTED] Check it."
+        assert [call.args for call in broadcast.call_args_list] == [
+            ("error", {"message": shown, "turn_id": 5}),
+            ("turn.error", {"message": shown, "turn_id": 5}),
+        ]
+        assert conn.save_thread_message.await_args.kwargs["content"] == shown
+
+    @pytest.mark.asyncio
     async def test_error_keeps_tool_effect_identity_until_queue_disposition(self):
         from agent.api import persistent_app as pa
 
@@ -7931,6 +8027,7 @@ class TestCreatePersistentApp:
             "session_identity_fingerprint": None,
             "capabilities": {
                 "durable_input_delivery": True,
+                "mcp_tool_selection_v1": True,
                 "pinned_session_identity_contract": 1,
                 "protected_cloud_contract": None,
                 "protected_cloud_ready": False,
@@ -8487,6 +8584,24 @@ class TestHandleConfigUpdateAckProtocol:
         # Original untouched (caller-owned payload stays immutable).
         assert fragment["llm"]["api_key"] == "sk-secret"
 
+    def test_scrub_secret_values_hides_credentials_in_headers_and_urls(self):
+        """The ack goes to every open window and into the event journal."""
+        from agent.api.persistent_app import _scrub_secret_values
+
+        fragment = {
+            "llm": {
+                "base_url": "https://bob:hunter2@llm.example/v1",
+                "extra_headers": {"Authorization": "Bearer mine", "X-Title": "t"},
+            }
+        }
+        assert _scrub_secret_values(fragment) == {
+            "llm": {
+                "base_url": "https://***@llm.example/v1",
+                "extra_headers": {"Authorization": "***", "X-Title": "t"},
+            }
+        }
+        assert fragment["llm"]["extra_headers"]["Authorization"] == "Bearer mine"
+
 
 class TestHandleConfigUpdateDatasources:
     """Slice B of live_session_settings.md: the datasource_ids sibling key
@@ -8680,6 +8795,8 @@ class TestAttachSessionRebinds:
             "EMBEDDING_PROVIDER",
             "EMBEDDING_MODEL",
             "EMBEDDING_SERVED_MODEL",
+            "EMBEDDING_DIMENSIONS",
+            "EMBEDDING_RECIPE",
             "EMBEDDING_BASE_URL",
             "EMBEDDING_API_KEY",
             "EMBEDDING_TLS_PINNED_CERT",

@@ -53,6 +53,11 @@ from agent.agent import UniversalAgent
 from shared.runtime.core.loader import resolve_config_path
 from agent.core.phase import push_evidence_snapshot
 from shared.runtime.core.workspace_backend import completion_error_payload
+from shared.job_steering import queued_reply_key
+from shared.phase_boundary_approval import (
+    PHASE_APPROVAL_CAPABILITY,
+    PHASE_APPROVAL_KEY,
+)
 from shared.workspace_restore_notice import NOTICE_ID_KEY, NOTICE_TEXT_KEY
 from shared.workspace_contract import (
     WorkspaceContractError,
@@ -452,6 +457,11 @@ _guidance_inbox: Dict[str, List[Dict[str, Any]]] = {}
 # with a wall-clock floor so a stuck agent still sees it.
 _reply_inbox: Dict[str, List[Dict[str, Any]]] = {}
 
+# Messages of other running agents (``message_peer``), read from their own
+# table and carried in a field of their own. They reach the conversation the
+# same way, on the next tool-node pass, and leave the inbox once confirmed.
+_peer_inbox: Dict[str, List[Dict[str, Any]]] = {}
+
 
 def get_pending_guidance(job_id: str) -> List[Dict[str, Any]]:
     """Public helper for the worker graph: pending guidance for ``job_id``."""
@@ -460,7 +470,7 @@ def get_pending_guidance(job_id: str) -> List[Dict[str, Any]]:
 
 def get_queued_replies(job_id: str) -> List[Dict[str, Any]]:
     """Public helper for the worker graph: queued replies for ``job_id``."""
-    return list(_reply_inbox.get(job_id, []))
+    return [*_reply_inbox.get(job_id, []), *_peer_inbox.get(job_id, [])]
 
 
 def ack_guidance(
@@ -488,7 +498,14 @@ def ack_guidance(
                 kwargs["reply_threads"] = list(reply_threads)
             if reply_keys is not None:
                 kwargs["reply_keys"] = list(reply_keys)
-            await client.ack_job_guidance(job_id, **kwargs)
+            if not await client.ack_job_guidance(job_id, **kwargs):
+                return
+            left = [
+                entry
+                for entry in _peer_inbox.get(job_id, [])
+                if queued_reply_key(entry) not in set(reply_keys or ())
+            ]
+            _replace_inbox(_peer_inbox, job_id, left, "Peer messages")
         except Exception as e:
             logger.debug(f"Guidance ack for job {job_id} failed (will redeliver): {e}")
 
@@ -550,6 +567,7 @@ def _update_guidance_inbox(response: Dict[str, Any]) -> None:
         response.get("queued_replies"),
         "Queued replies",
     )
+    _replace_inbox(_peer_inbox, job_id, response.get("peer_messages"), "Peer messages")
 
 
 async def _handle_heartbeat_intents(response: Dict[str, Any]) -> None:
@@ -897,6 +915,7 @@ async def _reset_to_idle(
         # Guidance is job-scoped; anything unrendered is still pending in job
         # context on the orchestrator and will be redelivered on re-dispatch.
         _guidance_inbox.clear()
+        _peer_inbox.clear()
 
         if _pod_state == PodState.SESSION and not skip_session_cleanup:
             try:
@@ -1286,6 +1305,7 @@ def create_dual_app(config_path: Optional[str] = None) -> FastAPI:
             session_identity_fingerprint = pa._session_identity.fingerprint()
             capabilities: dict[str, bool | int] = {
                 "durable_input_delivery": True,
+                "mcp_tool_selection_v1": True,
                 "pinned_session_identity_contract": (
                     PINNED_SESSION_READY_IDENTITY_CONTRACT
                 ),
@@ -1309,6 +1329,8 @@ def create_dual_app(config_path: Optional[str] = None) -> FastAPI:
         capabilities = {
             "resolved_config_resume": True,
             "pinned_recipient_binding": True,
+            "mcp_tool_selection_v1": True,
+            PHASE_APPROVAL_CAPABILITY: True,
             # Harness capabilities: SRW's agent implements every mode and
             # optional control route; a custom harness image declares its own.
             "jobs": True,
@@ -1527,6 +1549,7 @@ def create_dual_app(config_path: Optional[str] = None) -> FastAPI:
         )
 
         job_id = _current_job_id
+        task = _current_job_task
         _request_stop("cancel")
 
         logger.info(f"Cancel requested for job {job_id}")
@@ -1540,12 +1563,21 @@ def create_dual_app(config_path: Optional[str] = None) -> FastAPI:
                 "graceful": True,
             }
         except asyncio.TimeoutError:
-            if _current_job_task and not _current_job_task.done():
-                _current_job_task.cancel()
+            if _current_job_task is task and task and not task.done():
+                task.cancel()
                 try:
-                    await _current_job_task
+                    await task
                 except asyncio.CancelledError:
                     pass
+            if _current_job_task is not task:
+                # The job is over: it ended by itself, or another cancel ended
+                # it. What the pod does now is not this call's to stop.
+                return {
+                    "job_id": job_id,
+                    "status": "cancelled",
+                    "reason": "The job had already ended",
+                    "graceful": True,
+                }
             # The hard-killed task re-raises CancelledError without resetting
             # _pod_state, so reset here or the pod strands at WORKING (zombie).
             # _reset_to_idle also nulls _current_job_id/_task and clears stop
@@ -1696,6 +1728,10 @@ def create_dual_app(config_path: Optional[str] = None) -> FastAPI:
                 if request.workspace_notice and request.workspace_notice_id:
                     resume_metadata[NOTICE_TEXT_KEY] = request.workspace_notice
                     resume_metadata[NOTICE_ID_KEY] = request.workspace_notice_id
+                if request.approved_phase_boundary:
+                    resume_metadata[PHASE_APPROVAL_KEY] = (
+                        request.approved_phase_boundary
+                    )
                 resume_metadata["workspace_runtime"] = request.workspace_runtime
                 for field in (
                     "workspace_provisioner",

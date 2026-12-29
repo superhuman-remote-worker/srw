@@ -97,6 +97,12 @@ def parse_job_start(
     model = _text(llm.get("model"))
     if not model:
         raise JobRejected("the job carries no model")
+    if llm.get("request_fields"):
+        # Dropping them would run the model at another price than its row says.
+        raise JobRejected(
+            f"the job's model {model} has its own request fields, which this "
+            "harness does not send; choose a catalog model without them"
+        )
 
     effort = llm.get("reasoning_level")
     autonomy = agent.get("autonomy") or override.get("autonomy")

@@ -219,6 +219,9 @@ async def record_permission_pending(
     thread's ``user_id``/``title``. Returns ``{"status": recorded | replayed |
     skipped_no_owner, "notification_id"?}``.
     """
+    if row.get("tool_name") == "email_send":
+        # A mail notification or a truncated preview cannot release mail.
+        return {"status": "skipped_mail_review"}
     thread_id = str(row["thread_id"])
     approval_id = str(row["id"])
     user_id = row.get("user_id")

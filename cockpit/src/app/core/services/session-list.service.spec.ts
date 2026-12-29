@@ -1,8 +1,9 @@
 import {describe, expect, it, vi} from 'vitest';
 import {Injector, runInInjectionContext, signal} from '@angular/core';
-import {HttpClient} from '@angular/common/http';
-import {of, Subject, throwError} from 'rxjs';
+import {HttpClient, HttpContext} from '@angular/common/http';
+import {firstValueFrom, of, Subject, throwError} from 'rxjs';
 import {SessionListService} from './session-list.service';
+import {VIEW_AS_OVERRIDE} from '../interceptors/view-as.interceptor';
 import {UserService} from './user.service';
 import type {Thread} from '../models/api.model';
 
@@ -64,6 +65,17 @@ describe('SessionListService', () => {
     const {service} = create([thread('t', new Date().toISOString())]);
     await service.refresh();
     expect(service.grouped().map((g) => g.label)).toEqual(['today']);
+  });
+
+  it('reads the user’s own sessions fresh, leaves the shared list alone, and answers none on a failure', async () => {
+    const {service, http} = create([thread('a', new Date().toISOString())]);
+    expect((await firstValueFrom(service.readOwn())).map((t) => t.id)).toEqual(['a']);
+    const {context} = (http.get.mock.calls as unknown as [string, {context: HttpContext}][])[0][1];
+    // An admin on All data still gets only their own.
+    expect(context.get(VIEW_AS_OVERRIDE)).toBe('mine');
+    expect(service.threads()).toEqual([]);
+    http.get.mockReturnValueOnce(throwError(() => new Error('boom')) as never);
+    expect(await firstValueFrom(service.readOwn())).toEqual([]);
   });
 
   it('resolves rather than rejects when the HTTP call errors, so fire-and-forget callers never see an unhandled rejection', async () => {

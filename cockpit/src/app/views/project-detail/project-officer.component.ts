@@ -1816,12 +1816,15 @@ export class ProjectOfficerComponent implements OnInit, OnDestroy {
       'ended',
       'created',
       'processing',
+      'waiting',
       'waiting_for_reply',
       'paused',
       'pending_review',
+      'reviewing',
       'completed',
       'failed',
       'cancelled',
+      'blocked_undelivered',
     ]);
     return known.has(status) ? this.tr(`officerCard.status.${status}`) : status;
   }

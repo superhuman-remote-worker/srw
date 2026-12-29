@@ -1,30 +1,39 @@
 """Release the workspace of a job that waits for a person.
 
 A job that has waited for a review, a reply or a public Pause for longer than
-the wait period keeps a Kubernetes Pod whose home folder is an ``emptyDir``.
-The release saves that home folder to S3 and then lets the Pod go. Its steps
-run in a fixed order, each only after the one before it succeeded:
+the wait period keeps a Kubernetes Pod. The release lets that Pod go. A home
+folder that would go with it (an ``emptyDir``) is saved to S3 first; one on a
+volume stays there. The steps run in a fixed order, each only after the one
+before it succeeded:
 
 1. record: the release record on the job's row
    (:func:`~orchestrator.services.container_idle_release_store.record_idle_release`),
    written before anything reads the Pod; it is the authority for every
    later step;
-2. identity: the exact Pod, its address and its SSH host key, and no
-   volume: the Pod must be the one the record names (its UID); the address
-   and host key are the ones a fresh attestation of that Pod reads;
-3. quiesce: once the snapshot store has answered a read and accepted a
-   write and then, as the last read before it, the record is still the
-   authority, the user's processes stop and the credentials go
+2. identity: the exact Pod, its volume claim, its address and its SSH host
+   key: the Pod and the claim (or that there is none) must be the ones the
+   record names, by their UIDs; the address and host key are the ones a fresh
+   attestation of that Pod reads;
+3. quiesce: once the snapshot store, if it is needed, has answered a read and
+   accepted a write and then, as the last read before it, the record is still
+   the authority, the user's processes stop and the credentials go
    (:func:`~orchestrator.services.job_workspace_quiesce.quiesce_job_workspace`);
 4. capture: a strict snapshot of ``/home/agent-host`` from that Pod, which
    asks the authority before it reads and before it publishes;
 5. verify: the stored archive is re-read against its SHA-256, which must be
    the checksum the job's snapshot record names, before and after;
 6. settle: the Pod is retired through the cleanup protocol, admitted by the
-   database only while the job, its idle episode, its leases and the
-   verified snapshot are what the record says.
+   database only while the job, its idle episode, its leases and what keeps
+   its files (the verified snapshot, or the volume claim) are what the record
+   says, none of the job's execution work is unfinished and no child runs on
+   the Pod.
 
-Whenever a step fails, or a person acts in between, the release is dropped
+Steps 4 and 5 are left out for a job on a volume, and the snapshot store is
+never asked for it.
+
+Whenever a step fails, a person acts in between, a command of the job is
+still being finished or a child starts on its Pod
+(:mod:`~orchestrator.services.workspace_sleep_gate`), the release is dropped
 (:func:`~orchestrator.services.container_idle_release_store.abandon_idle_release`)
 and the Pod stays. A release whose settle the database admitted cannot be
 dropped any more; :meth:`ContainerIdleReleaseService.finish_interrupted`
@@ -44,11 +53,15 @@ protocol, run with ``disposition="suspended"`` under the Session's ensure
 lock, records it, fences the Session's queue and stops the Pod's processes
 after its process-stage mark; this service then captures, verifies and
 settles the Pod and finishes the release, which leaves the Session asleep
-(``suspended``, its workspace asleep with the restore marker). Before the
+(``suspended``, its workspace asleep with the restore marker). A Session
+whose home folder is on a volume keeps it there: nothing is captured or
+verified, the snapshot store is never asked, and a Pod that already died is
+released too while its object still proves that nothing of it runs. Before the
 mark a release can be cancelled (by a snapshot store that does not answer
 or refuses a write, a Pod that is not the exact live one its marker names,
-or the feature switched off), which leaves the Session as it was; a Session
-whose Pod is not live is not begun at all, and neither is one whose home
+a cloud folder that has files left to upload or does not say, or the feature
+switched off), which leaves the Session as it was; a Session whose Pod is
+not live is not begun at all, and neither is one whose home
 folder is larger than the snapshot store accepts or holds an entry the
 capture cannot read (measured before anything is written; such a Session
 stays warm). After the
@@ -72,6 +85,7 @@ from collections import OrderedDict
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from typing import Any, Awaitable, Callable
+from uuid import UUID
 
 from fastapi import HTTPException
 
@@ -85,7 +99,10 @@ from orchestrator.services.container_idle_release_store import (
     idle_release_authority,
     idle_release_from_context,
     idle_release_settle_admitted,
+    idle_release_stopped_by_open_work,
+    job_volume_claim_on_conn,
     record_idle_release,
+    released_files_are_kept,
 )
 from orchestrator.services.container_idle_settings import (
     container_idle_release_enabled,
@@ -103,13 +120,20 @@ from orchestrator.services.snapshot_service import (
     HomeMeasurement,
     _snapshot_archive_max_bytes,
 )
+from orchestrator.services.stateless_session_retirement import (
+    UPLOADS_PENDING,
+    UPLOADS_UNANSWERED,
+)
 from orchestrator.services.thread_retirement import (
     idle_release_stop_reason,
     reconcile_stateless_thread_retirement,
     stateless_workspace_asleep_for,
 )
 from orchestrator.services.workspace_lifecycle import WorkspaceOwner
+from orchestrator.services.workspace_sleep_gate import open_work_reason
+from shared.container_idle_wait import container_job_runtime_identity
 from shared.session_retirement import stateless_retirement_authority
+from shared.workspace_disk import volume_uid_from_backing
 
 logger = logging.getLogger(__name__)
 
@@ -130,6 +154,18 @@ class ReleaseOutcome:
 # outcome's reasons).
 TOO_LARGE = "too_large"
 UNREADABLE = "unreadable"
+# What the log says of a release that gives itself back over uploads.
+_UPLOADS_KEEP_AWAKE = {
+    UPLOADS_PENDING: (
+        "Session %s does not go to sleep: a cloud folder of its workspace has "
+        "not confirmed that its files are uploaded. The release is tried again"
+    ),
+    UPLOADS_UNANSWERED: (
+        "Session %s does not go to sleep: its workspace could not be asked "
+        "whether the files of its cloud folders are uploaded. The release is "
+        "tried again"
+    ),
+}
 #: The most Sessions each of the in-memory records below remembers, as the
 #: sweeper's offer list (``session_attention.IDLE_RELEASE_OFFERS_CAPACITY``).
 IDLE_RELEASE_MEMORY_CAPACITY = 1024
@@ -258,6 +294,29 @@ def _decoded_metadata(thread: dict) -> dict:
     return metadata if isinstance(metadata, dict) else {}
 
 
+def _volume_uid(thread: dict | None) -> str | None:
+    """The UID of the claim the Session's home folder is on; None without one."""
+    if thread is None:
+        return None
+    binding = _decoded_metadata(thread).get("_workspace_binding")
+    return (
+        volume_uid_from_backing(binding.get("backing_id"))
+        if isinstance(binding, dict)
+        else None
+    )
+
+
+def _on_a_volume(thread: dict | None) -> bool:
+    """The Session's home folder is on a volume, which outlives its Pod."""
+    return _volume_uid(thread) is not None
+
+
+async def _store_not_needed() -> bool:
+    """The answer to "does the snapshot store answer" for a Session on a
+    volume, which saves nothing there."""
+    return True
+
+
 def _own_session_release(thread: dict | None) -> dict | None:
     """The pending idle release of a ``suspended`` stateless Session, or None.
 
@@ -325,6 +384,11 @@ class ContainerIdleReleaseService:
         )
         self._queued: set[tuple[str, str]] = set()
         self._fit_refusals = FitRefusalMemo()
+        # The idle periods whose release gave itself back over uploads and was
+        # warned of (:meth:`_warn_of_uploads`), for each of the two reasons.
+        self._upload_warnings = {
+            reason: FitRefusalMemo() for reason in _UPLOADS_KEEP_AWAKE
+        }
         self._past_mark = PastMarkWatch()
         # Whether the snapshot store last failed a Session's store check
         # (:meth:`_note_session_store`): an outage is logged once.
@@ -421,7 +485,8 @@ class ContainerIdleReleaseService:
     # --- one release ---------------------------------------------------------
 
     async def release_job(self, job_id: str) -> ReleaseOutcome:
-        """Save the waiting job's home folder, verify it, and retire its Pod.
+        """Save the waiting job's home folder, verify it, and retire its Pod;
+        on a volume, only retire its Pod.
 
         The switch is read here, once; a later step reads it only to name why
         it failed. Returns an outcome for anything but a cancellation.
@@ -432,7 +497,9 @@ class ContainerIdleReleaseService:
     async def _release_job(self, job_id: str) -> ReleaseOutcome:
         if not container_idle_release_enabled():
             return self._outcome(job_id, "skipped", "switch_off", {})
-        if not self._snapshot_service.is_available:
+        if not self._snapshot_service.is_available and not (
+            await self._job_on_a_volume(job_id)
+        ):
             return self._outcome(job_id, "skipped", "store_unavailable", {})
 
         recorded = await record_idle_release(
@@ -462,16 +529,17 @@ class ContainerIdleReleaseService:
         owner = WorkspaceOwner.job(job_id)
 
         identity = await self._pod_identity(owner, record)
-        if identity is None:
+        if identity is None or identity.pvc_uid != record.pvc_uid:
             return await self._abandon(job_id, record, "identity_changed", durations)
-        if identity.pvc_uid is not None:
-            return await self._abandon(job_id, record, "has_volume", durations)
+        on_a_volume = record.pvc_uid is not None
 
         # A store that does not answer, or refuses writes, would fail the
         # capture only after the quiesce had stopped the job's processes: it
         # is asked first, before the authority read, so that the authority
         # read stays the last step before the quiesce.
-        if not await self._store_answers(job_id, entity_type="jobs")():
+        if not on_a_volume and not (
+            await self._store_answers(job_id, entity_type="jobs")()
+        ):
             return await self._abandon(job_id, record, "store_unreachable", durations)
 
         # The quiesce stops a person's processes: it runs only while the
@@ -498,12 +566,72 @@ class ContainerIdleReleaseService:
         )
         durations["quiesce"] = _elapsed_ms(started)
         if not quiesced.ok:
+            logger.warning(
+                "Job %s does not go to sleep: the processes of its workspace "
+                "could not be stopped (%s). Its Pod stays; the release is "
+                "tried again",
+                job_id,
+                quiesced.reason,
+            )
             return await self._abandon(
                 job_id, record, "quiesce_" + quiesced.reason, durations
             )
         if not await self._advance(job_id, record, "quiesced"):
             return await self._abandon(job_id, record, "record_changed", durations)
 
+        snapshot: dict = {}
+        if not on_a_volume:
+            saved = await self._capture_job(job_id, record, identity, durations)
+            if isinstance(saved, ReleaseOutcome):
+                return saved
+            snapshot = saved
+
+        if not await self._advance(job_id, record, "settling"):
+            return await self._abandon(job_id, record, "record_changed", durations)
+        started = time.monotonic()
+        settled = await self._suspension.settle_container_suspension(
+            owner,
+            runtime_incarnation=record.runtime_incarnation,
+            suspended_at=datetime.now(timezone.utc).isoformat(),
+            # The mark of "asleep", also on a volume: a wake that finds the
+            # same claim extracts nothing.
+            snapshot_restore_required=True,
+            require_idle_owner=True,
+            expected_idle_release=(record.release_id, record.episode_revision),
+        )
+        durations["settle"] = _elapsed_ms(started)
+        if settled is True:
+            await finish_idle_release(
+                self._db,
+                job_id=job_id,
+                release_id=record.release_id,
+                snapshot=snapshot,
+                durations_ms=durations,
+            )
+            return self._outcome(job_id, "released", "ok", durations)
+
+        # False is both "refused" and "admitted, the Pod is not gone yet";
+        # the job's row tells them apart.
+        job = await self._read_job(job_id)
+        if job is not None and self._own_record_admitted(job["context"], record):
+            # The state after an error there is not known: nothing is dropped.
+            return await self._reported(
+                job_id, self._finish_interrupted(job_id, durations), durations
+            )
+        if job is None or job["status"] in _TERMINAL_JOB_STATUSES:
+            return await self._abandon(job_id, record, "owner_ended", durations)
+        reason = await self._stopped_reason(job_id, record, fallback="settle_refused")
+        return await self._abandon(job_id, record, reason, durations)
+
+    async def _capture_job(
+        self,
+        job_id: str,
+        record: IdleReleaseRecord,
+        identity: WorkspaceTeardownIdentity,
+        durations: dict[str, int],
+    ) -> dict | ReleaseOutcome:
+        """Steps 4 and 5: save the home folder and verify it. The verified
+        snapshot, or the outcome of the step that dropped the release."""
         started = time.monotonic()
         captured = await self._snapshot_service.capture_vm_snapshot(
             job_id=job_id,
@@ -559,41 +687,32 @@ class ContainerIdleReleaseService:
             job_id, record, "verified", detail={"snapshot": snapshot}
         ):
             return await self._abandon(job_id, record, "record_changed", durations)
+        return snapshot
 
-        if not await self._advance(job_id, record, "settling"):
-            return await self._abandon(job_id, record, "record_changed", durations)
-        started = time.monotonic()
-        settled = await self._suspension.settle_container_suspension(
-            owner,
-            runtime_incarnation=record.runtime_incarnation,
-            suspended_at=datetime.now(timezone.utc).isoformat(),
-            snapshot_restore_required=True,
-            require_idle_owner=True,
-            expected_idle_release=(record.release_id, record.episode_revision),
-        )
-        durations["settle"] = _elapsed_ms(started)
-        if settled is True:
-            await finish_idle_release(
-                self._db,
-                job_id=job_id,
-                release_id=record.release_id,
-                snapshot=snapshot,
-                durations_ms=durations,
-            )
-            return self._outcome(job_id, "released", "ok", durations)
+    async def _job_on_a_volume(self, job_id: str) -> bool:
+        """The files of the job's Pod are on a volume, by the job's records.
 
-        # False is both "refused" and "admitted, the Pod is not gone yet";
-        # the job's row tells them apart.
+        Of an open release, its own record says so: that is how it was
+        recorded, and how it is finished.
+        """
         job = await self._read_job(job_id)
-        if job is not None and self._own_record_admitted(job["context"], record):
-            # The state after an error there is not known: nothing is dropped.
-            return await self._reported(
-                job_id, self._finish_interrupted(job_id, durations), durations
+        if job is None:
+            return False
+        context = job["context"]
+        record = idle_release_from_context(context)
+        if record is not None and record.phase != "released":
+            return record.pvc_uid is not None
+        runtime = container_job_runtime_identity(job_id, context)
+        if runtime is None:
+            return False
+        async with self._db.acquire() as conn:
+            claim = await job_volume_claim_on_conn(
+                conn,
+                job_id=UUID(job_id),
+                runtime_incarnation=runtime.runtime_uid,
+                context=context,
             )
-        if job is None or job["status"] in _TERMINAL_JOB_STATUSES:
-            return await self._abandon(job_id, record, "owner_ended", durations)
-        reason = await self._stopped_reason(job_id, record, fallback="settle_refused")
-        return await self._abandon(job_id, record, reason, durations)
+        return claim is not None
 
     async def _pod_identity(
         self, owner: WorkspaceOwner, record: IdleReleaseRecord
@@ -672,7 +791,7 @@ class ContainerIdleReleaseService:
             owner, expected_runtime_incarnation=record.runtime_incarnation
         )
         if isinstance(settled, dict):
-            return await self._finish(job_id, record, durations)
+            return await self._finish(job_id, record, job["context"], durations)
 
         # The row decides what may be reconciled: only this release's own
         # admitted settle, pinned to the generation that was judged so. A
@@ -701,7 +820,7 @@ class ContainerIdleReleaseService:
                 )
                 outcome = None
             if isinstance(outcome, WorkspaceCleanupOutcome) and outcome.settled:
-                return await self._finish(job_id, record, durations)
+                return await self._finish(job_id, record, job["context"], durations)
             # Admitted: the pending-intent sweep deletes the Pod.
             return self._outcome(job_id, "skipped", "settle_pending", durations)
         if job is None or job["status"] in _TERMINAL_JOB_STATUSES:
@@ -711,8 +830,16 @@ class ContainerIdleReleaseService:
         return await self._abandon(job_id, record, "interrupted", durations)
 
     async def _finish(
-        self, job_id: str, record: IdleReleaseRecord, durations: dict[str, int]
+        self,
+        job_id: str,
+        record: IdleReleaseRecord,
+        context: dict,
+        durations: dict[str, int],
     ) -> ReleaseOutcome:
+        """Finish a release whose Pod is gone; ``context`` is the job's as it
+        was read for ``record``. When another capture replaced the archive the
+        release verified, the release is over all the same."""
+        replaced = not released_files_are_kept(context)
         # The verified snapshot stays as stored at ``verified``.
         await finish_idle_release(
             self._db,
@@ -720,8 +847,11 @@ class ContainerIdleReleaseService:
             release_id=record.release_id,
             snapshot={},
             durations_ms=durations,
+            archive_replaced=replaced,
         )
-        return self._outcome(job_id, "released", "resumed", durations)
+        return self._outcome(
+            job_id, "released", "snapshot_changed" if replaced else "resumed", durations
+        )
 
     @staticmethod
     def _own_record_admitted(context: dict, record: IdleReleaseRecord) -> bool:
@@ -758,7 +888,8 @@ class ContainerIdleReleaseService:
     # --- a Session's release -------------------------------------------------
 
     async def release_session(self, thread_id: str) -> ReleaseOutcome:
-        """Save an idle Session's home folder, verify it, and retire its Pod.
+        """Save an idle Session's home folder, verify it, and retire its Pod;
+        on a volume, only retire its Pod.
 
         The switch is read when the pass starts and, for a fresh release,
         again under the lock: off, no release is begun and one before its
@@ -817,13 +948,13 @@ class ContainerIdleReleaseService:
         self._report_held(thread_id, counted, reason)
 
     async def _count_failed_pass_past_mark(
-        self, thread_id: str, reason: str, *, terminal_token: int
+        self, thread_id: str, reason: str, *, terminal_token: int, on_a_volume: bool
     ) -> None:
         """Count this pass of a release past its mark, which failed for
         ``reason``. A store that does not answer now is named as the cause
         (``store_unreachable``, the reason the release gives before its
-        mark)."""
-        if not await self._store_answers(thread_id)():
+        mark), except for a Session on a volume, which needs none."""
+        if not on_a_volume and not await self._store_answers(thread_id)():
             reason = "store_unreachable"
         counted = await self._db.count_stateless_thread_idle_release_failure(
             thread_id,
@@ -902,7 +1033,9 @@ class ContainerIdleReleaseService:
             if given_back is not None:
                 return given_back
             # Past its mark: finished exactly as with the switch on.
-        if not self._snapshot_service.is_available:
+        if not self._snapshot_service.is_available and not _on_a_volume(
+            await self._db.get_thread(thread_id)
+        ):
             return self._session_outcome(
                 thread_id, "skipped", "store_unavailable", durations
             )
@@ -953,6 +1086,7 @@ class ContainerIdleReleaseService:
         self, thread_id: str, operations: Any, durations: dict[str, int]
     ) -> ReleaseOutcome:
         thread = await self._db.get_thread(thread_id)
+        on_a_volume = _on_a_volume(thread)
         pending = _own_session_release(thread)
         if (
             pending is not None
@@ -994,7 +1128,7 @@ class ContainerIdleReleaseService:
             )
         does_not_fit = (
             await self._fresh_release_does_not_fit(thread_id, thread)
-            if pending is None
+            if pending is None and not on_a_volume
             else None
         )
         if does_not_fit is not None:
@@ -1012,7 +1146,9 @@ class ContainerIdleReleaseService:
                 permanent=False,
                 dependencies=operations.dependencies,
                 disposition="suspended",
-                store_answers=self._store_answers(thread_id),
+                store_answers=(
+                    _store_not_needed if on_a_volume else self._store_answers(thread_id)
+                ),
                 pod_attests=self._pod_attests(thread_id),
             )
         except HTTPException as exc:
@@ -1027,20 +1163,37 @@ class ContainerIdleReleaseService:
         durations["quiesce"] = _elapsed_ms(started)
         state = result.get("state")
         if state == "quiesced":
-            return await self._capture_and_settle_session(thread_id, result, durations)
+            if not on_a_volume:
+                stopped = await self._capture_session(thread_id, result, durations)
+                if stopped is not None:
+                    return stopped
+            return await self._settle_session(thread_id, result, durations)
         if state in {"busy", "cancelled", "missing"}:
-            return self._session_outcome(
-                thread_id, "skipped", str(result.get("reason") or state), durations
+            reason = str(result.get("reason") or state)
+            self._warn_of_uploads(
+                thread_id, (thread or {}).get("awaiting_user_since"), reason
             )
+            return self._session_outcome(thread_id, "skipped", reason, durations)
         return await self._abandon_session(
             thread_id, str(result.get("reason") or "protocol_stage"), durations
         )
 
-    async def _capture_and_settle_session(
+    def _warn_of_uploads(self, thread_id: str, since: Any, reason: str) -> None:
+        """Say once per idle period why a Session's cloud folders keep its
+        workspace awake: the release is tried again and again until they do
+        not."""
+        warned = self._upload_warnings.get(reason)
+        if warned is None or warned.refused(thread_id, since) is not None:
+            return
+        warned.remember(thread_id, since, reason)
+        logger.warning(_UPLOADS_KEEP_AWAKE[reason], thread_id)
+
+    async def _capture_session(
         self, thread_id: str, quiesced: dict, durations: dict[str, int]
-    ) -> ReleaseOutcome:
-        """Steps after the protocol stopped the Pod's processes; a failed one
-        keeps the Pod and the pending release for the next pass."""
+    ) -> ReleaseOutcome | None:
+        """Save the home folder of the Pod whose processes the protocol stopped,
+        and verify it. None when it is saved; a failed step keeps the Pod and
+        the pending release for the next pass, and is the pass's outcome."""
         owner = WorkspaceOwner.session(thread_id)
         token = quiesced["terminal_token"]
         runtime = str(quiesced.get("runtime_incarnation") or "")
@@ -1094,7 +1247,16 @@ class ContainerIdleReleaseService:
             or current.get("checksum_sha256") != checksum
         ):
             return await self._abandon_session(thread_id, "snapshot_changed", durations)
+        return None
 
+    async def _settle_session(
+        self, thread_id: str, quiesced: dict, durations: dict[str, int]
+    ) -> ReleaseOutcome:
+        """Retire the Pod whose processes the protocol stopped and whose files
+        are saved or on their volume, and finish the release; a failed step
+        keeps the pending release for the next pass."""
+        token = quiesced["terminal_token"]
+        runtime = str(quiesced.get("runtime_incarnation") or "")
         # The settle cannot be undone: it runs only while the release is
         # still this pass's. After a takeover the acknowledgements belong to
         # End, which settles the Pod itself.
@@ -1105,9 +1267,11 @@ class ContainerIdleReleaseService:
             )
         started = time.monotonic()
         settled = await self._suspension.settle_container_suspension(
-            owner,
+            WorkspaceOwner.session(thread_id),
             runtime_incarnation=runtime,
             suspended_at=datetime.now(timezone.utc).isoformat(),
+            # The mark of "asleep", also on a volume: the wake, End and Delete
+            # read it. A wake that finds the same claim extracts nothing.
             snapshot_restore_required=True,
         )
         durations["settle"] = _elapsed_ms(started)
@@ -1156,7 +1320,10 @@ class ContainerIdleReleaseService:
                 # pass's outcome, nor count the pass again as a raising one.
                 try:
                     await self._count_failed_pass_past_mark(
-                        thread_id, reason, terminal_token=pending["terminal_token"]
+                        thread_id,
+                        reason,
+                        terminal_token=pending["terminal_token"],
+                        on_a_volume=_on_a_volume(thread),
                     )
                 except asyncio.CancelledError:
                     raise
@@ -1200,7 +1367,11 @@ class ContainerIdleReleaseService:
 
         One Pod read, before anything is written. A record without a runtime
         is left to Begin, which refuses it. An API that does not answer is
-        "not live".
+        "not live". On a volume a Pod that died while its object is still
+        there can be released too: nothing of it runs, and its files are not
+        in it. Without the object nothing proves that its processes stopped.
+        On a volume the claim must be the Session's own as well
+        (:meth:`_keeps_its_own_claim`).
         """
         workspace = (
             _decoded_metadata(thread).get("workspace_container") if thread else None
@@ -1223,7 +1394,36 @@ class ContainerIdleReleaseService:
                 "Pod of Session %s could not be read: %s", thread_id, type(exc).__name__
             )
             return True
+        if _on_a_volume(thread):
+            return authority not in {
+                "exact_live",
+                "exact_terminal",
+            } or not await self._keeps_its_own_claim(thread_id, thread, runtime)
         return authority != "exact_live"
+
+    async def _keeps_its_own_claim(
+        self, thread_id: str, thread: dict | None, runtime: str
+    ) -> bool:
+        """The claim the Pod's deletion would keep is the one the Session is
+        bound to. With another one the Session could never wake again, and a
+        claim that is being deleted is held only by the Pod.
+        """
+        try:
+            identity = await self._provisioner.capture_workspace_teardown_identity(
+                WorkspaceOwner.session(thread_id), expected_runtime_incarnation=runtime
+            )
+        except WorkspaceRuntimeAuthorityError as exc:
+            logger.info("Volume of Session %s cannot be attested: %s", thread_id, exc)
+            return False
+        if identity.pvc_uid == _volume_uid(thread):
+            return True
+        logger.info(
+            "Session %s does not go to sleep: the claim of its Pod (UID %s) is "
+            "not the one it is bound to",
+            thread_id,
+            identity.pvc_uid,
+        )
+        return False
 
     async def _fresh_release_does_not_fit(
         self, thread_id: str, thread: dict | None
@@ -1326,19 +1526,33 @@ class ContainerIdleReleaseService:
 
     def _pod_attests(self, thread_id: str) -> Callable[[], Awaitable[bool]]:
         """Whether the Pod is the exact live one the pending release names, by
-        the comparisons the capture makes. Any error is "not live"."""
+        the comparisons the capture makes. Any error is "not live". On a
+        volume a dead Pod needs no attestation: nothing connects to it; live
+        or dead, its claim must be the Session's own
+        (:meth:`_keeps_its_own_claim`)."""
 
         async def attests() -> bool:
             try:
-                pending = _own_session_release(await self._db.get_thread(thread_id))
+                thread = await self._db.get_thread(thread_id)
+                pending = _own_session_release(thread)
                 if pending is None:
                     return False
-                identity = await self._session_pod_identity(
-                    WorkspaceOwner.session(thread_id)
-                )
+                owner = WorkspaceOwner.session(thread_id)
+                runtime = pending.get("runtime_incarnation")
+                if _on_a_volume(thread) and isinstance(runtime, str):
+                    if not await self._keeps_its_own_claim(thread_id, thread, runtime):
+                        return False
+                    if (
+                        await self._provisioner.workspace_pod_authority(
+                            owner, expected_runtime_incarnation=runtime
+                        )
+                        == "exact_terminal"
+                    ):
+                        return True
+                identity = await self._session_pod_identity(owner)
                 live = _attested_live_pod(
                     identity,
-                    runtime_incarnation=pending.get("runtime_incarnation"),
+                    runtime_incarnation=runtime,
                     host_key_fingerprint=pending.get("host_key_fingerprint"),
                 )
             except asyncio.CancelledError:
@@ -1590,21 +1804,37 @@ class ContainerIdleReleaseService:
 
         The switch goes first: turned off, the tick ends the episode, which
         also takes the authority away. An authority that cannot be read is
-        ``authority_unavailable``, not a person's act.
+        ``authority_unavailable``, not a person's act, and neither is
+        open work of a job that is otherwise as recorded: that is
+        ``completion_open`` for its own unfinished execution work,
+        ``live_talk`` for a call with it and ``shared_child`` for a child on
+        its Pod.
         """
         if not container_idle_release_enabled():
             return "switch_off"
-        if authority is None:
-            try:
+        try:
+            if authority is None:
                 authority = await self._read_authority(job_id, record)
-            except Exception:
-                logger.warning(
-                    "Idle release authority of job %s could not be read",
+            if authority:
+                return fallback
+            open_work = await idle_release_stopped_by_open_work(
+                self._db, job_id=job_id, release_id=record.release_id
+            )
+            if open_work is not None:
+                logger.info(
+                    "Idle release of job %s stops for unfinished work: %s",
                     job_id,
-                    exc_info=True,
+                    open_work,
                 )
-                return "authority_unavailable"
-        return fallback if authority else "person_acted"
+                return open_work_reason(open_work)
+        except Exception:
+            logger.warning(
+                "Idle release authority of job %s could not be read",
+                job_id,
+                exc_info=True,
+            )
+            return "authority_unavailable"
+        return "person_acted"
 
     async def _advance(
         self,

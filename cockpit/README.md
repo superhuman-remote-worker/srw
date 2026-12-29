@@ -80,7 +80,8 @@ Action Center and Config Editor.
 
 ```bash
 npm test            # unit tests (Vitest)
-npm run build       # production build; the only step that type-checks templates
+npm run typecheck   # types, templates included; a plain `tsc --noEmit` checks nothing here
+npm run build       # production build
 npm run i18n:check  # locale parity and hard-coded strings
 ```
 

@@ -189,6 +189,11 @@ class ManagedMcpDriver(DatasourceDriver):
                 "datasource_id": str(row["id"]),
                 "config": dict(config) if isinstance(config, Mapping) else {},
                 **server_questions_fields(row),
+                **{
+                    k: row[k]
+                    for k in ("tool_selection", "selection_expires_at")
+                    if k in row
+                },
             },
         )
 

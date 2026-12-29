@@ -40,9 +40,10 @@ import asyncio
 import logging
 import os
 import re
+import socket
 import time
 from dataclasses import dataclass, field
-from typing import Any, Awaitable, Callable, Dict, Optional, Tuple, TypeVar
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple, TypeVar
 from urllib.parse import urlsplit
 
 from shared.tls_pinning import pin_failure_in
@@ -343,8 +344,20 @@ def _cooldown_failfast_error(
     }
 
 
+# An account without credit in the words of providers that do not use OpenAI's
+# ``insufficient_quota``: DeepSeek, MiniMax, Z.ai, OpenRouter, Anthropic. The
+# status does not tell: Z.ai sends a 429, Anthropic a 400 invalid_request_error.
+_NO_CREDIT_MARKERS = (
+    "insufficient balance",
+    "insufficient_balance",
+    "insufficient credit",
+    "credit balance is too low",
+)
+
+
 def _is_insufficient_quota(exc: BaseException) -> bool:
-    """True if ``exc`` is an OpenAI-style ``insufficient_quota`` billing error.
+    """True if ``exc`` is an OpenAI-style ``insufficient_quota`` billing error,
+    or a provider's own "no credit left" answer.
 
     This is the 429 that means "you exceeded your current quota / check your
     plan and billing" — a spend wall, NOT a per-minute throttle. No wait fixes
@@ -362,6 +375,9 @@ def _is_insufficient_quota(exc: BaseException) -> bool:
         code = _error_field(err, "code").lower()
         etype = _error_field(err, "type").lower()
         if code == "insufficient_quota" or etype == "insufficient_quota":
+            return True
+        message = _error_field(err, "message").lower()
+        if any(marker in message for marker in _NO_CREDIT_MARKERS):
             return True
     return "insufficient_quota" in str(exc).lower()
 
@@ -429,6 +445,45 @@ def _infra_edge_status(error: Exception) -> Optional[int]:
     return None
 
 
+def _request_host(exc: BaseException) -> str:
+    """The host ``exc``'s request went to; ``""`` when it carries none."""
+    try:
+        return str(exc.request.url.host)
+    except (AttributeError, RuntimeError):  # httpx raises on an unset request
+        return ""
+
+
+def _unreachable_endpoint(error: Exception) -> Optional[str]:
+    """Why ``error``'s request never reached the endpoint, else ``None``.
+
+    The SDKs report a host without an address, a refused connection and an
+    answer dropped half way alike as "Connection error."; the cause chain tells
+    them apart. Only a connection that was never made counts: there the request
+    cannot be at fault. ``ConnectError`` / ``ConnectTimeout`` are the class
+    names httpx and httpcore share.
+    """
+    host = ""
+    cause: Optional[str] = None
+    current: Optional[BaseException] = error
+    seen: set[int] = set()
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        host = host or _request_host(current)
+        if isinstance(current, socket.gaierror):
+            return f"name resolution failed for {host or 'its host'}"
+        if cause is None and type(current).__name__ in (
+            "ConnectError",
+            "ConnectTimeout",
+        ):
+            cause = str(current) or type(current).__name__
+        # httpcore maps the resolver's error without ``from``, so below a failed
+        # connection the context counts too. Above one it may be unrelated.
+        current = current.__cause__ or (current.__context__ if cause else None)
+    if cause is None:
+        return None
+    return f"no connection to {host or 'its host'} ({cause})"
+
+
 def _summarize_llm_error(error: Exception, model: Optional[str] = None) -> str:
     """Readable one-liner for user-facing error fields.
 
@@ -441,10 +496,14 @@ def _summarize_llm_error(error: Exception, model: Optional[str] = None) -> str:
 
     A certificate-pin failure (the SDK reports it as "Connection error.")
     returns its own whole sentence: it names the host and what the admin does.
+    Any other connection that was never made names the host and the cause.
     """
     pin_failure = pin_failure_in(error)
     if pin_failure is not None:
         return str(pin_failure)
+    unreachable = _unreachable_endpoint(error)
+    if unreachable is not None:
+        return f"The model endpoint could not be reached: {unreachable}"
     status = _infra_edge_status(error)
     if status is None:
         return str(error)
@@ -510,8 +569,25 @@ def _describe_llm_rejection(error: Exception, model: Optional[str] = None) -> st
         f"{who} rejected the request ({', '.join(facts)})"
         + (f": {detail}" if detail else "")
         + ". Not retried: the identical request fails identically. Fix the "
-        "model configuration (Admin → Models) or the job's model/reasoning "
+        "model configuration (Settings → Models) or the job's model/reasoning "
         "override, then re-run."
+    )
+
+
+def _describe_billing_refusal(error: Exception, model: Optional[str] = None) -> str:
+    """Actionable one-liner for ``quota_exhausted``, quoting the provider."""
+    rejection = _api_rejection(error)
+    if rejection is None:
+        detail = _summarize_llm_error(error)
+    else:
+        status, err_obj = rejection
+        detail = f"HTTP {status}: {_error_field(err_obj, 'message')}"
+    detail = re.sub(r"\s+", " ", detail).strip()[:300].rstrip(".: ")
+    what = f"model '{model}'" if model else "the request"
+    return (
+        f"The provider refused {what} for billing ({detail}). The account or key "
+        "is out of credit or over its spend cap. Not retried: top up the account "
+        "or switch the model (Settings → Models), then re-run."
     )
 
 
@@ -611,6 +687,118 @@ def _is_context_overflow(exc: BaseException) -> bool:
     return err_obj is not None and _error_field(err_obj, "code") == "context_overflow"
 
 
+# A refusal over the images of a request, in the providers' words: "At most 8
+# image(s) may be provided in one prompt" (vLLM), "... many-image requests ..."
+# (Anthropic), "Too many images". The status is a 400, 413 or 422.
+_IMAGE_COUNT_REFUSAL = re.compile(
+    r"many[- ]image"
+    r"|(too many|at most|up to|maximum|more than|limit|exceed)[^.]{0,60}\bimages?\b"
+    r"|\bimages?\b[^.]{0,60}(at most|up to|maximum number|per (request|prompt))"
+)
+# The same over their size: "image exceeds 5 MB maximum", "Request payload size
+# exceeds the limit: 20971520 bytes", "request entity too large".
+_IMAGE_SIZE_REFUSAL = re.compile(
+    r"\bimages?\b[^.]{0,60}(too large|too big|exceed|size)"
+    r"|(request|payload|body|entity|content)[^.]{0,30}(too large|too big|size exceed"
+    r"|exceeds the (size )?limit)"
+)
+_STATED_IMAGE_LIMIT = re.compile(
+    r"(?:at most|up to|maximum(?: of)?|limit(?: of)?)\s+(\d{1,4})\s+images?\b"
+)
+_IMAGE_REFUSAL_STATUS = frozenset({400, 413, 422})
+# A request too long in tokens is refused with the same statuses and similar
+# words. It needs compaction, so it is never read as one of the two above.
+_TOKEN_REFUSAL = re.compile(
+    r"context[_ ](length|window|overflow)|model length|\btokens\b"
+)
+
+
+def _refusal_text(error: BaseException) -> Tuple[Optional[int], str]:
+    """``(status, lowercase text)`` of the provider's answer behind ``error``."""
+    status: Optional[int] = None
+    parts: List[str] = []
+    current: Optional[BaseException] = error
+    seen: set[int] = set()
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        code = getattr(current, "status_code", None)
+        if status is None and isinstance(code, int):
+            status = code
+        err_obj = _api_error_object(current)
+        if err_obj is not None:
+            parts.append(_error_field(err_obj, "message"))
+        parts.append(str(current))
+        current = getattr(current, "__cause__", None)
+    text = " ".join(parts).lower()
+    if status is None:
+        stated = re.search(r"error code:\s*(\d{3})", text)
+        status = int(stated.group(1)) if stated else None
+    return status, text
+
+
+def refused_over_images(error: BaseException) -> Optional[str]:
+    """Why fewer images could make a refused request pass.
+
+    ``"count"``: the provider takes fewer images. ``"size"``: the request body
+    (or an image in it) is too large. ``None``: the refusal is about something
+    else; a request too long in *tokens* is one of those, it needs compaction.
+    """
+    status, text = _refusal_text(error)
+    if status not in _IMAGE_REFUSAL_STATUS or _TOKEN_REFUSAL.search(text):
+        return None
+    if _IMAGE_COUNT_REFUSAL.search(text) and not re.search(
+        r"\bimages?\b[^.]{0,60}(\d\s*(mb|mib|bytes)|too large)", text
+    ):
+        return "count"
+    if status == 413 or _IMAGE_SIZE_REFUSAL.search(text):
+        return "size"
+    return None
+
+
+def stated_image_limit(error: BaseException) -> Optional[int]:
+    """The number of images a refusal says it takes, if it says one."""
+    match = _STATED_IMAGE_LIMIT.search(_refusal_text(error)[1])
+    return max(1, int(match.group(1))) if match else None
+
+
+# Exception classes of httpx, httpcore and the SDKs for a connection that ended
+# without an answer. A timeout is not one: the server may still be working.
+_DROPPED_CONNECTION_CLASSES = frozenset(
+    {
+        "APIConnectionError",
+        "RemoteProtocolError",
+        "ReadError",
+        "WriteError",
+        "ConnectionResetError",
+        "BrokenPipeError",
+    }
+)
+
+
+def is_dropped_connection(error: Exception) -> bool:
+    """True if the server took the request and closed without an answer.
+
+    A gateway reports that as a 502. An endpoint that was never reached, a
+    failed certificate check and a timeout are no dropped connection.
+    """
+    if pin_failure_in(error) is not None or _unreachable_endpoint(error) is not None:
+        return False
+    current: Optional[BaseException] = error
+    seen: set[int] = set()
+    dropped = False
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        name = type(current).__name__
+        if "Timeout" in name:
+            return False
+        status = getattr(current, "status_code", None)
+        if isinstance(status, int):
+            return status == 502 or _is_stream_disconnect(str(current).lower())
+        dropped = dropped or name in _DROPPED_CONNECTION_CLASSES
+        current = getattr(current, "__cause__", None)
+    return dropped or _is_stream_disconnect(str(error).lower())
+
+
 def _classify_llm_error(error: Exception) -> str:
     """Classify an LLM exception as ``permanent``, ``rate_limit``, or ``transient``.
 
@@ -638,9 +826,10 @@ def _classify_llm_error(error: Exception) -> str:
     Returns one of:
 
     * ``permanent``  — short-circuit retries, mark the job failed.
-    * ``quota_exhausted`` — an OpenAI ``insufficient_quota`` billing wall (a
-      429 that no wait fixes); fail fast like ``permanent`` rather than pausing
-      the job for hours. See :func:`_is_insufficient_quota`.
+    * ``quota_exhausted`` — a billing wall that no wait fixes (HTTP 402, an
+      OpenAI ``insufficient_quota`` 429, a provider's "insufficient balance");
+      fail fast like ``permanent`` rather than pausing the job for hours. See
+      :func:`_is_insufficient_quota`.
     * ``cooldown``   — a quota/model cooldown (long reset window); the caller
       fails fast because retrying within the window is futile. See
       :func:`_cooldown_reset_seconds`.
@@ -671,9 +860,11 @@ def _classify_llm_error(error: Exception) -> str:
 
         status_code = getattr(current, "status_code", None)
         if isinstance(status_code, int):
+            if status_code == 402 or (
+                400 <= status_code < 500 and _is_insufficient_quota(current)
+            ):
+                return "quota_exhausted"
             if status_code == 429:
-                if _is_insufficient_quota(current):
-                    return "quota_exhausted"
                 if _cooldown_reset_seconds(current) is not None:
                     return "cooldown"
                 return "rate_limit"
@@ -762,7 +953,11 @@ def _classify_llm_error(error: Exception) -> str:
         return "permanent"
     if "model_cooldown" in error_str:
         return "cooldown"
-    if "insufficient_quota" in error_str:
+    if (
+        "insufficient_quota" in error_str
+        or "error code: 402" in error_str
+        or any(marker in error_str for marker in _NO_CREDIT_MARKERS)
+    ):
         return "quota_exhausted"
     if (
         "429" in error_str

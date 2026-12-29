@@ -19,16 +19,17 @@ from orchestrator.routers import me_memory
 from orchestrator.security import token_scopes
 from orchestrator.services import personal_memory as pm
 from tests._forge_fake import ForgeFake
+from tests._memory_store import MemoryRows
 
 ANN = "11111111-1111-1111-1111-111111111111"
 BOB = "44444444-4444-4444-4444-444444444444"
 
 
-class Store:
+class Store(MemoryRows):
     """Two users, each with a personal project and vault of their own."""
 
     def __init__(self) -> None:
-        self.memories: dict[str, dict] = {}
+        super().__init__()
         self.denied: list[dict] = []
 
     async def personal_memory_eligibility(self, user_id):
@@ -58,27 +59,6 @@ class Store:
                 "is_managed": True,
             }
         ]
-
-    async def get_user_memory(self, user_id):
-        row = self.memories.get(user_id)
-        return dict(row) if row else None
-
-    async def write_user_memory(self, user_id, *, expected_blob, **fields):
-        row = self.memories.get(user_id)
-        if (row or {}).get("blob_sha") != expected_blob:
-            return False
-        writer = fields.pop("last_writer")
-        merged = {"paused": False, **(row or {}), **fields}
-        if writer:
-            merged["last_writer"] = writer
-        self.memories[user_id] = merged
-        return True
-
-    async def set_user_memory_paused(self, user_id, paused):
-        self.memories.setdefault(user_id, {"content": "", "blob_sha": None})[
-            "paused"
-        ] = paused
-        return paused
 
     async def record_security_event(self, **event):
         self.denied.append(event)

@@ -1256,7 +1256,7 @@ CAPABILITY_DEFINITIONS = validate_capability_registry(
             "datasources.email",
             topics=("datasources", "email"),
             title_key="productCapabilities.datasourcesEmail",
-            summary="Attach a scoped IMAP and SMTP mailbox to agent work.",
+            summary="Attach a scoped IMAP or Microsoft 365 mailbox to agent work.",
             help_topic_id="datasources-email",
             resolver_key=CapabilityResolverKey.DATASOURCE_EMAIL,
             qualifier_keys=("email.access_tier",),

@@ -156,8 +156,13 @@ from shared.cloud_push_tasks import (
 )
 from shared.subagent_lifecycle import SubagentLifecycleError
 from shared.runtime.core.context_entries import is_context_entry
+from shared.runtime.core.message_markers import CORRECTION_ID_KEY
 from shared.runtime.core.workspace_backend import WorkspaceUnavailableError
-from shared.worker_errors import worker_error_cause, worker_workspace_exhaustion_cause
+from shared.worker_errors import (
+    WORKSPACE_UNAVAILABLE,
+    worker_error_cause,
+    worker_workspace_exhaustion_cause,
+)
 from shared.workspace_recovery import (
     WorkspaceRecoveryCode,
     WorkspaceRecoveryDisposition,
@@ -905,7 +910,9 @@ def strip_restored_pending_humans(
         if not end:
             break
         msg = messages[end - 1]
-        if getattr(msg, "type", None) != "human":
+        if getattr(msg, "type", None) != "human" or getattr(
+            msg, "additional_kwargs", {}
+        ).get(CORRECTION_ID_KEY):
             break
         if _message_text(msg) != (remaining[-1].get("content") or ""):
             break
@@ -1228,8 +1235,8 @@ async def _settle_session_release(
             "lease_token": token,
         }
         if queue is not None:
-            # The budget counts failures, not claims (hand-backs and
-            # transient releases bump attempts too), so name both.
+            # ``retry_exhausted`` counts one kind of failure, ``attempts``
+            # every failed claim, so name both.
             payload["failures"] = int(queue["attach_failures"])
             payload["max_attempts"] = int(queue["max_attempts"])
         if error:
@@ -2206,8 +2213,12 @@ class StatelessTurnExecutor:
                             {"type": exc.code.value}
                             if isinstance(exc, ClaimBundleError)
                             and isinstance(exc.code, WorkspaceRecoveryCode)
-                            else {"type": "workspace_unavailable"}
+                            else {"type": WORKSPACE_UNAVAILABLE}
                             if isinstance(exc, WorkspaceUnavailableError)
+                            or (
+                                isinstance(exc, ClaimBundleError)
+                                and exc.workspace_unavailable
+                            )
                             else None
                         ),
                     ),
@@ -3494,6 +3505,7 @@ class StatelessTurnExecutor:
             job_id,
             list(renewal.pending_guidance),
             list(renewal.queued_replies),
+            renewal.peer_messages,
         )
         if renewal.preempted:
             if not self._worker_preempted.is_set():
@@ -3510,6 +3522,7 @@ class StatelessTurnExecutor:
         job_id: str,
         pending_guidance: Any,
         queued_replies: Any,
+        peer_messages: Any = None,
     ) -> None:
         try:
             import agent.api.dual_app as dual_app
@@ -3525,6 +3538,9 @@ class StatelessTurnExecutor:
                 job_id,
                 queued_replies,
                 "Queued replies",
+            )
+            dual_app._replace_inbox(
+                dual_app._peer_inbox, job_id, peer_messages, "Peer messages"
             )
         except Exception:
             logger.debug("Worker steering inbox refresh failed", exc_info=True)
@@ -4051,7 +4067,7 @@ class StatelessTurnExecutor:
         still leaves a call without a result is parked first instead, for
         the owner's Continue/Stop, exactly as at a normal turn end
         (``_park_if_turn_left_tool_debt``). (2) not settled, no tool effect
-        crossed — release with attempts++. (3) not settled, effect crossed,
+        crossed — release, not counted. (3) not settled, effect crossed,
         but every persisted tool call has its durable ToolMessage — release:
         the successor continues from the transcript. (3b) the calls without
         a result are those of a delegation-only batch whose opened children
@@ -6164,7 +6180,8 @@ class StatelessTurnExecutor:
         ``max_attempts`` parks as ``retry_exhausted`` — owner-retryable — and
         journals ``turn.parked`` in the same commit, instead of re-queueing
         forever. A transient reason never parks and backs off exponentially
-        (capped), so an orchestrator or DB outage heals by itself.
+        (capped), and its claim is not counted, so an orchestrator or DB
+        outage heals by itself and leaves the row's tries as they were.
 
         ``retry_after`` is the wait the orchestrator named with a 425 ("not
         yet": a workspace upgrade still creating its container). It can only
@@ -6196,9 +6213,7 @@ class StatelessTurnExecutor:
             return
 
         deterministic = _release_is_deterministic(reason)
-        transient_backoff = transient_release_backoff_seconds(
-            claim.attempts_since_completion
-        )
+        transient_backoff = transient_release_backoff_seconds(claim.last_wait_seconds)
         if retry_after is not None and not deterministic:
             # Never zero: ``release_unit`` reads a zero error backoff as "use
             # the default linear one".
@@ -6596,6 +6611,7 @@ class StatelessTurnExecutor:
 
             dual_app._guidance_inbox.clear()
             dual_app._reply_inbox.clear()
+            dual_app._peer_inbox.clear()
         except Exception:
             pass
 

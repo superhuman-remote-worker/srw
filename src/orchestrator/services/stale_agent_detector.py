@@ -27,11 +27,17 @@ from typing import Any, Literal
 
 from fastapi import HTTPException
 
+from orchestrator.services.session_vm_final_save import (
+    SessionVMSaveDue,
+    accepted_deletes,
+)
 from orchestrator.services.session_wake import (
     kick_event_drain as _kick_officer_event_drain,
     notify_all_officers,
     notify_owning_officers,
 )
+from orchestrator.services.snapshot_service import SNAPSHOT_LIMIT_FACTOR
+from orchestrator.services.thread_retirement import SessionFilesLost
 
 logger = logging.getLogger(__name__)
 
@@ -73,11 +79,19 @@ PINNED_RETIREMENT_TERMINAL_PROBE_GRACE_SECONDS = max(
 
 # This additional sweep may finish several acknowledged Ends, but never
 # monopolizes the detector while an external business effect remains held.
+# An End that still has to stop the shell or read the home folder runs beside
+# it, without this limit (``_StatelessEndSnapshots``).
 STATELESS_END_SETTLEMENT_SWEEP_SECONDS = 5.0
 # Exact retirement handoffs need prompt remote-cleanup observation and final
 # settlement. The same tracked detector owns these retries between full scans;
 # this cadence is not a deadline or permission to cancel an external actuator.
 PINNED_RETIREMENT_POLL_SECONDS = 5.0
+# The End of a Session may read the whole home folder of its VM. A pass waits this
+# long for one, and then it goes on beside the sweeps (``_VMEnds``).
+VM_END_WAIT_SECONDS = 10.0
+VM_ENDS_AT_ONCE = 4
+# An End that waits for its VM can wait for days, and each look asks the cluster.
+HELD_VM_END_PAUSE_SECONDS = 60.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -179,7 +193,10 @@ _OFFLINE_RETIREMENT_AUTHORITY_REASONS = frozenset(
 _OFFLINE_RETIREMENT_TRANSIENT_REASONS = frozenset({"legacy_vm_absence_pending"})
 OFFLINE_RETIREMENT_REFUSAL_BACKOFF_SECONDS = (300.0, 3600.0)
 # (thread, runtime generation) -> (monotonic retry time, current backoff).
+# Also of stateless Ends that failed beside the sweep.
 _offline_retirement_backoff: dict[tuple[str, str], tuple[float, float]] = {}
+# (thread, runtime generation) of ended Sessions that were named as lost.
+_stateless_ends_without_files: set[tuple[str, str]] = set()
 
 
 def _offline_retirement_refusal_reason(detail: Any) -> tuple[str, str]:
@@ -192,6 +209,20 @@ def _offline_retirement_refusal_reason(detail: Any) -> tuple[str, str]:
 def _offline_retirement_backed_off(thread_id: str, generation: str) -> bool:
     entry = _offline_retirement_backoff.get((thread_id, generation))
     return entry is not None and time.monotonic() < entry[0]
+
+
+def _next_backoff(key: tuple[str, str]) -> float:
+    """The seconds to wait if the attempt that is due now fails."""
+    first, ceiling = OFFLINE_RETIREMENT_REFUSAL_BACKOFF_SECONDS
+    previous = _offline_retirement_backoff.get(key)
+    return first if previous is None else min(previous[1] * 2, ceiling)
+
+
+def _back_off(key: tuple[str, str]) -> float:
+    """Put the next attempt off, twice as long each time; the seconds until it."""
+    delay = _next_backoff(key)
+    _offline_retirement_backoff[key] = (time.monotonic() + delay, delay)
+    return delay
 
 
 def _note_offline_retirement_refusal(
@@ -219,10 +250,7 @@ def _note_offline_retirement_refusal(
         return
     # Begin refused this exact runtime for a reason no later sweep can lift
     # alone (a malformed or incompatible shape). Say so, then back off.
-    first, ceiling = OFFLINE_RETIREMENT_REFUSAL_BACKOFF_SECONDS
-    previous = _offline_retirement_backoff.get(key)
-    delay = first if previous is None else min(previous[1] * 2, ceiling)
-    _offline_retirement_backoff[key] = (time.monotonic() + delay, delay)
+    delay = _back_off(key)
     logger.warning(
         "Offline-runtime retirement refused for thread %s (%s: %s); its agent "
         "Pod and workspace stay held until an operator resolves it. Next "
@@ -237,7 +265,9 @@ def _note_offline_retirement_refusal(
 async def retry_pending_pinned_retirement(
     candidate: Mapping[str, Any], *, dependencies: StaleAgentDetectorDependencies
 ) -> bool:
-    """Retry exact durable retirement after actor loss or an accepted VM drain."""
+    """Retry exact durable retirement after actor loss or an accepted VM drain.
+
+    Raises :class:`SessionVMSaveDue` for an End that waits for the save of its VM."""
 
     context = candidate.get("runtime_retirement_context") or {}
     if isinstance(context, str):
@@ -389,6 +419,8 @@ async def retry_pending_pinned_retirement(
             local_runtime_quiesced=runtime_exposed,
         )
     except HTTPException as exc:
+        if isinstance(exc.__cause__, SessionVMSaveDue):
+            raise exc.__cause__
         # Exact authority loss is a successful refusal; a retryable cleanup
         # failure remains represented by the durable marker for a later pass.
         # Either way it is worth a line — an all-refusing sweep used to be
@@ -443,6 +475,10 @@ async def retry_initial_creation_retirement(
             thread_id,
             dict(thread),
             permanent=marker["permanent"],
+            # A Delete that has begun: a refusal would have no reader here.
+            leave_another_claim=True,
+            # And nobody could give up what does not upload.
+            abandon_uploads=marker["permanent"] is True,
             force=retained is None,
             expected_runtime_generation=generation,
             expected_stateless_retirement_token=marker["terminal_token"],
@@ -471,17 +507,37 @@ async def retry_stateless_end_settlement(
     *,
     dependencies: StaleAgentDetectorDependencies,
 ) -> bool:
-    """Finish an acknowledged End through its normal exact-authority funnel."""
+    """:func:`_finish_stateless_end`; a refusal it can expect is not done."""
+    try:
+        return await _finish_stateless_end(candidate, dependencies=dependencies)
+    except HTTPException as exc:
+        if exc.status_code not in {409, 503}:
+            raise
+        logger.info(
+            "Stateless End settlement held for thread %s: %s",
+            candidate.get("id"),
+            exc.detail,
+        )
+        return False
+
+
+async def _finish_stateless_end(
+    candidate: Mapping[str, Any],
+    *,
+    dependencies: StaleAgentDetectorDependencies,
+) -> bool:
+    """Finish an End past its residents through its normal exact-authority
+    funnel, which raises its refusals."""
     from shared.session_retirement import (
         stateless_retirement_authority,
-        stateless_retirement_release_authorized,
+        stateless_retirement_past_residents,
         stateless_settled_retirement_authority,
     )
 
     try:
         marker = stateless_retirement_authority(candidate.get("metadata"))
         if marker is not None:
-            marker = stateless_retirement_release_authorized(candidate.get("metadata"))
+            marker = stateless_retirement_past_residents(candidate.get("metadata"))
         else:
             marker = stateless_settled_retirement_authority(candidate.get("metadata"))
             if marker is None or marker["permanent"] is not True:
@@ -503,28 +559,209 @@ async def retry_stateless_end_settlement(
     thread = await dependencies.store.get_thread(thread_id)
     if thread is None:
         return True
-    try:
-        result = await dependencies.thread_retirement_operations().end_thread_flow(
-            thread_id,
-            dict(thread),
-            permanent=marker["permanent"],
-            force=True,
-            expected_runtime_generation=generation,
-            expected_stateless_retirement_token=marker["terminal_token"],
-            expected_stateless_retirement_runtime=marker["runtime_incarnation"],
+    result = await dependencies.thread_retirement_operations().end_thread_flow(
+        thread_id,
+        dict(thread),
+        permanent=marker["permanent"],
+        # A Delete that has begun: a refusal would have no reader here.
+        leave_another_claim=True,
+        force=True,
+        expected_runtime_generation=generation,
+        expected_stateless_retirement_token=marker["terminal_token"],
+        expected_stateless_retirement_runtime=marker["runtime_incarnation"],
+    )
+    # A Delete can finish a soft End while this one waits for its turn.
+    return result.get("status") in (
+        ("deleted",) if marker["permanent"] else ("ended", "deleted")
+    )
+
+
+class _StatelessEndSnapshots:
+    """Finishes Ends that still need their Pod, one at a time.
+
+    Until its shell is stopped and its snapshot is recorded, the Pod is kept
+    (``session_end_snapshot_hold``), so an End that failed there, or died, is
+    finished here or by the next End. That takes as long as in End itself: it
+    runs beside the detector's sweeps, which start it and never wait for it.
+    One that fails is put off, so that it does not keep the others waiting,
+    and is never given up; each new attempt may read for longer, up to an
+    hour. Only an End whose files are lost is named once and left alone.
+    """
+
+    def __init__(self, dependencies: StaleAgentDetectorDependencies) -> None:
+        self._dependencies = dependencies
+        self._task: asyncio.Task[None] | None = None
+        self._somebody_works_on: tuple[str, str] | None = None
+
+    def offer(self, candidate: Mapping[str, Any]) -> None:
+        key = (str(candidate["id"]), str(candidate.get("runtime_generation") or ""))
+        if (
+            (self._task is not None and not self._task.done())
+            or _offline_retirement_backed_off(*key)
+            or key in _stateless_ends_without_files
+        ):
+            return
+        if (
+            candidate.get("needs_snapshot") is True
+            and candidate.get("workspace_gone") is True
+        ):
+            self._files_are_lost(key)
+            return
+        if key == self._somebody_works_on:
+            # It had its turn: the others first, once.
+            self._somebody_works_on = None
+            return
+        self._task = asyncio.create_task(self._finish(candidate, key))
+
+    async def _finish(self, candidate: Mapping[str, Any], key: tuple[str, str]) -> None:
+        # Of this task alone: as much longer as the wait after it would be.
+        SNAPSHOT_LIMIT_FACTOR.set(
+            _next_backoff(key) / OFFLINE_RETIREMENT_REFUSAL_BACKOFF_SECONDS[0]
         )
-    except HTTPException as exc:
-        if exc.status_code not in {409, 503}:
-            raise
-        logger.info(
-            "Stateless End settlement held for thread %s: %s", thread_id, exc.detail
+        try:
+            if await _finish_stateless_end(candidate, dependencies=self._dependencies):
+                _offline_retirement_backoff.pop(key, None)
+                return
+        except SessionFilesLost:
+            self._files_are_lost(key)
+            return
+        except HTTPException as exc:
+            logger.info(
+                "Stateless End settlement held for thread %s: %s", key[0], exc.detail
+            )
+            code, _ = _offline_retirement_refusal_reason(exc.detail)
+            if code == "session_workspace_lifecycle_busy":
+                self._somebody_works_on = key
+                return
+        except Exception:
+            logger.exception("Stateless End of thread %s failed", key[0])
+        logger.warning(
+            (
+                "The End of thread %s still has no snapshot of its home folder; "
+                "its workspace, if it still runs, is kept until it has one or the "
+                "Session is deleted. Next attempt in %ds"
+                if candidate.get("needs_snapshot") is True
+                else "The End of thread %s is not finished; its workspace, if it "
+                "still runs, is kept until it is. Next attempt in %ds"
+            ),
+            key[0],
+            int(_back_off(key)),
         )
-        return False
-    return result.get("status") == ("deleted" if marker["permanent"] else "ended")
+
+    def _files_are_lost(self, key: tuple[str, str]) -> None:
+        _stateless_ends_without_files.add(key)
+        _offline_retirement_backoff.pop(key, None)
+        # Not "lost": a clean-up before this one may have settled the workspace
+        # of an End whose archive was complete.
+        logger.warning(
+            "The workspace of thread %s is gone and no snapshot of its home folder "
+            "is recorded. An archive that was stored and not recorded may be in "
+            "the snapshot store under threads/%s/history/; deleting the Session "
+            "removes it",
+            key[0],
+            key[0],
+        )
+
+    async def stop(self) -> None:
+        if self._task is not None:
+            self._task.cancel()
+            await asyncio.gather(self._task, return_exceptions=True)
+
+
+class _VMEnds:
+    """Goes on with the open Ends and sleeps of Sessions whose VM goes.
+
+    One that saves the files runs beside the sweeps, so that they go on. One that is
+    held is no failure of this pass: its own WARNING has said what is wrong."""
+
+    def __init__(self, dependencies: StaleAgentDetectorDependencies) -> None:
+        self._dependencies = dependencies
+        self._tasks: dict[str, asyncio.Task[bool | None]] = {}
+        # Session -> monotonic time of the next look.
+        self._held: dict[str, float] = {}
+
+    @staticmethod
+    def takes(candidate: Mapping[str, Any]) -> bool:
+        context = candidate.get("runtime_retirement_context") or {}
+        if isinstance(context, str):
+            try:
+                context = json.loads(context)
+            except ValueError:
+                return False
+        return (
+            isinstance(context, Mapping)
+            and context.get("settle_status") in {"ended", "suspended"}
+            and bool(context.get("vm"))
+            and not candidate.get("runtime_retirement_permanent")
+        )
+
+    async def retry(self, candidate: Mapping[str, Any]) -> bool | None:
+        """Whether it is done now. None while it goes on, or is held."""
+        thread_id = str(candidate["id"])
+        if (
+            thread_id in self._tasks
+            or len(self._tasks) >= VM_ENDS_AT_ONCE
+            or self._held.get(thread_id, 0) > time.monotonic()
+        ):
+            return None
+        task = asyncio.create_task(self._go_on(candidate, thread_id))
+        self._tasks[thread_id] = task
+        await asyncio.wait({task}, timeout=VM_END_WAIT_SECONDS)
+        return task.result() if task.done() else None
+
+    async def _go_on(self, candidate: Mapping[str, Any], thread_id: str) -> bool | None:
+        # Nobody may be waiting any more, so the task keeps no answer to itself.
+        try:
+            return await retry_pending_pinned_retirement(
+                candidate, dependencies=self._dependencies
+            )
+        except SessionVMSaveDue:
+            now = time.monotonic()
+            self._held = {key: at for key, at in self._held.items() if at > now}
+            self._held[thread_id] = now + HELD_VM_END_PAUSE_SECONDS
+            return None
+        except Exception:
+            logger.exception("End of session %s on a VM failed", thread_id)
+            return False
+        finally:
+            self._tasks.pop(thread_id, None)
+
+    async def stop(self) -> None:
+        running = list(self._tasks.values())
+        for task in running:
+            task.cancel()
+        await asyncio.gather(*running, return_exceptions=True)
+
+
+async def _finish_accepted_deletes(
+    *, dependencies: StaleAgentDetectorDependencies
+) -> None:
+    """A person deleted a Session over its open End, and that End is done now."""
+    for accepted in await accepted_deletes(dependencies.store):
+        thread_id = accepted.pop("id")
+        thread = await dependencies.store.get_thread(thread_id)
+        if thread is None:
+            continue
+        try:
+            await dependencies.thread_retirement_operations().end_thread_flow(
+                thread_id,
+                dict(thread),
+                permanent=True,
+                force=True,
+                # The person has had the answer: a refusal would have no reader.
+                leave_another_claim=True,
+                # A Resume since then has made a Session that nobody deleted.
+                **accepted,
+            )
+        except HTTPException as exc:
+            logger.info("Delete of session %s goes on later: %s", thread_id, exc.detail)
+        except Exception:
+            logger.exception("Delete of session %s failed", thread_id)
 
 
 async def _retry_pinned_retirement_batch(
     *,
+    vm_ends: _VMEnds,
     dependencies: StaleAgentDetectorDependencies,
     retirement_cursor: tuple[datetime, str] | None,
     resource_cursor: tuple[datetime, str] | None,
@@ -557,7 +794,7 @@ async def _retry_pinned_retirement_batch(
         ),
     )
     if pending_retirements:
-        retired = 0
+        retired = quiet = 0
         for candidate in pending_retirements:
             if (
                 isinstance(candidate, Mapping)
@@ -568,14 +805,25 @@ async def _retry_pinned_retirement_batch(
                     candidate["runtime_retirement_started_at"],
                     str(candidate["id"]),
                 )
-            if isinstance(candidate, Mapping) and await run_step(
+            if not isinstance(candidate, Mapping):
+                continue
+            if vm_ends.takes(candidate):
+
+                async def end_of_a_vm(candidate=candidate) -> str:
+                    done = await vm_ends.retry(candidate)
+                    return "goes on" if done is None else "done" if done else "refused"
+
+                answer = await run_step("retry_vm_end", end_of_a_vm())
+                retired += answer == "done"
+                quiet += answer == "goes on"
+            elif await run_step(
                 "retry_pending_pinned_retirement",
                 retry_pending_pinned_retirement(candidate, dependencies=dependencies),
             ):
                 retired += 1
         if retired:
             logger.info("Completed %d durable pinned retirement retry(s)", retired)
-        unresolved = len(pending_retirements) - retired
+        unresolved = len(pending_retirements) - retired - quiet
         if unresolved:
             logger.warning(
                 "%d durable pinned retirement(s) remain unresolved after "
@@ -589,6 +837,28 @@ async def _retry_pinned_retirement_batch(
 
 async def stale_agent_detector(
     shutdown_event: asyncio.Event, *, dependencies: StaleAgentDetectorDependencies
+) -> None:
+    """Run the detector, and stop with it what it started beside itself."""
+    end_snapshots = _StatelessEndSnapshots(dependencies)
+    vm_ends = _VMEnds(dependencies)
+    try:
+        await _run_stale_agent_detector(
+            shutdown_event,
+            dependencies=dependencies,
+            end_snapshots=end_snapshots,
+            vm_ends=vm_ends,
+        )
+    finally:
+        await vm_ends.stop()
+        await end_snapshots.stop()
+
+
+async def _run_stale_agent_detector(
+    shutdown_event: asyncio.Event,
+    *,
+    dependencies: StaleAgentDetectorDependencies,
+    end_snapshots: _StatelessEndSnapshots,
+    vm_ends: _VMEnds,
 ) -> None:
     """Background task that reconciles agent state every 60 seconds.
 
@@ -638,7 +908,7 @@ async def stale_agent_detector(
             # 1. Heartbeat-based: mark non-responsive agents offline
             offline_agents = await _step(
                 "offline_marking",
-                dependencies.store.mark_stale_agents_offline(timeout_minutes=3),
+                dependencies.store.mark_stale_agents_offline(),
             )
             if offline_agents:
                 logger.info(
@@ -860,10 +1130,15 @@ async def stale_agent_detector(
                 pinned_retirement_cursor,
                 vm_cleanup_resource_cursor,
             ) = await _retry_pinned_retirement_batch(
+                vm_ends=vm_ends,
                 dependencies=dependencies,
                 retirement_cursor=pinned_retirement_cursor,
                 resource_cursor=vm_cleanup_resource_cursor,
                 run_step=_step,
+            )
+            await _step(
+                "accepted_session_deletes",
+                _finish_accepted_deletes(dependencies=dependencies),
             )
 
             # An admitted initial stateless End needs no claimant drain or
@@ -895,7 +1170,7 @@ async def stale_agent_detector(
                 initial_retirement_cursor = None
 
             # A previously running stateless End may lose its request after
-            # shell/resident acknowledgements or after physical cleanup. The
+            # its residents are acknowledged or after physical cleanup. The
             # cleanup sweeper cannot perform its remaining business effects.
             # Advance before replay, including on timeout, so a held oldest
             # batch cannot starve later owners or unrelated detector steps.
@@ -914,6 +1189,12 @@ async def stale_agent_detector(
                                 candidate["ended_at"],
                                 str(candidate["id"]),
                             )
+                            if (
+                                candidate.get("needs_shell") is True
+                                or candidate.get("needs_snapshot") is True
+                            ):
+                                end_snapshots.offer(candidate)
+                                continue
                             await _step(
                                 "retry_stateless_end_settlement",
                                 retry_stateless_end_settlement(
@@ -1131,6 +1412,7 @@ async def stale_agent_detector(
                 retried = await _step(
                     "pinned_retirement_poll",
                     _retry_pinned_retirement_batch(
+                        vm_ends=vm_ends,
                         dependencies=dependencies,
                         retirement_cursor=pinned_retirement_cursor,
                         resource_cursor=vm_cleanup_resource_cursor,

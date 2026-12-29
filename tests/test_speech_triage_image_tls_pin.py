@@ -9,6 +9,7 @@ never becomes "no pin".
 # ruff: noqa: F811
 from __future__ import annotations
 
+from contextlib import nullcontext
 import os
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -120,7 +121,11 @@ class TestResolver:
     @pytest.mark.asyncio
     async def test_the_legacy_endpoint_path_carries_the_pin(self, pins):
         meta = SimpleNamespace(
-            endpoint_id="ep", api_key_ref=None, provider="openai", served_model_id=None
+            endpoint_id="ep",
+            api_key_ref=None,
+            provider="openai",
+            served_model_id=None,
+            request_fields=None,
         )
         endpoint = {
             "base_url": "https://127.0.0.1:1/v1",
@@ -138,7 +143,11 @@ class TestResolver:
     @pytest.mark.asyncio
     async def test_an_unreadable_legacy_pin_resolves_nothing(self):
         meta = SimpleNamespace(
-            endpoint_id="ep", api_key_ref=None, provider="openai", served_model_id=None
+            endpoint_id="ep",
+            api_key_ref=None,
+            provider="openai",
+            served_model_id=None,
+            request_fields=None,
         )
         endpoint = {
             "base_url": "https://127.0.0.1:1/v1",
@@ -358,6 +367,7 @@ class TestTts:
 def _triage_db(endpoint):
     return SimpleNamespace(
         get_default_llm_model=AsyncMock(return_value="gemma"),
+        transaction_scope=nullcontext,
         get_system_api_key=AsyncMock(return_value="sk"),
         list_models=AsyncMock(
             return_value=[
@@ -375,7 +385,7 @@ class TestTriage:
             {"base_url": "https://127.0.0.1:1/v1", "tls_pin_cert": pins["leaf_pem"]}
         )
         resolved = await message_triage._resolve_triage_config(db)
-        assert resolved == ("gemma", "https://127.0.0.1:1/v1", "sk", pins["leaf"])
+        assert resolved == ("gemma", "https://127.0.0.1:1/v1", "sk", pins["leaf"], None)
 
     @pytest.mark.asyncio
     async def test_no_pin_for_an_unpinned_or_default_route(self):
@@ -383,6 +393,7 @@ class TestTriage:
         assert (await message_triage._resolve_triage_config(db))[3] is None
         bare = SimpleNamespace(
             get_default_llm_model=AsyncMock(return_value="gpt-4o"),
+            transaction_scope=nullcontext,
             get_system_api_key=AsyncMock(return_value="sk"),
         )
         assert (await message_triage._resolve_triage_config(bare))[3] is None
@@ -612,7 +623,7 @@ class TestImageTool:
         (generate_image,) = create_image_generation_tools(context)
         out = await generate_image.ainvoke({"prompt": "a cat", "n": 2})
         assert "(certificate)" in out
-        assert "re-trust it in Admin" in out and "do not retry" in out.lower()
+        assert "re-trust it in Settings" in out and "do not retry" in out.lower()
         assert ".." not in out
         store.release_image_generation.assert_awaited_once_with("thread", "t1", 2)
 
@@ -679,8 +690,10 @@ async def _inject_search(by_capability, config=None, fallback=None):
     ):
         out = await dc.inject_search_credentials(
             {} if config is None else config,
-            user_settings={}, user_id="u", resolved_keys={}, dependencies=deps,
-        )  # fmt: skip
+            user_id="u",
+            resolved_keys={},
+            dependencies=deps,
+        )
     return out, deps
 
 

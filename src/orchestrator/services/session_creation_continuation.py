@@ -151,7 +151,7 @@ class SessionCreationContinuationRunner:
                         next_scan_at = loop.time() + self.round_delay_s
                     else:
                         cursor, exhausted = page.cursor, page.exhausted
-                        pending.extend(page.candidates)
+                        pending.extend(c for c in page.candidates if not c.attention)
                         if exhausted:
                             next_scan_at = loop.time() + self.round_delay_s
                 active_owners = {c.thread_id for c in self._workers.values()}

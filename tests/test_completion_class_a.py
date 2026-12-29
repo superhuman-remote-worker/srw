@@ -903,6 +903,34 @@ class TestCompleteJobClassA:
         assert freeze_arg["delivery_hold"] == reason
 
     @pytest.mark.asyncio
+    async def test_a_job_that_could_not_do_its_task_fails_with_its_reason_and_report(
+        self,
+    ):
+        """Full autonomy: the agent's own words are the error, and the report
+        it handed in is kept like that of a job that ended well."""
+        job = _job()
+        db = _EndpointDB(job)
+        body = job_runtime_module.JobCompleteRequest(
+            should_stop=True,
+            goal_achieved=False,
+            freeze_data={
+                "status": "failed",
+                "task_status": "could_not_do",
+                "summary": "No shell tool.",
+            },
+        )
+
+        with ExitStack() as stack:
+            _patch_completion(stack, db)
+            handled = await b08_helpers.complete_job(MagicMock(), JOB_ID, body)
+
+        assert handled["new_status"] == "failed"
+        [(_sql, args)] = db.class_a_statements()
+        assert args[0] == "failed"
+        assert "The agent could not do the task: No shell tool." in args
+        assert "evidence manifest recorded (1 entr(y/ies))" in handled["actions"]
+
+    @pytest.mark.asyncio
     async def test_evidence_record_failure_never_persists_private_coordinates(
         self, caplog
     ):

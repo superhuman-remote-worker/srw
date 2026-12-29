@@ -59,7 +59,7 @@ spec:
             - -c
             - |
               i=0
-              until wget -q -O- http://{{ include "srw.fullname" . }}-orchestrator:8085/api/health >/dev/null; do
+              until wget -T 3 -q -O- http://{{ include "srw.fullname" . }}-orchestrator:8085/api/health >/dev/null; do
                 i=$((i+1))
                 [ "$i" -ge {{ $waitAttempts }} ] && { echo "orchestrator not ready after {{ $waitSeconds }}s; failing the research seed hook"; exit 1; }
                 echo "waiting for orchestrator ($i/{{ $waitAttempts }})"; sleep 3

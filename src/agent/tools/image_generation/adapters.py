@@ -22,6 +22,8 @@ the key.
 from __future__ import annotations
 
 import base64
+import math
+import re
 import ssl
 from dataclasses import dataclass, field
 from typing import Any, Mapping, Sequence
@@ -87,6 +89,10 @@ class ImageCallResult:
     #: output_image_tokens, output_text_tokens (absent keys = unknown).
     usage: dict[str, int] = field(default_factory=dict)
     finish_note: str | None = None
+    #: What the provider's reply says about the call (``model``, ``size``,
+    #: ``quality``, ``output_format``), when it says anything: the subscription
+    #: backend draws with its own model and settings, whatever was asked.
+    reported: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -147,6 +153,97 @@ _STANDARD_PIXELS = 1536 * 1024
 _RATIO_WORDS = {"square": "1:1", "landscape": "3:2", "portrait": "2:3"}
 
 
+#: The shapes ChatGPT's subscription image backend draws when the PROMPT names
+#: them, as width:height. That backend ignores ``size``, ``quality``, ``n`` (one
+#: image per call) and the model name (its reply says ``gpt-image-2-codex``),
+#: so on the subscription the shape travels in the prompt. Measured on main
+#: dev, every one exact: 1:1 1254x1254, 2:3 1024x1536, 3:2 1536x1024,
+#: 4:5 1122x1402, 9:16 941x1672, 16:9 1672x941, 21:9 1914x822 (2026-12-16);
+#: 3:4 1086x1448, 5:4 1402x1122 (2026-12-28); 4:3 1448x1086 per oh-my-pi
+#: PR #15601.
+SUBSCRIPTION_RATIOS: tuple[tuple[int, int], ...] = (
+    (1, 1), (2, 3), (3, 2), (3, 4), (4, 3), (4, 5), (5, 4), (9, 16), (16, 9),
+    (21, 9),
+)  # fmt: skip
+
+#: A prompt that already says its shape keeps it: the caller's own words win
+#: over ``size`` (an aspect ratio, a pixel size, or the words "aspect ratio").
+#: Ratios are matched from a list so a clock's "10:30" does not count.
+_PROMPT_NAMES_SHAPE = re.compile(
+    r"aspect[\s-]*ratio"
+    r"|\b\d{3,5}\s*[x\u00d7]\s*\d{3,5}\b"
+    r"|(?<![\d:.])(?:1:1|1:2|2:1|1:3|3:1|2:3|3:2|3:4|4:3|4:5|5:4|5:7|7:5"
+    r"|9:16|16:9|9:21|21:9|16:10|10:16)(?![\d:])",
+    re.IGNORECASE,
+)
+
+
+def subscription_ratio(size: str | None) -> tuple[int, int] | None:
+    """The nearest subscription shape for a size (``WxH``, ``W:H`` or a word).
+
+    None for an empty, ``auto`` or unreadable size: the backend then picks the
+    shape itself.
+    """
+    if not size:
+        return None
+    text = size.strip().lower()
+    text = _RATIO_WORDS.get(text, text)
+    parts = (
+        text.split(":", 1) if ":" in text else text.replace("\u00d7", "x").split("x")
+    )
+    if len(parts) != 2:
+        return None
+    try:
+        width, height = float(parts[0]), float(parts[1])
+    except ValueError:
+        return None
+    if width <= 0 or height <= 0:
+        return None
+    target = math.log(width / height)
+    return min(SUBSCRIPTION_RATIOS, key=lambda r: abs(math.log(r[0] / r[1]) - target))
+
+
+def _shape_words(ratio: tuple[int, int]) -> str:
+    width, height = ratio
+    if width == height:
+        return "square"
+    if width > height:
+        return (
+            "wide horizontal panorama"
+            if width / height >= 2
+            else "horizontal landscape"
+        )
+    return "tall vertical portrait" if height / width >= 1.7 else "vertical portrait"
+
+
+@dataclass(frozen=True)
+class SubscriptionPrompt:
+    """The prompt a subscription call sends, and the shape it asks for."""
+
+    text: str
+    #: The shape ``size`` asked for, or None (no size, ``auto``, unreadable).
+    ratio: tuple[int, int] | None
+    #: True when the shape sentence was added; False when there was no shape to
+    #: add or the caller's prompt already named its own.
+    added: bool
+
+
+def subscription_prompt(prompt: str, size: str | None) -> SubscriptionPrompt:
+    """``prompt`` with one sentence naming the shape ``size`` asks for.
+
+    The sentence goes at the end, so an edit's instructions stay first; both
+    places measured exact. ``size`` is still sent: harmless, and honoured
+    should the backend ever start reading it.
+    """
+    ratio = subscription_ratio(size)
+    if ratio is None or _PROMPT_NAMES_SHAPE.search(prompt):
+        return SubscriptionPrompt(prompt, ratio, False)
+    sentence = (
+        f"Image format: {_shape_words(ratio)}, {ratio[0]}:{ratio[1]} aspect ratio."
+    )
+    return SubscriptionPrompt(f"{prompt.rstrip()}\n\n{sentence}", ratio, True)
+
+
 def _takes_custom_sizes(model: str | None) -> bool:
     name = (model or "").strip().lower().rsplit("/", 1)[-1]
     return name.startswith(("gpt-image-2", "chatgpt-image-2"))
@@ -154,8 +251,6 @@ def _takes_custom_sizes(model: str | None) -> bool:
 
 def _fit_custom_size(width: int, height: int) -> str:
     """The nearest size the gpt-image-2.x bounds accept, same aspect."""
-    import math
-
     ratio = min(max(width / height, 1 / 3), 3.0)
     pixels = min(max(width * height, _CUSTOM_MIN_PIXELS), _CUSTOM_MAX_PIXELS)
     h = math.sqrt(pixels / ratio)
@@ -198,8 +293,6 @@ def openai_size(size: str | None, model: str | None = None) -> str | None:
             except ValueError:
                 rw = rh = 0.0
             if rw > 0 and rh > 0:
-                import math
-
                 height = math.sqrt(_STANDARD_PIXELS * rh / rw)
                 return _fit_custom_size(round(height * rw / rh), round(height))
     if text in _OPENAI_SIZES:
@@ -287,7 +380,7 @@ def _default_client(section: Mapping[str, Any], base_url: str) -> httpx.AsyncCli
         raise ImageProviderError(
             "certificate",
             f"the image endpoint's pinned certificate can't be used ({exc}). "
-            "An admin must re-trust it in Admin \u2192 Models",
+            "An admin must re-trust it in Settings \u2192 Models",
         ) from exc
     return httpx.AsyncClient(
         timeout=httpx.Timeout(CALL_TIMEOUT_SECONDS, connect=15.0), **kwargs
@@ -358,8 +451,15 @@ async def call_openai_images(
     if isinstance(fmt, str) and fmt in ("jpeg", "webp", "png"):
         for image in images:
             image.mime_type = f"image/{fmt}"
+    reported = {
+        key: body[key].strip()[:80]
+        for key in ("model", "size", "quality", "output_format")
+        if isinstance(body.get(key), str) and body[key].strip()
+    }
     return ImageCallResult(
-        images=images, usage=_normalise_openai_usage(body.get("usage"))
+        images=images,
+        usage=_normalise_openai_usage(body.get("usage")),
+        reported=reported,
     )
 
 

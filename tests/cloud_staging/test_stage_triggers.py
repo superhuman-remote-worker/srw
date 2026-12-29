@@ -312,6 +312,7 @@ def _make_suspension_service(db):
     vm_provisioner.release_vm_captured = AsyncMock(
         return_value=VMTeardownResult("completed", True)
     )
+    vm_provisioner.rootdisk_went_with_vm = AsyncMock(return_value=False)
     svc.connect(
         db=db,
         snapshot_service=snapshot_service,

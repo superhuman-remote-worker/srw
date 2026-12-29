@@ -17,7 +17,9 @@ Semantics (annex E, each element proven elsewhere):
   fires BEFORE the critic spawn — cheap deterministic existence checks first,
   critic LLM second. An honest incomplete stop (no claim) is never gated.
 * Validates END-STATE ARTIFACTS only, at the job branch HEAD in Gitea —
-  never worker narrative, todo counts, or confidence.
+  never worker narrative, todo counts, or confidence. The one thing it reads
+  from the worker is the explicit ``task_status`` of ``job_complete``: a job
+  that says it could not do its task claims no completion.
 * Path normalization (F14): ``repo/`` prefix and ``./`` are tolerated on
   BOTH sides — the manifest and the tree — so a complete job can never be
   bounced over a prefix.
@@ -51,6 +53,7 @@ from orchestrator.services.deliverable_contracts import BLOCKED_UNDELIVERED_OUTC
 from orchestrator.services.job_delivery import forge_repo_from_datasource
 from shared.connectors.contract import bound_read_only
 from shared.runtime.services.forge import get_pull_request_status
+from shared.task_status import could_not_do
 from shared.deliverable_contract import (
     KB_DELIVERABLE_PREFIX,
     PR_DELIVERABLE_PREFIX,
@@ -180,7 +183,8 @@ def gate_applies(job: dict[str, Any], result: dict[str, Any], new_status: Any) -
 
     Requires: a gated status, a stop, a genuine COMPLETION CLAIM
     (goal_achieved or a job_complete freeze — an honest incomplete stop that
-    merely lands on pending_review is not gated), and a non-empty manifest.
+    merely lands on pending_review is not gated, nor is a job_complete that
+    says the task could not be done), and a non-empty manifest.
     """
     if new_status not in _GATED_STATUSES:
         return False
@@ -212,9 +216,10 @@ def gate_applies(job: dict[str, Any], result: dict[str, Any], new_status: Any) -
         or fd.get("freeze_type") == "job_complete"
         or fd.get("status") == "job_completed"
     )
-    if not claimed:
-        return False
-    return claimed
+    # "I could not do the task" is no completion claim: sending the job back
+    # for the files it says it cannot make would only cost another round. It
+    # goes to the reviewer, or ends as failed. Only the explicit value counts.
+    return claimed and not could_not_do(fd)
 
 
 # ---------------------------------------------------------------------------

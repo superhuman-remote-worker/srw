@@ -602,6 +602,7 @@ async def test_transport_outage_attention_revokes_original_claim(db):
     ("observation_reason", "stored_reason", "wait_kind"),
     [
         ("capacity_wait", "controller_count_wait", "count"),
+        ("previous_vm_wait", "previous_vm_wait", "previous_vm"),
         ("unrecognized_controller_reason", "capacity_wait", "unknown"),
     ],
 )

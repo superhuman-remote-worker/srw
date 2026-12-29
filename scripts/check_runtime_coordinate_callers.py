@@ -75,6 +75,9 @@ _REMOTE_EFFECT_HINTS = (
     "exec",
     "proxy",
 )
+# Verbs whose noun forms ("quiescence", "measurement") name a record of the
+# effect, not the effect: matched as a whole word of the callee's name.
+_REMOTE_EFFECT_VERBS = frozenset({"quiesce", "measure"})
 
 
 def _roots() -> list[Path]:
@@ -336,6 +339,8 @@ class _Visitor(ast.NodeVisitor):
         ):
             return "ssh"
         if any(hint in terminal for hint in _REMOTE_EFFECT_HINTS):
+            return "remote-effect"
+        if not _REMOTE_EFFECT_VERBS.isdisjoint(terminal.split("_")):
             return "remote-effect"
         return None
 

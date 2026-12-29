@@ -11,8 +11,8 @@ Design: ``knowledge-base/knowledge/features/observability_and_quotas.md`` ("The 
 ledger" + "The rate table"). Two pieces:
 
 - :class:`UsageRates` — effective-dated $/unit resolver over the app-DB
-  ``usage_rates`` table. LLM rates (prompt/cached-prompt/completion-token) are
-  auto-seeded from OpenRouter's catalog by
+  ``usage_rates`` table. LLM rates (prompt/cached-prompt/cache-write-prompt/
+  completion-token) are auto-seeded from OpenRouter's catalog by
   ``openrouter_pricing.llm_pricing_sync_loop``; compute rates (vcpu/gib-hour) are
   still unseeded. An unpriced (category, resource, unit) resolves to ``None`` →
   the quantity is metered immediately and ``cost_usd`` stays NULL until a rate
@@ -28,6 +28,7 @@ Non-load-bearing, like the rest of the audit tier: when the audit pool is absent
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import re
@@ -44,10 +45,12 @@ logger = logging.getLogger(__name__)
 
 PROMPT_TOKEN_UNIT = "prompt-token"
 CACHED_PROMPT_TOKEN_UNIT = "cached-prompt-token"
+CACHE_WRITE_PROMPT_TOKEN_UNIT = "cache-write-prompt-token"
 COMPLETION_TOKEN_UNIT = "completion-token"
 LLM_TOKEN_UNITS = (
     PROMPT_TOKEN_UNIT,
     CACHED_PROMPT_TOKEN_UNIT,
+    CACHE_WRITE_PROMPT_TOKEN_UNIT,
     COMPLETION_TOKEN_UNIT,
 )
 
@@ -106,7 +109,7 @@ def cache_hit_ratio_from_rows(rows: Sequence[Dict[str, Any]]) -> float:
         if r.get("category") not in (None, "llm"):
             continue
         qty = float(r.get("quantity") or 0.0)
-        if r.get("unit") == PROMPT_TOKEN_UNIT:
+        if r.get("unit") in (PROMPT_TOKEN_UNIT, CACHE_WRITE_PROMPT_TOKEN_UNIT):
             uncached += qty
         elif r.get("unit") == CACHED_PROMPT_TOKEN_UNIT:
             cached += qty
@@ -146,6 +149,35 @@ class UsageEvent:
     rate_usd: Any = None
     cost_usd: Any = None
     details: Dict[str, Any] = field(default_factory=dict)
+
+
+async def record_picture_usage(
+    ledger: UsageLedger,
+    model: str,
+    result: object,
+    picture: bool,
+    project_id: str | None = None,
+) -> None:
+    """One event for each picture, question or model check, including refusals."""
+    usage = result.get("usage") if isinstance(result, dict) else None
+    tokens = (
+        (usage.get("prompt_tokens") or usage.get("total_tokens"))
+        if isinstance(usage, dict)
+        else None
+    )
+    counted = type(tokens) is int and tokens > 0
+    event = UsageEvent(
+        category="llm",
+        resource=model,
+        quantity=tokens if counted else 1,
+        unit=PROMPT_TOKEN_UNIT if counted else ("picture" if picture else "query"),
+        source="orchestrator",
+        source_id=uuid.uuid4().hex,
+        ts=datetime.now(timezone.utc),
+        project_id=project_id,
+        details={"via": "kb_picture" if picture else "kb_picture_query"},
+    )
+    ledger.record_in_background(event)
 
 
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -343,6 +375,29 @@ class StrictUsagePublishResult:
     verified: int
 
 
+# Without the rates of a model whose catalog row has request fields and no price
+# of its own (``openrouter_pricing.has_own_price``): what is left there is the
+# plain model's price from before the fields, and a field like ``service_tier``
+# changes it. No price is right, that one is wrong (browser_live_talk.md §4.12).
+_USAGE_RATES_SQL = """
+SELECT r.category, r.resource, r.unit, r.rate_usd, r.effective_from
+FROM usage_rates r
+WHERE NOT (
+    r.category = 'llm'
+    AND EXISTS (
+        SELECT 1 FROM models m
+        WHERE m.model_id = r.resource
+          AND COALESCE(m.params_json -> 'request_fields', 'null'::jsonb)
+              NOT IN ('null'::jsonb, '""'::jsonb, '{}'::jsonb)
+          AND COALESCE(btrim(m.params_json ->> 'pricing_id'), '') = ''
+          AND COALESCE(
+              jsonb_typeof(m.params_json -> 'rate_usd_per_million_tokens'), 'null'
+          ) <> 'object'
+    )
+)
+"""
+
+
 class UsageRates:
     """Effective-dated rate resolver over the app-DB ``usage_rates`` table.
 
@@ -357,6 +412,10 @@ class UsageRates:
     ``miss_reload_s``: an event is priced once, when it is written, so a rate
     the pricing sync just inserted (on the leader replica) must not stay
     invisible here for the whole ``ttl_s``. A hit never reloads.
+
+    A cache write without a rate of its own resolves to the prompt rate. Only
+    the pricing sync writes that rate, so an installation that cannot reach
+    OpenRouter has rates without it, and its writes would cost nothing.
     """
 
     def __init__(
@@ -390,10 +449,7 @@ class UsageRates:
         if self._loaded_at >= 0 and (now - self._loaded_at) < max_age:
             return
         try:
-            rows = await self._pool.fetch(
-                "SELECT category, resource, unit, rate_usd, effective_from "
-                "FROM usage_rates"
-            )
+            rows = await self._pool.fetch(_USAGE_RATES_SQL)
             self._rows = [dict(r) for r in rows]
             self._loaded_at = now
         except Exception:
@@ -412,6 +468,8 @@ class UsageRates:
             await self._ensure_loaded(self._miss_reload_s)
             if self._loaded_at != loaded_at:
                 rate = self._lookup(category, resource, unit, ts)
+        if rate is None and unit == CACHE_WRITE_PROMPT_TOKEN_UNIT:
+            return self._lookup(category, resource, PROMPT_TOKEN_UNIT, ts)
         return rate
 
     def _lookup(
@@ -749,6 +807,7 @@ class UsageLedger:
     def __init__(self, audit_pool: Optional[asyncpg.Pool], rates: UsageRates):
         self._pool = audit_pool
         self._rates = rates
+        self._writes: set[asyncio.Task] = set()
         # source -> first ts ever recorded; see earliest_event_ts. Only non-NULL
         # results land here, so an empty ledger keeps re-asking.
         self._earliest_ts_cache: Dict[str, datetime] = {}
@@ -1012,6 +1071,23 @@ class UsageLedger:
         """The configured rate an event at ``ts`` would be snapshotted with."""
         return await self._rates.resolve(category, resource, unit, ts)
 
+    def record_in_background(self, event: UsageEvent) -> None:
+        """A blocked audit database must not extend a request's deadline."""
+
+        async def write():
+            try:
+                await self.record_events([event])
+            except Exception:
+                logger.exception("Could not record usage for %s", event.resource)
+
+        task = asyncio.create_task(write(), name="record-usage")
+        self._writes.add(task)
+        task.add_done_callback(self._writes.discard)
+
+    async def drain(self) -> None:
+        if self._writes:
+            await asyncio.gather(*self._writes)
+
     async def record_events(self, events: Sequence[UsageEvent]) -> int:
         """Idempotently insert a batch; returns the count *actually* inserted.
 
@@ -1105,6 +1181,13 @@ class UsageLedger:
         an admin passes neither (full fleet) or just ``scope_project_id``. Summing
         quantity is only meaningful within a unit, hence the (category, unit)
         grouping; ``cost_usd`` is summed across all rows for the headline total.
+
+        A read for one ``ref_id`` also answers ``cost``, which keeps "no price
+        known" (``usd`` is None) apart from free, and says how many events
+        carried a price, in total and per row (``priced_events``). Both are
+        absent when the read failed, and on any other read: a window's closed
+        days come from the daily rollup, which does not know which events were
+        priced.
         """
         empty = {"by_category": [], "total_cost_usd": 0.0, "cache_hit_ratio": 0.0}
         if self._pool is None:
@@ -1140,6 +1223,7 @@ class UsageLedger:
         sql = (
             "SELECT category, unit, SUM(quantity) AS quantity, "
             "COALESCE(SUM(cost_usd), 0) AS cost_usd, "
+            "COUNT(*) FILTER (WHERE cost_usd IS NOT NULL) AS priced_events, "
             f"{NET_EVENT_COUNT_SQL} AS events "
             f"FROM usage_events WHERE {' AND '.join(clauses)} "
             "GROUP BY category, unit ORDER BY category, unit"
@@ -1162,11 +1246,23 @@ class UsageLedger:
             for r in rows
         ]
         total = sum(item["cost_usd"] for item in by_category)
-        return {
+        result: Dict[str, Any] = {
             "by_category": by_category,
             "total_cost_usd": total,
             "cache_hit_ratio": cache_hit_ratio_from_rows(by_category),
         }
+        if ref_id is not None:
+            for item, r in zip(by_category, rows):
+                item["priced_events"] = int(r["priced_events"])
+            priced = sum(item["priced_events"] for item in by_category)
+            events = sum(item["events"] for item in by_category)
+            result["cost"] = {
+                "usd": total if priced else None,
+                "complete": priced == events,
+                "priced_events": priced,
+                "events": events,
+            }
+        return result
 
     async def query_grouped(
         self,
@@ -1277,7 +1373,8 @@ class UsageLedger:
             f"{col} AS key, "
             "COALESCE(SUM(quantity) FILTER "
             "(WHERE unit IN "
-            "('prompt-token', 'cached-prompt-token', 'completion-token')), 0) "
+            "('prompt-token', 'cached-prompt-token', 'cache-write-prompt-token', "
+            "'completion-token')), 0) "
             "AS tokens, "
             "COALESCE(SUM(cost_usd), 0) AS cost_usd, "
             f"{NET_EVENT_COUNT_SQL} AS events "
@@ -1421,6 +1518,7 @@ __all__ = [
     "UsageLedger",
     "PROMPT_TOKEN_UNIT",
     "CACHED_PROMPT_TOKEN_UNIT",
+    "CACHE_WRITE_PROMPT_TOKEN_UNIT",
     "COMPLETION_TOKEN_UNIT",
     "LLM_TOKEN_UNITS",
     "V1_USAGE_COMPAT_PREDICATE",

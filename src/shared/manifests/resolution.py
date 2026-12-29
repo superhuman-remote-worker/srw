@@ -378,6 +378,14 @@ class _Bundle:
         execution["expert"] = self._selection(
             "Expert", execution["expert"], scope, number, (*path, "execution", "expert")
         )
+        if "voice" in execution:
+            execution["voice"] = self._selection(
+                "Expert",
+                execution["voice"],
+                scope,
+                number,
+                (*path, "execution", "voice"),
+            )
         workspace = execution.get("workspace")
         if workspace is not None and "template" in workspace:
             workspace["template"] = self._selection(
@@ -415,6 +423,16 @@ class _Bundle:
                 document=number,
                 path=pointer((*path, "execution", "session")),
             )
+        for field in ("voice", "voicePrompt"):
+            if field in execution and session is None:
+                fail(
+                    "VoiceWithoutLiveSession",
+                    f"execution.{field} belongs to a live-session Job, the only one "
+                    "that speaks: set liveSession: true and name its session, or "
+                    "remove it.",
+                    document=number,
+                    path=pointer((*path, "execution", field)),
+                )
         if session is not None and session["connector"] not in execution["connectors"]:
             fail(
                 "LiveSessionConnectorUnknown",

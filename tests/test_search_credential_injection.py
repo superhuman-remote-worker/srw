@@ -76,7 +76,6 @@ async def test_injects_primary_search_and_fetch_sections():
     ) as resolver:
         result = await dispatch_credentials.inject_search_credentials(
             config,
-            user_settings={"default_search_model": "searxng"},
             user_id="user-1",
             resolved_keys={},
             dependencies=_deps(),
@@ -113,7 +112,6 @@ async def test_removes_stale_sections_when_nothing_resolves():
     ) as resolver:
         await dispatch_credentials.inject_search_credentials(
             config,
-            user_settings={},
             user_id="user-1",
             resolved_keys={},
             dependencies=_deps(),
@@ -139,7 +137,6 @@ async def test_malformed_provider_params_degrade_without_credentials():
     ) as resolver:
         await dispatch_credentials.inject_search_credentials(
             config,
-            user_settings={},
             user_id="user-1",
             resolved_keys={},
             dependencies=_deps(),
@@ -180,7 +177,6 @@ async def test_different_catalog_row_is_injected_as_search_fallback():
     ) as resolver:
         await dispatch_credentials.inject_search_credentials(
             config,
-            user_settings={},
             user_id="user-1",
             resolved_keys={},
             dependencies=_deps(),
@@ -217,7 +213,6 @@ async def test_same_catalog_row_is_not_injected_as_its_own_fallback():
     ) as resolver:
         await dispatch_credentials.inject_search_credentials(
             config,
-            user_settings={},
             user_id="user-1",
             resolved_keys={},
             dependencies=_deps(),

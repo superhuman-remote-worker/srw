@@ -125,6 +125,8 @@ class World:
         # An exception in the list is raised.
         self.authority: list = [True]
         self.authority_calls: list[tuple[str, str]] = []
+        # The unfinished execution work that alone took the authority away.
+        self.open_work: str | BaseException | None = None
         self.identity = WorkspaceTeardownIdentity(
             pod_uid=POD_UID, pvc_uid=None, service_uid=None
         )
@@ -365,6 +367,13 @@ def world(monkeypatch):
             raise answer
         return answer
 
+    # Not in ``world.calls``: it only names why the authority is gone.
+    async def idle_release_stopped_by_open_work(pool, *, job_id, release_id):
+        assert (job_id, release_id) == (JOB_ID, world.record.release_id)
+        if isinstance(world.open_work, BaseException):
+            raise world.open_work
+        return world.open_work
+
     async def idle_release_age_seconds(pool, *, job_id, release_id):
         world.calls.append("age")
         if not world.stored_is(release_id):
@@ -407,8 +416,11 @@ def world(monkeypatch):
         }
         return True
 
-    async def finish_idle_release(pool, *, job_id, release_id, snapshot, durations_ms):
+    async def finish_idle_release(
+        pool, *, job_id, release_id, snapshot, durations_ms, archive_replaced=False
+    ):
         world.calls.append("finish")
+        assert archive_replaced is False
         world.finished.append((dict(snapshot), dict(durations_ms)))
         if world.finish_error is not None:
             raise world.finish_error
@@ -431,6 +443,7 @@ def world(monkeypatch):
     for name, fake in (
         ("record_idle_release", record_idle_release),
         ("idle_release_authority", idle_release_authority),
+        ("idle_release_stopped_by_open_work", idle_release_stopped_by_open_work),
         ("idle_release_age_seconds", idle_release_age_seconds),
         ("advance_idle_release", advance_idle_release),
         ("abandon_idle_release", abandon_idle_release),
@@ -469,12 +482,13 @@ def test_switch_off_skips_before_any_read(world, monkeypatch):
     assert "idle_release" not in world.context
 
 
-def test_unavailable_store_skips_before_any_read(world):
+def test_unavailable_store_skips_a_job_without_a_volume(world):
     service = service_for(world)
     service._snapshot_service.available = False
     outcome = run(service.release_job(JOB_ID))
     assert outcome == ReleaseOutcome("skipped", "store_unavailable")
-    assert world.calls == [] and world.reads == 0
+    # One read of the row, to learn that its files are on no volume.
+    assert world.calls == [] and world.reads == 1
     assert "idle_release" not in world.context
 
 
@@ -729,7 +743,7 @@ def _attestation_breaks(world):
     world.attest_error = RuntimeError("Kubernetes exec transport is unavailable")
 
 
-def _a_volume(world):
+def _a_claim_nobody_recorded(world):
     world.identity = replace(world.identity, pvc_uid=str(uuid4()))
 
 
@@ -751,6 +765,26 @@ def _switch_off_before_quiesce(world, monkeypatch):
 
 def _authority_unreadable_before_quiesce(world):
     world.authority = [ConnectionError("database gone")]
+
+
+def _open_work_before_quiesce(world):
+    world.authority = [False]
+    world.open_work = "worker_batch"
+
+
+def _open_work_unreadable_before_quiesce(world):
+    world.authority = [False]
+    world.open_work = ConnectionError("database gone")
+
+
+def _open_work_during_capture(world):
+    _person_during_capture(world)
+    world.open_work = "command"
+
+
+def _child_before_quiesce(world):
+    world.authority = [False]
+    world.open_work = "shared_child"
 
 
 def _capture_failed(world):
@@ -907,7 +941,12 @@ ABANDON_CASES = {
         AFTER_IDENTITY,
         set(),
     ),
-    "has_volume": (_a_volume, "has_volume", AFTER_IDENTITY, set()),
+    "identity_changed_claim": (
+        _a_claim_nobody_recorded,
+        "identity_changed",
+        AFTER_IDENTITY,
+        set(),
+    ),
     "person_acted_before_quiesce": (
         _person_before_quiesce,
         "person_acted",
@@ -925,6 +964,30 @@ ABANDON_CASES = {
         "authority_unavailable",
         AFTER_IDENTITY + ["authority"],
         set(),
+    ),
+    "completion_open_before_quiesce": (
+        _open_work_before_quiesce,
+        "completion_open",
+        AFTER_IDENTITY + ["authority"],
+        set(),
+    ),
+    "shared_child_before_quiesce": (
+        _child_before_quiesce,
+        "shared_child",
+        AFTER_IDENTITY + ["authority"],
+        set(),
+    ),
+    "open_work_unavailable_before_quiesce": (
+        _open_work_unreadable_before_quiesce,
+        "authority_unavailable",
+        AFTER_IDENTITY + ["authority"],
+        set(),
+    ),
+    "completion_open": (
+        _open_work_during_capture,
+        "completion_open",
+        AFTER_CAPTURE + ["authority"],
+        UP_TO_CAPTURE,
     ),
     "quiesce_survivors": (
         _quiesce_survivors,
@@ -1239,6 +1302,7 @@ OLD = IDLE_RELEASE_STALE_SECONDS + 60
 def _settling(world, *, age=0.0, workspace_status="ready", status=None, intent=None):
     world.store_record(a_record(phase="settling", age_seconds=age))
     world.context["idle_release"]["snapshot"] = dict(VERIFIED)
+    world.context["snapshot"] = {"status": "available", **VERIFIED}
     world.set_workspace(status=workspace_status)
     if status is not None:
         world.status = status
@@ -1666,7 +1730,8 @@ class SessionLockDB(FakeDB):
         self.lock_calls.append((thread_id, wait))
         yield self.lock_free
 
-    #: The thread a switched-off release reads; None: it must read none.
+    #: The thread a release reads that is switched off or has no store; None: it
+    #: must read none.
     thread: dict | None = None
 
     async def get_thread(self, thread_id):
@@ -1754,15 +1819,19 @@ def test_release_session_skips(world, monkeypatch, reason):
         db=db,
         session_retirement=None if reason == "not_configured" else "operations",
     )
-    if reason == "switch_off":
-        monkeypatch.delenv("CONTAINER_IDLE_RELEASE_ENABLED")
-        # A waiting Session without a pending release.
+    if reason in {"switch_off", "store_unavailable"}:
+        # A waiting Session without a volume and without a pending release.
         db.thread = {
             "id": THREAD_ID,
             "status": "awaiting_user",
             "execution_lane": "stateless",
-            "metadata": {"workspace_container": {"status": "ready"}},
+            "metadata": {
+                "workspace_container": {"status": "ready"},
+                "_workspace_binding": {"backing_id": f"k8s-pod:ns:{THREAD_ID}"},
+            },
         }
+    if reason == "switch_off":
+        monkeypatch.delenv("CONTAINER_IDLE_RELEASE_ENABLED")
     elif reason == "store_unavailable":
         service._snapshot_service.available = False
 

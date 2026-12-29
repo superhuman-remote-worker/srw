@@ -554,3 +554,40 @@ async def test_explicit_approval_id_resolves_only_this_sessions_thread(pg, monke
     assert statuses[other_request] == "pending"
     assert own is not None and own["status"] == "denied"
     assert statuses[own_request] == "denied"
+
+
+@pytest.mark.asyncio
+async def test_a_decision_without_an_id_never_picks_among_several_calls(
+    pg, monkeypatch, caplog
+):
+    """A batch holds several gates open, so "the newest one" may be a call the
+    caller never saw."""
+    thread_id = await _seed_thread(pg, queue_token=1, queue_state="leased")
+    first = await _insert_permission(pg, thread_id, 1)
+    second = await _insert_permission(pg, thread_id, 1)
+    monkeypatch.setattr(persistent_app, "_session", SimpleNamespace(postgres_conn=pg))
+    monkeypatch.setattr(persistent_app._session_identity, "_thread_id", str(thread_id))
+
+    async def statuses():
+        async with pg.acquire() as conn:
+            return dict(
+                await conn.fetch(
+                    "SELECT id, status FROM thread_permission_requests "
+                    "WHERE thread_id = $1",
+                    thread_id,
+                )
+            )
+
+    ambiguous = await persistent_app._resolve_pending_permission("approved")
+    assert ambiguous is None
+    assert await statuses() == {first: "pending", second: "pending"}
+    assert "2 tool calls are waiting" in caplog.text
+
+    await persistent_app._resolve_pending_permission("denied", approval_id=str(second))
+    only_one_left = await persistent_app._resolve_pending_permission("approved")
+    assert only_one_left is not None and only_one_left["id"] == first
+    assert await statuses() == {first: "approved", second: "denied"}
+
+    caplog.clear()
+    assert await persistent_app._resolve_pending_permission("approved") is None
+    assert "waiting" not in caplog.text

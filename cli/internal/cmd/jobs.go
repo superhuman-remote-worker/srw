@@ -2,7 +2,9 @@ package cmd
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -94,20 +96,23 @@ type runFlags struct {
 	autonomy     string
 	phases       bool
 	network      string
+	memory       string
 	lane         string
 	priority     int
 	connectors   []string
 	noConnectors bool
+	key          string
 	wait         bool
 	timeout      time.Duration
 	interval     time.Duration
+	start        startFlags
 }
 
 func (a *App) runCommand() *cobra.Command {
 	var flags runFlags
 	command := &cobra.Command{
 		Use:   "run [TASK]",
-		Short: "Start a job",
+		Short: "Start a job, now or once at a set time",
 		Long: "Start a job with a task. The task is the argument, a file (-f), or standard\n" +
 			"input.\n\n" +
 			"With --wait, srw waits for the job and exits by its outcome, as `srw wait`\n" +
@@ -121,12 +126,24 @@ func (a *App) runCommand() *cobra.Command {
 			"home-allowed (and private and LAN addresses). Without the flag the job gets\n" +
 			"the project's default, then the installation's. Anyone may choose a narrower\n" +
 			"network than the default; only an administrator may choose a wider one.\n\n" +
-			"Starting a job cannot be repeated safely: when the answer is lost (exit 6),\n" +
-			"check `srw get jobs` before starting it again. A Job manifest applied with\n" +
-			"--idempotency-key can be repeated.",
+			"--memory starts the job as somebody: it reads what that memory of the project\n" +
+			"holds and writes down there what it did. srw memory names PROJECT lists them.\n\n" +
+			"--at and --in plan the job instead of starting it: it starts once, at that\n" +
+			"time, and is an ordinary job from then on. --at takes a date and a clock time\n" +
+			"in --timezone, or in the time zone of your account; --in takes a delay such\n" +
+			"as 45m, 3h or 2d. srw prints when it will run. `srw get scheduledjobs` lists\n" +
+			"what is planned and `srw cancel scheduledjob/ID` cancels it.\n\n" +
+			"When the server's answer is lost, srw asks again and gets the job that was\n" +
+			"started, never a second one. A script that may run the same command again\n" +
+			"passes its own --idempotency-key: the same command with the same key gets\n" +
+			"the same job. With a server too old for keys srw does not ask again (exit\n" +
+			"6); check `srw get jobs` before starting the job again.",
 		Example: "  srw run \"Summarise the open issues\" --expert scholar\n" +
 			"  srw run -f task.md -p website --autonomy full --wait --timeout 2h\n" +
-			"  git diff | srw run --expert reviewer --wait",
+			"  git diff | srw run --expert reviewer --wait\n" +
+			"  srw run -f report.md --at 2027-01-15T15:00 --timezone Europe/Berlin\n" +
+			"  srw run \"Check the deployment again\" --in 3h\n" +
+			"  srw run -f task.md --idempotency-key \"$CI_PIPELINE_ID\"",
 		Args: func(command *cobra.Command, args []string) error {
 			if len(args) > 1 {
 				return exit.Usagef("%s takes one task; quote it", command.CommandPath())
@@ -144,11 +161,16 @@ func (a *App) runCommand() *cobra.Command {
 	f.StringVar(&flags.model, "model", "", "Model for this job")
 	f.StringVar(&flags.autonomy, "autonomy", "", "When the job stops for a person: "+strings.Join(autonomyLevels, ", "))
 	f.BoolVar(&flags.phases, "phases", false, "Plan the job in phases (for long work); --phases=false works on the task directly")
+	f.StringVar(&flags.memory, "memory", "", "The project's memory the job starts with, by name or id: it goes on as that one")
 	f.StringVar(&flags.network, "network", "", "Network of the job's workspace: no-internet, internet-only or home-allowed")
 	f.StringVar(&flags.lane, "lane", "", "Execution lane: pinned or stateless")
 	f.IntVar(&flags.priority, "priority", 5, "Priority, 0 to 10")
 	f.StringArrayVar(&flags.connectors, "connector", nil, "Connector to attach, by id (repeatable); replaces the defaults")
 	f.BoolVar(&flags.noConnectors, "no-connectors", false, "Attach no connector")
+	f.StringVar(&flags.key, "idempotency-key", "", "Repeating the command with the same key gets the same job instead of a second one (default: a new key per run)")
+	f.StringVar(&flags.start.at, "at", "", "Start the job once at this date and clock time, for example 2027-01-15T15:00")
+	f.StringVar(&flags.start.in, "in", "", "Start the job once after this delay, for example 45m, 3h or 2d")
+	f.StringVar(&flags.start.timezone, "timezone", "", "Time zone of --at, for example Europe/Berlin (default: your account's)")
 	f.BoolVar(&flags.wait, "wait", false, "Wait for the job and exit by its outcome")
 	f.DurationVar(&flags.timeout, "timeout", 0, "With --wait: give up after this long (0: never), for example 90m")
 	f.DurationVar(&flags.interval, "interval", 0, "With --wait: ask at this fixed interval instead of backing off")
@@ -175,8 +197,14 @@ func (a *App) run(command *cobra.Command, args []string, flags runFlags) error {
 	if flags.noConnectors && len(flags.connectors) > 0 {
 		return exit.Usagef("give --connector or --no-connectors, not both")
 	}
+	if err := flags.start.check(changed, flags.wait); err != nil {
+		return err
+	}
 	if !flags.wait && (changed("timeout") || changed("interval")) {
 		return exit.Usagef("--timeout and --interval belong to --wait")
+	}
+	if changed("idempotency-key") && (flags.key == "" || utf8.RuneCountInString(flags.key) > 128) {
+		return exit.Usagef("an idempotency key has 1 to 128 characters")
 	}
 	task, err := a.readTask(args, flags.file)
 	if err != nil {
@@ -229,6 +257,9 @@ func (a *App) run(command *cobra.Command, args []string, flags runFlags) error {
 	if changed("network") {
 		body["network_tier"] = flags.network
 	}
+	if changed("memory") {
+		body["memory"] = flags.memory
+	}
 	switch {
 	case flags.noConnectors:
 		body["datasource_ids"] = []string{}
@@ -238,13 +269,20 @@ func (a *App) run(command *cobra.Command, args []string, flags runFlags) error {
 		// What the Cockpit's form preselects.
 		body["use_datasource_defaults"] = true
 	}
-	request := api.Request{Method: routes.JobCreate.Method, Path: routes.JobCreate.Path, Body: body, Known: true}
-	response, err := client.Send(ctx, request)
-	if err != nil {
-		var coded *exit.Error
-		if errors.As(err, &coded) && coded.Code == exit.Unknown {
-			coded.Hint = "the job may have started; look at `srw get jobs` before starting it again"
+	key := flags.key
+	if key == "" {
+		if key, err = newIdempotencyKey(); err != nil {
+			return err
 		}
+	}
+	if flags.start.given() {
+		return a.planJob(ctx, client, format, body, key, flags.start)
+	}
+	body["idempotency_key"] = key
+	response, err := a.createWithKey(ctx, client, creation{
+		route: routes.JobCreate, body: body, key: key, what: "the job may have started", list: "srw get jobs",
+	})
+	if err != nil {
 		return err
 	}
 	var created struct {
@@ -273,6 +311,69 @@ func (a *App) run(command *cobra.Command, args []string, flags runFlags) error {
 		return nil
 	}
 	return a.wait(ctx, client, created.ID, waitFlags{timeout: flags.timeout, interval: flags.interval, answered: true}, format != output.Default)
+}
+
+// createPauses are the waits before a creation whose answer was lost is asked
+// for again; there are as many further tries.
+var createPauses = []time.Duration{2 * time.Second, 5 * time.Second, 10 * time.Second, 20 * time.Second}
+
+// creation is a request that makes a job, or plans one, with its key.
+type creation struct {
+	route routes.Route
+	body  map[string]any
+	key   string
+	// what may have happened when the answer is lost, and the command that
+	// shows whether it did.
+	what, list string
+	// alwaysKeyed: every server that has the route takes a key.
+	alwaysKeyed bool
+}
+
+// createWithKey sends the creation. When the answer is lost, the job may be there
+// all the same: the server commits it first and sets up its repository after,
+// which on a loaded server has taken longer than the client waits. The same
+// request with the same key then gets that job. A server that does not know
+// keys would start a second one, so it is asked first.
+func (a *App) createWithKey(ctx context.Context, client *api.Client, wanted creation) (*api.Response, error) {
+	request := api.Request{Method: wanted.route.Method, Path: wanted.route.Path, Body: wanted.body, Known: true}
+	response, err := client.Send(ctx, request)
+	var lost *exit.Error
+	if err == nil || !errors.As(err, &lost) || lost.Code != exit.Unknown {
+		return response, err
+	}
+	for try, pause := range createPauses {
+		if try == 0 {
+			fmt.Fprintf(a.Err, "The answer did not arrive (%s). Asking again for the job.\n", lost.Message)
+		}
+		if err := a.sleep(ctx, pause); err != nil {
+			return nil, err
+		}
+		if !wanted.alwaysKeyed {
+			info, err := a.serverVersion(ctx, client)
+			if err != nil {
+				continue
+			}
+			if info == nil || !info.JobIdempotencyKey {
+				lost.Hint = fmt.Sprintf("%s; look at `%s` before starting it again", wanted.what, wanted.list)
+				return nil, lost
+			}
+		}
+		response, err := client.Send(ctx, request)
+		var again *exit.Error
+		if err == nil || !errors.As(err, &again) || (again.Code != exit.Unknown && !again.Away) {
+			return response, err
+		}
+	}
+	lost.Hint = fmt.Sprintf("%s; run the same command with --idempotency-key %s to get it, or look at `%s`", wanted.what, wanted.key, wanted.list)
+	return nil, lost
+}
+
+func newIdempotencyKey() (string, error) {
+	random := make([]byte, 16)
+	if _, err := rand.Read(random); err != nil {
+		return "", err
+	}
+	return "srw-" + hex.EncodeToString(random), nil
 }
 
 // expertReference turns what was typed after --expert into what the server
@@ -551,12 +652,29 @@ func (a *App) waitVerdict(id string, seen *progress, flags waitFlags, quiet bool
 	return false, nil
 }
 
+// refusesResume says why the server refuses to resume a held job; empty for a
+// hold that a resume lifts.
+func refusesResume(heldBy string) string {
+	switch heldBy {
+	case "completion_report_parked":
+		return "the server could not process its last report; an administrator has to release it"
+	case "worker_execution_outcome_unknown":
+		return "nobody knows whether its last command finished, so it can't be resumed"
+	}
+	return ""
+}
+
 func waitingFor(id string, seen *progress) string {
 	switch seen.Status {
 	case "pending_review":
 		return fmt.Sprintf("the job stopped for review; approve it with `srw approve job/%s`, or send it back with `srw resume job/%s --feedback …`", id, id)
 	case "waiting_for_reply":
 		return "the job waits for a reply; answer it in the Cockpit"
+	}
+	if seen.HeldBy != nil {
+		if why := refusesResume(*seen.HeldBy); why != "" {
+			return "the job is paused: " + why
+		}
 	}
 	return fmt.Sprintf("the job is paused and waits for someone; continue it with `srw resume job/%s`", id)
 }
@@ -579,6 +697,7 @@ func (a *App) sleep(ctx context.Context, pause time.Duration) error {
 // lifecycleCommand builds cancel, pause, resume and approve.
 func (a *App) lifecycleCommand(verb, short, long string, route routes.Route, textFlag, bodyKey, textHelp string) *cobra.Command {
 	var text string
+	var discardFiles bool
 	command := &cobra.Command{
 		Use:   verb + " JOB",
 		Short: short,
@@ -593,17 +712,25 @@ func (a *App) lifecycleCommand(verb, short, long string, route routes.Route, tex
 			if err != nil {
 				return err
 			}
+			if before, after, found := strings.Cut(args[0], "/"); verb == "cancel" && found && kindOf(before) == scheduledJob {
+				return a.cancelScheduledJob(command.Context(), client, format, after)
+			}
 			id, err := a.jobID(command.Context(), client, args[0])
 			if err != nil {
 				return err
 			}
 			request := api.Request{Method: route.Method, Path: jobPath(route, id), Known: true}
+			body := map[string]any{}
 			if bodyKey != "" && text != "" {
-				request.Body = map[string]string{bodyKey: text}
-			} else if route.Method == http.MethodPost {
-				request.Body = map[string]string{}
+				body[bodyKey] = text
 			}
-			if verb == "cancel" {
+			if discardFiles {
+				body["discard_unsaved_files"] = true
+			}
+			if route.Method == http.MethodPost || len(body) > 0 {
+				request.Body = body
+			}
+			if verb == "cancel" || discardFiles {
 				request.Timeout = api.TeardownTimeout
 			}
 			response, err := client.Send(command.Context(), request)
@@ -639,6 +766,9 @@ func (a *App) lifecycleCommand(verb, short, long string, route routes.Route, tex
 	}
 	if textFlag != "" {
 		command.Flags().StringVar(&text, textFlag, "", textHelp)
+	}
+	if verb == "resume" {
+		command.Flags().BoolVar(&discardFiles, "discard-unsaved-files", false, "Delete the kept workspace of a finished job whose files could not be saved, and start again from Git")
 	}
 	return command
 }
@@ -705,19 +835,25 @@ func (a *App) reviewAgain(ctx context.Context, client *api.Client, request api.R
 }
 
 // stillReleasing adds what to do to the server's 503 for a job whose
-// workspace it has not finished releasing.
+// workspace it has not finished releasing, and to its refusal to resume a job
+// whose files are only in its kept workspace.
 func stillReleasing(err error, verb, id string) error {
 	var failure *exit.Error
 	if errors.As(err, &failure) && failure.Status == http.StatusServiceUnavailable && failure.Hint == "" {
 		failure.Hint = fmt.Sprintf("the server may still be releasing the job's workspace; look at `srw get job/%s`, then run `srw %s` again", id, verb)
+	}
+	if errors.As(err, &failure) && failure.ErrCode == "workspace_files_not_saved" && failure.Hint == "" {
+		failure.Hint = fmt.Sprintf("to go on without these files, which are lost then: srw resume job/%s --discard-unsaved-files", id)
 	}
 	return err
 }
 
 func (a *App) lifecycleCommands() []*cobra.Command {
 	return []*cobra.Command{
-		a.lifecycleCommand("cancel", "Cancel a job",
+		a.lifecycleCommand("cancel", "Cancel a job, or one that is planned",
 			"Cancel a job. It ends as cancelled.\n\n"+
+				"`srw cancel scheduledjob/ID` cancels a job that is planned for later (srw run\n"+
+				"--at, --in): it does not start. It also clears away one that could not start.\n\n"+
 				"The server releases the job's workspace before it answers, which can take a\n"+
 				"while. If it answers with an error although the job did end cancelled, srw\n"+
 				"says so and exits 0.",
@@ -726,11 +862,19 @@ func (a *App) lifecycleCommands() []*cobra.Command {
 			"Pause a job that is running. It stays paused until someone resumes it.", routes.JobPause, "", "", ""),
 		a.lifecycleCommand("resume", "Continue a job, optionally with feedback",
 			"Continue a paused or failed job. On a job that stopped for review, resume\n"+
-				"sends it back to work; say what to change with --feedback. On a job that is\n"+
-				"running, resume interrupts it and queues it again.\n\n"+
+				"sends it back to work and needs --feedback to say what to change; to accept\n"+
+				"the work as it is, use srw approve. On a job that is running, resume\n"+
+				"interrupts it and queues it again.\n\n"+
 				"A job shows that it stopped for review a moment before the server has\n"+
 				"finished stopping it. A resume in that moment is refused as a conflict; srw\n"+
-				"sends it again for up to 20 seconds while the job still waits for review.",
+				"sends it again for up to 20 seconds while the job still waits for review.\n\n"+
+				"A job that has just failed or was cancelled can be resumed once the server has\n"+
+				"cleaned up its workspace. Until then resume is refused as a conflict; run it\n"+
+				"again a minute later.\n\n"+
+				"A failed or cancelled job whose files could not be saved keeps its workspace,\n"+
+				"and resume is refused until they are saved. The job's IDE can open them then;\n"+
+				"the resumed job itself starts again from its Git repository.\n"+
+				"--discard-unsaved-files gives them up: they are lost for good.",
 			routes.JobResume, "feedback", "feedback", "What the job should do differently"),
 		a.lifecycleCommand("approve", "Approve a job that stopped for review",
 			"Approve a job that stopped for a person. A job that stopped at the end of its\n"+
@@ -827,12 +971,12 @@ func isNotFound(err error) bool {
 	return errors.As(err, &failure) && failure.Code == exit.NotFound
 }
 
-// stillPruning recognises the API's 500 for a stateless job whose workspace
+// stillPruning recognises an older API's 500 for a stateless job whose workspace
 // recovery is not settled yet: "strict checkpoint prune blocked by workspace
 // recovery authority" (or "by legacy workspace recovery"). It comes for about
 // 15 seconds after such a job ends (measured on k3d), deletes nothing, and
-// passes by itself. The server should answer 503 for it, as it does for the
-// pinned lane; until it does, delete job treats it the same way.
+// passes by itself. A current server answers 503 for it, as it does for the
+// pinned lane; delete job treats both the same way.
 func stillPruning(failure *exit.Error) bool {
 	return failure.Status == http.StatusInternalServerError &&
 		strings.HasPrefix(failure.Message, "strict checkpoint prune blocked by")
@@ -862,9 +1006,12 @@ func (a *App) getJobs(ctx context.Context, client *api.Client, to string, format
 		}
 		rows := decodeRows([]json.RawMessage{response.Body})
 		if format == output.Default {
-			// The detail names neither the expert nor the project; the
-			// list row does.
+			// The detail does not name the project; the list row does. The
+			// detail names an inline expert the list cannot.
 			if listed := a.jobListRow(ctx, client, id); listed != nil {
+				if name := rows[0].text("expert_display_name"); name != "" {
+					listed.fields["expert_display_name"] = name
+				}
 				rows = []row{*listed}
 			}
 		}
@@ -973,9 +1120,20 @@ func (a *App) presentJobs(rows []row) {
 			}
 		}
 		if job.text("expert_display_name") == "" {
-			job.fields["expert_display_name"] = job.text("config_name")
+			job.fields["expert_display_name"] = configExpert(job.text("config_name"))
 		}
 	}
+}
+
+// configExpert is the bundled expert a job's config_name names. A job whose
+// expert is not a bundled one stores the framework root its configuration
+// extends, which names no expert; the Cockpit leaves the same names out.
+func configExpert(name string) string {
+	switch name {
+	case "worker_base", "session_base", "subagent_base", "expert_base", "default", "defaults":
+		return ""
+	}
+	return name
 }
 
 func ago(elapsed time.Duration) string {
@@ -1100,24 +1258,48 @@ func (a *App) describeJob(ctx context.Context, typed string) error {
 		fmt.Fprintf(table, "State:\t%s\n", line)
 	}
 	if held := text(seen, "held_by"); held != "" {
-		fmt.Fprintf(table, "Held by:\t%s (continues only with `srw resume job/%s`)\n", held, id)
+		how := refusesResume(held)
+		if how == "" {
+			how = "continues only with `srw resume job/" + id + "`"
+		}
+		fmt.Fprintf(table, "Held by:\t%s (%s)\n", held, how)
 	}
 	// Left out when the server does not say (an older job, another harness).
 	if phases, known := job["phases"].(bool); known {
 		fmt.Fprintf(table, "Plans in phases:\t%s\n", map[bool]string{true: "yes", false: "no"}[phases])
 	}
+	if memory, ok := job["memory"].(map[string]any); ok {
+		name := clean(text(memory, "name"))
+		if deleted, _ := memory["deleted"].(bool); deleted {
+			name += " (deleted)"
+		}
+		fmt.Fprintf(table, "Memory:\t%s\n", name)
+	}
 	// Left out for a job from before jobs had a network of their own.
 	if tier := text(job, "network_tier"); tier != "" {
 		fmt.Fprintf(table, "Network:\t%s\n", networkLine(tier, text(job, "network_tier_source")))
 	}
-	expert, project := text(job, "config_name"), text(job, "project_id")
+	if creation, ok := job["workspace_creation"].(map[string]any); ok {
+		fmt.Fprintf(table, "Workspace:\t%s\n", workspaceStartLine(creation, id))
+	}
+	if workspace, ok := job["workspace_lifecycle"].(map[string]any); ok && workspace["state"] == "unsaved" {
+		fmt.Fprintf(table, "Workspace:\t%s\n", unsavedWorkspaceLine(workspace))
+	}
+	// Until when the saved files of a finished job are kept.
+	if until := text(job, "snapshot_kept_until"); until != "" {
+		fmt.Fprintf(table, "Files kept until:\t%s\n", until)
+	}
+	expert, project := text(job, "expert_display_name"), text(job, "project_id")
 	if listed := a.jobListRow(ctx, client, id); listed != nil {
-		if name := listed.text("expert_display_name"); name != "" {
-			expert = name
+		if expert == "" {
+			expert = listed.text("expert_display_name")
 		}
 		if name := listed.text("project_name"); name != "" {
 			project = name + " (" + project + ")"
 		}
+	}
+	if expert == "" {
+		expert = configExpert(text(job, "config_name"))
 	}
 	for _, field := range [][2]string{{"Expert", expert}, {"Lane", text(job, "execution_lane")}, {"Project", project}, {"Created", text(job, "created_at")}, {"Error", text(job, "error_message")}} {
 		if field[1] != "" {
@@ -1129,6 +1311,12 @@ func (a *App) describeJob(ctx context.Context, typed string) error {
 	}
 	if task := strings.TrimSpace(text(job, "description")); task != "" {
 		fmt.Fprintf(a.Out, "\nTask:\n%s\n", indent(task))
+	}
+	if items := todoItems(seen["tasks"]); len(items) > 0 {
+		fmt.Fprintf(a.Out, "\nThe agent's task list:\n")
+		for _, item := range items {
+			fmt.Fprintf(a.Out, "  [%s] %s\n", item[0], item[1])
+		}
 	}
 	if items := todoItems(todos["current"]); len(items) > 0 {
 		fmt.Fprintf(a.Out, "\nTo-dos:\n")
@@ -1142,7 +1330,7 @@ func (a *App) describeJob(ctx context.Context, typed string) error {
 	// A finished job's report repeats what it handed over; print it once.
 	if frozen != nil && (report == nil || report["report"] == nil) {
 		fmt.Fprintf(a.Out, "\nHanded over when it stopped:\n")
-		printFields(a.Out, frozen, "summary", "deliverables", "confidence", "notes", "type", "reason")
+		printFields(a.Out, frozen, "task_status", "summary", "deliverables", "confidence", "notes", "type", "reason")
 	}
 	if report != nil {
 		if body := report["report"]; body != nil {
@@ -1155,6 +1343,53 @@ func (a *App) describeJob(ctx context.Context, typed string) error {
 		}
 	}
 	return nil
+}
+
+// startTimeouts are the reasons of a workspace start that ran out of time.
+// The server replaces such a workspace by itself for a while; after that a
+// resume does. A new start does not help against any other reason.
+var startTimeouts = map[string]string{
+	"pull_deadline":      "its image was not pulled in time",
+	"readiness_deadline": "it was not ready in time",
+	"ssh_deadline":       "its SSH check was not finished in time",
+}
+
+// workspaceStartLine says where the start of a job's workspace is (the
+// server's workspace_creation), and who has to act when it stopped.
+func workspaceStartLine(creation map[string]any, id string) string {
+	state, _ := creation["state"].(string)
+	reason, _ := creation["reason_code"].(string)
+	if state != "attention" {
+		return dash(state) + " (" + dash(reason) + ")"
+	}
+	timeout, late := startTimeouts[reason]
+	if !late {
+		return "did not start (" + dash(reason) + "); a new start would fail the same way"
+	}
+	line := "did not start: " + timeout + " (" + reason + "); "
+	if left, _ := creation["automatic_retries_left"].(float64); left > 0 {
+		return line + "SRW starts it again by itself"
+	}
+	return line + "start it again with `srw resume job/" + id + "`"
+}
+
+// unsavedWorkspaceLine says that a finished job's files are only in its
+// workspace, and for how long (the server's workspace_lifecycle).
+func unsavedWorkspaceLine(workspace map[string]any) string {
+	reason, _ := workspace["reason_code"].(string)
+	if reason == "volume_being_deleted" {
+		return "being deleted before its files were saved"
+	}
+	line := "kept, its files could not be saved (" + dash(reason) + ")"
+	if until, _ := workspace["kept_until"].(string); until != "" {
+		line += "; deleted at " + until
+	} else {
+		line += "; deleted with the job"
+	}
+	if next, _ := workspace["next_retry_at"].(string); next != "" {
+		line += "; next try to save them at " + next
+	}
+	return line
 }
 
 // The Cockpit's names for the networks, and for where a job's network came
@@ -1559,9 +1794,9 @@ func (a *App) filesCommand() *cobra.Command {
 	var recursive bool
 	command := &cobra.Command{
 		Use:   "files JOB [PATH]",
-		Short: "List the files a job pushed",
-		Long: "List the files in a job's repository. This is what the job pushed last, not\n" +
-			"its live workspace: a running job's newest files appear after its next push.",
+		Short: "List a job's files",
+		Long: "List a job's files. Virtual jobs show their current stored files.\n" +
+			"Jobs with Git show the files from their last push.",
 		Example: "  srw files job/0b5c2f6e\n  srw files 0b5c2f6e output --recursive",
 		Args: func(command *cobra.Command, args []string) error {
 			if len(args) < 1 || len(args) > 2 {
@@ -1620,7 +1855,7 @@ func (a *App) filesCommand() *cobra.Command {
 				return output.Document(a.Out, format, raw)
 			}
 			if len(all) == 0 {
-				fmt.Fprintln(a.Err, "No files. A job's files appear after its first push.")
+				fmt.Fprintln(a.Err, "No files here yet.")
 				return nil
 			}
 			table := a.table()
@@ -1642,10 +1877,10 @@ func (a *App) filesCommand() *cobra.Command {
 func (a *App) cpCommand() *cobra.Command {
 	return &cobra.Command{
 		Use:   "cp JOB:PATH (DEST | -)",
-		Short: "Copy a file a job pushed to this machine",
-		Long: "Copy one file from a job's repository to a local file, or to standard output\n" +
-			"with -. Like `srw files`, it reads what the job pushed last.\n\n" +
-			"Files above 10 MiB are not served by this route yet.",
+		Short: "Copy a job file to this machine",
+		Long: "Copy one job file to a local file, or to standard output with -.\n" +
+			"Virtual jobs show current stored files (up to 50 MiB). Jobs with Git\n" +
+			"show their last push; their file size limit is 10 MiB.",
 		Example: "  srw cp job/0b5c2f6e:output/report.md report.md\n  srw cp 0b5c2f6e:output/report.md - | less",
 		Args:    exactArgs(2, "a source as job/<id>:<path> and a destination (a file, a directory or -)"),
 		RunE: func(command *cobra.Command, args []string) error {

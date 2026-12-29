@@ -1,64 +1,307 @@
 ---
 title: Models
-description: The four model roles SRW needs before jobs and sessions can start, why embeddings must be 4096-dimensional, and the one-key OpenRouter setup.
+description: Start SRW with a subscription or one provider key, choose chat and auxiliary defaults, add embedding and rerank models for memory recall, and search in pictures.
 ---
 
 # Models
 
-SRW keeps its models in a catalog in its database. Each catalog row names a
-model, the provider or endpoint that serves it, and the roles (capabilities) it
-fills. Until four roles each have an enabled model and a default, SRW refuses
-to create jobs and sessions: `POST /api/jobs` and `POST /api/persistent/threads`
-answer `503` with `system_not_ready`, and the Cockpit shows what is missing.
+**One model with tool calling can run jobs and sessions.** Give it both the
+`chat` and `auxiliary` roles. SRW stores models in a catalog and chooses a
+default for each of those roles when you add the first eligible model.
 
-The shortest way to satisfy all four is one [OpenRouter](https://openrouter.ai)
-API key. The local development overlay ships with that setup. You only paste the
-key.
+## Start with one model
 
-## The four required roles
+Choose a source in the Cockpit as an administrator.
+
+- **AI subscription.** In **Settings → AI Subscriptions**, connect an account.
+  Open **Settings → Models → Catalog**, choose **Subscription proxy** and
+  select **Discover available models**. Check one supported chat model and
+  select **Add selected**. Importing it assigns both roles and keeps the
+  protocol the account needs.
+- **Provider key.** In **Settings → Models → Providers**, save a provider key,
+  for example [OpenRouter](#one-openrouter-key). Choose a model with tool
+  calling from the list or add it in **Catalog**. Select both `chat` and
+  `auxiliary`. A key by itself does not select a model.
+- **Your own server.** Add an OpenAI-compatible endpoint in **Providers**,
+  then add its model in **Catalog** with the same two roles. See
+  [Fully self-hosted models](#fully-self-hosted-models).
+
+Check **Models → Defaults** for **Chat** and **Auxiliary**. Start a session,
+send a message, then send a follow-up. Conversation history works without
+vector models.
+
+SRW checks for a provider, enabled models and default pins for the required
+roles, plus application default experts for jobs and sessions. SRW seeds
+both experts at startup. When setup is incomplete, the Cockpit lists the
+missing steps and `POST /api/jobs` and `POST /api/persistent/threads` return
+`503` with `system_not_ready`.
+
+## Model roles
 
 | Role | What SRW uses it for | What the model must do |
 | --- | --- | --- |
 | `chat` | The model an expert works with in jobs and sessions: the conversation, tool calls and code. | Any chat model with tool calling. |
 | `auxiliary` | Background work on its own budget: extracting memories, curating knowledge, naming sessions, and summarizing a conversation that has grown too long. If a separate auxiliary model is unreachable, SRW falls back to the main model. | Any chat model. The same row can serve `chat` and `auxiliary`. |
-| `embedding` | Vectors for memory recall, knowledge-base search and citations. | Return exactly 4096-dimensional vectors (see below). |
+| `embedding` | Vectors for memory recall, knowledge-base search and citations. | Return vectors with 1 to 4,096 numbers (see below). |
 | `rerank` | Reorders recalled memories by relevance before they reach the model. | Serve a Cohere-shaped `POST <base_url>/rerank` that takes `{model, query, documents}` and returns `results[].index` and `results[].relevance_score`. |
+| `media_embedding` (optional) | [Picture search](#search-in-pictures) in knowledge bases. | Read a picture and a question into the same vector space. May share a row with `embedding` only. |
 
-Rerank is required for the same reason embedding is. The memory pipeline always
-runs the reranker, and a reranker that cannot reach its endpoint fails every
-turn. SRW therefore refuses to start work without one. The same check also
-wants an application default expert for jobs and one for sessions. SRW seeds
-both at startup.
+### What changes when you add vector models
 
-Other roles are optional:
+| Available models beyond chat and auxiliary | What to expect |
+| --- | --- |
+| Neither vector model, or only rerank | Memory recall and semantic search are off. Text search remains available where supported, including in indexed knowledge bases. |
+| Embedding only | Knowledge bases and citations can use vectors. Memory recall and extraction stay off. |
+| Embedding and rerank | Memory recall, extraction and reranking can run when enabled by the expert. |
 
-- `vision` describes images. Without a vision model, SRW uses the chat model
-  (the `llm.fallback_optional_capabilities_to_chat` setting, on by default).
+In **Settings → Models**, add the missing role to enable its features.
+SRW checks the selected models when dispatching work. A workload with
+`memory.required: true` still needs both vector roles. A configured model
+whose endpoint fails can still cause an error.
+
+For a strict installation, the system setting
+`llm.fallback_optional_capabilities_to_chat` set to `false` keeps all four
+roles and their default pins mandatory. It also disables the vision fallback.
+SRW never uses a chat model as a substitute for embedding or rerank.
+
+### Other optional roles
+
+- `vision` describes images. Configure this role for tools that need a separate
+  vision model. A chat model that can see images can also read them directly.
 - `whisper` (speech to text) and `tts` (read aloud). The audio features stay off
-  until these exist.
+  until these exist. At an ElevenLabs endpoint, **Discover available models**
+  lists the account's models that speak, plus their speech recognition, and adds
+  all or some of them. A recognition added this way is offered only where a
+  voice is put together: dictation does not speak ElevenLabs' format.
+- `live_voice` and `live_voice_fallback` are the voice that live jobs speak with
+  when nobody chose one, and the backup voice that goes on when a voice fails. Each
+  is a live voice model or a stored voice
+  ([When a voice fails](api.md#when-a-voice-fails)). Set neither and every line keeps
+  the voice of its own model.
 - `search` and `fetch` are web research providers, not language models. The
   chart registers the bundled SearXNG (and Crawl4AI, when enabled) by itself.
+  **Test** on those two asks the service's own health route. It does not cover
+  hosted services such as Tavily or ElevenLabs.
+- `image_generation` is the model behind the agents' `generate_image` tool.
+  Pin it on the **Defaults** tab. Without it, or without a model that
+  can look at the result (a chat model that sees images, or a `vision` model),
+  agents have no image tool. An image model from an OpenAI or Gemini key makes
+  the size, quality and number of images an agent asks for, and each job or
+  Session may make 20 of them (**Paid images per job or Session**; 0 switches
+  the cap off). An image model through an AI subscription spends the
+  subscription's shared quota instead and stops at the **Subscription
+  threshold** (80 % by default), so chat keeps the rest. ChatGPT then decides
+  more than the agent does:
+  - The size sets only the shape. SRW writes the shape into the prompt, and
+    each shape comes at a fixed size of about 1 to 1.6 megapixels, for example
+    1024×1536 for 2:3 and 1672×941 for 16:9.
+  - Quality has no effect.
+  - Each request makes one image. SRW sends one request per image, and one
+    tool call makes at most two.
+  - Every subscription image model draws with the same model, which the reply
+    names (`gpt-image-2-codex`).
 
-## Why embeddings must be 4096-dimensional
+  The tool tells the agent what came back next to what it asked for, and each
+  image's provenance file records the model that drew it. Use a key-based image
+  model when exact sizes or many images matter.
 
-Every vector column in SRW's vector database is `vector(4096)`. This covers
-memories, knowledge-base chunks and citation sources. A model that returns any
-other size cannot be stored or searched. When SRW sees the first wrong-sized
-vector, it logs `EMBEDDING DIMENSION MISMATCH` and switches dense search off.
-This keeps every write from failing on its own.
+## Choosing an embedding model
 
-SRW does not send a `dimensions` parameter. The model must return 4096 values
-by default. An installation cannot change the column size today.
+Choose a model that returns **1 to 4,096 numbers** per text without a
+`dimensions` parameter. For example, Qwen3 Embedding 8B returns 4,096 and
+OpenAI's `text-embedding-3-large` returns 3,072. SRW fills shorter vectors
+with zeros. This preserves cosine similarity and uses the same storage space.
+A small model generally finds relevant notes less well than a large one.
 
-- `qwen/qwen3-embedding-8b` (Qwen3 Embedding 8B) returns 4096 dimensions. It is
-  the model SRW is configured and tested with.
-- OpenAI's `text-embedding-3-large` returns at most 3072. It cannot be used,
-  either directly or through OpenRouter.
+In **Admin → Models**, use **Test** on the model row. Testing it or setting it
+as the default sends a short text (or the picture test below) and saves the vector
+length. SRW refuses more than 4,096 numbers. If the server is offline, you can
+still set the default. SRW keeps the saved length or assumes 4,096 if the row
+has none. Test again when the server is ready. A Helm seed can give the length
+in advance with `params: {embedding: {dimensions: 768}}` on the model row.
 
-Choose the embedding model before you store data. SRW stamps each vector with
-the embedding profile (model and endpoint) that produced it. Vectors from
-different models are not comparable, so switching models later means
-re-embedding what is already stored.
+Under **Text instructions**, **Model default** picks a recipe by the name
+sent to the server.
+Qwen3 Embedding adds instructions to questions. EmbeddingGemma and Gemini
+Embedding 2 use different instructions for questions and stored text.
+Qwen3-VL-Embedding uses a system message with the `messages` request format.
+If the server uses an alias, select the instructions yourself. The catalog
+field `params_json.embedding.recipe` takes `qwen3`, `gemma`, `qwen3-vl` or
+`none`. Omit it for **Model default**.
+
+**Update SRW first. Change the model only after all agents run the new
+version.** SRW records which model and settings produced the vectors for
+notes, pictures and citation sources. A change of text model, endpoint,
+length, request format or stored-text recipe makes SRW build new note
+vectors in the background. Until then, notes can still be found by their
+words. A change to the question alone costs no new vectors, so existing
+Qwen3 Embedding installations keep their index.
+
+To estimate the work before switching, admins can call
+`GET /api/admin/providers/embedding/impact?model_id=…`. The response counts
+notes with a different stamp (`notes`), the number of knowledge bases they
+belong to (`knowledge_bases`) and notes already queued (`waiting`).
+
+Register a citation source again to update its vectors for that job. Older
+citation vectors without a stamp are searchable only with models that return
+4,096 numbers before padding.
+
+## Search in pictures
+
+Search for **a bike with a yellow basket** and you can find `IMG_2041.jpg`
+even if no note describes it. A picture model turns both the picture and
+the question into lists of numbers called vectors. SRW compares them and
+shows the closest matches alongside files found by name or link label.
+
+The choice in **Admin → Models → Defaults → Search in notes and pictures**
+applies to the whole installation.
+
+- **Text only** is the starting setting. Files are still searchable by name,
+  folder and link label. Adding a picture model to the catalog leaves this
+  setting alone.
+- **One model for text, one for pictures** is a good starting point if you
+  already search notes. Keep the text model and its vectors. Choose a second
+  model for pictures.
+- **One model for everything** runs both searches on one server with one
+  catalog row. A combined search needs only one question vector. A small
+  shared model can miss notes a larger text model would find.
+
+**Check where the data goes before saving.** SRW sends the picture model
+a copy of each eligible picture in every project's knowledge base, even
+pictures no note links to. It sends one JPEG at a time, at most 1,024 pixels
+on the long side, without metadata or a link label. The text model receives
+sections of notes. A search by meaning sends the question to the model for
+each part searched. With a hosted model, that data leaves your network.
+
+SRW searches **JPEG, PNG, GIF and WebP** by content, using the first frame
+of an animation. You can find other files, including HEIC, SVG and PDF, by
+name, folder or link label. Connected knowledge bases have note search only.
+
+### Without a graphics card
+
+Run [EmbeddingGemma 2](https://huggingface.co/ggml-org/embeddinggemma-2-GGUF)
+with llama.cpp. On eight processor threads we measured about **2 seconds
+per picture**, **1.6 GB** peak memory and **half a second per section** of
+a note. At that rate, allow about half an hour for 1,000 pictures. We tested
+llama.cpp build `b13741` in a container with Q8 files supplied by path.
+These commands use the same settings and fetch the files with `-hf`.
+
+```bash
+llama-server -hf ggml-org/embeddinggemma-2-GGUF --embeddings --image-min-tokens 280 --image-max-tokens 280 -c 8192 -b 2048 -ub 2048
+```
+
+With the [llama.cpp server image](https://github.com/ggml-org/llama.cpp/blob/master/docs/docker.md)
+you can run it on the local machine with Docker.
+
+```bash
+docker run --rm -p 127.0.0.1:8080:8080 ghcr.io/ggml-org/llama.cpp:server -hf ggml-org/embeddinggemma-2-GGUF --embeddings --image-min-tokens 280 --image-max-tokens 280 -c 8192 -b 2048 -ub 2048 --host 0.0.0.0
+```
+
+**Never run EmbeddingGemma 2 in float16.** [Google's model card](https://huggingface.co/google/embeddinggemma-2)
+warns that the server can return unusable or inaccurate vectors without an error.
+
+### With a graphics card or a provider key
+
+The vLLM and OpenRouter instructions come from the makers' documentation.
+We have not tested these two server setups with SRW.
+
+- **Graphics card.** You can also run EmbeddingGemma 2 on the card. For
+  screenshots or scanned pages, try `Qwen/Qwen3-VL-Embedding-2B` or the 8B
+  model on [vLLM 0.32 or later](https://docs.vllm.ai/en/v0.32.0/models/pooling_models/embed/).
+  Start the model in [pooling mode](https://docs.vllm.ai/en/v0.32.0/models/pooling_models/)
+  with `--runner pooling`. Choose **messages** in SRW for vLLM.
+  SRW sends one conversation per picture,
+  question or section, including when this is the text model.
+  The [Qwen3-VL recipe](https://huggingface.co/Qwen/Qwen3-VL-Embedding-8B)
+  starts each with “Represent the user's input.”
+- **Provider key.** In **Admin → Models → Providers → Provider API Keys**,
+  choose **OpenRouter**, paste the key and select **Save Key**. Choose an
+  embedding model that accepts pictures, for example
+  [Gemini Embedding 2](https://openrouter.ai/google/gemini-embedding-2)
+  (`google/gemini-embedding-2`). Keep **content**. Check the provider's
+  charges and data policy before enabling it. [OpenRouter's examples](https://openrouter.ai/docs/api_reference/embeddings)
+  use picture URLs. SRW sends the picture itself as a data URL, so use
+  **Test** to check that the provider accepts it.
+
+### Add the model and switch on picture search
+
+1. In **Settings**, open **Models** under **Administration**. For your own
+   server, choose **Providers → System Endpoints → Add Endpoint**. Enter a
+   label and a base URL ending in `/v1`, for example
+   `http://pictures.example.org:8080/v1`. Leave the key blank for a server
+   without authentication. For local HTTP, tick **Allow http://**. Select
+   **Create Endpoint**.
+   The examples above listen on the local machine. For a separate host,
+   bind llama-server with `--host` or replace Docker's `127.0.0.1` with
+   the host's private address. Allow access from the orchestrator and
+   agents. Inside a pod, `127.0.0.1` points back to the pod.
+2. In **Catalog → Add model**, select the endpoint or provider. For llama.cpp,
+   choose **Discover available models** or copy the `id` from
+   `GET /v1/models` into **Model ID**. You can give it a
+   short ID by starting the server with `--alias embeddinggemma-2`.
+   Select **Picture search** and **embedding** to make the row available for
+   both roles. For a dedicated picture server, select only **Picture search**.
+3. Set **Request format** to **content** for llama.cpp or OpenRouter and
+   **messages** for vLLM. The default is **content**, even for a Qwen3-VL
+   model. Leave **Text instructions** on **Model default** if the ID identifies
+   the model. Otherwise choose **Gemma / Gemini** or **Qwen3-VL**. Leave
+   **Vector length** empty and select **Add model**.
+4. Choose **Test** on the catalog row. SRW sends a red and a blue square
+   and two short descriptions. It saves the vector length if all four
+   lengths agree, the pictures differ and each description matches its own
+   colour more closely.
+5. On **Defaults**, choose one of the three options above and select the
+   model or models. Review the destination and the estimate of how many
+   notes need new vectors. Select **Save search settings**. SRW tests only
+   newly chosen roles and shows how many notes and pictures still need vectors.
+   SRW refuses a picture model that rejects the examples or
+   fails the comparison. If the server is offline, you can still save the
+   choice and test it again when it comes online.
+
+In the project's **Knowledge** tab, check how many pictures are waiting
+and open the reasons for any failures. If the count stops falling,
+[test the model and check the connection](troubleshooting.md#pictures-are-not-found).
+To stop sending pictures for indexing, choose **Text only** and save.
+Selecting the same model again can reuse its stored picture vectors.
+
+If you replace a model at the same address and keep its name and vector
+length, SRW cannot detect the change. Set **Served model id** on the
+catalog row to the new name, or add a row with the new **Model ID** and
+select it in **Defaults**. SRW then creates new vectors for all pictures
+and notes that use the replacement.
+
+### Adjust the lowest score
+
+Scores depend on the picture model. In **Catalog → Edit**, leave **Lowest
+score** blank for the model default. SRW uses 0.65 for names containing
+`embeddinggemma-2`, 0.36 for `qwen3-vl-embedding-2b` and no cutoff for
+other names. Capitalization makes no difference. Try a few
+descriptions of known pictures. Raise the value to hide weak matches or
+lower it if good ones disappear. Enter a number from 0 to 1, or tick
+**Show all scores** to remove the cutoff. Save and repeat the searches.
+Changing only the score needs no new vectors.
+
+This setting affects picture matches in a combined search. Name and label
+matches still count. A files-only search such as
+`srw kb search --kind file 'yellow basket'` includes the closest pictures
+even below the cutoff.
+
+### Helm and API settings
+
+Use `capability: media_embedding` for pictures alone or
+`capabilities: [embedding, media_embedding]` for both. Set
+`llm.seed.defaults.media_embedding` to the model ID to enable picture search.
+For one model, use that ID for `llm.seed.defaults.embedding` too.
+
+The row's `params.embedding` in Helm is `params_json.embedding` in the
+catalog API. For example, a vLLM row can use
+`params: {embedding: {api: messages, recipe: qwen3-vl, min_score: 0.36}}`.
+Omit `min_score` for the model default or set it to `null` for all scores.
+Both request formats use `POST <base_url>/embeddings`. With `content`, a
+picture goes in `input[0].content` as an `image_url` part and text goes in
+`input` as a string or list of strings. With `messages`, the user message
+contains one `image_url` or `text` part. SRW requests `encoding_format: float`
+and sets both `add_generation_prompt` and `add_special_tokens` to `true`.
 
 ## One OpenRouter key
 
@@ -78,8 +321,10 @@ calls OpenRouter.
 
 ### With Helm values
 
-The chart's seed Job writes keys, catalog rows and default pins. It runs after
-every install and upgrade.
+The chart's seed Job writes keys, catalog rows and default pins after each
+install and upgrade. For a single model, keep only the first entry under
+`systemModels` and omit the `defaults` block. The full example adds both
+vector roles.
 
 ```yaml
 llm:
@@ -125,9 +370,9 @@ How the seed behaves:
   entry to make Helm the source of truth for that entry.
 - An empty or missing key is skipped, together with the models that need it.
   Add the key and run `helm upgrade`, and the next run seeds them.
-- Without `defaults`, a required role that has models but no pin gets one
-  automatically: the first model by display label, which is the only one when
-  you seed one model per role. Declare `defaults` to choose among several. A
+- Without `defaults`, SRW automatically pins the first eligible model by
+  display label for each available role among chat, auxiliary, embedding
+  and rerank. Declare `defaults` to choose among several. A
   declared default replaces such an automatic pin, but never one an
   administrator chose.
 - In chart-managed development mode (`secrets.create: true`) the key may be
@@ -145,28 +390,23 @@ An administrator can do the same after login. The model pages are under
 1. On the **Providers** tab, under **Provider API Keys**, choose **OpenRouter**,
    paste the key and select **Save Key**. SRW then lists OpenRouter's models
    so that you can add chat models from the list.
-2. On the **Catalog** tab, use **Add model** with the provider `openrouter`:
-   - a chat model with the capabilities `chat` and `auxiliary`, unless you
-     added one from the list in step 1;
-   - model ID `qwen/qwen3-embedding-8b` with only the `embedding` capability;
-   - model ID `qwen/qwen3-reranker-8b` with only the `rerank` capability.
-
-   The Cockpit adds the `openrouter/` prefix to the ID. The family setting
-   matters only for chat models; `default` is fine for the other two.
-3. On the **Defaults** tab, check **Chat**, **Auxiliary**, **Embedding** and
-   **Rerank**. SRW pins a role automatically when its first model is added, and
-   the tab marks such pins as picked automatically. Choose another model where
-   you want one.
-
-When all four have a default, the readiness check passes and new sessions and
-jobs start.
+2. If you have not added a chat model from the list, open **Catalog → Add
+   model**. Choose `openrouter` and a model with tool calling, then select
+   `chat` and `auxiliary`. Check the two pins in **Defaults**.
+3. For semantic search and memory recall, also add `qwen/qwen3-embedding-8b`
+   with only the `embedding` capability and `qwen/qwen3-reranker-8b` with only
+   `rerank`.
+   The Cockpit adds the `openrouter/` prefix to each ID. Use the `default`
+   family for both. Check **Text model** and **Rerank** in **Defaults**.
 
 ### Editing a model
 
 **Edit** on a row of the **Catalog** tab changes the model's display label,
-served model id, capabilities, family, context window, and the voice of a
-text-to-speech or live-voice model. It offers only the fields that apply: a
-search, fetch or live-voice model has no served model id, and a search, fetch,
+served model id, capabilities, family, context window, embedding settings,
+request fields and the voice of a text-to-speech or live-voice model.
+It offers only the fields that
+apply: a search, fetch or live-voice model has no served model id, only a chat,
+auxiliary or vision model has request fields, and a search, fetch,
 live-voice or image-generation model has no family or context window. Save
 sends only the fields you changed, so an untouched dialog changes nothing.
 Through the API, the same change is `PATCH /api/admin/providers/models/{id}`
@@ -182,6 +422,73 @@ with those fields.
   own controls in the row.
 - On a row that Helm manages with `reconcile: true`, the Cockpit asks first: the
   next `helm upgrade` sets the row back to its Helm values.
+
+### The same model with its own request fields
+
+Some providers sell one model in several ways, chosen by a field in the request:
+a faster service tier, for example, at another price. Give such a variant a
+catalog row of its own, and everybody can pick it like any other model:
+
+| Setting | Example |
+| --- | --- |
+| Model ID | `gpt-6.2-sol-ultrafast` |
+| Served model id (the name the provider knows) | `gpt-6.2-sol` |
+| Request fields | `{"service_tier": "ultrafast"}` |
+| Pricing | its own price |
+
+SRW adds the request fields to every chat, auxiliary and vision request it sends
+to that model, in sessions, jobs, subagents and background work. Other examples:
+`{"speed": "fast"}` for a Claude model that offers fast mode, or
+`{"provider": {"only": ["deepinfra"], "allow_fallbacks": false}}` to keep an
+OpenRouter model on one provider.
+
+- **Order.** SRW starts with what it sends for the model's family, then applies
+  the settings of the expert or job, and the row's request fields last. The row
+  wins, because its price depends on them. A field is replaced as a whole, not
+  merged with one of the same name.
+- **Only this model.** The fields belong to the row. They do not follow a switch
+  to another model, and a separate summarizing or auxiliary model does not get
+  them. A session or job cannot set or keep them itself.
+- **Refused.** What SRW fills in cannot be a request field: `model`, `messages`,
+  `input`, `instructions`, `system`, `stream`, `stream_options`, `tools`,
+  `tool_choice`, `api_key`, `api_base` and `base_url`. The refusal gives the
+  reason. Do not put a key or another secret into a request field: a job's
+  configuration shows the fields it was sent with.
+- **Warned about.** Temperature, `top_p`, the reply length and thinking have
+  settings of their own. SRW saves a row that sets one of them and says that the
+  other setting has no effect with this model.
+- **Where it works.** OpenAI, Anthropic, OpenRouter, Cortecs and your own OpenAI-
+  or Anthropic-compatible endpoints. SRW refuses such a row for Google, Groq,
+  Mistral and a subscription proxy, and a job that runs in the Claude Code harness
+  image does not start with one.
+
+The provider can still refuse a field, or accept it and ignore it. **Test** on
+the row does not send the fields, so try the model in a session and check the
+provider's usage page.
+
+**Price.** SRW does not take the price of a row with request fields from its
+model ID, because that is the price of the plain model. Until you set one under
+**Pricing**, its calls are metered and shown without a price. **Its own price**
+takes USD per million tokens for input and output, and optionally for cached
+input and cache writes. Any model can have one. It applies to calls from about a
+minute later and does not change past ones.
+
+In Helm values, both go into the entry's `params`:
+
+```yaml
+llm:
+  seed:
+    systemModels:
+      - provider: openai
+        id: gpt-6.2-sol-ultrafast
+        servedModelId: gpt-6.2-sol
+        capabilities: [chat, auxiliary, vision]
+        params:
+          request_fields: {service_tier: ultrafast}
+          rate_usd_per_million_tokens: {input: 10, cached_input: 1, output: 60}   # your price
+```
+
+The seed Job skips a row that the Cockpit would refuse, and logs the reason.
 
 ## Changing the chat model
 
@@ -234,7 +541,8 @@ while the model is open to everyone, so switching back restores it.
 - **Not a deployment default.** A restricted model cannot be a default on the
   **Defaults** tab, and a model that is a default cannot be restricted until
   you choose another default.
-- **Embedding and rerank** are never restricted: every job needs them.
+- **Embedding, picture search and rerank** are available to all users when
+  configured.
 - **Removing someone** takes effect when their job next starts or resumes,
   their session next connects, or their next voice request. Work that is
   already running continues.
@@ -311,19 +619,27 @@ the legion.
 
 ## What other providers can supply
 
-| Source | `chat` and `auxiliary` | 4096-dim `embedding` | `rerank` |
+| Source | `chat` and `auxiliary` | `embedding` (up to 4,096 numbers) | `rerank` |
 | --- | --- | --- | --- |
 | OpenRouter | Yes | Yes: `qwen/qwen3-embedding-8b` | Yes: `qwen/qwen3-reranker-8b` |
-| OpenAI key | Yes | No. Its largest embedding model returns 3072 dimensions. | No `/rerank` route |
+| OpenAI key | Yes | Yes, including `text-embedding-3-large`. | No `/rerank` route |
 | Anthropic key | Yes | No embedding API | No |
 | Groq key | Yes | No | No |
-| AI subscriptions (the subscription proxy) | Yes | No. SRW imports only chat models from it. | No |
-| Self-hosted OpenAI-compatible server | Whatever it serves | If it serves a 4096-dim model | If it serves a Cohere-shaped `/rerank` |
+| Cortecs key | Yes | Test the chosen model in **Settings → Models**. | No `/rerank` route |
+| AI subscriptions (the subscription proxy) | Yes | No embedding models. | No |
+| Self-hosted OpenAI-compatible server | Whatever it serves | If it serves a model with up to 4,096 dimensions | If it serves a Cohere-shaped `/rerank` |
+
+[Cortecs](https://cortecs.ai) is a European router in the OpenRouter mould,
+based in Vienna: one key reaches many labs' models through GDPR-compliant
+providers, billed in euros. Saving a Cortecs key in Settings → Models → Providers lists the
+models that key can reach. SRW imports them with a `cortecs/` routing prefix,
+for example `cortecs/glm-5.4`, and removes the prefix before it calls
+`https://api.cortecs.ai/v1`.
 
 Providers can be mixed. For example, chat can come from an Anthropic key or an
 AI subscription while embedding and rerank come from OpenRouter or a
 self-hosted server. Before you use any other provider's embedding model,
-confirm that it returns 4096 dimensions without a `dimensions` parameter.
+confirm that it returns 1 to 4,096 numbers without a `dimensions` parameter.
 
 ## Prompt caching
 
@@ -347,15 +663,65 @@ call's input is read from it: on the routes above, typically 85 to 99 percent.
 Anthropic keeps a cache entry for five minutes after its last use, so a
 conversation that waits longer than that writes it again.
 
-Usage counts input read from the cache separately, at the provider's cached
-price. A cache write is counted as ordinary input. For Claude, a write costs
-1.25 times the input price, so the cost SRW shows for Claude is slightly lower
-than the provider's bill.
+Usage counts input read from the cache and input written to it separately, each
+at the provider's price. Claude and OpenAI's models since GPT-5.6 charge 1.25
+times the input price for a write; many others charge nothing extra. Where no
+cache price is listed, SRW uses the input price.
+
+Where people see what it cost: the line above a session's message box shows
+the cost of that session so far, and **Settings > Usage** shows everything
+their own sessions and jobs used, by model and project. A dash means that no
+price is known for the model, not that it was free. **Administration > Usage**
+shows the whole installation to an administrator.
+
+## Fully self-hosted models
+
+OpenRouter is a convenience, not a requirement. Your own OpenAI-compatible
+server can fill all four roles, and SRW then calls no cloud model provider.
+One example is vLLM serving a chat model with tool calling, Qwen3 Embedding 8B
+and Qwen3 Reranker 8B:
+
+```yaml
+llm:
+  seed:
+    enabled: true
+    systemEndpoints:
+      - label: "Local models"
+        baseUrl: "http://vllm.ai.svc.cluster.local:8000/v1"
+        models:
+          - id: "RedHatAI/gemma-4-31B-it-FP8-Dynamic"
+            family: "gemma"
+            contextWindow: 128000
+            capabilities: [chat, auxiliary]
+          - id: "Qwen/Qwen3-Embedding-8B"
+            capability: embedding
+          - id: "Qwen/Qwen3-Reranker-8B"
+            capability: rerank
+```
+
+With one model per role, SRW pins the four defaults itself. When each model
+runs in its own server, declare one endpoint per server. The next section
+covers what the embedding and rerank servers must do.
+
+Gemma 4 on vLLM can repeat itself without end when it has to answer in a JSON
+schema, which is how SRW asks for memories and knowledge notes
+([vLLM issue 40080](https://github.com/vllm-project/vllm/issues/40080)). Users
+there report that the server's `disable_any_whitespace` setting with the
+`xgrammar` backend helps:
+
+```bash
+vllm serve RedHatAI/gemma-4-31B-it-FP8-Dynamic \
+  --structured-outputs-config '{"backend": "xgrammar", "disable_any_whitespace": true}'
+```
+
+A fix in vLLM itself was proposed
+([PR 40099](https://github.com/vllm-project/vllm/pull/40099)) and closed
+without being merged. SRW has not tested the setting.
 
 ## Self-hosted embedding and rerank
 
 Any server that speaks the OpenAI embeddings API can serve the embedding role,
-if its model returns 4096 dimensions. The rerank role needs the Cohere-shaped
+if its model returns 1 to 4,096 numbers. The rerank role needs the Cohere-shaped
 `/rerank` route described above. One example is vLLM serving Qwen3 Embedding 8B
 and Qwen3 Reranker 8B:
 
@@ -378,7 +744,10 @@ In the Cockpit, add the server under **Providers → System Endpoints → Add
 Endpoint**. Then add its models on the Catalog tab with that endpoint as the
 provider. Endpoint model IDs are sent unchanged.
 
-- SRW sends at most 64 texts per embedding request. Larger batches are split.
+- By default SRW sends up to 64 texts per `content` request. When a note
+  needs another try, the worker halves its batch size down to one section
+  and skips sections it has already stored. With `messages` each section
+  gets its own request.
 - The orchestrator and the agent pods both call the server. If you enable
   `agent.networkPolicy`, add an `agent.networkPolicy.extraEgress` rule for a
   server on a cluster or private address.
@@ -401,7 +770,7 @@ Plain `http://` endpoints still need **Allow http**; pinning applies only to
 
 ### Trust a certificate
 
-1. In **Admin → Models → Providers**, save the endpoint with its `https://`
+1. In **Settings → Models → Providers**, save the endpoint with its `https://`
    address and select **Test**.
 2. When the certificate does not verify, Test shows why (self-signed,
    untrusted issuer, not valid for this address, expired or not yet valid). It
@@ -447,7 +816,7 @@ uses the new pin from its next turn, and an open Session on a pinned agent
 
 Nothing is accepted automatically. If the server presents a different
 certificate, calls fail with `TLS certificate changed for host:port: pinned
-SHA-256 …, server presents …. An admin must re-trust it in Admin → Models.`
+SHA-256 …, server presents …. An admin must re-trust it in Settings → Models.`
 Test then shows the old and the new fingerprint, and **Trust the new
 certificate** replaces the pin.
 

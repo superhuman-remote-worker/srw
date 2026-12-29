@@ -1,9 +1,8 @@
-"""Personal memory persistence: the mirror and the eligibility facts.
+"""Personal memory persistence: the eligibility facts, a session's stored
+grant and the project's switch.
 
-knowledge-base/knowledge/features/personal_memory.md §4.1. The note itself is
-a file in the user's personal vault; ``user_memories`` mirrors it. Every write
-of the mirror is conditional on the blob id it replaces, so a slower writer
-never overwrites a newer one.
+knowledge-base/knowledge/features/personal_memory.md §4.1, §4.2, §4.10. The
+note is a memory like any other (``repositories/agent_memories.py``).
 """
 
 from __future__ import annotations
@@ -12,11 +11,6 @@ from collections.abc import Callable
 from contextlib import AbstractAsyncContextManager
 from typing import Any
 from uuid import UUID
-
-_MEMORY_COLUMNS = (
-    "user_id, content, blob_sha, commit_sha, repository_id, branch, paused, "
-    "last_writer, updated_at"
-)
 
 
 def _uuid(value: str) -> UUID | None:
@@ -27,7 +21,7 @@ def _uuid(value: str) -> UUID | None:
 
 
 class PersonalMemoryRepository:
-    """Mirror and eligibility queries; the facade owns the pool."""
+    """Eligibility, grant and switch queries; the facade owns the pool."""
 
     def __init__(self, acquire: Callable[[], AbstractAsyncContextManager[Any]]):
         self.acquire = acquire
@@ -74,100 +68,6 @@ class PersonalMemoryRepository:
                 "is_approved": bool(row["is_approved"]),
             },
         }
-
-    async def get_user_memory(self, user_id: str) -> dict[str, Any] | None:
-        uid = _uuid(user_id)
-        if uid is None:
-            return None
-        async with self.acquire() as conn:
-            row = await conn.fetchrow(
-                f"SELECT {_MEMORY_COLUMNS} FROM user_memories WHERE user_id = $1", uid
-            )
-        if row is None:
-            return None
-        result = dict(row)
-        if result.get("repository_id") is not None:
-            result["repository_id"] = str(result["repository_id"])
-        return result
-
-    async def write_user_memory(
-        self,
-        user_id: str,
-        *,
-        expected_blob: str | None,
-        content: str,
-        blob_sha: str | None,
-        commit_sha: str | None,
-        repository_id: str | None,
-        branch: str | None,
-        last_writer: str | None,
-    ) -> bool:
-        """Write the mirror if it still holds ``expected_blob``.
-
-        A row whose blob id differs is left alone: the newer writer, or the
-        next repair, has it right. Without a row, ``expected_blob`` None
-        inserts one. Returns whether anything was written.
-        """
-        uid = _uuid(user_id)
-        if uid is None:
-            return False
-        repo = _uuid(repository_id) if repository_id else None
-        async with self.acquire() as conn:
-            async with conn.transaction():
-                status = await conn.execute(
-                    """
-                    UPDATE user_memories
-                       SET content = $3, blob_sha = $4, commit_sha = $5,
-                           repository_id = $6, branch = $7,
-                           last_writer = COALESCE($8, last_writer),
-                           updated_at = now()
-                     WHERE user_id = $1 AND blob_sha IS NOT DISTINCT FROM $2
-                    """,
-                    uid,
-                    expected_blob,
-                    content,
-                    blob_sha,
-                    commit_sha,
-                    repo,
-                    branch,
-                    last_writer,
-                )
-                if status == "UPDATE 1":
-                    return True
-                if expected_blob is not None:
-                    return False
-                status = await conn.execute(
-                    """
-                    INSERT INTO user_memories (user_id, content, blob_sha, commit_sha,
-                                               repository_id, branch, last_writer)
-                    VALUES ($1, $2, $3, $4, $5, $6, $7)
-                    ON CONFLICT (user_id) DO NOTHING
-                    """,
-                    uid,
-                    content,
-                    blob_sha,
-                    commit_sha,
-                    repo,
-                    branch,
-                    last_writer,
-                )
-                return status == "INSERT 0 1"
-
-    async def set_user_memory_paused(self, user_id: str, paused: bool) -> bool:
-        uid = _uuid(user_id)
-        if uid is None:
-            return False
-        async with self.acquire() as conn:
-            value = await conn.fetchval(
-                """
-                INSERT INTO user_memories (user_id, paused) VALUES ($1, $2)
-                ON CONFLICT (user_id) DO UPDATE SET paused = EXCLUDED.paused
-                RETURNING paused
-                """,
-                uid,
-                bool(paused),
-            )
-        return bool(value)
 
     # -- The session's grant (§4.2) ------------------------------------------
 

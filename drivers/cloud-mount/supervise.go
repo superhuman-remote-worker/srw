@@ -89,13 +89,19 @@ var permanentReasons = map[string]bool{
 // maxMetaBytes bounds what is read of one VFS metadata file.
 const maxMetaBytes = 64 << 10
 
-// dirtyEntries counts the files a mount's VFS cache still has to upload.
-// rclone keeps, per cached file, a JSON metadata file under vfsMeta/ whose
-// "Dirty" is true until the upload succeeded; the cache outlives rclone, so
-// this answers whether or not a rclone runs.
-func dirtyEntries(cacheDir string) (int, error) {
+// listedFiles bounds the names one acknowledgement carries.
+const listedFiles = 100
+
+// dirtyEntries counts the files a mount's VFS cache still has to upload and
+// names the first listedFiles of them. rclone keeps, per cached file, a JSON
+// metadata file under vfsMeta/ whose "Dirty" is true until the upload
+// succeeded; the cache outlives rclone, so this answers whether or not a
+// rclone runs. folder is the path the mount shows inside its remote; names
+// are relative to it.
+func dirtyEntries(cacheDir, folder string) (int, []string, error) {
 	root := filepath.Join(cacheDir, "vfsMeta")
 	count := 0
+	var names []string
 	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			if path == root && errors.Is(err, fs.ErrNotExist) {
@@ -120,10 +126,34 @@ func dirtyEntries(cacheDir string) (int, error) {
 		}
 		if json.Unmarshal(raw, &meta) == nil && meta.Dirty {
 			count++
+			if len(names) < listedFiles {
+				names = append(names, insideFolder(root, path, folder))
+			}
 		}
 		return nil
 	})
-	return count, err
+	return count, names, err
+}
+
+// insideFolder turns vfsMeta/<remote>/<folder>/<file> into <file>.
+func insideFolder(root, path, folder string) string {
+	name, err := filepath.Rel(root, path)
+	if err != nil {
+		return filepath.Base(path)
+	}
+	if _, rest, found := strings.Cut(filepath.ToSlash(name), "/"); found {
+		name = rest
+	}
+	if folder = strings.Trim(folder, "/"); folder != "" {
+		name = strings.TrimPrefix(name, folder+"/")
+	}
+	return name
+}
+
+// folderOf is the path a mount shows inside its remote ("remote:path").
+func folderOf(m Mount) string {
+	_, folder, _ := strings.Cut(m.Remote, ":")
+	return folder
 }
 
 // worker keeps one mount up until ctx ends. A mount that failed stays
@@ -425,18 +455,18 @@ func (s *supervisor) drainAll(ctx context.Context, nonce string, deadline time.T
 		case m.ReadOnly:
 			// Nothing is written through it.
 		case status.State == stateUnavailable:
-			dirty, err := dirtyEntries(s.cacheOf(m))
+			dirty, names, err := dirtyEntries(s.cacheOf(m), folderOf(m))
 			switch {
 			case err != nil:
 				s.logf("%s: reading its cache: %v", m.Name, err)
 				ack.State, ack.Pending = "incomplete", -1
 			case dirty == 0:
 			case permanentReasons[status.Reason]:
-				ack.Lost = dirty
+				ack.Lost, ack.Files = dirty, names
 				lost += dirty
 				s.logf("%s: %d upload(s) lost: the folder is %s", m.Name, dirty, status.Reason)
 			default:
-				ack.State, ack.Pending = "incomplete", dirty
+				ack.State, ack.Pending, ack.Files = "incomplete", dirty, names
 			}
 		case status.State == statePending:
 			ack.State, ack.Pending = "incomplete", -1
@@ -446,6 +476,9 @@ func (s *supervisor) drainAll(ctx context.Context, nonce string, deadline time.T
 			}
 			if pending := drainMount(ctx, s.rc, s.socket(m), deadline, s.drainEvery); pending != 0 {
 				ack.State, ack.Pending = "incomplete", pending
+				if _, names, err := dirtyEntries(s.cacheOf(m), folderOf(m)); err == nil {
+					ack.Files = names
+				}
 			}
 		}
 		if ack.State != "drained" {

@@ -1172,6 +1172,49 @@ class TestThreadFileDownload:
         )
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("finish", ["sent", "cancelled", "disconnected"])
+    async def test_download_capacity_lasts_through_send(
+        self, wire, gateway, monkeypatch, finish
+    ):
+        import asyncio
+        from orchestrator.services import canvas_files
+
+        slots = asyncio.Semaphore(1)
+        monkeypatch.setattr(canvas_files, "_RESPONSE_BUFFER_SEMAPHORE", slots)
+        response = await thread_routes.download_thread_file(
+            THREAD,
+            "output/site/index.html",
+            SimpleNamespace(headers={"x-test-user": USER["id"]}),
+            dependencies=get_thread_files_dependencies(SimpleNamespace(app=wire.app)),
+        )
+        started, allow = asyncio.Event(), asyncio.Event()
+
+        async def send(message):
+            if message["type"] == "http.response.body":
+                started.set()
+                await allow.wait()
+                if finish == "disconnected":
+                    raise OSError("client disconnected")
+
+        task = asyncio.create_task(response({"type": "http"}, None, send))
+        await asyncio.wait_for(started.wait(), 1)
+        try:
+            assert slots.locked()
+        finally:
+            if finish == "cancelled":
+                task.cancel()
+            else:
+                allow.set()
+        if finish == "sent":
+            await task
+        else:
+            with pytest.raises(
+                asyncio.CancelledError if finish == "cancelled" else OSError
+            ):
+                await task
+        assert slots._value == 1
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize(
         ("status", "code"),
         [
@@ -1190,3 +1233,36 @@ class TestThreadFileDownload:
         response = await call(wire, "GET", self.PATH)
         assert response.status_code == status
         assert response.json()["detail"] == {"code": code, "message": "nope"}
+
+
+@pytest.mark.asyncio
+async def test_download_withholds_bytes_when_owner_access_changes(wire, monkeypatch):
+    from orchestrator.services.canvas_files import RawWorkspaceFile
+
+    class Gateway:
+        def __init__(self, **_kwargs):
+            pass
+
+        async def read_download(self, thread, path):
+            # The first owner gate succeeded, but ownership changed in flight.
+            wire.state.thread = None
+            return path, RawWorkspaceFile(b"private content")
+
+    monkeypatch.setattr(thread_routes, "ThreadWorkspaceFileGateway", Gateway)
+    original = wire.app.state.thread_files_dependencies_factory
+    from dataclasses import replace
+
+    async def owner(request, store, thread_id):
+        if wire.state.thread is None:
+            raise HTTPException(403, "Access denied")
+        return USER, wire.state.thread
+
+    wire.app.state.thread_files_dependencies_factory = lambda: replace(
+        original(),
+        require_thread_owner=owner,
+    )
+    response = await call(
+        wire, "GET", f"/api/persistent/threads/{THREAD}/files/output/report.md"
+    )
+    assert response.status_code == 403
+    assert b"private content" not in response.content

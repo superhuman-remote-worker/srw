@@ -3,7 +3,8 @@
 Implements the slice of GPT-Live SIP that SRW uses (design §3.1.1):
 
 * ``POST /v1/live/sessions/{id}/accept|reject|refer|hangup`` and
-  ``POST /v1/live/sessions`` (outbound create);
+  ``POST /v1/live/sessions`` (outbound create, and a page's talk: an offer in,
+  an answer out; browser_live_talk.md §4.15);
 * ``GET /v1/live/sessions/{id}/attach`` — the sideband WebSocket. Several
   sidebands may attach; each new one gets the events of the last
   ``replay_window_s`` seconds replayed with their original ``event_id``.
@@ -40,6 +41,12 @@ from aiohttp import web
 from shared.runtime.live.webhook import INCOMING_CALL_EVENT, sign_webhook
 
 DEFAULT_KEY = "sk-fake-gpt-live"
+#: What a create's ``session`` may hold (OpenAI's reference of "Create session");
+#: any other field is refused there, as an accept's ``type`` would be.
+CREATE_FIELDS = frozenset(
+    "model audio client delegation idle_timeout_s input instructions "
+    "safety_identifier speech_eagerness store triggers wake_policy".split()
+)
 
 
 @dataclass
@@ -86,6 +93,16 @@ class FakeGptLive:
         self.ack_delay_s = ack_delay_s
         self.sessions: Dict[str, FakeSession] = {}
         self.webhook_responses: List[int] = []
+        #: Every create of a page's talk, in order.
+        self.page_creates: List[Dict[str, Any]] = []
+        #: ``(status, code, message)``: refuses such a create.
+        self.create_refusal: Optional[tuple] = None
+        #: The voices it does not have: a create with one is refused.
+        self.unknown_voices: set[str] = set()
+        #: The same of its models.
+        self.unknown_models: set[str] = set()
+        #: Holds the answer to such a create until it is set.
+        self.create_gate: Optional[asyncio.Event] = None
         self._ids = itertools.count(1)
         self._runner: Optional[web.AppRunner] = None
         self._app = web.Application()
@@ -152,6 +169,8 @@ class FakeGptLive:
         if not self._authorized(request):
             return self._error(401, "invalid_api_key", "bad key")
         body = await request.json()
+        if (body.get("transport") or {}).get("type") == "webrtc":
+            return await self._create_for_a_page(body)
         session_id = f"live_fake_out_{next(self._ids)}"
         session = FakeSession(
             session_id=session_id,
@@ -165,6 +184,44 @@ class FakeGptLive:
         return web.json_response(
             {"session": {"id": session_id}, "transport": {"type": "sip"}}
         )
+
+    async def _create_for_a_page(self, body: Dict[str, Any]) -> web.Response:
+        """The talk runs from here on, whether its page ever connects or not."""
+        self.page_creates.append(body)
+        config = body.get("session") or {}
+        if self.create_refusal is not None:
+            return self._error(*self.create_refusal)
+        voice = ((config.get("audio") or {}).get("output") or {}).get("voice")
+        if voice in self.unknown_voices:
+            return self._error(400, "invalid_voice", f"No voice {voice!r}")
+        if config.get("model") in self.unknown_models:
+            return self._error(404, "model_not_found", f"No {config['model']!r}")
+        for name in config:
+            if name not in CREATE_FIELDS:
+                return self._error(
+                    400, "unknown_parameter", f"Unknown parameter: 'session.{name}'"
+                )
+        if not config.get("model") or not body["transport"].get("sdp"):
+            return self._error(400, "invalid_session", "model and sdp are required")
+        session_id = f"live_fake_page_{uuid.uuid4().hex[:12]}"
+        self.sessions[session_id] = FakeSession(
+            session_id=session_id, direction="page", status="active", create_body=body
+        )
+        await self.emit(session_id, {"type": "session.started", "session": config})
+        if self.create_gate is not None:
+            await self.create_gate.wait()
+        return web.json_response(
+            {
+                "session": {"id": session_id},
+                "transport": {"type": "webrtc", "sdp": self.answer_to(session_id)},
+            },
+            status=201,
+        )
+
+    @staticmethod
+    def answer_to(session_id: str) -> str:
+        """The engine's half of a page's connection, one per talk."""
+        return f"v=0\r\no=- {session_id} 2 IN IP4 127.0.0.1\r\ns=-\r\n"
 
     async def _control(self, request: web.Request) -> web.Response:
         if not self._authorized(request):

@@ -39,6 +39,7 @@ from typing import Any
 from fastapi import HTTPException
 
 from orchestrator.services.system_settings import VM_WORKSPACES_SETTING_KEY
+from shared.pinned_vm_creation_retirement import vm_was_only_wanted
 
 logger = logging.getLogger(__name__)
 
@@ -97,20 +98,20 @@ async def check_vm_permission(
 def vm_needs_release(vm_ctx: dict | None) -> bool:
     """True when a VM context still owns cluster resources worth reclaiming.
 
-    Shared by the thread and job branches of ``_archive_and_cleanup_workspace``
-    so the two cannot drift apart again. They had: the job side used this
-    denylist, the thread side an allowlist of
-    ``("provisioning", "created", "ready")``. Every other status fell through on
-    the thread side, so ``release_thread_vm`` never ran and each suspended VM
-    leaked a 20 GiB rootdisk DataVolume plus its Headscale node — permanently,
-    since kept-disk GC is jobs-only and the controller orphan backstop ships
-    off. See knowledge-base/knowledge/issues/vm_reliability_assessment.md P1-7.
+    A denylist, not an allowlist of ``("provisioning", "created", "ready")``: a
+    status that such a list forgets leaks the VM's rootdisk and its Headscale
+    node. See knowledge-base/knowledge/issues/vm_reliability_assessment.md P1-7.
 
     A falsy context means the entity never had a VM, which must NOT count as
     "needs release" — the absent status would otherwise pass the denylist and
-    fire a spurious teardown.
+    fire a spurious teardown. The same goes for one that only says that a VM is
+    to be made.
     """
-    return bool(vm_ctx) and vm_ctx.get("status") not in ("deleted", "deleting")
+    return (
+        bool(vm_ctx)
+        and vm_ctx.get("status") not in ("deleted", "deleting")
+        and not vm_was_only_wanted(vm_ctx)
+    )
 
 
 __all__ = [

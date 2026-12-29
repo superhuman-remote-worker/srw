@@ -10,10 +10,12 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 import functools
 import os
+import re
 import ssl
 from types import MappingProxyType
 from typing import Any, Iterator, Literal, Mapping
-from uuid import UUID
+from urllib.parse import quote
+from uuid import UUID, uuid4
 
 import httpx
 
@@ -31,11 +33,25 @@ from shared.runtime_actor import (
 # for an End that went on to succeed, and the caller ended it again.
 SESSION_END_TIMEOUT = httpx.Timeout(240.0, connect=30.0)
 
+# A job cancel answers only after the job's workspace is released, which has
+# taken over a minute on a busy cluster. As long as the srw CLI waits
+# (``TeardownTimeout``).
+JOB_CANCEL_TIMEOUT = httpx.Timeout(180.0, connect=30.0)
+
 FilterCategory = Literal["all", "messages", "tools", "errors"]
 DatasourceScopeMode = Literal["all", "projects"]
 DatasourceVisibility = Literal["public", "private"]
 DatasourceOwnership = Literal["mine", "shared"]
 DatasourceAvailability = Literal["all", "projects", "unavailable"]
+
+
+def _knowledge_path(project_id: str, note_id: str | None = None) -> str:
+    """Keep caller-supplied ids in their own path segments."""
+    for value in (project_id,) if note_id is None else (project_id, note_id):
+        if not value or value in {".", ".."} or "/" in value:
+            raise ValueError("A knowledge id must be one path segment")
+    path = f"/api/knowledge/bases/{quote(project_id, safe='')}"
+    return path if note_id is None else f"{path}/notes/{quote(note_id, safe='')}"
 
 
 def _create_safe_read_retry_decorator():
@@ -89,14 +105,19 @@ def _as_jobs_envelope(payload: Any) -> dict[str, Any]:
 class MutationOutcomeUnknown(RuntimeError):
     """A mutation may have committed, but its response was not received.
 
-    Mutations are deliberately never retried here. Callers must verify the
-    resource through a read operation before deciding whether to try again.
+    Mutations are deliberately never retried here; a job creation is the one
+    exception, because its idempotency key makes that safe
+    (``_job_creation_request``). Callers must verify the resource through a
+    read operation before deciding whether to try again.
     """
 
-    def __init__(self, method: str, path: str):
+    def __init__(self, method: str, path: str, *, asked_again: bool = False):
+        attempts = (
+            "asked again without an answer" if asked_again else "did not retry it"
+        )
         super().__init__(
             f"Outcome unknown: {method} {path} may have been applied; the MCP "
-            "client did not retry it. Verify current state with a read tool "
+            f"client {attempts}. Verify current state with a read tool "
             "before acting again."
         )
         self.method = method
@@ -723,6 +744,42 @@ class AsyncCockpitClient:
         ) as exc:
             raise MutationOutcomeUnknown(method, path) from exc
 
+    async def _job_creation_request(
+        self, path: str, body: dict[str, Any]
+    ) -> httpx.Response:
+        """Create a job; when the answer is lost, ask again for that job.
+
+        The orchestrator commits the job before it sets up its repository, so
+        a request that timed out here usually did create it. The same request
+        with the same idempotency key gets that job. An older orchestrator
+        ignores the key and would create a second one, so it is asked first.
+        """
+        body = {**body, "idempotency_key": uuid4().hex}
+        try:
+            return await self._mutation_request("POST", path, json=body)
+        except MutationOutcomeUnknown as exc:
+            lost = exc
+        for attempt in range(2):
+            await asyncio.sleep(2**attempt)
+            try:
+                if not await self._knows_job_keys():
+                    raise lost
+                return await self._mutation_request("POST", path, json=body)
+            except httpx.TransportError:
+                continue
+            except MutationOutcomeUnknown as exc:
+                if exc is lost:
+                    raise
+        raise MutationOutcomeUnknown("POST", path, asked_again=True) from lost
+
+    async def _knows_job_keys(self) -> bool:
+        """Whether this orchestrator honours a job creation's idempotency key."""
+        response = await self._client.get("/api/version")
+        try:
+            return response.json().get("job_idempotency_key") is True
+        except (AttributeError, ValueError):
+            return False
+
     async def _non_get_read_request(
         self,
         method: Literal["POST"],
@@ -742,6 +799,36 @@ class AsyncCockpitClient:
 
     async def __aexit__(self, *args: Any) -> None:
         await self.close()
+
+    # =========================================================================
+    # The running session or job itself (``/api/session-runtime``)
+    # =========================================================================
+
+    @_create_retry_decorator()
+    async def list_peers(self) -> str:
+        """The other running agents of this run's project, as text. Only with
+        the run's credential (``identity="run"``)."""
+        response = await self._client.get("/api/session-runtime/peers")
+        response.raise_for_status()
+        return str(response.json()["text"])
+
+    async def message_peer(self, to: str, message: str) -> str:
+        """Message one of them; the text says whether it was sent. The message
+        carries its ID, so asking once more after a lost answer sends once.
+        When that fails too, nobody knows, whatever the second failure was."""
+        path = "/api/session-runtime/peers/messages"
+        body = {"id": str(uuid4()), "to": to, "message": message}
+        try:
+            response = await self._mutation_request("POST", path, json=body)
+        except MutationOutcomeUnknown as lost:
+            await asyncio.sleep(1)
+            try:
+                response = await self._mutation_request("POST", path, json=body)
+                response.raise_for_status()
+            except httpx.HTTPError:
+                raise lost from None
+        response.raise_for_status()
+        return str(response.json()["text"])
 
     # =========================================================================
     # Native manifests and canonical resources
@@ -916,13 +1003,22 @@ class AsyncCockpitClient:
         self,
         status: str | None = None,
         limit: int = 100,
+        *,
+        offset: int = 0,
+        search: str | None = None,
+        project_id: str | None = None,
+        origin: str | None = None,
     ) -> dict[str, Any]:
-        """List jobs with optional status filter.
+        """List jobs, newest first, with optional filters.
 
         Args:
-            status: Filter by status/outcome (created, processing, completed,
-                failed, cancelled, blocked_undelivered, pending_review)
+            status: Filter by lifecycle status, or by the outcome
+                blocked_undelivered
             limit: Maximum number of jobs to return (1-500)
+            offset: Jobs to skip
+            search: Text in the title or description, or the start of a job ID
+            project_id: Project UUID, or ``none`` for jobs without a project
+            origin: Where the job came from (user, session, subjob, ...)
 
         Returns:
             The ``/api/jobs`` envelope: ``jobs``, ``total``,
@@ -932,6 +1028,14 @@ class AsyncCockpitClient:
         params: dict[str, Any] = {"limit": limit}
         if status:
             params["status"] = status
+        if offset:
+            params["offset"] = offset
+        if search:
+            params["search"] = search
+        if project_id:
+            params["project_id"] = project_id
+        if origin:
+            params["origin"] = origin
         resp = await self._client.get("/api/jobs", params=params)
         resp.raise_for_status()
         return _as_jobs_envelope(resp.json())
@@ -1258,7 +1362,9 @@ class AsyncCockpitClient:
         Returns:
             Cancellation result with status
         """
-        resp = await self._mutation_request("PUT", f"/api/jobs/{job_id}/cancel")
+        resp = await self._mutation_request(
+            "PUT", f"/api/jobs/{job_id}/cancel", timeout=JOB_CANCEL_TIMEOUT
+        )
         resp.raise_for_status()
         return resp.json()
 
@@ -1375,7 +1481,79 @@ class AsyncCockpitClient:
             body["required_deliverables"] = required_deliverables
         if workspace_supplied:
             body["workspace"] = workspace
-        resp = await self._mutation_request("POST", "/api/jobs", json=body)
+        resp = await self._job_creation_request("/api/jobs", body)
+        resp.raise_for_status()
+        return resp.json()
+
+    async def schedule_job(
+        self,
+        description: str,
+        *,
+        start_at: str | None = None,
+        start_in: str | None = None,
+        timezone: str | None = None,
+        expert: str | None = None,
+        instructions: str | None = None,
+        project_id: str | None = None,
+        user_id: str | None = None,
+        thread_id: str | None = None,
+        network_tier: str | None = None,
+        report_back: bool = True,
+        as_me: bool = False,
+    ) -> dict[str, Any]:
+        """Plan a job that starts once at a set time.
+
+        Returns the planned job; ``message`` says in words when it will run.
+        ``report_back=False`` sends no message to the session when it ends.
+        ``as_me``: the calling agent's own next run, with its memory.
+        """
+        request: dict[str, Any] = {
+            "description": description,
+            "use_datasource_defaults": True,
+            "expert": expert,
+            "instructions": instructions,
+            "project_id": project_id,
+            "user_id": user_id,
+            "thread_id": thread_id,
+            "network_tier": network_tier,
+            "wake_on_complete": None if report_back else False,
+        }
+        body = {
+            "start_at": start_at,
+            "start_in": start_in,
+            "timezone": timezone,
+            "as_me": as_me,
+        }
+        resp = await self._job_creation_request(
+            "/api/scheduled-jobs",
+            {
+                "request": {k: v for k, v in request.items() if v is not None},
+                **{k: v for k, v in body.items() if v},
+            },
+        )
+        resp.raise_for_status()
+        return resp.json()
+
+    async def list_scheduled_jobs(
+        self, *, project_id: str | None = None, limit: int = 100
+    ) -> dict[str, Any]:
+        """Jobs that wait for their time, and those that could not start:
+        ``scheduled_jobs``, and ``has_more`` when there are more than ``limit``."""
+        params: dict[str, Any] = {"limit": limit}
+        if project_id:
+            params["project_id"] = project_id
+        resp = await self._client.get("/api/scheduled-jobs", params=params)
+        if resp.status_code == 404:
+            return {"scheduled_jobs": [], "has_more": False}  # it is older than this
+        resp.raise_for_status()
+        page = resp.json()
+        return {"scheduled_jobs": page["scheduled_jobs"], "has_more": page["has_more"]}
+
+    async def cancel_scheduled_job(self, scheduled_id: str) -> dict[str, Any]:
+        """Cancel a planned job, or clear away one that could not start."""
+        resp = await self._mutation_request(
+            "DELETE", f"/api/scheduled-jobs/{scheduled_id}"
+        )
         resp.raise_for_status()
         return resp.json()
 
@@ -1487,7 +1665,7 @@ class AsyncCockpitClient:
         path: str,
         ref: str | None = None,
     ) -> dict[str, Any]:
-        """Read a file from a job's Gitea repository at any ref.
+        """Read a job file from its workspace store or committed Git branch.
 
         Args:
             job_id: Job UUID
@@ -1511,7 +1689,7 @@ class AsyncCockpitClient:
         path: str = "",
         ref: str | None = None,
     ) -> list[dict[str, Any]]:
-        """List directory contents from a job's Gitea repository.
+        """List job files from its workspace store or committed Git branch.
 
         Args:
             job_id: Job UUID
@@ -1702,6 +1880,21 @@ class AsyncCockpitClient:
             f"/api/jobs/{job_id}/evidence/{evidence_id}",
             params={"offset": offset},
         )
+        resp.raise_for_status()
+        return resp.json()
+
+    @_create_retry_decorator()
+    async def get_job_result(self, job_id: str) -> dict[str, Any]:
+        """Get what a job handed in, as the server found it.
+
+        Args:
+            job_id: Job UUID
+
+        Returns:
+            Dict with the verdict and its reasons, deliverables, evidence, the
+            agent's checks, and the reviewer's open findings
+        """
+        resp = await self._client.get(f"/api/jobs/{job_id}/result")
         resp.raise_for_status()
         return resp.json()
 
@@ -1946,6 +2139,7 @@ class AsyncCockpitClient:
         table_name: str,
         page: int = 1,
         page_size: int = 50,
+        offset: int | None = None,
     ) -> dict[str, Any]:
         """Get paginated table data.
 
@@ -1953,6 +2147,7 @@ class AsyncCockpitClient:
             table_name: Table name (jobs, requirements, citations, etc.)
             page: Page number (1-indexed, -1 for last page)
             page_size: Rows per page (1-500)
+            offset: Rows to skip; wins over ``page`` when given
 
         Returns:
             Dict with data, total, page, pageSize, hasMore
@@ -1961,6 +2156,8 @@ class AsyncCockpitClient:
             "page": page,
             "pageSize": page_size,
         }
+        if offset is not None:
+            params["offset"] = offset
         resp = await self._client.get(f"/api/tables/{table_name}", params=params)
         resp.raise_for_status()
         return resp.json()
@@ -2246,6 +2443,8 @@ class AsyncCockpitClient:
         job_id: str,
         limit: int = 20,
         offset: int = 0,
+        call_type: str | None = None,
+        status: str | None = None,
     ) -> dict[str, Any]:
         """List LLM requests for a job with summary fields.
 
@@ -2253,14 +2452,18 @@ class AsyncCockpitClient:
             job_id: Job UUID
             limit: Max entries (1-100)
             offset: Pagination offset
+            call_type: Only calls of this type (e.g. memory_extraction)
+            status: Only calls that ended like this (error, rejected)
 
         Returns:
             Dict with entries, total, offset, limit, hasMore
         """
-        resp = await self._client.get(
-            f"/api/jobs/{job_id}/llm-requests",
-            params={"limit": limit, "offset": offset},
-        )
+        params: dict[str, Any] = {"limit": limit, "offset": offset}
+        if call_type:
+            params["call_type"] = call_type
+        if status:
+            params["status"] = status
+        resp = await self._client.get(f"/api/jobs/{job_id}/llm-requests", params=params)
         resp.raise_for_status()
         return resp.json()
 
@@ -2308,17 +2511,11 @@ class AsyncCockpitClient:
 
     @_create_retry_decorator()
     async def get_knowledge_summary(self, project_id: str) -> dict[str, Any]:
-        """Get knowledge base summary statistics for a project.
-
-        Args:
-            project_id: Project UUID
-
-        Returns:
-            Dict with total, by_type, by_status, and recent notes
-        """
-        resp = await self._client.get(f"/api/projects/{project_id}/knowledge/summary")
+        """The base holds counts. The first page supplies recent notes."""
+        resp = await self._client.get(_knowledge_path(project_id))
         resp.raise_for_status()
-        return resp.json()
+        recent = await self.list_knowledge_notes(project_id, limit=5)
+        return {**resp.json(), "recent": recent["notes"]}
 
     @_create_retry_decorator()
     async def list_knowledge_notes(
@@ -2331,34 +2528,35 @@ class AsyncCockpitClient:
         limit: int = 50,
         offset: int = 0,
     ) -> dict[str, Any]:
-        """List knowledge notes for a project with optional filters.
-
-        Args:
-            project_id: Project UUID
-            note_type: Filter by type (insight, decision, pattern, issue, etc.)
-            status: Filter by status (active, resolved, superseded, archived)
-            tag: Filter by tag
-            job_id: Filter by originating job
-            limit: Max results (1-200)
-            offset: Pagination offset
-
-        Returns:
-            Dict with notes list, total, limit, offset
-        """
-        params: dict[str, Any] = {"limit": limit, "offset": offset}
-        if note_type:
-            params["type"] = note_type
-        if status:
-            params["status"] = status
-        if tag:
-            params["tag"] = tag
-        if job_id:
-            params["job_id"] = job_id
-        resp = await self._client.get(
-            f"/api/projects/{project_id}/knowledge", params=params
-        )
-        resp.raise_for_status()
-        return resp.json()
+        """Walk the server cursors to the requested offset, keeping filters fixed."""
+        if offset < 0 or not 1 <= limit <= 200:
+            raise ValueError("Use a nonnegative offset and a limit between 1 and 200")
+        params = {
+            name: value
+            for name, value in (
+                ("type", note_type),
+                ("status", status),
+                ("tag", tag),
+                ("property.job", job_id),
+            )
+            if value is not None
+        }
+        skip = offset
+        while True:
+            size = min(skip, 500) if skip else limit
+            resp = await self._client.get(
+                f"{_knowledge_path(project_id)}/notes", params={**params, "limit": size}
+            )
+            resp.raise_for_status()
+            page = resp.json()
+            if not skip:
+                break
+            if not page["notes"] or not page.get("cursor"):
+                page["notes"] = []
+                break
+            skip -= len(page["notes"])
+            params["cursor"] = page["cursor"]
+        return {**page, "limit": limit, "offset": offset}
 
     @_create_retry_decorator()
     async def get_knowledge_note(self, project_id: str, note_id: str) -> dict[str, Any]:
@@ -2371,7 +2569,9 @@ class AsyncCockpitClient:
         Returns:
             Full note record with content, metadata, and linked notes
         """
-        resp = await self._client.get(f"/api/projects/{project_id}/knowledge/{note_id}")
+        resp = await self._client.get(
+            _knowledge_path(project_id, note_id), params={"include": "links"}
+        )
         resp.raise_for_status()
         return resp.json()
 
@@ -2381,26 +2581,19 @@ class AsyncCockpitClient:
         query: str,
         limit: int = 10,
     ) -> dict[str, Any]:
-        """Hybrid search over project knowledge base.
-
-        Uses dense vector + sparse keyword search when embeddings are
-        available, falls back to keyword-only search otherwise.
-
-        Args:
-            project_id: Project UUID
-            query: Search query text
-            limit: Max results (1-50)
-
-        Returns:
-            Dict with notes list, query, and total count
-        """
+        """Search only the requested project, including its closed notes."""
         resp = await self._non_get_read_request(
             "POST",
-            f"/api/projects/{project_id}/knowledge/search",
-            json={"query": query, "limit": limit},
+            "/api/knowledge/search",
+            json={
+                "bases": [project_id],
+                "query": query,
+                "limit": limit,
+                "status": ["active", "resolved", "superseded", "archived"],
+            },
         )
         resp.raise_for_status()
-        return resp.json()
+        return {**resp.json(), "query": query}
 
     # =========================================================================
     # Projects
@@ -2558,6 +2751,7 @@ class AsyncCockpitClient:
         workspace_supplied: bool = False,
         phases: bool | None = None,
         network_tier: str | None = None,
+        memory: str | None = None,
     ) -> dict[str, Any]:
         """Create a job within a project context.
 
@@ -2584,6 +2778,7 @@ class AsyncCockpitClient:
                 the server then uses the expert's own setting.
             network_tier: the job's network, sent only when set; the server
                 then uses the project's default, then the installation's.
+            memory: the memory the job starts with, sent only when set.
 
         Returns:
             Created job record with ID
@@ -2597,6 +2792,8 @@ class AsyncCockpitClient:
             body["phases"] = phases
         if network_tier is not None:
             body["network_tier"] = network_tier
+        if memory is not None:
+            body["memory"] = memory
         if expert_id:
             body["expert_id"] = expert_id
         if datasource_ids is not None:
@@ -2615,8 +2812,8 @@ class AsyncCockpitClient:
             body["required_deliverables"] = required_deliverables
         if workspace_supplied:
             body["workspace"] = workspace
-        resp = await self._mutation_request(
-            "POST", f"/api/projects/{project_id}/jobs", json=body
+        resp = await self._job_creation_request(
+            f"/api/projects/{project_id}/jobs", body
         )
         resp.raise_for_status()
         return resp.json()
@@ -3042,61 +3239,36 @@ class AsyncCockpitClient:
         status: str | None = None,
         add_tags: list[str] | None = None,
         remove_tags: list[str] | None = None,
-    ) -> dict[str, str]:
-        """Update a knowledge note's status or tags.
-
-        Args:
-            project_id: Project UUID
-            note_id: Note ID
-            status: New status (active, resolved, superseded, archived)
-            add_tags: Tags to add
-            remove_tags: Tags to remove
-
-        Returns:
-            Status dict
-        """
-        body: dict[str, Any] = {}
-        if status:
-            body["status"] = status
-        if add_tags:
-            body["add_tags"] = add_tags
-        if remove_tags:
-            body["remove_tags"] = remove_tags
+    ) -> dict[str, Any]:
+        """Only send the metadata the caller named."""
+        body = {
+            key: value
+            for key, value in (
+                ("status", status),
+                ("tags_add", add_tags),
+                ("tags_remove", remove_tags),
+            )
+            if value is not None
+        }
         resp = await self._mutation_request(
-            "PATCH", f"/api/projects/{project_id}/knowledge/{note_id}", json=body
+            "PATCH", _knowledge_path(project_id, note_id), json=body
         )
         resp.raise_for_status()
         return resp.json()
 
     async def delete_knowledge_note(
         self, project_id: str, note_id: str
-    ) -> dict[str, str]:
-        """Hard delete a knowledge note from both stores.
-
-        Args:
-            project_id: Project UUID
-            note_id: Note ID
-
-        Returns:
-            Status dict
-        """
+    ) -> dict[str, Any]:
+        """Protect a new edit that arrives while deleting the note."""
+        note = await self.get_knowledge_note(project_id, note_id)
+        if not note.get("version"):
+            raise ValueError(
+                "This note has no version yet. Refresh the index and try again."
+            )
         resp = await self._mutation_request(
-            "DELETE", f"/api/projects/{project_id}/knowledge/{note_id}"
-        )
-        resp.raise_for_status()
-        return resp.json()
-
-    async def export_knowledge(self, project_id: str) -> dict[str, Any]:
-        """Export project knowledge base as Obsidian-compatible markdown.
-
-        Args:
-            project_id: Project UUID
-
-        Returns:
-            Dict with status, path, note_count, project_name
-        """
-        resp = await self._mutation_request(
-            "POST", f"/api/projects/{project_id}/knowledge/export"
+            "DELETE",
+            _knowledge_path(project_id, note_id),
+            headers={"If-Match": f'"{note["version"]}"'},
         )
         resp.raise_for_status()
         return resp.json()
@@ -3104,18 +3276,10 @@ class AsyncCockpitClient:
     async def reindex_knowledge(
         self, project_id: str, full: bool = False
     ) -> dict[str, Any]:
-        """Rebuild/refresh the KB chunk index from the vault repo (slice 3).
-
-        Args:
-            project_id: Project UUID
-            full: Re-embed the whole vault instead of only changed blobs
-
-        Returns:
-            Reindex summary dict (status, indexed_commit, upserted, ...)
-        """
+        """Schedule a refresh. Its state is on the knowledge base."""
         resp = await self._mutation_request(
             "POST",
-            f"/api/projects/{project_id}/knowledge/reindex",
+            f"{_knowledge_path(project_id)}/reindex",
             params={"full": str(full).lower()},
         )
         resp.raise_for_status()
@@ -3333,6 +3497,32 @@ class AsyncCockpitClient:
         resp.raise_for_status()
         return resp.json()
 
+    async def list_project_officers(self, project_id: str) -> list[dict[str, Any]]:
+        resp = await self._client.get(f"/api/projects/{UUID(project_id)}/officers")
+        resp.raise_for_status()
+        return resp.json()
+
+    @staticmethod
+    def _officer_path(project_id: str, name: str) -> str:
+        if not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", name):
+            raise ValueError("Invalid officer name")
+        return f"/api/projects/{UUID(project_id)}/officers/{name}"
+
+    async def get_officer(self, project_id: str, name: str) -> dict[str, Any]:
+        resp = await self._client.get(self._officer_path(project_id, name))
+        resp.raise_for_status()
+        return resp.json()
+
+    async def set_officer_hold(
+        self, project_id: str, name: str, *, held: bool
+    ) -> dict[str, Any]:
+        action = "hold" if held else "release"
+        resp = await self._mutation_request(
+            "POST", f"{self._officer_path(project_id, name)}/{action}"
+        )
+        resp.raise_for_status()
+        return resp.json()
+
     async def get_project_officer(self, project_id: str) -> dict[str, Any]:
         """One project's post: commission state, kit, wake, pages, digest."""
         resp = await self._client.get(f"/api/projects/{project_id}/officer")
@@ -3349,18 +3539,6 @@ class AsyncCockpitClient:
             "POST",
             f"/api/projects/{project_id}/officer/note",
             json={"message": message},
-        )
-        resp.raise_for_status()
-        return resp.json()
-
-    async def commission_officer(
-        self, project_id: str, kit: dict[str, Any] | None = None
-    ) -> dict[str, Any]:
-        """Raise an officer onto the project's post with an optional kit."""
-        resp = await self._mutation_request(
-            "POST",
-            f"/api/projects/{project_id}/officer/commission",
-            json=kit or {},
         )
         resp.raise_for_status()
         return resp.json()
@@ -3416,6 +3594,7 @@ class AsyncCockpitClient:
         workspace_supplied: bool = False,
         datasource_access: dict[str, str] | None = None,
         network_tier: str | None = None,
+        memory: str | None = None,
     ) -> dict[str, Any]:
         """Create a new persistent thread.
 
@@ -3435,6 +3614,8 @@ class AsyncCockpitClient:
 
         ``network_tier``: the session's network, sent only when set; the
         server then uses the project's default, then the installation's.
+
+        ``memory``: the memory the session starts with, sent only when set.
 
         Returns:
             Dict with ``thread_id`` and ``status``.
@@ -3464,6 +3645,8 @@ class AsyncCockpitClient:
             body["datasource_access"] = datasource_access
         if network_tier is not None:
             body["network_tier"] = network_tier
+        if memory is not None:
+            body["memory"] = memory
         resp = await self._mutation_request(
             "POST", "/api/persistent/threads", json=body
         )
@@ -3502,17 +3685,22 @@ class AsyncCockpitClient:
         return resp.json()
 
     async def end_persistent_thread(
-        self, thread_id: str, permanent: bool = False
+        self, thread_id: str, permanent: bool = False, force: bool = False
     ) -> dict[str, Any]:
         """End or permanently delete a persistent thread.
 
+        ``force`` ends it in the middle of a turn, and without the files of its
+        cloud folders that are not uploaded. A permanent delete is refused
+        without it while the session's record names such files.
+
         Returns:
-            Dict with ``status`` ('ended' or 'deleted').
+            Dict with ``status`` ('ended' or 'deleted') and, when files were
+            not uploaded, ``lost_uploads``.
         """
         resp = await self._mutation_request(
             "DELETE",
             f"/api/persistent/threads/{thread_id}",
-            params={"permanent": permanent},
+            params={"permanent": permanent, "force": force},
             timeout=SESSION_END_TIMEOUT,
         )
         resp.raise_for_status()

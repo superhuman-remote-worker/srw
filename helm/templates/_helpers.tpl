@@ -176,6 +176,7 @@ uses, so a workspace on it is the installation image in every respect.
 {{- $templates := list -}}
 {{- if .Values.workspace.builtinTemplates.enabled -}}
 {{- $scope := dict "kind" "Catalog" "name" "shared" -}}
+{{- $pullPolicy := .Values.workspace.builtinTemplates.pullPolicy -}}
 {{- $sizes := .Values.workspace.builtinTemplates.containerResources -}}
 {{- $vmSizes := .Values.workspace.builtinTemplates.vmResources -}}
 {{- $templates = append $templates (dict
@@ -187,7 +188,7 @@ uses, so a workspace on it is the installation image in every respect.
     "spec" (dict "backend" "virtual")) -}}
 {{- $minimalEnvironment := dict
     "image" (include "srw.imageRef" (dict "image" .Values.image.workspaceMinimal))
-    "pullPolicy" (include "srw.defaultPullPolicy" (dict "image" .Values.image.workspaceMinimal)) -}}
+    "pullPolicy" ($pullPolicy | default (include "srw.defaultPullPolicy" (dict "image" .Values.image.workspaceMinimal))) -}}
 {{- $templates = append $templates (dict
     "apiVersion" "srw/v1alpha1"
     "kind" "WorkspaceTemplate"
@@ -200,7 +201,7 @@ uses, so a workspace on it is the installation image in every respect.
       "resources" $sizes)) -}}
 {{- $fullEnvironment := dict
     "image" (include "srw.imageRef" (dict "image" .Values.image.workspace))
-    "pullPolicy" (include "srw.defaultPullPolicy" (dict "image" .Values.image.workspace)) -}}
+    "pullPolicy" ($pullPolicy | default (include "srw.defaultPullPolicy" (dict "image" .Values.image.workspace))) -}}
 {{- $templates = append $templates (dict
     "apiVersion" "srw/v1alpha1"
     "kind" "WorkspaceTemplate"
@@ -2171,7 +2172,8 @@ a word) fails the render: the orchestrator could not read it.
 {{/*
 Size limit of the orchestrator's snapshot temp volume (snapshot-tmp). An
 explicit orchestrator.snapshotTmp.sizeLimit is used as given. Empty or null,
-it is the larger of 32 and three times s3.snapshotMaxSizeGb, in Gi. The
+it is the larger of 32 and five times s3.snapshotMaxSizeGb, in Gi: two saves
+of ended jobs (orchestrator.jobFinalSave) run beside other snapshots. The
 value of s3.snapshotMaxSizeGb is checked (srw.snapshotMaxSizeGb) either way.
 */}}
 {{- define "srw.snapshotTmpSizeLimit" -}}
@@ -2180,6 +2182,6 @@ value of s3.snapshotMaxSizeGb is checked (srw.snapshotMaxSizeGb) either way.
 {{- if $explicit -}}
 {{- $explicit -}}
 {{- else -}}
-{{- printf "%dGi" (max 32 (mul 3 $maxGib)) -}}
+{{- printf "%dGi" (max 32 (mul 5 $maxGib)) -}}
 {{- end -}}
 {{- end }}

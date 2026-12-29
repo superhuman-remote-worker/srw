@@ -143,6 +143,10 @@ class EmailConnectionFactory:
         # clamps to 'read' but credentials stay intact — email needs a live
         # IMAP login at every tier.
         config["access"] = _email_access(value)
+        if value["credentials"].get("backend") == "microsoft_graph":
+            from agent.tools.email.graph import GraphConnection
+
+            return GraphConnection(dict(value["credentials"]), config), None
         return EmailConnection(dict(value["credentials"]), config), None
 
     def facts(self, delivery: Delivery, value: Mapping[str, Any]) -> list[str]:
@@ -218,12 +222,21 @@ class ManagedConnectionMaterializer:
             for delivery in deliveries
             for value in delivery.values(self.form)
         ]
+        mailboxes = None
+        if sum(value["kind"] == "email" for _, value in items) > 1:
+            from agent.tools.email.connection import Mailboxes
+
+            mailboxes = Mailboxes()
+            rt.connections["email"] = mailboxes
         for delivery, value in sorted(items, key=lambda item: not item[1]["read_only"]):
             kind = str(value["kind"])
             try:
                 conn, client = open_connection(value)
             except Exception as e:
                 logger.warning("Failed to connect to %s datasource: %s", kind, e)
+                continue
+            if kind == "email" and mailboxes is not None:
+                mailboxes.add(delivery.name, conn)
                 continue
             # The slot holds one connection per kind: close the one this
             # replaces (a read-only link's, when a read-write one follows),

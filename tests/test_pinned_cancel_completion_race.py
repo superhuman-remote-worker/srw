@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from tests import b08_completion_helpers as b08_helpers
 
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 from uuid import UUID
 
@@ -14,6 +15,7 @@ import pytest
 from orchestrator import main
 from orchestrator.database.postgres import PostgresDB
 from orchestrator.services import completion
+from orchestrator.services import container_provisioner as container_provisioner_module
 from tests import test_completion_control_real_postgres as postgres_fixtures
 from tests import test_container_recovery_retention_real_postgres as retention
 from tests.test_job_completion_endpoint_wrapper import (
@@ -40,6 +42,10 @@ class _RacingPostgres:
     _emit_workspace_recovery_cancel = staticmethod(
         PostgresDB._emit_workspace_recovery_cancel
     )
+    _access_goes_with_the_job_on_conn = staticmethod(
+        PostgresDB._access_goes_with_the_job_on_conn
+    )
+    _end_the_sleep_on_conn = PostgresDB._end_the_sleep_on_conn
     _queue_job_for_resume_on_conn = PostgresDB._queue_job_for_resume_on_conn
     _hold_workspace_recovery_attention = PostgresDB._hold_workspace_recovery_attention
     transaction_scope = PostgresDB.transaction_scope
@@ -191,32 +197,53 @@ async def test_real_postgres_inflight_completion_cannot_overwrite_cancel(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("recovery", ["infra", "memory", "llm", "vm", "pod"])
+@pytest.mark.parametrize(
+    "recovery", ["infra", "memory", "llm", "vm", "pod", "silent_pod"]
+)
 async def test_real_postgres_recovery_pause_loss_stops_completion_tail(
     monkeypatch, pg, recovery
 ):
     db = await _database(
         pg,
         context=(
-            {"vm": {"requested": True}}
+            {"vm": {"requested": True, "provision_generation": "generation"}}
             if recovery == "vm"
             else {"workspace_container": {}}
-            if recovery == "pod"
+            if recovery in {"pod", "silent_pod"}
             else {}
         ),
-        race_at="prepare_dead_workspace_recovery" if recovery == "pod" else "pause_job",
+        race_at={
+            "pod": "prepare_dead_workspace_recovery",
+            "silent_pod": "hold_unavailable_workspace_recovery",
+        }.get(recovery, "pause_job"),
     )
     terminal, cleanup = _isolate(monkeypatch, db)
     monkeypatch.setattr(
         job_workspace_runtime_module, "job_needs_vm", lambda _: recovery == "vm"
     )
-    vm_capture = AsyncMock()
+    # A VM that would be replaced: its disk stays. That is only a question.
+    vm_release = AsyncMock()
+    for name, answer in (
+        (
+            "capture_vm_teardown_identity",
+            AsyncMock(
+                return_value=SimpleNamespace(
+                    provision_generation="generation", vm_uid="vm"
+                )
+            ),
+        ),
+        ("vm_takes_its_disk", AsyncMock(return_value=False)),
+        ("release_vm_captured", vm_release),
+    ):
+        monkeypatch.setattr(vm_provisioner_module.vm_provisioner, name, answer)
     monkeypatch.setattr(
-        vm_provisioner_module.vm_provisioner, "capture_vm_teardown_identity", vm_capture
+        container_provisioner_module.container_provisioner,
+        "workspace_has_ended",
+        AsyncMock(return_value=True if recovery == "pod" else None),
     )
     error = None
     freeze = None
-    if recovery in {"infra", "vm", "pod"}:
+    if recovery in {"infra", "vm", "pod", "silent_pod"}:
         error = {
             "type": "infra_transient"
             if recovery == "infra"
@@ -244,7 +271,7 @@ async def test_real_postgres_recovery_pause_loss_stops_completion_tail(
     db.delete_checkpoint_thread.assert_not_awaited()
     terminal.assert_not_awaited()
     cleanup.assert_not_awaited()
-    vm_capture.assert_not_awaited()
+    vm_release.assert_not_awaited()
     job_dispatcher_module.trigger_dispatch.assert_not_called()
 
 
@@ -301,6 +328,7 @@ async def test_real_postgres_pod_recovery_loses_before_context_or_delete(pg, pod
         delete_workspace=delete,
         trigger_dispatch=dispatch,
         probe=AsyncMock(return_value=pod_alive),
+        workspace_has_ended=AsyncMock(return_value=not pod_alive),
         expected_status="processing",
     )
     assert outcome["paused"] is False

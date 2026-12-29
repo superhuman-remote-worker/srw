@@ -71,9 +71,10 @@ at **Read-only**); a file written anywhere else in the workspace does not.
   as the cloud offers each), set on the project's **Connectors** tab under
   **Kept by SRW**; a session can choose another level when it is created.
 - A **personal project** has no folder of its own. Its cloud is its owner's
-  **My cloud** (connected once on the **Connectors** page), which only the
-  owner's own sessions mount; adding a member to a personal project shares no
-  files.
+  **My cloud** (connected once on the **Connectors** page; the project's
+  **Connectors** tab says when it is not connected and links there), which only the
+  owner's own sessions mount, by default once it is connected; adding a member
+  to a personal project shares no files.
 - **Sessions** can have a session folder in the cloud (the **Session outbox**
   connector). While one is attached, **Files** in the chat header's **More
   actions** (⋮) menu opens it, and an ended session keeps a **Files** button
@@ -117,8 +118,10 @@ When a full workspace supports it, **IDE** buttons (jobs list, job review,
 and the chat header's **More actions** (⋮) menu) open the agent's workspace in
 a browser-based code editor—the
 fastest way to inspect what an agent produced or make a quick edit. It starts
-on demand, so give it a moment on first open. Virtual and None sessions do not
-provide this workspace IDE.
+on demand, so give it a moment on first open. A finished job's IDE can be opened
+again; for a few minutes after it was stopped, or after the job ended while it
+was open, the old one is still being removed and **IDE** says so. Virtual and
+None sessions do not provide this workspace IDE.
 
 ## Citations
 
@@ -146,8 +149,9 @@ sources it cites. Bibliographies can be generated from the collected sources.
 Under **Settings → MCP Tokens** you can mint tokens that let external AI
 tools (like Claude Code) talk to this app — list jobs, read results, create
 work — with copy-paste connection instructions. Scope tokens to yourself or
-a project, and set an expiry. Personal access tokens for the REST API are
-managed under **Settings → API Keys**.
+a project, and set an expiry. Of your sessions and notifications, a token
+scoped to a project sees only those of that project. Personal access tokens
+for the REST API are managed under **Settings → API Keys**.
 
 ## Publish or host something the agent builds
 

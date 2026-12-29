@@ -136,7 +136,7 @@ def _session_context(
             runtime_actor=actor,
         )
     ]
-    ctx._thread_id = thread_id
+    ctx.thread_id = thread_id
     ctx.has_git = MagicMock(return_value=False)
     return ctx
 
@@ -189,6 +189,7 @@ def _runtime_actor_pep():
                 "index_reason": None,
             },
         ) as vault_commit,
+        patch("agent.tools.knowledge.knowledge_tools._post_vault_change", vault_commit),
     ):
         yield vault_commit
 
@@ -308,7 +309,7 @@ class TestCharterWriteAuthority:
             "priority": 1,
         }
         result = _tool(ctx, "kb_update").func(
-            note="century-charter", content="posture: demo Friday"
+            note="century-charter", append="posture: demo Friday"
         )
         assert "cannot be written" not in result
         canonical_write.assert_called_once()
@@ -327,15 +328,15 @@ class TestCharterWriteAuthority:
         assert "No changes were made" in result
         ctx.knowledge_graph.update_note.assert_not_called()
 
-    def test_graph_type_read_failure_refuses_before_any_update(self):
+    def test_a_note_nobody_can_read_is_not_updated(self, canonical_write):
         ctx = _worker_context()
         ctx.knowledge_graph = MagicMock()
         ctx.knowledge_graph.read_note.side_effect = RuntimeError("neo4j read down")
         result = _tool(ctx, "kb_update").func(
             note="century-charter", content="my orders now"
         )
-        assert "could not verify the note type" in result
-        assert "No changes were made" in result
+        assert result.startswith("Error updating note")
+        canonical_write.assert_not_called()
         ctx.knowledge_graph.update_note.assert_not_called()
 
     def test_worker_updates_ordinary_notes_freely(self, canonical_write):
@@ -349,7 +350,7 @@ class TestCharterWriteAuthority:
             "keywords": [],
             "priority": 1,
         }
-        result = _tool(ctx, "kb_update").func(note="some-learning", content="new")
+        result = _tool(ctx, "kb_update").func(note="some-learning", append="new")
         assert "cannot be written" not in result
         canonical_write.assert_called_once()
 
@@ -383,6 +384,8 @@ class TestCharterWriteAuthority:
         )
         if allowed:
             canonical_write.assert_called_once()
+            assert canonical_write.call_args.args[3] is None
+            assert canonical_write.call_args.kwargs["session_id"] == ctx.thread_id
         else:
             canonical_write.assert_not_called()
             assert "No changes were made" in result

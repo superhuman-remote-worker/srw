@@ -668,6 +668,27 @@ class TestToolOverrideBoundary:
         assert toolpolicy.session_tool_group_disabled_markers({"tools": "nope"}) == {}
         assert toolpolicy.session_tool_group_disabled_markers(None) == {}
 
+    def test_disabled_markers_are_exactly_the_groups_the_read_api_reports_off(self):
+        config = {
+            "tools": {
+                "job_control": [],
+                "job_inspection": ["get_job"],
+                "agent_catalog": None,
+                "canvas": [],
+                "catalog_authoring": [],
+            }
+        }
+        enabled = toolpolicy.session_tool_group_enablement(config)
+        assert toolpolicy.session_tool_group_disabled_markers(config) == {
+            marker: True
+            for group, marker in toolpolicy.SESSION_TOOL_DISABLED_MARKERS.items()
+            if not enabled[group]
+        }
+        assert toolpolicy.session_tool_group_disabled_markers(config) == {
+            toolpolicy.SESSION_TOOL_DISABLED_MARKERS[group]: True
+            for group in ("job_control", "canvas")
+        }
+
     def test_fleet_tools_override_reads_the_orchestrator_category(self):
         assert (
             toolpolicy.validated_session_fleet_tools_override(
@@ -1141,10 +1162,10 @@ class TestWorkspaceUpgradeGate:
         calls: list = []
         store = MagicMock()
         store.get_user = AsyncMock(return_value={"id": "u", "is_admin": False})
-        store.get_projects_for_user = AsyncMock(return_value=[])
         deps = _grant_deps(store=store, calls=calls)
         await grants.enforce_workspace_upgrade_grants_for_config(
             owner_id="u",
+            project_id=None,
             config_override={"workspace": {"backend": "virtual"}, "tools": {}},
             target_tier="vm",
             dependencies=deps,
@@ -1162,6 +1183,7 @@ class TestWorkspaceUpgradeGate:
         deps = _grant_deps(store=store, calls=calls)
         await grants.enforce_workspace_upgrade_grants_for_config(
             owner_id=None,
+            project_id=None,
             config_override=None,
             target_tier="sandbox",
             dependencies=deps,
@@ -1176,11 +1198,11 @@ class TestWorkspaceUpgradeGate:
 
         store = MagicMock()
         store.get_user = AsyncMock(return_value={"id": "u", "is_admin": False})
-        store.get_projects_for_user = AsyncMock(return_value=[])
         deps = _grant_deps(store=store, dispatch=deny)
         with pytest.raises(HTTPException) as exc:
             await grants.enforce_workspace_upgrade_grants_for_config(
                 owner_id="u",
+                project_id=None,
                 config_override={},
                 target_tier="sandbox",
                 dependencies=deps,
@@ -1215,6 +1237,31 @@ class TestWorkspaceUpgradeGate:
         assert len(posts) == 2
         assert all(p["tools"] == {"shell": True} for p in posts)
         assert all(p["workspace"] == {"backend": "sandbox"} for p in posts)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("project_id", "scope"), [("P", ["P"]), (None, [])], ids=["project", "none"]
+    )
+    async def test_the_grants_are_those_of_the_runs_own_project(
+        self, project_id, scope
+    ):
+        """As at attach and dispatch: another project of the owner's, whose
+        row may restrict more, has no say in this run's upgrade."""
+        seen: list = []
+        store = MagicMock()
+        store.get_user = AsyncMock(return_value={"id": "u", "is_admin": False})
+        store.list_member_project_ids = AsyncMock(return_value=["P", "Q"])
+        deps = _grant_deps(store=store, calls=seen)
+        run = {"user_id": "u", "project_id": project_id}
+
+        await grants.enforce_workspace_upgrade_grants(
+            {**run, "metadata": {}}, target_tier="sandbox", dependencies=deps
+        )
+        await grants.enforce_job_workspace_upgrade_grants(
+            {**run, "config_override": {}}, target_tier="sandbox", dependencies=deps
+        )
+        checks = [c for c in seen if c[0] == "enforce_dispatch_grants"]
+        assert [c[2]["project_ids"] for c in checks] == [scope, scope]
 
     @pytest.mark.asyncio
     async def test_malformed_stored_json_degrades_to_an_empty_override(self):
@@ -1394,6 +1441,30 @@ class TestPublicJobIngress:
         body = JobCreate(description="seeded ide", context=dict(seeded))
 
         assert internal.context == {"kept": True}
+        assert body.context == {"kept": True}
+
+    def test_no_create_request_seeds_the_review_ledger(self):
+        """An agent creates jobs over the internal lane. A seeded round made its
+        child's result say that a second agent had approved it."""
+        seeded = {
+            "verification_rounds": [{"round": 1, "verdict": "approved"}],
+            # The agent's critic job legitimately names its target.
+            "verification_target": "target",
+        }
+        internal = SimpleNamespace(context=dict(seeded))
+        ingress.strip_raw_officer_claim_context(internal)
+        assert internal.context == {"verification_target": "target"}
+
+    def test_an_approved_phase_cannot_be_seeded_at_creation(self):
+        seeded = {"approved_phase_boundary": "yes", "kept": True}
+        internal = SimpleNamespace(context=dict(seeded))
+        ingress.strip_raw_officer_claim_context(internal)
+        public = self._job(context=dict(seeded))
+        ingress.strip_public_job_reserved_markers(public)
+        body = JobCreate(description="seeded approval", context=dict(seeded))
+
+        assert internal.context == {"kept": True}
+        assert public.context == {"kept": True}
         assert body.context == {"kept": True}
 
     def test_non_dict_context_is_left_alone(self):
@@ -2129,3 +2200,26 @@ def test_looks_like_uuid_matches_main(value, expected):
     assert config_overrides.looks_like_uuid(
         value
     ) == config_overrides_module.looks_like_uuid(value)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("required", [True, False])
+async def test_session_preflight_only_refuses_absent_roles_for_required_memory(
+    monkeypatch, required
+):
+    deps, _ = _session_deps()
+    delivered = {
+        "agent": {
+            "memory": {"enabled": True, "required": required},
+            "env_keys": {"SRW_EMBEDDING_AVAILABLE": "0", "SRW_RERANK_AVAILABLE": "0"},
+        }
+    }
+    monkeypatch.setattr(
+        sessioncfg, "resolve_session_config", AsyncMock(return_value=delivered)
+    )
+    violations = await sessioncfg.session_endpoint_violations({}, dependencies=deps)
+    if required:
+        assert len(violations) == 1
+        assert "memory.required" in violations[0] and "rerank" in violations[0]
+    else:
+        assert not violations

@@ -330,3 +330,29 @@ class TestEmailConnectionProbeGuards:
         assert result["status"] == "error"
         assert "incomplete" in result["message"]
         assert "app-password" not in result["message"]
+
+
+def test_wildcard_requires_new_explicit_confirmation():
+    legacy = {"recipient_allowlist": ["*"]}
+    with pytest.raises(ValueError, match="allow_all_recipients"):
+        validate_email_config(legacy, False)
+
+    def dispatched(cfg):
+        return email_dispatch_config(
+            cfg, project_read_only=False, owner_can_autonomous_send=True
+        )
+
+    assert dispatched(legacy)["recipient_allowlist"] == []
+    confirmed = validate_email_config(
+        {**legacy, "allow_all_recipients": True, "signature": "Example Co"}, False
+    )
+    assert dispatched(confirmed)["recipient_allowlist"] == ["*"]
+    assert dispatched(confirmed)["signature"] == "Example Co"
+
+
+@pytest.mark.parametrize(
+    "rule", ["typo", "a@invalid", "a@a.test,b@b.test", "*.a.test", "x <a@b.test>"]
+)
+def test_invalid_recipient_rules(rule):
+    with pytest.raises(ValueError, match="recipient_allowlist"):
+        validate_email_config({"recipient_allowlist": [rule]}, False)

@@ -782,6 +782,30 @@ class TestParentWorkspaceWake:
         assert "workspace_container" not in job["context"]
 
     @pytest.mark.asyncio
+    async def test_subjob_of_a_parent_without_its_disk_fails_with_the_reason(
+        self, patch_get_job, caplog
+    ):
+        """The parent waits for a person. Its new VM may run already, and has none of
+        the files."""
+        held = {
+            "held": True,
+            "last_error": "workspace volume is gone",
+            "vm_disk": "disk-1",
+        }
+        patch_get_job(
+            {
+                "status": "paused",
+                "context": {"vm": dict(READY_VM), "workspace_restore": held},
+            }
+        )
+        job = _subjob(_inherited(vm=dict(READY_VM)))
+
+        action, message = await self._resolve(job)
+
+        assert action == "fail" and "workspace volume is gone" in message
+        assert "woken" not in caplog.text
+
+    @pytest.mark.asyncio
     async def test_subjob_of_a_ready_parent_is_unchanged(self, patch_get_job, wake):
         parent = patch_get_job(_parent_row(RESTORED_PARENT_WORKSPACE)).return_value
         woken = wake(WakeResult(WakeState.WAKING))

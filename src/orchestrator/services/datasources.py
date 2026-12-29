@@ -74,6 +74,12 @@ from orchestrator.services.connector_drivers.registered import (
     CheckRunner,
     SupportsDriverRegistration,
 )
+from orchestrator.services.connector_drivers.saved_secret import (
+    carried_secret,
+    refuse_carried_secret,
+    secret_required_result,
+)
+from orchestrator.services.cloud_user_root import never_connected
 from orchestrator.services.connector_access import access_choice, strict_spec_row
 from orchestrator.services.datasource_policy import (
     access_ceiling_for,
@@ -126,6 +132,7 @@ class DatasourceDependencies:
     #: Runs a registered driver's ``check`` in a driver pod (D6); ``None``
     #: where this installation runs no driver pods.
     driver_check_runner: CheckRunner | None = None
+    catalog_host: Callable[[], Any] | None = None
     #: The installation's protected-cloud switch, which narrows the levels
     #: the picker offers (``None``: on).
     is_protected_cloud_mode_enabled: Callable[[], bool] | None = None
@@ -359,6 +366,9 @@ async def list_eligible_datasources(
         execution=execution if execution in ("session", "job") else None,
     )
     for row in rows:
+        if never_connected(row):
+            # Offered, never preselected: as in default_datasource_selection.
+            row["default_selected"] = False
         role = row.pop("native_member_role", None)
         if strict_spec_row(row):
             row["access"] = access_choice(
@@ -436,6 +446,23 @@ async def require_scoped_datasource_mutation(
             detail="Access denied by MCP token scope",
         )
     return project_ids
+
+
+def _selection_fields(body, driver, existing=None) -> dict[str, Any]:
+    from orchestrator.services.connector_drivers.managed_mcp import ManagedMcpDriver
+    from orchestrator.services.connector_drivers.mcp_client import McpDriver
+
+    if body.tool_selection is None:
+        return {}
+    if not isinstance(driver, (McpDriver, ManagedMcpDriver)) or (
+        isinstance(driver, McpDriver)
+        and driver._transport(
+            body.credentials or (existing or {}).get("credentials") or {}
+        )
+        == "stdio"
+    ):
+        raise HTTPException(422, "Tool selection requires an enabled MCP server")
+    return {"tool_selection": body.tool_selection}
 
 
 async def create_datasource(
@@ -544,6 +571,7 @@ async def create_datasource(
 
     try:
         created = await dependencies.store.create_datasource(
+            **_selection_fields(body, driver),
             name=body.name,
             ds_type=body.type,
             connection_url=normalized.connection_url,
@@ -775,6 +803,16 @@ async def update_datasource(
             existing=existing_ds,
             ctx=_validation_context(user, environment, dependencies),
         )
+    if driver is not None:
+        # A saved secret is not sent to an address it was not saved for.
+        refuse_carried_secret(
+            driver,
+            existing_ds,
+            connection_url=normalized.connection_url,
+            config=normalized.config,
+            credentials=normalized.credentials,
+            entered=body.credentials,
+        )
     connection_url = normalized.connection_url
     datasource_config = normalized.config
     credentials = normalized.credentials
@@ -783,6 +821,7 @@ async def update_datasource(
         content_fields = {
             "name",
             "tool_name",
+            "tool_selection",
             "description",
             "connection_url",
             "credentials",
@@ -816,6 +855,7 @@ async def update_datasource(
                 is_global=body.is_global,
                 read_only=read_only,
                 **tool_name_update,
+                **_selection_fields(body, driver, existing_ds),
                 authority_user_id=str(user["id"]),
                 authority_is_admin=bool(user.get("is_admin")),
                 authority_project_scope_id=(
@@ -840,6 +880,7 @@ async def update_datasource(
                 is_global=body.is_global,
                 read_only=read_only,
                 **tool_name_update,
+                **_selection_fields(body, driver, existing_ds),
             )
             if scope_project_id:
                 update_kwargs["authority_project_scope_id"] = str(scope_project_id)
@@ -1088,7 +1129,8 @@ async def test_datasource(
     uses live credentials and probes the target). ``overrides`` is what a
     connector form is editing (an endpoint, an MCP server's credentials); a
     driver that can test an edit validates it like an update, and every
-    other driver ignores it. The saved credentials come from the
+    other driver ignores it. Like an update, an edited address on another
+    host needs the secret again: nothing is connected without it. The saved credentials come from the
     Connector's resource secret, which the owner may always use, or from
     the row where the resource has none yet.
     """
@@ -1098,7 +1140,10 @@ async def test_datasource(
             await dependencies.connector_credentials([ds], authorized=[str(ds["id"])])
         driver = await dependencies.driver_for(ds)
         if overrides and isinstance(driver, SupportsTestOverrides):
-            ds = driver.apply_test_overrides(ds, overrides)
+            saved, ds = ds, driver.apply_test_overrides(ds, overrides)
+            field = carried_secret(driver, saved, ds, overrides.get("credentials"))
+            if field is not None:
+                return secret_required_result(field)
         ds_type = ds["type"]
         creds = ds.get("credentials") or {}
         if isinstance(creds, str):

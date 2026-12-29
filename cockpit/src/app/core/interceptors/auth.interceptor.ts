@@ -56,6 +56,10 @@ export const authInterceptor: HttpInterceptorFn = (
     catchError((err) => {
       if (err?.status === 401 && !isAuthEndpoint(req.url) && !isRedirecting) {
         isRedirecting = true;
+        window.addEventListener('beforeunload', event => {
+          // A cancelled leave prompt keeps the current session on this page.
+          setTimeout(() => { if (event.defaultPrevented) isRedirecting = false; }, 0);
+        }, {once: true});
         session.login();
       }
       return throwError(() => err);

@@ -12,6 +12,7 @@ import agent.agent as agent_module
 import agent.api.persistent_app as persistent_app
 from agent.agent import UniversalAgent
 from agent.api.turn_executor import StatelessTurnExecutor
+from agent.core.source_embeddings import SourceEmbeddings
 from shared.subagent_lifecycle import (
     SubagentAbandonError,
     SubagentQuiescenceError,
@@ -99,6 +100,30 @@ async def test_stream_recovers_once_before_graph_and_quiesces_before_return(
     await agent._quiesce_subagent_runtime("defensive cleanup")
     assert runtime.recover_calls == 1
     assert runtime.quiesce_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_the_stream_ends_after_the_source_embeddings(monkeypatch):
+    """Those of its subagents too: they are quiesced before."""
+    events: list[str] = []
+    agent = _streaming_agent(_RecordingRuntime(events))
+    agent._tool_context.source_embeddings = embeddings = SourceEmbeddings()
+
+    async def embed():
+        await asyncio.sleep(0.02)
+        events.append("embedded")
+
+    async def graph_stream(graph, graph_input, config):
+        del graph, graph_input, config
+        embeddings.start("source", embed, AsyncMock())
+        yield {"should_stop": True}
+
+    monkeypatch.setattr(agent_module, "run_graph_with_streaming", graph_stream)
+
+    async for _ in agent._process_job_streaming({}, {"configurable": {}}):
+        pass
+
+    assert events == ["recover", "quiesce:parent stream ended", "embedded"]
 
 
 @pytest.mark.asyncio

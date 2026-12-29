@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -11,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -151,6 +153,56 @@ func TestALostResponseToAMutationIsOutcomeUnknown(t *testing.T) {
 	_, err = client.Do(context.Background(), Request{Method: "GET", Path: "/api/jobs"})
 	if coded(t, err).Code != exit.Unreachable {
 		t.Errorf("a lost read: %v", err)
+	}
+}
+
+// A POST that only reads (validate, preview, export) is a read: a lost answer
+// is asked for again, and when it stays lost nothing can have changed.
+func TestAPostThatReadsIsTreatedAsARead(t *testing.T) {
+	var mu sync.Mutex
+	var bodies []string
+	lost := 2
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		defer mu.Unlock()
+		bodies = append(bodies, string(body))
+		if len(bodies) <= lost {
+			if connection, _, err := w.(http.Hijacker).Hijack(); err == nil {
+				connection.Close()
+			}
+			return
+		}
+		w.Write([]byte(`{}`))
+	}))
+	defer server.Close()
+	client := clientFor(t, server.URL, Options{})
+	request := Request{Method: "POST", Path: "/api/manifests/validate", Body: map[string]string{"source": "x"}, Reads: true}
+	if _, err := client.Do(context.Background(), request); err != nil {
+		t.Fatalf("the third try must succeed: %v", err)
+	}
+	mu.Lock()
+	if len(bodies) != 3 || bodies[2] != `{"source":"x"}` {
+		t.Errorf("every try carries the body: %q", bodies)
+	}
+	bodies, lost = nil, 99
+	mu.Unlock()
+
+	_, err := client.Do(context.Background(), request)
+	mu.Lock()
+	defer mu.Unlock()
+	if failure := coded(t, err); failure.Code != exit.Unreachable || !failure.Away || len(bodies) != 3 {
+		t.Errorf("a lost read: %+v, tries %d", failure, len(bodies))
+	}
+
+	for _, status := range []int{502, 504, 524} {
+		failure := coded(t, client.StatusError(request, &Response{Status: status, Body: []byte("<html></html>")}))
+		if failure.Code != exit.Unreachable || !failure.Away {
+			t.Errorf("a proxy's %d to a read: %+v", status, failure)
+		}
+	}
+	if client.timeout(request) != ReadTimeout {
+		t.Errorf("a POST that reads gets the deadline of a read")
 	}
 }
 
@@ -425,7 +477,7 @@ func TestTheTokenIsRemovedFromEverythingPrinted(t *testing.T) {
 
 func TestDeadlines(t *testing.T) {
 	client := clientFor(t, "https://api.example.com", Options{})
-	if client.timeout("GET") != 30*time.Second || client.timeout("PUT") != 60*time.Second {
+	if client.timeout(Request{Method: "GET"}) != 30*time.Second || client.timeout(Request{Method: "PUT"}) != 60*time.Second {
 		t.Errorf("reads get 30 s and mutations 60 s")
 	}
 	if TeardownTimeout <= MutationTimeout {

@@ -7,21 +7,29 @@ import base64
 import functools
 import inspect
 from typing import Any, Awaitable, Callable, Literal
+from uuid import UUID
 
 from shared.orch_surface.client import AsyncCockpitClient
 from shared.permission_modes import TOOL_EFFECTS
 from shared.runtime_actor import RuntimeActorContext
 
-JobGroup = Literal["job_control", "job_inspection"]
+JobGroup = Literal["job_control", "job_inspection", "peers"]
 #: officer_supervision_surface §3 capability taxonomy. ``job_inspection`` stays
 #: the Cockpit umbrella/display group; caller DEFAULTS are evaluated at this
 #: finer plane boundary: bounded orchestrator actions (job_control),
 #: control-plane truth (job_observability), declared bounded disposition
 #: material (job_evidence), and the object plane (job_workspace) which the
 #: background officer never receives by default.
-JobPlane = Literal["job_control", "job_observability", "job_evidence", "job_workspace"]
-CallerKind = Literal["mcp", "session", "officer"]
+JobPlane = Literal[
+    "job_control", "job_observability", "job_evidence", "job_workspace", "peers"
+]
+CallerKind = Literal["mcp", "session", "officer", "job"]
 GrantKind = Literal["explicit"]
+#: Whose authority a call carries. ``caller``: the user and the scope the
+#: adapter knows. ``run``: the credential of the running session or job and
+#: nothing else, for the ``/api/session-runtime`` routes, which take the
+#: caller from it and refuse a request that names a user.
+Identity = Literal["caller", "run"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -89,6 +97,27 @@ class CallerCtx:
         return None
 
     @property
+    def job_project(self) -> str | None:
+        """One project, agreed by the verified runtime identity and the tool context."""
+        actor = self.runtime_actor
+        try:
+            project = str(UUID(str(actor.project_id))) if actor else None
+        except ValueError:
+            project = None
+        if (
+            not project
+            or not actor
+            or actor.caller_kind != "worker"
+            or not actor.user_id
+            or self.user_id != actor.user_id
+            or not actor.access_credential
+            or self.project_scope != f"project:{project}"
+            or self.lineage_project_id != project
+        ):
+            return None
+        return project
+
+    @property
     def scope_header(self) -> str | None:
         return self.project_scope or self.explicit_scope
 
@@ -109,10 +138,12 @@ class JobDescriptor:
     short_description: str
     description: str
     public_signature: inspect.Signature
+    module: str = "orchestrator.jobs"
+    identity: Identity = "caller"
 
     def registry_metadata(self) -> dict[str, Any]:
         metadata: dict[str, Any] = {
-            "module": "orchestrator.jobs",
+            "module": self.module,
             "function": self.name,
             "description": self.description,
             "short_description": self.short_description,
@@ -142,12 +173,20 @@ def descriptor(
     grant: GrantKind | None = None,
     gate: str | None = None,
     phases: tuple[str, ...] = ("strategic", "tactical"),
+    inventory: dict[str, JobDescriptor] | None = None,
+    module: str = "orchestrator.jobs",
+    identity: Identity = "caller",
 ) -> Callable[[JobHandler], JobHandler]:
-    """Declare one job operation from its signature, docstring, and metadata."""
+    """Declare one operation from its signature, docstring, and metadata.
+
+    ``inventory`` is where it is listed: the job operations by default, which
+    MCP registers whole. A family that is not for MCP keeps its own.
+    """
+    listed = _DESCRIPTORS if inventory is None else inventory
 
     def decorate(handler: JobHandler) -> JobHandler:
         name = handler.__name__
-        if name in _DESCRIPTORS:
+        if name in listed:
             raise RuntimeError(f"Duplicate job descriptor: {name}")
         signature = inspect.signature(handler)
         parameters = list(signature.parameters.values())
@@ -165,7 +204,7 @@ def descriptor(
         if effect not in TOOL_EFFECTS:
             raise TypeError(f"{name}: effect must be one of {TOOL_EFFECTS}")
         public_signature = signature.replace(parameters=parameters[2:])
-        _DESCRIPTORS[name] = JobDescriptor(
+        listed[name] = JobDescriptor(
             name=name,
             handler=handler,
             group=group,
@@ -178,6 +217,8 @@ def descriptor(
             short_description=short_description,
             description=description,
             public_signature=public_signature,
+            module=module,
+            identity=identity,
         )
         return handler
 
@@ -231,6 +272,16 @@ def make_bound_handler(
     async def invoke(*args: Any, **kwargs: Any) -> str:
         client = client_provider()
         caller = caller_provider()
+        if item.identity == "run":
+            refreshed, reason = await client.ensure_runtime_actor(caller.runtime_actor)
+            if not refreshed:
+                return (
+                    f"Not available: this run could not identify itself ({reason}). "
+                    "That is no answer to what you wanted to know."
+                )
+            with client.invocation_scope(runtime_actor=caller.runtime_actor):
+                outcome = await item.handler(client, caller, *args, **kwargs)
+            return result_adapter(outcome) if result_adapter else outcome
         # Scope stamping is lane-deliberate (officer_supervision_surface E2):
         # * MCP stamps its token scope (pre-unification contract).
         # * The plain SESSION lane deliberately does NOT — stamping it
@@ -240,6 +291,8 @@ def make_bound_handler(
         #   server fences every read/write to the commissioned project. A
         #   missing or multiple project binding is an attach error, not an
         #   unscoped fleet view — fail closed before any request is sent.
+        if caller.kind == "job" and not caller.job_project:
+            return "Job project binding error: a current worker identity and one matching project are required."
         if caller.kind == "officer" and caller.project_scope is None:
             bound = len(tuple(p for p in caller.project_ids if p))
             return (
@@ -248,11 +301,15 @@ def make_bound_handler(
                 "required for scoped supervision reads. Re-attach the officer "
                 "post to a single project."
             )
-        if caller.kind == "officer":
+        if caller.kind in ("job", "officer"):
             refreshed, reason = await client.ensure_runtime_actor(caller.runtime_actor)
             if not refreshed:
-                return f"Officer runtime authorization failed: {reason}"
-        scope = caller.scope_header if caller.kind in ("mcp", "officer") else None
+                return (
+                    f"{caller.kind.capitalize()} runtime authorization failed: {reason}"
+                )
+        scope = (
+            caller.scope_header if caller.kind in ("mcp", "officer", "job") else None
+        )
         with client.invocation_scope(
             user_id=caller.user_id,
             scope=scope,

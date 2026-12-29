@@ -20,8 +20,8 @@ import pytest
 
 from agent.tools.mcp import manager as manager_module
 from agent.tools.mcp.manager import (
-    MANAGED_MCP_RECONNECT_WINDOW,
-    MANAGED_MCP_RECONNECTS,
+    MCP_RECONNECT_WINDOW,
+    MCP_RECONNECTS,
     MANAGED_MCP_START_TIMEOUT,
     MCP_CONNECT_TIMEOUT,
     MCPManager,
@@ -140,24 +140,25 @@ async def test_a_pod_that_never_serves_leaves_the_server_unavailable(monkeypatch
     assert manager.get_langchain_tools() == []
 
 
-def test_a_managed_server_reconnects_within_a_budget(monkeypatch):
+@pytest.mark.parametrize(
+    "entry",
+    [
+        _entry(),
+        {"type": "mcp", "name": "R", "connection_url": "https://r.example/mcp"},
+    ],
+    ids=["managed", "remote"],
+)
+def test_a_server_reconnects_within_a_budget(monkeypatch, entry):
     now = [1000.0]
     monkeypatch.setattr(manager_module.time, "monotonic", lambda: now[0])
-    handle = MCPManager([_entry()])._handles[0]
-    for _ in range(MANAGED_MCP_RECONNECTS):
+    handle = MCPManager([entry])._handles[0]
+    for _ in range(MCP_RECONNECTS):
         assert MCPManager._may_reconnect(handle)
         handle.reconnects.append(now[0])
     assert not MCPManager._may_reconnect(handle)
-    now[0] += MANAGED_MCP_RECONNECT_WINDOW + 1
+    now[0] += MCP_RECONNECT_WINDOW + 1
     assert MCPManager._may_reconnect(handle)
     assert handle.reconnects == deque()
-    # A remote server keeps its single reconnect.
-    remote = MCPManager(
-        [{"type": "mcp", "name": "R", "connection_url": "https://r.example/mcp"}]
-    )._handles[0]
-    assert MCPManager._may_reconnect(remote)
-    remote.reconnected_once = True
-    assert not MCPManager._may_reconnect(remote)
 
 
 def test_a_tool_error_is_not_a_dead_session():
@@ -280,10 +281,10 @@ async def test_a_call_told_its_lease_ended_says_so_and_never_reconnects():
     handle.status = "connected"
     handle.session = object()
     handle.task = asyncio.create_task(asyncio.sleep(3600))
-    restarts: list[bool] = []
+    restarts: list[object] = []
 
-    async def restart(_handle, *, force=False):
-        restarts.append(force)
+    async def restart(_handle, *, dead=None):
+        restarts.append(dead)
         return False
 
     manager._restart_server = restart

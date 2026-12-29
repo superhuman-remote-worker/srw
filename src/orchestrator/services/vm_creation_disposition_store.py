@@ -12,6 +12,7 @@ from uuid import UUID, uuid4, uuid5, NAMESPACE_URL
 from orchestrator.services.vm_creation_retry_store import (
     VMCreationRetryConflict,
     _json,
+    leaves_a_kept_disk_unnamed,
 )
 
 
@@ -1136,6 +1137,9 @@ class VMCreationDispositionStore:
                     row["request_id"],
                 ):
                     raise VMCreationRetryConflict("creation_disposition_incomplete")
+                if leaves_a_kept_disk_unnamed(row):
+                    # What was made for this VM is gone. The End stays open.
+                    return {"settled": False, "reason": "creation_keeps_a_disk"}
                 completed = _json(row["cancellation_completion"])
                 attachment = completed["workspace_attachment"]
                 if disposition["workspace_storage"] is not None:

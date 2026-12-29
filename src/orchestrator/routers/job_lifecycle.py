@@ -13,9 +13,12 @@ from orchestrator.schemas.job_create import PublicJobCreateBody
 from orchestrator.services.config_overrides import (
     refuse_caller_network_key,
     refuse_caller_transport_keys,
+    refuse_hidden_values,
     refuse_execution_owned_workspace_keys,
 )
-from orchestrator.services.job_admission import JobAdmissionActor
+from orchestrator.services.job_admission import JobAdmissionActor, JobAdmissionOrigin
+from shared.runtime_actor import RUNTIME_ACTOR_HEADER
+from orchestrator.services.job_canceller import canceller_of_request
 from orchestrator.services.job_mutation_controls import (
     JobCancelResponse,
     JobControlOperations,
@@ -104,6 +107,24 @@ async def admit_job_request(
 ) -> dict[str, Any]:
     """Run the shared REST admission adapter for either mounted create route."""
 
+    actor, origin = await clean_job_request(request, job, dependencies=dependencies)
+    return await dependencies.admit_job(
+        command=job,
+        actor=actor,
+        origin=origin,
+        dependencies=dependencies.job_admission_dependencies(request),
+    )
+
+
+async def clean_job_request(
+    request: Request,
+    job: PublicJobCreateBody,
+    *,
+    dependencies: JobLifecycleRouteDependencies,
+) -> tuple[JobAdmissionActor, JobAdmissionOrigin]:
+    """Authenticate the caller of a job request and take out what only the
+    server may write. A job for now and a job for later start with this."""
+
     internal_call = dependencies.is_internal_call(request)
     dependencies.strip_raw_officer_claim_context(job)
     caller: dict[str, Any] | None = None
@@ -122,17 +143,25 @@ async def admit_job_request(
     # vocabulary as the MCP create tool. Runs after auth so an anonymous
     # request still gets 401 first.
     refuse_caller_transport_keys(job.config_override)
+    refuse_hidden_values(job.config_override)
     refuse_execution_owned_workspace_keys(job.config_override)
     refuse_caller_network_key(job.config_override)
-    return await dependencies.admit_job(
-        command=job,
-        actor=JobAdmissionActor(
-            principal=caller,
-            forwarded_user_id=request.headers.get("X-MCP-User-Id"),
-        ),
-        origin="internal_rest" if internal_call else "user_rest",
-        dependencies=dependencies.job_admission_dependencies(request),
+    creator_grant_id = None
+    if (
+        internal_call
+        and RUNTIME_ACTOR_HEADER in request.headers
+        and not job.thread_id
+        and not job.parent_job_id
+    ):
+        from orchestrator.services.runtime_actor import job_creator_grant
+
+        creator_grant_id = await job_creator_grant(dependencies.store, request)
+    actor = JobAdmissionActor(
+        principal=caller,
+        creator_grant_id=creator_grant_id,
+        forwarded_user_id=request.headers.get("X-MCP-User-Id"),
     )
+    return actor, "internal_rest" if internal_call else "user_rest"
 
 
 @router.patch("/api/jobs/{job_id}")
@@ -230,12 +259,17 @@ async def cancel_job(
     agent with valid ``X-Internal-Key`` (agent's `cancel_job` tool path).
 
     If the job is assigned to an agent, this will also send a cancel request
-    to the agent pod.
+    to the agent pod. The job keeps who cancelled it (``cancelled_by`` in
+    ``GET /api/jobs/{id}``).
     """
-    _, job = await dependencies.require_internal_or_job_control(
+    user, job = await dependencies.require_internal_or_job_control(
         request, dependencies.store, job_id
     )
-    return await dependencies.operations.cancel(job_id, job=job)
+    return await dependencies.operations.cancel(
+        job_id,
+        job=job,
+        cancelled_by=await canceller_of_request(dependencies.store, request, user),
+    )
 
 
 @router.put("/api/jobs/{job_id}/pause")

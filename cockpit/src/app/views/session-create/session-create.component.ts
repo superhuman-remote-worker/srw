@@ -7,13 +7,14 @@ import {Component, computed, effect, inject, Injector, OnInit, signal, untracked
 import {ActivatedRoute, Router} from '@angular/router';
 import {HttpClient, HttpContext, HttpParams} from '@angular/common/http';
 import {VIEW_AS_OVERRIDE} from '../../core/interceptors/view-as.interceptor';
-import {pickOwnDefaultProject} from '../../core/util/own-default-project';
-import {firstValueFrom} from 'rxjs';
+import {pickNewWorkProject} from '../../core/util/new-work-project';
+import {firstValueFrom, forkJoin} from 'rxjs';
 import {environment} from '../../core/environment';
+import {SessionListService} from '../../core/services/session-list.service';
 import {UserService} from '../../core/services/user.service';
 import {AgentSettingsComponent} from '../../views/agent-settings/agent-settings.component';
 import {ExpertPickerComponent} from '../../views/agent-settings/expert-picker.component';
-import {executionManifest, inlineExpertSelection, toYaml} from '../../views/agent-settings/execution-request';
+import {executionManifest, inlineExpertSelection, templateInference, toYaml} from '../../views/agent-settings/execution-request';
 import {LatestLoad, PendingLoad, settleBeforeCreate} from '../../views/agent-settings/settle-before-create';
 import {ApiService, SessionToolGroupsResponse} from '../../core/services/api.service';
 import {resolveEffectiveModels} from '../../views/agent-settings/agent-settings.types';
@@ -23,12 +24,13 @@ import {ErrorMessageService} from '../../core/services/error-message.service';
 import {SidebarToggleComponent} from '../../shell/sidebar-toggle/sidebar-toggle.component';
 import {moveLandingDraft} from '../persistent-chat/persistent-chat.component';
 import {TranslocoPipe} from '@jsverse/transloco';
+import {OwnNotesComponent} from '../memories/own-notes.component';
 import {AppButtonComponent} from '../../ui/button';
 import {AppInputComponent} from '../../ui/input';
 import {AppChipComponent} from '../../ui/chip';
 import {AppIconComponent} from '../../ui/icon';
 import {AppFormFieldComponent} from '../../ui/form-field';
-import {EffectiveModels, EligibleDatasource, Expert, ExpertDefaultsResponse, ExpertTemplateSource, NetworkTier, ProjectMemberRole} from '../../core/models/api.model';
+import {EffectiveModels, EligibleDatasource, Expert, ExpertDefaultsResponse, ExpertTemplateSource, NetworkTier, ProjectMemberRole, Thread} from '../../core/models/api.model';
 
 interface Project {
   id: string;
@@ -131,6 +133,7 @@ interface ExpertDetail extends Expert {
     AppIconComponent,
     AppFormFieldComponent,
     ExpertPickerComponent,
+    OwnNotesComponent,
   ],
   template: `
     <div class="session-create-page">
@@ -153,6 +156,7 @@ interface ExpertDetail extends Expert {
           [readsResolvedToolset]="true"
           [disabled]="creating()"
           [settingsMatrix]="expertDetail()?.settings_matrix ?? frameworkSettingsMatrix()"
+          [startingInference]="startingInference()"
           [effectiveModels]="resolvedEffectiveModels()"
           [datasources]="datasources()"
           [loadingDatasources]="loadingDatasources()"
@@ -165,6 +169,7 @@ interface ExpertDetail extends Expert {
           [expertName]="selectedExpert()?.display_name ?? ''"
           [expertSource]="selectedExpertSource()"
           (settingsChange)="onSettingsChange()"
+          (memoryChange)="memoryUnfinished.set(false); refreshManifest()"
           (retryDatasources)="loadDatasourcesList()"
         >
           <div settingsTop class="session-fields">
@@ -235,15 +240,19 @@ interface ExpertDetail extends Expert {
             [networkTier]="networkTier()"
             (networkTierChange)="onNetworkChoice($event)"
           />
+          <!-- The user's own notes go along by themselves, beside whoever
+               the agent is; here they can be left out of this one session. -->
+          <app-own-notes connectorsTop [projectId]="selectedProjectId()" [disabled]="creating()"
+            [along]="notesAlong()" (alongChange)="notesAlong.set($event); refreshManifest()" />
         </app-agent-settings>
 
         <!-- A rejected config is correctable, so the error lands here and the
              form keeps every selection instead of unmounting into the chat
              view and bouncing back to the sessions list. -->
-        @if (createError() || settingsStillLoading()) {
+        @if (createError() || settingsStillLoading() || memoryUnfinished()) {
           <div class="create-error" role="alert">
             <app-icon size="md">error</app-icon>
-            <span>{{ createError() ?? ('sessions.create.settingsStillLoading' | transloco) }}</span>
+            <span>{{ createError() ?? ((memoryUnfinished() ? 'memoryPick.unfinished' : 'sessions.create.settingsStillLoading') | transloco) }}</span>
           </div>
         }
 
@@ -415,6 +424,7 @@ export class SessionCreateComponent implements OnInit {
   // being null there is equivalent to "no `from` param".
   private readonly route = inject(ActivatedRoute, {optional: true});
   private readonly userService = inject(UserService);
+  private readonly sessions = inject(SessionListService);
   private readonly modelService = inject(ModelService);
   private readonly errorMessages = inject(ErrorMessageService);
   private readonly api = inject(ApiService);
@@ -430,6 +440,8 @@ export class SessionCreateComponent implements OnInit {
   readonly createError = signal<string | null>(null);
   /** Create gave up waiting for the settings check (see createSession). */
   readonly settingsStillLoading = signal(false);
+  /** Create was asked for while a new memory was named and not made. */
+  readonly memoryUnfinished = signal(false);
   readonly projects = signal<Project[]>([]);
   readonly selectedProjectIds = signal<Set<string>>(new Set());
   readonly selectedProjectId = computed(() => [...this.selectedProjectIds()][0] ?? null);
@@ -446,6 +458,9 @@ export class SessionCreateComponent implements OnInit {
     this.loadToolPreview();
     this.refreshManifest();
   }
+
+  /** Whether the user's own notes and earlier sessions go along. */
+  readonly notesAlong = signal(true);
 
   /** The session's Network; null (the default) sends no `network_tier`, so
    *  the project's default, then the installation's, decides. */
@@ -488,6 +503,7 @@ export class SessionCreateComponent implements OnInit {
    *  inline copy is built from. Null while loading, or when it cannot be read
    *  (the form then sends selector + overrides, as before). */
   readonly expertTemplate = signal<ExpertTemplateSource | null>(null);
+  readonly startingInference = computed(() => templateInference(this.expertTemplate()));
   readonly manifestOpen = signal(false);
   readonly manifestText = signal('');
   readonly effectiveDefaultExpertId = signal<string | null>(null);
@@ -548,6 +564,8 @@ export class SessionCreateComponent implements OnInit {
   private threadPrefill: SessionCreatePrefill | null | undefined = undefined;
   private projectSelectionTouched = false;
   private projectsLoaded = false;
+  /** The user's own sessions, read with the projects: the last one's project is the default. */
+  private recentSessions: Thread[] = [];
   private modelPrefillApplied = false;
   private readonly prefillThreadDatasourceIds = signal<string[] | null>(null);
   /** Null keeps the connector picker's normal server-default behavior; a
@@ -655,11 +673,15 @@ export class SessionCreateComponent implements OnInit {
    *  source thread was on is the one exception — see
    *  `resolveArchivedPrefillProjects`. */
   private loadProjects(userId: string): void {
-    this.http.get<Project[]>(`${environment.apiUrl}/projects?user_id=${userId}&status=active`, {
-      context: new HttpContext().set(VIEW_AS_OVERRIDE, 'mine'),
-    }).subscribe({
-      next: (projects) => {
+    forkJoin([
+      this.http.get<Project[]>(`${environment.apiUrl}/projects?user_id=${userId}&status=active`, {
+        context: new HttpContext().set(VIEW_AS_OVERRIDE, 'mine'),
+      }),
+      this.sessions.readOwn(),
+    ]).subscribe({
+      next: ([projects, sessions]) => {
         this.projects.set(projects);
+        this.recentSessions = sessions;
         this.projectsLoaded = true;
         this.applyProjectPrefillOrDefault();
         this.loadEffectiveDefault();
@@ -700,13 +722,19 @@ export class SessionCreateComponent implements OnInit {
           this.loadToolPreview();
         }
         // A project the source thread had but this account can't see any more is dropped, not
-        // replaced by the personal project, as before. A merely archived one is kept.
+        // replaced by the default one, as before. A merely archived one is kept.
         this.resolveArchivedPrefillProjects(survivors.length ? [] : [wanted]);
         return;
       }
-      // The source thread had no project at all: fall through to the personal project.
+      // The source thread had no project at all: fall through to the default.
     }
-    const defaultProject = pickOwnDefaultProject(projects, this.userService.currentUser()?.default_project_id);
+    // As New chat: the project the page names (its Settings button passes the
+    // one it shows), else where the user last worked.
+    const user = this.userService.currentUser();
+    const defaultProject = pickNewWorkProject(projects, {
+      named: this.route?.snapshot.queryParamMap.get('project'),
+      sessions: this.recentSessions, userId: user?.id, ownDefaultProjectId: user?.default_project_id,
+    });
     if (defaultProject) {
       this.selectedProjectIds.set(new Set([defaultProject.id]));
       // Refresh eligible datasources now that a project is selected.
@@ -1060,6 +1088,7 @@ export class SessionCreateComponent implements OnInit {
     this.creating.set(true);
     this.createError.set(null);
     this.settingsStillLoading.set(false);
+    this.memoryUnfinished.set(false);
     let navigated = false;
     try {
       const loads = this.settingsLoads();
@@ -1069,6 +1098,10 @@ export class SessionCreateComponent implements OnInit {
         const outcome = await settleBeforeCreate(loads, this.injector);
         if (outcome === 'timeout') this.settingsStillLoading.set(true);
         if (outcome !== 'settled' || this.datasourceLoadError() || !this.vmSizingValid() || !this.delegationCapValid()) return;
+      }
+      if (this.agentSettings?.memoryUnfinished?.()) {
+        this.memoryUnfinished.set(true);
+        return;
       }
 
       const body = this.buildBody();
@@ -1176,6 +1209,12 @@ export class SessionCreateComponent implements OnInit {
     // makes the session protected. Unchosen ones get their project default.
     const access = settings?.getSelectedDatasourceAccess() ?? {};
     if (Object.keys(access).length) body['datasource_access'] = access;
+    // Whose memory the session has; nobody in particular sends nothing. A
+    // source thread's memory is not taken along: who goes on is a new choice.
+    const memory = settings?.getMemory?.();
+    if (memory) body['memory'] = memory.id;
+    // Left out, the user's own notes go along where they are on.
+    if (!this.notesAlong()) body['personal_memory'] = false;
     return body;
   }
 
@@ -1199,6 +1238,7 @@ export class SessionCreateComponent implements OnInit {
     if (body['permission_mode']) settings['permission_mode'] = body['permission_mode'];
     if (body['model']) settings['model'] = body['model'];
     if (body['config_override']) Object.assign(settings, body['config_override']);
+    if (body['personal_memory'] === false) settings['personal_memory'] = false;
     const doc = executionManifest({
       kind: 'session',
       expert: (body['expert'] as never) ?? (body['expert_id'] as string) ?? (body['config_name'] as string) ?? null,
@@ -1207,6 +1247,7 @@ export class SessionCreateComponent implements OnInit {
       connectors: this.datasources()
         .filter((d) => selected.has(d.id))
         .map((d) => ({id: d.id, name: d.name, access: access[d.id] ?? null})),
+      memory: body['memory'] ? this.agentSettings?.getMemory()?.name : undefined,
       settings,
     });
     this.manifestText.set(toYaml(doc));

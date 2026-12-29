@@ -23,6 +23,8 @@ import pytest
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
+from orchestrator.database.audit_store import AuditReadError
+from orchestrator.services.job_audit import AUDIT_READ_FAILED
 from tests._mounted_router import mount_router
 
 
@@ -413,6 +415,16 @@ def test_an_audit_store_failure_is_a_500():
     assert resp.json()["detail"] == "store down"
 
 
+def test_a_failed_audit_read_is_a_503_without_the_database_error():
+    reader = SimpleNamespace(
+        is_available=True,
+        list_llm_requests=AsyncMock(side_effect=AuditReadError("dsn secret")),
+    )
+    resp = _wire(audit_reader=reader).client.get(f"/api/jobs/{JOB_ID}/llm-requests")
+    assert resp.status_code == 503
+    assert resp.json() == {"detail": AUDIT_READ_FAILED}
+
+
 def test_llm_requests_refuse_a_caller_without_job_access():
     async def deny(_request, _store, _job_id):
         raise HTTPException(status_code=403, detail="Access denied")
@@ -435,11 +447,30 @@ def test_shell_state_refuses_a_job_that_is_not_processing():
     assert "Job is not processing" in resp.json()["detail"]
 
 
-def test_shell_state_refuses_a_job_with_no_assigned_agent():
-    wire = _wire(job={"id": JOB_ID, "status": "processing"})
+@pytest.mark.parametrize("lane", [{}, {"execution_lane": "pinned"}])
+def test_shell_state_refuses_a_job_with_no_assigned_agent(lane):
+    wire = _wire(job={"id": JOB_ID, "status": "processing", **lane})
     resp = wire.client.get(f"/api/jobs/{JOB_ID}/shell-state")
     assert resp.status_code == 400
     assert resp.json()["detail"] == "Job has no assigned agent"
+
+
+def test_shell_state_of_a_job_on_the_shared_executors_says_why():
+    """Such a job never has an assigned agent, so the plain refusal reads as a
+    job that is not running."""
+    prepare = AsyncMock()
+    wire = _wire(
+        job={"id": JOB_ID, "status": "processing", "execution_lane": "stateless"},
+        prepare=prepare,
+    )
+    with patch("orchestrator.services.job_diagnostics.httpx.AsyncClient") as client:
+        resp = wire.client.get(f"/api/jobs/{JOB_ID}/shell-state")
+    assert resp.status_code == 409
+    detail = resp.json()["detail"]
+    assert detail["code"] == "shell_state_unavailable_for_shared_executor"
+    assert "audit trail" in detail["message"]
+    client.assert_not_called()
+    prepare.assert_not_awaited()
 
 
 def test_shell_state_never_dials_an_unattested_recipient():

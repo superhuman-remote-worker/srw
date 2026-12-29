@@ -67,16 +67,10 @@ def _labels(value):
 def node_allocatable(node, *, six=False):
     values = _mapping(_mapping(node.get("status", {})).get("allocatable", {}))
     try:
-        if six and any(
-            key not in values
-            for key in (
-                EPHEMERAL_RESOURCE,
-                KVM_RESOURCE,
-                TUN_RESOURCE,
-                VHOST_NET_RESOURCE,
-            )
-        ):
-            raise ResourceAdmissionError("invalid_placement")
+        # Nodes without a device plugin omit its extended resources. Their
+        # absent device capacity is zero, so they cannot fit that VM demand;
+        # they still belong in the whole-cluster inventory. Base resources
+        # remain mandatory and explicitly malformed device values still fail.
         return ResourceVector(
             normalize_cpu_millicores(values["cpu"]).normalized_value,
             normalize_byte_quantity(values["memory"]).normalized_value,
@@ -84,8 +78,8 @@ def node_allocatable(node, *, six=False):
             normalize_byte_quantity(values[EPHEMERAL_RESOURCE]).normalized_value
             if six
             else 0,
-            normalize_kvm_devices(values[TUN_RESOURCE]) if six else 0,
-            normalize_kvm_devices(values[VHOST_NET_RESOURCE]) if six else 0,
+            normalize_kvm_devices(values.get(TUN_RESOURCE, 0)) if six else 0,
+            normalize_kvm_devices(values.get(VHOST_NET_RESOURCE, 0)) if six else 0,
         )
     except (KeyError, QuantityNormalizationError):
         raise ResourceAdmissionError("invalid_placement") from None

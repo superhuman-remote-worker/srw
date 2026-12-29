@@ -625,7 +625,9 @@ async def test_legacy_failed_successor_needs_original_creation_proof(
             },
         )
     assert error.value.status_code == 409
-    assert error.value.detail["code"] == "creation_request_unproven"
+    # Not for good: once it is proven to have left nothing, the Resume goes through
+    # (test_after_a_failed_one_where_creations_are_durable_by_now).
+    assert error.value.detail["code"] == "vm_stop_unproven"
     operations.dependencies.prepare_job_workspace_runtime.assert_not_awaited()
     async with db.acquire() as conn:
         assert (

@@ -211,6 +211,26 @@ async def _thread_project_ids(db: Any, thread: dict[str, Any]) -> list[str]:
     return durable_project_ids(thread, legacy_mounts=legacy_mounts)
 
 
+async def thread_caller_kind(
+    db: Any, thread: dict[str, Any], project_id: str | None
+) -> tuple[str, int | None]:
+    """Who a session acts as: a person, the old officer of its project (with
+    its incarnation) or a conference with that officer."""
+    if not project_id:
+        return "human", None
+    post = await db.get_project_officer(project_id)
+    if post and str(post.get("thread_id") or "") == str(thread["id"]):
+        incarnations = post.get("incarnations") or []
+        return "officer", len(incarnations) if isinstance(incarnations, list) else 0
+    config_override = _metadata(thread).get("config_override") or {}
+    officer_config = (
+        config_override.get("officer") if isinstance(config_override, dict) else None
+    )
+    if isinstance(officer_config, dict) and officer_config.get("conference") is True:
+        return "conference", None
+    return "human", None
+
+
 async def derive_runtime_actor(
     db: Any,
     *,
@@ -253,29 +273,7 @@ async def derive_runtime_actor(
             raw_role = await db.get_user_role_in_project(project_id, user_id)
             project_role = str(raw_role) if raw_role else None
 
-    caller_kind = "human"
-    officer_incarnation: int | None = None
-    if project_id:
-        post = await db.get_project_officer(project_id)
-        if post and str(post.get("thread_id") or "") == str(thread_id):
-            caller_kind = "officer"
-            incarnations = post.get("incarnations") or []
-            officer_incarnation = (
-                len(incarnations) if isinstance(incarnations, list) else 0
-            )
-        else:
-            config_override = _metadata(thread).get("config_override") or {}
-            officer_config = (
-                config_override.get("officer")
-                if isinstance(config_override, dict)
-                else None
-            )
-            if (
-                isinstance(officer_config, dict)
-                and officer_config.get("conference") is True
-            ):
-                caller_kind = "conference"
-
+    caller_kind, officer_incarnation = await thread_caller_kind(db, thread, project_id)
     return RuntimeActorContext(
         caller_kind=caller_kind,
         project_id=project_id,
@@ -403,6 +401,8 @@ async def mint_runtime_actor(
     actor: RuntimeActorContext,
     *,
     agent_id: str | None = None,
+    job_id: str | None = None,
+    job_lease_token: int | None = None,
 ) -> RuntimeActorContext:
     """Mint opaque access/refresh credentials for a derived actor."""
 
@@ -460,6 +460,34 @@ async def mint_runtime_actor(
                 agent_id,
                 refresh_expires_at,
             )
+            if job_id and actor.caller_kind == "worker":
+                # One current grant per worker delivery. Whether the job has a
+                # memory, and may write it, stands in its row; the agent only
+                # learns which tools to load.
+                actor.officer_memory = await conn.fetchval(
+                    """WITH bound AS (
+                        INSERT INTO officer_job_grants(job_id, grant_id, lease_token)
+                        SELECT id, $2, $5::bigint FROM jobs
+                        WHERE id=$1 AND project_id IS NOT DISTINCT FROM $3
+                          AND user_id IS NOT DISTINCT FROM $4
+                          AND ($5::bigint IS NULL OR EXISTS (
+                              SELECT 1 FROM run_queue q WHERE q.unit_id=$1
+                                AND q.unit_kind='worker_batch' AND q.state='leased'
+                                AND q.lease_token=$5 AND q.leased_until>now() FOR SHARE))
+                        ON CONFLICT (job_id) DO UPDATE SET grant_id = EXCLUDED.grant_id,
+                            lease_token = EXCLUDED.lease_token
+                        WHERE officer_job_grants.lease_token IS NULL
+                           OR EXCLUDED.lease_token >= officer_job_grants.lease_token
+                        RETURNING job_id
+                    ) SELECT CASE WHEN officer_role = 'wake' THEN 'read' ELSE 'write' END
+                        FROM jobs JOIN bound ON jobs.id = bound.job_id
+                       WHERE memory_id IS NOT NULL""",
+                    job_id,
+                    row["id"],
+                    actor.project_id,
+                    actor.user_id,
+                    job_lease_token,
+                )
             access_token, access_expires_at = await _insert_access_token(
                 conn, row["id"], now=now
             )
@@ -490,10 +518,18 @@ async def mint_thread_runtime_actor(
 
 
 async def mint_worker_runtime_actor(
-    db: Any, *, project_id: str | None, user_id: str | None = None
+    db: Any,
+    *,
+    project_id: str | None,
+    user_id: str | None = None,
+    job_id: str | None = None,
+    job_lease_token: int | None = None,
 ) -> RuntimeActorContext:
     return await mint_runtime_actor(
-        db, worker_runtime_actor(project_id=project_id, user_id=user_id)
+        db,
+        worker_runtime_actor(project_id=project_id, user_id=user_id),
+        job_id=job_id,
+        job_lease_token=job_lease_token,
     )
 
 
@@ -708,6 +744,7 @@ def _required_request_token(request: Any, name: str, prefix: str) -> str:
 def _actor_from_row(row: Any) -> RuntimeActorContext:
     return RuntimeActorContext(
         caller_kind=str(row["caller_kind"]),
+        grant_id=str(row["grant_id"]) if row.get("grant_id") else None,
         project_id=str(row["project_id"]) if row.get("project_id") else None,
         project_role=str(row["project_role"]) if row.get("project_role") else None,
         thread_id=str(row["thread_id"]) if row.get("thread_id") else None,
@@ -724,7 +761,7 @@ async def _actor_for_access(db: Any, token: str) -> RuntimeActorContext:
             """
             SELECT g.caller_kind, g.user_id, g.project_id, g.project_role,
                    g.thread_id, g.officer_incarnation, g.refresh_expires_at,
-                   g.revoked_at, g.agent_id,
+                   g.revoked_at, g.agent_id, g.id AS grant_id,
                    a.expires_at AS access_expires_at,
                    t.agent_id AS current_thread_agent_id,
                    t.execution_lane AS current_thread_execution_lane,
@@ -916,6 +953,66 @@ async def authorize_runtime_actor_request(
         return actor
     except RuntimeActorCredentialError as error:
         await _audit_denial(db, request, error, action=action, project_id=project_id)
+        raise _http_denial(error, action=action) from error
+
+
+async def identify_runtime_actor(db: Any, request: Any) -> RuntimeActorContext | None:
+    """Whose credential a call carries, for a record. It authorizes nothing.
+
+    An expired or revoked credential still names its holder. ``None`` for a call
+    without one, and for one nobody was given.
+    """
+    try:
+        token = _required_request_token(request, RUNTIME_ACTOR_HEADER, "sra")
+        return await _actor_for_access(db, token)
+    except RuntimeActorCredentialError as error:
+        return error.actor
+
+
+async def job_creator_grant(db: Any, request: Any) -> str:
+    """Authenticate an independent job request. The INSERT rechecks delivery."""
+    try:
+        token = _required_request_token(request, RUNTIME_ACTOR_HEADER, "sra")
+        actor = await _actor_for_access(db, token)
+        if (
+            actor.caller_kind != "worker"
+            or not actor.grant_id
+            or not actor.project_id
+            or not actor.user_id
+            or request.headers.get("X-MCP-User-Id") != actor.user_id
+            or request.headers.get("X-MCP-Scope") != f"project:{actor.project_id}"
+        ):
+            raise RuntimeActorCredentialError(
+                "project_scope_mismatch",
+                "The job creator does not match the authorized project.",
+                actor=actor,
+            )
+        return actor.grant_id
+    except RuntimeActorCredentialError as error:
+        await _audit_denial(db, request, error, action="create_job", project_id=None)
+        raise _http_denial(error, action="create_job") from error
+
+
+async def authorize_run_memory(
+    db: Any, request: Any, *, action: str
+) -> RuntimeActorContext:
+    """The session or job behind a call about its memories. Authenticates
+    only; ``services.run_memories`` says what the run may use."""
+    try:
+        token = _required_request_token(request, RUNTIME_ACTOR_HEADER, "sra")
+        actor = await _actor_for_access(db, token)
+        if (
+            actor.caller_kind not in {"human", "worker"}
+            or not actor.user_id
+            or not (actor.project_id or actor.thread_id)
+        ):
+            raise RuntimeActorCredentialError(
+                "project_role_denied", "Memory is unavailable.", actor=actor
+            )
+        await _current_actor(db, actor)
+        return actor
+    except RuntimeActorCredentialError as error:
+        await _audit_denial(db, request, error, action=action, project_id=None)
         raise _http_denial(error, action=action) from error
 
 
@@ -1807,16 +1904,16 @@ async def slide_thread_grant_on_liveness(
         async with db.acquire() as conn:
             updated = await conn.execute(
                 """
-                UPDATE runtime_actor_grants AS grant
-                   SET last_refreshed_at = now(),
+                UPDATE runtime_actor_grants AS g
+                   SET last_maintenance_at = now(),
                        refresh_expires_at = $2
                   FROM threads AS thread
                   JOIN agents AS agent
                     ON agent.id = thread.agent_id
                    AND agent.thread_id = thread.id
-                 WHERE grant.id = $1
-                   AND grant.thread_id = thread.id
-                   AND grant.agent_id = thread.agent_id
+                 WHERE g.id = $1
+                   AND g.thread_id = thread.id
+                   AND g.agent_id = thread.agent_id
                    AND thread.id = $3::uuid
                    AND thread.execution_lane = 'pinned'
                    AND thread.status IN ('created', 'active', 'awaiting_user')
@@ -1825,8 +1922,8 @@ async def slide_thread_grant_on_liveness(
                    AND thread.runtime_generation = $5::uuid
                    AND thread.runtime_attach_token
                        IS NOT DISTINCT FROM $6::uuid
-                   AND grant.revoked_at IS NULL
-                   AND grant.refresh_expires_at > now()
+                   AND g.revoked_at IS NULL
+                   AND g.refresh_expires_at > now()
                 """,
                 row["id"],
                 next_refresh_expires_at,
@@ -2333,3 +2430,57 @@ async def settle_officer_runtime_incident_notification(
                 json.dumps(incident),
             )
             return True
+
+
+@dataclass(frozen=True)
+class RuntimeConnectors:
+    store: Any
+    job_connectors: Any
+    thread_connectors: Any
+
+
+async def live_worker_job(db: Any, actor: RuntimeActorContext):
+    """The job of this delivery, only while its grant and lease still hold."""
+    async with db.acquire() as conn:
+        return await conn.fetchrow(
+            """SELECT j.id, j.config_override, j.resolved_config, j.config_name
+               FROM officer_job_grants g JOIN jobs j ON j.id=g.job_id
+               WHERE g.grant_id=$1::uuid AND j.status='processing'
+                 AND j.project_id IS NOT DISTINCT FROM $2::uuid
+                 AND j.user_id IS NOT DISTINCT FROM $3::uuid
+                 AND (g.lease_token IS NULL OR EXISTS (
+                     SELECT 1 FROM run_queue q WHERE q.unit_id=j.id
+                       AND q.unit_kind='worker_batch' AND q.state='leased'
+                       AND q.lease_token=g.lease_token AND q.leased_until>now()))""",
+            actor.grant_id,
+            actor.project_id,
+            actor.user_id,
+        )
+
+
+async def authorize_mail_runtime(db: Any, request: Any) -> RuntimeActorContext:
+    return await authorize_connector_runtime(db, request, action="mail")
+
+
+async def authorize_connector_runtime(
+    db: Any, request: Any, *, action: str
+) -> RuntimeActorContext:
+    """Authenticate a direct runtime, never an MCP delegation."""
+    try:
+        if request.headers.get("X-MCP-User-Id"):
+            raise RuntimeActorCredentialError(
+                f"{action}_delegation", "A direct runtime is required."
+            )
+        token = _required_request_token(request, RUNTIME_ACTOR_HEADER, "sra")
+        actor = await _actor_for_access(db, token)
+        if actor.caller_kind not in {"worker", "human", "officer"} and not (
+            action == "knowledge" and actor.caller_kind == "conference"
+        ):
+            raise RuntimeActorCredentialError(
+                f"{action}_scope", "Unsupported runtime caller", actor=actor
+            )
+        await _current_actor(db, actor)
+        return actor
+    except RuntimeActorCredentialError as error:
+        await _audit_denial(db, request, error, action=action, project_id=None)
+        raise _http_denial(error, action=action) from error

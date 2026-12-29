@@ -471,7 +471,7 @@ const server = createServer(async (req, res) => {
     }
     if (pathname === '/api/settings/preferences' && req.method === 'GET') {
       record(req, pathname);
-      return json(res, 200, {});
+      return json(res, 200, {timezone: 'Europe/Berlin'});
     }
     if (pathname === `/api/persistent/threads/${THREAD_ID}` && req.method === 'GET') {
       record(req, pathname);

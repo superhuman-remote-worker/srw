@@ -1,14 +1,13 @@
-import {ChangeDetectionStrategy, Component, computed, DestroyRef, inject, OnDestroy, OnInit, signal} from '@angular/core';
+import {ChangeDetectionStrategy, Component, computed, DestroyRef, inject, OnDestroy, OnInit, signal, ViewChild} from '@angular/core';
 import {ProjectNamePipe} from '../../core/pipes/project-name.pipe';
 import {takeUntilDestroyed} from '@angular/core/rxjs-interop';
 import {forkJoin} from 'rxjs';
 import {ActivatedRoute, Router} from '@angular/router';
 import {TranslocoPipe, TranslocoService} from '@jsverse/transloco';
-import {MarkdownComponent} from 'ngx-markdown';
-import {stripMarkdown} from '../../core/util/strip-markdown';
 import {effectiveJobStatus} from '../../core/util/job-status';
 import {jobDisplayName} from '../../core/util/job-name';
 import {isNetworkTier, networkOptions, networkTierKey} from '../../core/util/network-tier';
+import {uuidParam} from '../../core/util/uuid-param';
 import {ApiService} from '../../core/services/api.service';
 import {CapabilitiesService} from '../../core/services/capabilities.service';
 import {PersonalMemoryService} from '../../core/services/personal-memory.service';
@@ -24,18 +23,19 @@ import {
   CLOUD_OUTBOX,
   isCloudConnectorType,
   isPlatformOwned,
+  platformConnectorOwnerId,
   platformKindLabelKey,
   platformManagedLabelKey,
   platformOwnedKind,
   PROJECT_CLOUD,
   PROJECT_CLOUD_CHECKOUT,
   PROJECT_KB,
+  PROJECT_MEMORY,
   USER_CLOUD_ROOT,
 } from '../../core/models/platform-connector';
 import {connectorTypeIcon} from '../../core/models/connector-icons';
 import {ErrorMessageService} from '../../core/services/error-message.service';
 import {UserService} from '../../core/services/user.service';
-import {ViewportService} from '../../core/services/viewport.service';
 import {SidebarToggleComponent} from '../../shell/sidebar-toggle/sidebar-toggle.component';
 import {AppIconComponent} from '../../ui/icon';
 import {AppSpinnerComponent} from '../../ui/spinner';
@@ -50,18 +50,17 @@ import {AppCheckboxComponent} from '../../ui/checkbox';
 import {AppBadgeComponent} from '../../ui/badge';
 import {AppFormFieldComponent} from '../../ui/form-field';
 import {ProjectLoopComponent} from './project-loop.component';
-import {ProjectOfficerComponent} from './project-officer.component';
+import {ProjectKnowledgeComponent} from '../project-knowledge/project-knowledge.component';
+import {HUMAN_ORIGINS, KNOWN_JOB_ORIGINS} from '../jobs/job-filters';
+import {ProjectOfficersComponent} from './project-officers.component';
+import {ProjectMemoriesComponent} from '../memories/project-memories.component';
+import {CloudRootStateComponent} from '../datasources/cloud-root-state.component';
 import {ProjectBacklogComponent} from './project-backlog.component';
-import {ExternalImageDirective} from '../../ui/external-image';
 import {
     ConnectorAccessChoiceLevel,
     Datasource,
     Expert,
     Job,
-    KnowledgeNote,
-    KnowledgeNoteDetail,
-    KnowledgeRelationship,
-    KnowledgeSummary,
     NetworkTier,
     Project,
     ProjectArchiveReport,
@@ -96,12 +95,13 @@ function templateRef(key: string | null): WorkspaceTemplateRef | null {
 }
 
 /** The order a project's own connectors are listed in: its folder, the copy
- *  its jobs work on, its knowledge base, then a user's own (a personal
- *  project's "My cloud"). A kind this cockpit does not know goes last. */
+ *  its jobs work on, its knowledge base, its memories, then a user's own (a
+ *  personal project's "My cloud"). A kind this cockpit does not know goes last. */
 const INCLUDED_KIND_ORDER: readonly string[] = [
   PROJECT_CLOUD,
   PROJECT_CLOUD_CHECKOUT,
   PROJECT_KB,
+  PROJECT_MEMORY,
   USER_CLOUD_ROOT,
   CLOUD_OUTBOX,
 ];
@@ -117,7 +117,7 @@ export interface ConnectorGroup {
   rows: ProjectDatasource[];
 }
 
-type Tab = 'overview' | 'jobs' | 'knowledge' | 'datasources' | 'repos' | 'experts' | 'members' | 'loop' | 'centurion' | 'settings';
+type Tab = 'overview' | 'jobs' | 'knowledge' | 'memories' | 'datasources' | 'repos' | 'experts' | 'members' | 'loop' | 'officers' | 'settings';
 
 @Component({
   selector: 'app-project-detail-page',
@@ -139,11 +139,12 @@ type Tab = 'overview' | 'jobs' | 'knowledge' | 'datasources' | 'repos' | 'expert
     AppCheckboxComponent,
     AppBadgeComponent,
     AppFormFieldComponent,
-    MarkdownComponent,
-    ExternalImageDirective,
+    ProjectKnowledgeComponent,
     ProjectLoopComponent,
-    ProjectOfficerComponent,
+    ProjectOfficersComponent,
+    ProjectMemoriesComponent,
     ProjectBacklogComponent,
+    CloudRootStateComponent,
   ],
   template: `
     <div class="page-container">
@@ -193,6 +194,13 @@ type Tab = 'overview' | 'jobs' | 'knowledge' | 'datasources' | 'repos' | 'expert
               </app-badge>
             </div>
           </div>
+          <!-- On every tab: a chat about this project starts in it. An
+               archived project takes no new session. -->
+          @if (!isArchived()) {
+            <app-button variant="secondary" size="sm" data-testid="project-new-chat" (clicked)="startChatInProject()">
+              {{ 'nav.newChat' | transloco }}
+            </app-button>
+          }
         </div>
 
         @if (renameError(); as message) {
@@ -205,7 +213,7 @@ type Tab = 'overview' | 'jobs' | 'knowledge' | 'datasources' | 'repos' | 'expert
             <button
               class="tab-btn"
               [class.active]="activeTab() === t.id"
-              (click)="activeTab.set(t.id)"
+              (click)="selectTab(t.id)"
             >
               {{ t.labelKey | transloco }}
             </button>
@@ -298,7 +306,7 @@ type Tab = 'overview' | 'jobs' | 'knowledge' | 'datasources' | 'repos' | 'expert
                   </app-button>
                   @if (proj.cloud_storage_url) {
                     <a class="ghost-link" [href]="proj.cloud_storage_url" target="_blank" rel="noopener">
-                      {{ 'projectDetail.overview.openFolder' | transloco }}
+                      {{ (isMyCloud() ? 'projectDetail.overview.openMyCloud' : 'projectDetail.overview.openFolder') | transloco }}
                     </a>
                   }
                 }
@@ -314,6 +322,16 @@ type Tab = 'overview' | 'jobs' | 'knowledge' | 'datasources' | 'repos' | 'expert
                   {{ 'projectDetail.jobs.new' | transloco }}
                 </app-button>
               </div>
+              <details class="origin-filter">
+                <summary>{{ 'jobs.filter.originLabel' | transloco }}</summary>
+                <p>{{ 'jobs.filter.originHint' | transloco }}</p>
+                <div>
+                  @for (origin of jobOrigins; track origin) {
+                    <app-checkbox size="sm" [checked]="selectedOrigins().includes(origin)"
+                      (changed)="toggleJobOrigin(origin)">{{ 'jobs.origin.' + origin | transloco }}</app-checkbox>
+                  }
+                </div>
+              </details>
               @if (jobs().length === 0) {
                 <div class="empty-inline">{{ 'projectDetail.jobs.empty' | transloco }}</div>
               } @else {
@@ -419,200 +437,8 @@ type Tab = 'overview' | 'jobs' | 'knowledge' | 'datasources' | 'repos' | 'expert
                     <p class="kb-attach-error" role="alert">{{ kbAttachError() }}</p>
                   }
                 </div>
-              }
-              <!-- Stats + search/filters act on the list; on mobile, hide them while a
-                   single note is open so the note isn't buried under chrome. Desktop
-                   keeps them visible (master/detail, plenty of vertical room). -->
-              @if (!viewport.isMobile() || !kbSelectedNote()) {
-              <!-- Summary Stats -->
-              @if (kbSummary(); as summary) {
-                <div class="kb-stats-row">
-                  <div class="kb-stat">
-                    <span class="kb-stat-value">{{ summary.total }}</span>
-                    <span class="kb-stat-label">{{ 'projectDetail.knowledge.totalLabel' | transloco }}</span>
-                  </div>
-                  @for (entry of kbTypeEntries(summary); track entry[0]) {
-                    <div class="kb-stat">
-                      <span class="kb-stat-value">{{ entry[1] }}</span>
-                      <span class="kb-stat-label">{{ entry[0] }}</span>
-                    </div>
-                  }
-                </div>
-              }
-
-              <!-- Filters + Search -->
-              <div class="kb-toolbar">
-                <div class="kb-search-wrap">
-                  <app-input
-                    size="sm"
-                    [placeholder]="'projectDetail.knowledge.searchPlaceholder' | transloco"
-                    [value]="kbSearchQuery()"
-                    (changed)="kbSearchQuery.set($event)"
-                    (keydown.enter)="searchKB()"
-                  />
-                </div>
-                <app-button
-                  variant="primary"
-                  size="sm"
-                  [disabled]="!kbSearchQuery()"
-                  (clicked)="searchKB()"
-                >
-                  {{ 'projectDetail.knowledge.search' | transloco }}
-                </app-button>
-                <app-select
-                  size="sm"
-                  [fullWidth]="false"
-                  [value]="kbFilterType()"
-                  (changed)="onKbFilterTypeChange($event ?? '')"
-                >
-                  <option value="">{{ 'projectDetail.knowledge.filterAllTypes' | transloco }}</option>
-                  <option value="decision">{{ 'projectDetail.knowledge.typeDecision' | transloco }}</option>
-                  <option value="learning">{{ 'projectDetail.knowledge.typeLearning' | transloco }}</option>
-                  <option value="goal">{{ 'projectDetail.knowledge.typeGoal' | transloco }}</option>
-                  <option value="plan">{{ 'projectDetail.knowledge.typePlan' | transloco }}</option>
-                  <option value="code">{{ 'projectDetail.knowledge.typeCode' | transloco }}</option>
-                  <option value="question">{{ 'projectDetail.knowledge.typeQuestion' | transloco }}</option>
-                  <option value="state">{{ 'projectDetail.knowledge.typeState' | transloco }}</option>
-                  <option value="source">{{ 'projectDetail.knowledge.typeSource' | transloco }}</option>
-                  <option value="retrospective">{{ 'projectDetail.knowledge.typeRetrospective' | transloco }}</option>
-                </app-select>
-                <app-select
-                  size="sm"
-                  [fullWidth]="false"
-                  [value]="kbFilterStatus()"
-                  (changed)="onKbFilterStatusChange($event ?? '')"
-                >
-                  <option value="">{{ 'projectDetail.knowledge.filterAllStatuses' | transloco }}</option>
-                  <option value="active">{{ 'projectDetail.knowledge.statusActive' | transloco }}</option>
-                  <option value="resolved">{{ 'projectDetail.knowledge.statusResolved' | transloco }}</option>
-                  <option value="superseded">{{ 'projectDetail.knowledge.statusSuperseded' | transloco }}</option>
-                  <option value="archived">{{ 'projectDetail.knowledge.statusArchived' | transloco }}</option>
-                </app-select>
-                <app-button variant="ghost" size="sm" (clicked)="clearKBFilters()">
-                  {{ 'projectDetail.knowledge.clear' | transloco }}
-                </app-button>
-                <span class="grow-spacer"></span>
-                <app-button variant="ghost" size="sm" (clicked)="exportKB()">
-                  {{ 'projectDetail.knowledge.export' | transloco }}
-                </app-button>
-              </div>
-              }
-
-              <!-- Note Detail View -->
-              @if (kbSelectedNote(); as note) {
-                <div class="kb-detail">
-                  <div class="kb-detail-header">
-                    <app-button variant="ghost" size="sm" (clicked)="kbSelectedNote.set(null)">
-                      <app-icon size="sm">arrow_back</app-icon>
-                      {{ 'projectDetail.knowledge.back' | transloco }}
-                    </app-button>
-                    <span class="grow-spacer"></span>
-                    @if (canEditKnowledgeNote(note)) {
-                      <app-select
-                        size="sm"
-                        [fullWidth]="false"
-                        [value]="note.status"
-                        (changed)="updateNoteStatus(note.note_id, $event ?? '')"
-                      >
-                        <option value="active">{{ 'projectDetail.knowledge.statusActive' | transloco }}</option>
-                        <option value="resolved">{{ 'projectDetail.knowledge.statusResolved' | transloco }}</option>
-                        <option value="superseded">{{ 'projectDetail.knowledge.statusSuperseded' | transloco }}</option>
-                        <option value="archived">{{ 'projectDetail.knowledge.statusArchived' | transloco }}</option>
-                      </app-select>
-                      <app-button variant="danger" size="sm" (clicked)="deleteNote(note.note_id)">
-                        {{ 'projectDetail.knowledge.delete' | transloco }}
-                      </app-button>
-                    }
-                  </div>
-                  <div class="kb-detail-meta">
-                    <span class="kb-type-badge" [attr.data-type]="note.note_type">{{ note.note_type }}</span>
-                    @if (note.confidence) {
-                      <span class="kb-confidence">{{ note.confidence }}</span>
-                    }
-                    @if (note.phase) {
-                      <span class="text-muted">{{ 'projectDetail.knowledge.phaseLabel' | transloco:{ phase: note.phase } }}</span>
-                    }
-                    <span class="text-muted">{{ formatDate(note.modified_at) }}</span>
-                  </div>
-                  <h2 class="kb-detail-title">{{ note.title }}</h2>
-                  @if (note.tags && note.tags.length > 0) {
-                    <div class="kb-tags">
-                      @for (tag of note.tags; track tag) {
-                        <span class="kb-tag">{{ tag }}</span>
-                      }
-                    </div>
-                  }
-                  <div class="kb-detail-content"><markdown [data]="note.content"></markdown></div>
-                  @if (note.relationships && note.relationships.length > 0) {
-                    <div class="kb-relationships">
-                      <h4>{{ 'projectDetail.knowledge.relationships' | transloco }}</h4>
-                      @for (rel of note.relationships; track rel.target) {
-                        <div class="kb-rel-item">
-                          <span class="kb-rel-type">
-                            @if (relationshipLabel(rel); as labelKey) {
-                              {{ labelKey | transloco }}
-                            } @else {
-                              {{ rel.type }}
-                            }
-                          </span>
-                          <button class="kb-rel-link" (click)="openNote(rel.target)">
-                            {{ rel.target_title || rel.target }}
-                          </button>
-                        </div>
-                      }
-                      @if (relationshipsNotShown(note) > 0) {
-                        <div class="kb-rel-more">{{ 'projectDetail.knowledge.relationshipsMore' | transloco:{ count: relationshipsNotShown(note) } }}</div>
-                      }
-                    </div>
-                  }
-                </div>
               } @else {
-                <!-- Note List -->
-                @if (kbIsLoading()) {
-                  <div class="loading-state">
-                    <app-spinner size="lg" tone="accent" />
-                    <span>{{ 'projectDetail.knowledge.loading' | transloco }}</span>
-                  </div>
-                } @else if (kbNotes().length === 0) {
-                  <div class="empty-inline">{{ 'projectDetail.knowledge.empty' | transloco }}</div>
-                } @else {
-                  <div class="kb-note-list">
-                    @for (note of kbNotes(); track note.note_id) {
-                      <div class="kb-note-card" (click)="openNote(note.note_id)">
-                        <div class="kb-note-header">
-                          <span class="kb-type-badge" [attr.data-type]="note.note_type">{{ note.note_type }}</span>
-                          <span class="kb-note-title">{{ note.title }}</span>
-                          <span class="kb-note-status" [attr.data-status]="note.status">{{ note.status }}</span>
-                        </div>
-                        @if (note.content_preview) {
-                          <div class="kb-note-preview">{{ notePreview(note.content_preview) }}</div>
-                        }
-                        <div class="kb-note-footer">
-                          @if (note.tags && note.tags.length > 0) {
-                            @for (tag of note.tags.slice(0, 4); track tag) {
-                              <span class="kb-tag-sm">{{ tag }}</span>
-                            }
-                            @if (note.tags.length > 4) {
-                              <span class="text-muted">+{{ note.tags.length - 4 }}</span>
-                            }
-                          }
-                          @if (note.confidence) {
-                            <span class="kb-confidence-sm">{{ note.confidence }}</span>
-                          }
-                          <span class="text-muted footer-date">{{ formatDate(note.modified_at) }}</span>
-                        </div>
-                      </div>
-                    }
-                  </div>
-                  @if (kbTotal() > kbNotes().length) {
-                    <div class="kb-pagination">
-                      <span class="text-muted">{{ 'projectDetail.knowledge.pagination' | transloco:{ current: kbNotes().length, total: kbTotal() } }}</span>
-                      <app-button variant="ghost" size="sm" (clicked)="loadMoreKBNotes()">
-                        {{ 'projectDetail.knowledge.loadMore' | transloco }}
-                      </app-button>
-                    </div>
-                  }
-                }
+                <app-project-knowledge [project]="proj.id" [noteId]="openKnowledgeNote()" [filePath]="openKnowledgeFile()" />
               }
             </div>
           }
@@ -749,6 +575,9 @@ type Tab = 'overview' | 'jobs' | 'knowledge' | 'datasources' | 'repos' | 'expert
                               } @else {
                                 <span class="cx-name">{{ ds.name }}</span>
                                 <span class="cx-type">{{ 'datasources.filter.' + ds.type | transloco }}</span>
+                              }
+                              @if (ownCloudRoot(ds)) {
+                                <app-cloud-root-state />
                               }
                             </div>
 
@@ -1161,11 +990,12 @@ type Tab = 'overview' | 'jobs' | 'knowledge' | 'datasources' | 'repos' | 'expert
             <app-project-backlog [projectId]="project()?.id ?? ''" />
           }
 
-          @if (activeTab() === 'centurion' && canRunUnattendedOperations()) {
-            <app-project-officer
-              [projectId]="project()?.id ?? ''"
-              [projectName]="project()?.name ?? ''"
-            />
+          @if (activeTab() === 'officers') {
+            <app-project-officers [projectId]="proj.id" />
+          }
+
+          @if (activeTab() === 'memories') {
+            <app-project-memories [projectId]="proj.id" [memoryId]="openMemory()" />
           }
 
           @if (activeTab() === 'settings') {
@@ -1395,7 +1225,19 @@ type Tab = 'overview' | 'jobs' | 'knowledge' | 'datasources' | 'repos' | 'expert
               <!-- Cloud Storage -->
               <div class="settings-group">
                 <h3 class="settings-heading">{{ 'projectDetail.settings.cloudStorage' | transloco }}</h3>
-                @if (proj.cloud_storage_url) {
+                @if (proj.cloud_storage_url && isMyCloud()) {
+                  <!-- A personal project has no folder: the link opens its
+                       owner's whole cloud. -->
+                  <div class="cloud-folder-row">
+                    <a [href]="proj.cloud_storage_url" target="_blank" rel="noopener" class="cloud-folder-link">
+                      {{ 'projectDetail.settings.myCloud' | transloco }}
+                      <app-icon size="xs">open_in_new</app-icon>
+                    </a>
+                  </div>
+                  <p class="text-muted setting-desc">
+                    {{ 'projectDetail.settings.myCloudHint' | transloco }}
+                  </p>
+                } @else if (proj.cloud_storage_url) {
                   <div class="cloud-folder-row">
                     <label class="form-label-sm">{{ 'projectDetail.settings.folder' | transloco }}</label>
                     <a [href]="proj.cloud_storage_url" target="_blank" rel="noopener" class="cloud-folder-link">
@@ -1544,6 +1386,8 @@ type Tab = 'overview' | 'jobs' | 'knowledge' | 'datasources' | 'repos' | 'expert
 
     :host { display: block; height: 100%; overflow: auto; overflow-x: hidden; }
 
+    :host:has(app-knowledge-editor) { scroll-padding-top: 7rem; }
+    .page-container:has(app-knowledge-editor) { overflow-x: clip; }
     .page-container {
       padding: 24px;
       max-width: var(--content-max-width-wide);
@@ -1602,9 +1446,11 @@ type Tab = 'overview' | 'jobs' | 'knowledge' | 'datasources' | 'repos' | 'expert
       line-height: 1.4;
     }
 
-    /* Tabs */
+    /* Tabs: a second row where they do not fit (a cut-off tab cannot be
+       reached with a mouse); a phone scrolls them sideways instead. */
     .tab-bar {
       display: flex;
+      flex-wrap: wrap;
       gap: 2px;
       border-bottom: 1px solid var(--border-color);
       margin-bottom: 20px;
@@ -1616,7 +1462,7 @@ type Tab = 'overview' | 'jobs' | 'knowledge' | 'datasources' | 'repos' | 'expert
     .tab-bar::-webkit-scrollbar { display: none; }
 
     .tab-btn {
-      padding: 10px 20px;
+      padding: 10px 16px;
       background: none;
       border: none;
       border-bottom: 2px solid transparent;
@@ -1730,6 +1576,9 @@ type Tab = 'overview' | 'jobs' | 'knowledge' | 'datasources' | 'repos' | 'expert
     }
 
     /* Tables */
+    .origin-filter { margin-block: 0.75rem; }
+    .origin-filter summary { cursor: pointer; }
+    .origin-filter div { display: flex; flex-wrap: wrap; gap: 1rem; }
     .table-section { display: flex; flex-direction: column; gap: 12px; }
     .desc-cell { max-width: 250px; }
     .url-cell { max-width: 200px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -2383,267 +2232,6 @@ type Tab = 'overview' | 'jobs' | 'knowledge' | 'datasources' | 'repos' | 'expert
       color: var(--danger);
     }
 
-    .kb-stats-row {
-      display: flex; gap: 12px; flex-wrap: wrap;
-    }
-
-    .kb-stat {
-      flex: 1; min-width: 70px;
-      background: var(--panel-bg);
-      border: 1px solid var(--border-color);
-      border-radius: var(--radius-surface);
-      padding: 12px;
-      text-align: center;
-    }
-
-    .kb-stat-value {
-      display: block; font-size: 22px; font-weight: 700;
-      color: var(--accent-color);
-    }
-
-    .kb-stat-label {
-      display: block; font-size: 10px;
-      color: var(--text-muted);
-      text-transform: capitalize; margin-top: 2px;
-    }
-
-    .kb-toolbar {
-      display: flex; gap: 8px; align-items: center; flex-wrap: wrap;
-    }
-
-    .kb-search-wrap { flex: 1; min-width: 180px; }
-
-    .kb-note-list { display: flex; flex-direction: column; gap: 8px; }
-
-    .kb-note-card {
-      background: var(--panel-bg);
-      border: 1px solid var(--border-color);
-      border-radius: var(--radius-surface);
-      padding: 14px;
-      cursor: pointer;
-      transition: border-color 0.15s ease;
-    }
-
-    .kb-note-card:hover { border-color: var(--accent-color); }
-
-    .kb-note-header {
-      display: flex; align-items: center; gap: 8px; margin-bottom: 6px;
-    }
-
-    .kb-note-title {
-      font-size: 14px; font-weight: 600;
-      color: var(--text-primary);
-      flex: 1; min-width: 0;
-      overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-    }
-
-    .kb-note-status {
-      font-size: 10px; padding: 2px 6px; border-radius: var(--radius-tag);
-      font-weight: 500; text-transform: capitalize;
-    }
-
-    .kb-note-status[data-status="active"] { background: var(--success-tint); color: var(--success); }
-    .kb-note-status[data-status="resolved"] { background: var(--accent-color); color: var(--app-bg); }
-    .kb-note-status[data-status="superseded"] { background: var(--warning-tint); color: var(--warning); }
-    .kb-note-status[data-status="archived"] { background: var(--surface-0); color: var(--text-muted); }
-
-    .kb-type-badge {
-      font-size: 10px; padding: 2px 8px; border-radius: var(--radius-tag);
-      font-weight: 600; text-transform: capitalize; white-space: nowrap;
-      background: var(--surface-0); color: var(--text-secondary);
-    }
-
-    .kb-type-badge[data-type="decision"] { background: color-mix(in srgb, var(--accent-color) 20%, transparent); color: var(--accent-color); }
-    .kb-type-badge[data-type="learning"] { background: var(--success-tint); color: var(--success); }
-    .kb-type-badge[data-type="goal"] { background: var(--warning-tint); color: var(--warning); }
-
-    .kb-note-preview {
-      font-size: 12px; color: var(--text-secondary);
-      line-height: 1.5; margin-bottom: 8px;
-      display: -webkit-box; -webkit-line-clamp: 2;
-      -webkit-box-orient: vertical; overflow: hidden;
-    }
-
-    .kb-note-footer {
-      display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
-    }
-    .kb-note-footer .footer-date { margin-left: auto; }
-
-    .kb-tag-sm {
-      font-size: 10px; padding: 1px 5px; border-radius: var(--radius-tag);
-      background: var(--surface-0); color: var(--text-muted);
-    }
-
-    .kb-confidence-sm {
-      font-size: 10px; padding: 1px 5px; border-radius: var(--radius-tag);
-      background: var(--surface-0); color: var(--accent-color);
-      text-transform: capitalize;
-    }
-
-    .kb-pagination {
-      display: flex; align-items: center; justify-content: center; gap: 12px;
-      padding: 12px;
-    }
-
-    /* Detail view */
-    .kb-detail {
-      background: var(--panel-bg);
-      border: 1px solid var(--border-color);
-      border-radius: var(--radius-surface);
-      padding: 20px;
-    }
-
-    .kb-detail-header {
-      display: flex; align-items: center; gap: 8px; margin-bottom: 12px;
-    }
-
-    .kb-detail-meta {
-      display: flex; align-items: center; gap: 8px; margin-bottom: 8px;
-      font-size: 12px;
-    }
-
-    .kb-detail-title {
-      font-size: 20px; font-weight: 700; margin: 0 0 12px 0;
-      color: var(--text-primary);
-    }
-
-    .kb-tags { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 14px; }
-
-    .kb-tag {
-      font-size: 11px; padding: 3px 8px; border-radius: var(--radius-tag);
-      background: var(--surface-0); color: var(--accent-color);
-    }
-
-    .kb-confidence {
-      font-size: 12px; padding: 2px 6px; border-radius: var(--radius-tag);
-      background: var(--surface-0); color: var(--accent-color);
-      text-transform: capitalize;
-    }
-
-    .kb-detail-content {
-      font-size: 13px; line-height: 1.7;
-      color: var(--text-primary);
-      word-wrap: break-word;
-    }
-
-    /* Rendered markdown — mirrors the chat renderer's cascade so KB notes
-       read the same as agent messages. */
-    .kb-detail-content ::ng-deep > :first-child { margin-top: 0; }
-    .kb-detail-content ::ng-deep > :last-child { margin-bottom: 0; }
-
-    .kb-detail-content ::ng-deep p { margin: 8px 0; }
-
-    .kb-detail-content ::ng-deep h1,
-    .kb-detail-content ::ng-deep h2,
-    .kb-detail-content ::ng-deep h3,
-    .kb-detail-content ::ng-deep h4,
-    .kb-detail-content ::ng-deep h5,
-    .kb-detail-content ::ng-deep h6 {
-      color: var(--text-primary);
-      font-weight: 700; line-height: 1.3;
-      margin: 16px 0 8px 0;
-    }
-
-    .kb-detail-content ::ng-deep h1 { font-size: 18px; }
-    .kb-detail-content ::ng-deep h2 { font-size: 16px; }
-    .kb-detail-content ::ng-deep h3 { font-size: 14px; }
-    .kb-detail-content ::ng-deep h4,
-    .kb-detail-content ::ng-deep h5,
-    .kb-detail-content ::ng-deep h6 {
-      font-size: 13px;
-      color: var(--text-secondary);
-    }
-
-    .kb-detail-content ::ng-deep ul,
-    .kb-detail-content ::ng-deep ol {
-      margin: 6px 0; padding-left: 20px;
-    }
-    .kb-detail-content ::ng-deep ul { list-style-type: disc; }
-    .kb-detail-content ::ng-deep ol { list-style-type: decimal; }
-    .kb-detail-content ::ng-deep li { margin: 3px 0; }
-    .kb-detail-content ::ng-deep li > ul,
-    .kb-detail-content ::ng-deep li > ol { margin: 2px 0; }
-
-    .kb-detail-content ::ng-deep code {
-      background: color-mix(in srgb, var(--accent-color) 20%, transparent);
-      padding: 1px 5px; border-radius: var(--radius-tag);
-      font-family: 'JetBrains Mono', monospace; font-size: 0.9em;
-    }
-
-    .kb-detail-content ::ng-deep pre {
-      background: var(--surface-0);
-      border: 1px solid var(--border-color);
-      border-radius: var(--radius-surface);
-      padding: 12px 16px; margin: 8px 0;
-      overflow-x: auto;
-      font-family: 'JetBrains Mono', monospace; font-size: 12px; line-height: 1.5;
-    }
-    .kb-detail-content ::ng-deep pre code { background: transparent; padding: 0; }
-
-    .kb-detail-content ::ng-deep blockquote {
-      border-left: 3px solid var(--accent-color);
-      margin: 8px 0; padding: 4px 12px;
-      color: var(--text-secondary);
-    }
-
-    .kb-detail-content ::ng-deep a { color: var(--info); text-decoration: none; }
-    .kb-detail-content ::ng-deep a:hover { text-decoration: underline; }
-
-    .kb-detail-content ::ng-deep table {
-      border-collapse: collapse;
-      display: block; width: max-content; max-width: 100%;
-      overflow-x: auto; margin: 8px 0; font-size: 12px;
-    }
-    .kb-detail-content ::ng-deep th,
-    .kb-detail-content ::ng-deep td {
-      padding: 6px 12px;
-      border-bottom: 1px solid var(--border-color);
-      text-align: left;
-    }
-    .kb-detail-content ::ng-deep th {
-      font-weight: 600; color: var(--accent-color);
-      font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em;
-    }
-
-    .kb-detail-content ::ng-deep hr {
-      border: none; border-top: 1px solid var(--border-color);
-      margin: 16px 0;
-    }
-
-    .kb-detail-content ::ng-deep img { max-width: 100%; height: auto; }
-
-    .kb-relationships {
-      margin-top: 16px; padding-top: 16px;
-      border-top: 1px solid var(--border-color);
-    }
-
-    .kb-relationships h4 {
-      font-size: 12px; text-transform: uppercase; letter-spacing: 0.06em;
-      color: var(--text-muted); margin: 0 0 8px 0;
-    }
-
-    .kb-rel-item {
-      display: flex; align-items: center; gap: 8px;
-      font-size: 12px; margin-bottom: 4px;
-    }
-
-    .kb-rel-type {
-      font-size: 10px; padding: 2px 6px; border-radius: var(--radius-tag);
-      background: var(--surface-0); color: var(--text-secondary);
-      font-weight: 500;
-    }
-
-    .kb-rel-link {
-      background: none; border: none; padding: 0;
-      color: var(--accent-color);
-      cursor: pointer; font-size: 12px; font-family: inherit;
-      text-decoration: underline;
-    }
-
-    .kb-rel-link:hover { opacity: 0.8; }
-
-    .kb-rel-more { font-size: 12px; color: var(--text-muted); margin-top: 4px; }
-
     .table-scroll {
       overflow-x: auto;
       -webkit-overflow-scrolling: touch;
@@ -2658,6 +2246,7 @@ type Tab = 'overview' | 'jobs' | 'knowledge' | 'datasources' | 'repos' | 'expert
 
       .tab-bar {
         position: relative;
+        flex-wrap: nowrap;
         mask-image: linear-gradient(to right, black calc(100% - 24px), transparent);
         -webkit-mask-image: linear-gradient(to right, black calc(100% - 24px), transparent);
       }
@@ -2677,8 +2266,6 @@ type Tab = 'overview' | 'jobs' | 'knowledge' | 'datasources' | 'repos' | 'expert
       .data-table { min-width: 500px; }
 
       .inline-form { flex-direction: column; align-items: stretch; }
-      .kb-stats-row { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
-      .kb-toolbar { flex-direction: column; align-items: stretch; gap: 8px; }
     }
   `],
 })
@@ -2694,7 +2281,6 @@ export class ProjectDetailPageComponent implements OnInit, OnDestroy {
   private readonly errors = inject(ErrorMessageService);
   private readonly destroyRef = inject(DestroyRef);
   private readonly connectorDrivers = inject(ConnectorDriversService);
-  protected readonly viewport = inject(ViewportService);
   readonly effectiveJobStatus = effectiveJobStatus;
 
   readonly project = signal<Project | null>(null);
@@ -2734,6 +2320,9 @@ export class ProjectDetailPageComponent implements OnInit, OnDestroy {
   readonly members = signal<ProjectMember[]>([]);
   readonly isLoading = signal(false);
   readonly activeTab = signal<Tab>('overview');
+  /** The memory the Memories tab shows (`?tab=memories&memory=<id>`); null =
+   *  the list. */
+  readonly openMemory = signal<string | null>(null);
 
   // Overview editing
   readonly isEditingOverview = signal(false);
@@ -2838,15 +2427,6 @@ export class ProjectDetailPageComponent implements OnInit, OnDestroy {
     if (!me) return null;
     return this.members().find((m) => m.user_id === me)?.role ?? null;
   });
-  /** Mirrors the server's knowledge gates (routers/knowledge.py): changing or
-   *  deleting a note needs editor, a charter note needs the owner; admins pass
-   *  both. Viewers see the note read-only instead of buttons that answer 403. */
-  canEditKnowledgeNote(note: { note_type?: string | null }): boolean {
-    if (this.isAdmin()) return true;
-    const role = this.myProjectRole();
-    if (note.note_type === 'charter') return role === 'owner';
-    return role === 'owner' || role === 'editor';
-  }
   /** Worker mode base from GET /api/experts/worker_base — toggle fallback. */
   private readonly frameworkDefaults = signal<Record<string, unknown> | null>(null);
   readonly projectMemoryShared = computed(() => {
@@ -2893,19 +2473,15 @@ export class ProjectDetailPageComponent implements OnInit, OnDestroy {
       : ['none', 'virtual', 'container', 'vm'],
   );
 
-  // Knowledge tab
-  readonly kbSummary = signal<KnowledgeSummary | null>(null);
-  readonly kbNotes = signal<KnowledgeNote[]>([]);
-  readonly kbTotal = signal(0);
-  readonly kbSelectedNote = signal<KnowledgeNoteDetail | null>(null);
-  readonly kbIsLoading = signal(false);
-  readonly kbSearchQuery = signal('');
-  readonly kbFilterType = signal('');
-  readonly kbFilterStatus = signal('');
+  readonly openKnowledgeFile = signal<string | null>(null);
+  readonly openKnowledgeNote = signal<string | null>(null);
+  @ViewChild(ProjectKnowledgeComponent) private knowledge?: ProjectKnowledgeComponent;
 
-  /** True when the caller may run project loops and commission an officer.
-   * Fails closed while capabilities load, so the two tabs appear only once
-   * entitlement is proven. */
+  canLeaveKnowledge(): boolean {
+    return this.knowledge?.canLeave() ?? true;
+  }
+
+  /** The Officers tab loads its own read and management permissions. */
   readonly canRunUnattendedOperations = this.capabilities.canRunUnattendedOperations;
 
   /** Tabs that are always available, in display order. */
@@ -2913,23 +2489,20 @@ export class ProjectDetailPageComponent implements OnInit, OnDestroy {
     { id: 'overview', labelKey: 'projectDetail.tabs.overview' },
     { id: 'jobs', labelKey: 'projectDetail.tabs.jobs' },
     { id: 'knowledge', labelKey: 'projectDetail.tabs.knowledge' },
+    { id: 'memories', labelKey: 'projectMemories.title' },
     { id: 'datasources', labelKey: 'projectDetail.tabs.datasources' },
     { id: 'repos', labelKey: 'projectDetail.tabs.repos' },
     { id: 'experts', labelKey: 'projectDetail.tabs.experts' },
     { id: 'members', labelKey: 'projectDetail.tabs.members' },
     { id: 'loop', labelKey: 'projectDetail.tabs.loop' },
-    { id: 'centurion', labelKey: 'projectDetail.tabs.centurion' },
+    { id: 'officers', labelKey: 'projectOfficers.title' },
     { id: 'settings', labelKey: 'projectDetail.tabs.settings' },
   ];
 
-  /** `baseTabs` minus the unattended-operations surfaces when the caller lacks
-   * the grant. Hiding rather than disabling: there is nothing useful to show a
-   * user who cannot start either one, and the orchestrator refuses the writes
-   * either way. */
   readonly tabList = computed(() =>
     this.canRunUnattendedOperations()
       ? this.baseTabs
-      : this.baseTabs.filter((t) => t.id !== 'loop' && t.id !== 'centurion'),
+      : this.baseTabs.filter((t) => t.id !== 'loop'),
   );
 
   private projectId = '';
@@ -2955,6 +2528,14 @@ export class ProjectDetailPageComponent implements OnInit, OnDestroy {
       this.projectId = params.get('id') ?? '';
       if (this.projectId) this.loadAll();
     });
+    this.route.queryParamMap?.pipe(takeUntilDestroyed(this.destroyRef)).subscribe((query) => {
+      const tab = query.get('tab');
+      if (tab && this.baseTabs.some(t => t.id === tab)) this.activeTab.set(tab as Tab);
+      else if (this.activeTab() === 'knowledge') this.activeTab.set('overview');
+      this.openKnowledgeFile.set(tab === 'knowledge' ? query.get('file') : null);
+      this.openKnowledgeNote.set(tab === 'knowledge' && !this.openKnowledgeFile() ? query.get('note') : null);
+      this.openMemory.set(tab === 'memories' ? uuidParam(query.get('memory')) : null);
+    });
     this.api.getUsers().subscribe((users) => this.allUsers.set(users));
     // Load the worker base so project job toggles reflect the actual fallback.
     this.api.getExpertDetail('worker_base').subscribe((d) => {
@@ -2972,6 +2553,19 @@ export class ProjectDetailPageComponent implements OnInit, OnDestroy {
     if (this.refreshInterval) clearInterval(this.refreshInterval);
     if (this.datasourceCandidateSearchTimer) {
       clearTimeout(this.datasourceCandidateSearchTimer);
+    }
+  }
+
+  selectTab(tab: Tab): void {
+    if (tab === 'knowledge' || this.activeTab() === 'knowledge') {
+      if (tab !== this.activeTab()) {
+        void this.router.navigate([], {relativeTo: this.route, queryParams: {tab}});
+      }
+      return;
+    }
+    this.activeTab.set(tab);
+    if (this.route.snapshot?.queryParamMap?.has('tab')) {
+      void this.router.navigate([], {relativeTo: this.route, queryParams: {}, replaceUrl: true});
     }
   }
 
@@ -2997,14 +2591,26 @@ export class ProjectDetailPageComponent implements OnInit, OnDestroy {
     this.loadMembers();
     this.loadExperts();
     this.loadProjectDatasources();
-    this.loadKBSummary();
     // Re-grant the project's Gitea repos (knowledge vault, jobs repo) to the
     // viewer: the creation-time grant is otherwise never retried.
     this.api.ensureProjectRepoAccess(this.projectId).subscribe();
   }
 
+  readonly jobOrigins = KNOWN_JOB_ORIGINS;
+  readonly selectedOrigins = signal<readonly string[]>(HUMAN_ORIGINS);
+  private jobsRequest = 0;
+
+  toggleJobOrigin(origin: string): void {
+    this.selectedOrigins.update(selected => selected.includes(origin)
+      ? selected.filter(value => value !== origin) : [...selected, origin]);
+    this.loadJobs();
+  }
+
   loadJobs(): void {
-    this.api.getProjectJobs(this.projectId).subscribe((j) => this.jobs.set(j));
+    const request = ++this.jobsRequest;
+    this.api.getProjectJobs(this.projectId, undefined, 100, this.selectedOrigins()).subscribe(j => {
+      if (request === this.jobsRequest) this.jobs.set(j);
+    });
   }
 
   loadRepos(): void {
@@ -3050,7 +2656,6 @@ export class ProjectDetailPageComponent implements OnInit, OnDestroy {
         }
         this.kbAttachSelection.set('');
         this.loadRepos();
-        this.loadKBSummary();
       },
       error: (err: unknown) => {
         this.isAttachingKb.set(false);
@@ -3366,10 +2971,10 @@ export class ProjectDetailPageComponent implements OnInit, OnDestroy {
    *  cloud folder), which shows its connector's own description. */
   /** Whether a row takes a note for the agents: every connector the agent
    *  receives as one. A cloud folder (and its copy for jobs, an outbox)
-   *  reaches it as a mount instead, which carries no note, so a note there
-   *  would reach nobody. */
-  linkNoteEditable(ds: Pick<Datasource, 'type'>): boolean {
-    return !isCloudConnectorType(ds.type);
+   *  reaches it as a mount instead, which carries no note, and a project's
+   *  memories as the text of one of them: a note there would reach nobody. */
+  linkNoteEditable(ds: Pick<Datasource, 'type' | 'managed_key'>): boolean {
+    return !isCloudConnectorType(ds.type) && platformOwnedKind(ds) !== PROJECT_MEMORY;
   }
 
   /** Whether SRW keeps this connector for the project (or for a person). */
@@ -3441,6 +3046,13 @@ export class ProjectDetailPageComponent implements OnInit, OnDestroy {
     return platformManagedLabelKey(ds, this.userService.currentUser()?.id ?? null);
   }
 
+  /** The reader's own "My cloud": the row that says whether it is connected.
+   *  Another member's state is not the reader's to see. */
+  ownCloudRoot(ds: Datasource): boolean {
+    return platformOwnedKind(ds) === USER_CLOUD_ROOT
+      && platformConnectorOwnerId(ds) === this.userService.currentUser()?.id;
+  }
+
   /** Whether a link's access is the platform's, not this table's: a
    *  platform-owned row whose driver would otherwise offer the read-only
    *  switch (a cloud folder). It shows the level it binds at instead.
@@ -3450,7 +3062,11 @@ export class ProjectDetailPageComponent implements OnInit, OnDestroy {
     return isPlatformOwned(ds) && this.linkAccessShown(ds) === 'choice';
   }
 
+  /** A level's name: the main cloud's, or one end of a driver SRW runs itself
+   *  (a project's memories are read and written). */
   accessLevelKey(level: string): string | null {
+    if (level === 'ReadWrite') return 'projectDetail.datasources.accessReadWrite';
+    if (level === 'ReadOnly') return 'projectDetail.datasources.accessReadOnly';
     return accessLevelLabelKey(level);
   }
 
@@ -3719,6 +3335,12 @@ export class ProjectDetailPageComponent implements OnInit, OnDestroy {
       },
     });
   }
+
+  /** The cloud link opens the viewer's own cloud: a personal project's link is
+   *  its owner's, and an administrator may be looking at another user's. */
+  readonly isMyCloud = computed(
+    () => !!this.project()?.is_default && this.myProjectRole() === 'owner',
+  );
 
   /** The installation keeps personal memory (fails closed while loading). */
   readonly personalMemoryAvailable = computed(() => this.capabilities.personalMemoryAvailable());
@@ -3993,6 +3615,10 @@ export class ProjectDetailPageComponent implements OnInit, OnDestroy {
     });
   }
 
+  startChatInProject(): void {
+    this.router.navigate(['/'], { queryParams: { project: this.projectId } });
+  }
+
   createJobInProject(): void {
     this.router.navigate(['/jobs/new'], { queryParams: { project: this.projectId } });
   }
@@ -4004,133 +3630,6 @@ export class ProjectDetailPageComponent implements OnInit, OnDestroy {
     this.router.navigate(['/automations'], {
       queryParams: { project: this.projectId },
     });
-  }
-
-  // Knowledge
-  loadKBSummary(): void {
-    this.api.getKnowledgeSummary(this.projectId).subscribe((s) => {
-      this.kbSummary.set(s);
-      if (s && s.total > 0) this.loadKBNotes();
-    });
-  }
-
-  loadKBNotes(): void {
-    this.kbIsLoading.set(true);
-    this.api.getKnowledgeNotes(this.projectId, {
-      type: this.kbFilterType() || undefined,
-      status: this.kbFilterStatus() || undefined,
-      limit: 50,
-      offset: 0,
-    }).subscribe({
-      next: (res) => {
-        this.kbNotes.set(res?.notes ?? []);
-        this.kbTotal.set(res?.total ?? 0);
-        this.kbIsLoading.set(false);
-      },
-      error: () => this.kbIsLoading.set(false),
-    });
-  }
-
-  onKbFilterTypeChange(value: string): void {
-    this.kbFilterType.set(value);
-    this.loadKBNotes();
-  }
-
-  onKbFilterStatusChange(value: string): void {
-    this.kbFilterStatus.set(value);
-    this.loadKBNotes();
-  }
-
-  loadMoreKBNotes(): void {
-    const current = this.kbNotes();
-    this.api.getKnowledgeNotes(this.projectId, {
-      type: this.kbFilterType() || undefined,
-      status: this.kbFilterStatus() || undefined,
-      limit: 50,
-      offset: current.length,
-    }).subscribe((res) => {
-      if (res) this.kbNotes.set([...current, ...res.notes]);
-    });
-  }
-
-  searchKB(): void {
-    const q = this.kbSearchQuery().trim();
-    if (!q) { this.loadKBNotes(); return; }
-    this.kbIsLoading.set(true);
-    this.api.searchKnowledge(this.projectId, q, 20).subscribe({
-      next: (res) => {
-        this.kbNotes.set(res?.notes ?? []);
-        this.kbTotal.set(res?.total ?? 0);
-        this.kbIsLoading.set(false);
-      },
-      error: () => this.kbIsLoading.set(false),
-    });
-  }
-
-  clearKBFilters(): void {
-    this.kbSearchQuery.set('');
-    this.kbFilterType.set('');
-    this.kbFilterStatus.set('');
-    this.loadKBNotes();
-  }
-
-  openNote(noteId: string): void {
-    this.api.getKnowledgeNote(this.projectId, noteId).subscribe((note) => {
-      if (note) this.kbSelectedNote.set(note);
-    });
-  }
-
-  /**
-   * The translation key of a linked note's badge, which the template pipes;
-   * null for an entry without a direction (an older orchestrator), whose badge
-   * is its link type.
-   */
-  relationshipLabel(rel: KnowledgeRelationship): string | null {
-    switch (rel.direction) {
-      case 'outgoing':
-        return 'projectDetail.knowledge.linkOutgoing';
-      case 'incoming':
-        return 'projectDetail.knowledge.linkIncoming';
-      case 'both':
-        return 'projectDetail.knowledge.linkBoth';
-      default:
-        return null;
-    }
-  }
-
-  /** Direct links of the note that the answer counts but does not list. */
-  relationshipsNotShown(note: KnowledgeNoteDetail): number {
-    return Math.max(0, (note.relationships_total ?? 0) - (note.relationships?.length ?? 0));
-  }
-
-  updateNoteStatus(noteId: string, status: string): void {
-    this.api.updateKnowledgeNote(this.projectId, noteId, { status }).subscribe((res) => {
-      if (res) {
-        this.openNote(noteId);
-        this.loadKBSummary();
-      }
-    });
-  }
-
-  deleteNote(noteId: string): void {
-    if (!confirm(this.transloco.translate('projectDetail.knowledge.deleteConfirm', {noteId}))) return;
-    this.api.deleteKnowledgeNote(this.projectId, noteId).subscribe((res) => {
-      if (res) {
-        this.kbSelectedNote.set(null);
-        this.loadKBNotes();
-        this.loadKBSummary();
-      }
-    });
-  }
-
-  exportKB(): void {
-    this.api.exportKnowledge(this.projectId).subscribe((res) => {
-      if (res) alert(this.transloco.translate('projectDetail.knowledge.exportedAlert', {count: res.note_count, path: res.path}));
-    });
-  }
-
-  kbTypeEntries(summary: KnowledgeSummary): [string, number][] {
-    return Object.entries(summary.by_type).slice(0, 6);
   }
 
   // Helpers
@@ -4154,11 +3653,6 @@ export class ProjectDetailPageComponent implements OnInit, OnDestroy {
   truncate(text: string | undefined, max: number): string {
     if (!text) return '';
     return text.length <= max ? text : text.slice(0, max) + '...';
-  }
-
-  /** Flatten a note's Markdown to plain prose, then truncate, for the card preview. */
-  notePreview(text: string | undefined): string {
-    return this.truncate(stripMarkdown(text), 180);
   }
 
   formatDate(dateString: string): string {

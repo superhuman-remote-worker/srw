@@ -30,6 +30,7 @@ export const JOB_TOOL_CATEGORIES: ToolCategoryMeta[] = [
   { key: 'shell', label: 'Shell', icon: 'terminal', description: 'Ability to run shell commands in a sandboxed terminal' },
   { key: 'communication', label: 'Communication', icon: 'mail', description: 'Ability to send email messages to you or your team' },
   { key: 'delegation', label: 'Delegation', icon: 'account_tree', description: 'Ability to spawn subagents that work in parallel' },
+  { key: 'peers', label: 'Other Agents', icon: 'diversity_3', description: 'Ability to see the other agents running in the same project and to message them. They see this agent too' },
 ];
 
 /** Session creation also shows SRW, knowledge, and git categories. */
@@ -62,7 +63,7 @@ export const SESSION_TOOL_CATEGORIES: ToolCategoryMeta[] = [
 export const AUXILIARY_TOOL_CATEGORIES: ToolCategoryMeta[] = [
   { key: 'workspace', label: 'Workspace Files', icon: 'folder_open', description: 'Read, write, move and search files in the session workspace' },
   { key: 'core', label: 'Core', icon: 'bolt', description: 'Planning, progress and completion — todos, replanning, notifications, sleep' },
-  { key: 'session_task', label: 'Session Tasks', icon: 'checklist', description: "The session's own task list" },
+  { key: 'tasks', label: 'Task List', icon: 'checklist', description: "The agent's own list of the steps it works through" },
   { key: 'product_help', label: 'Product Help', icon: 'help_center', description: 'Read the SRW product guide and capability reference' },
   { key: 'evaluation', label: 'Evaluation', icon: 'rule', description: 'Approve or return worker jobs with feedback' },
   { key: 'loop', label: 'Project Loop', icon: 'restart_alt', description: 'Plan an autonomous project loop' },
@@ -114,7 +115,7 @@ export const PERMISSION_MODES = [
     value: 'read_only',
     label: 'Read-only',
     description:
-      'Reads, searches and browses freely, and draws its own charts on the Canvas. Asks before changing anything else, acting outside the workspace, or running commands.',
+      'Reads, searches and browses freely, keeps its notes in the knowledge base, and draws its own charts on the Canvas. Asks before changing anything else, acting outside the workspace, or running commands.',
   },
   {
     value: 'auto_accept',
@@ -210,7 +211,7 @@ export function detectModelFamily(model: string): string {
   let name = model.toLowerCase();
 
   // Strip provider prefixes
-  for (const prefix of ['openrouter/', 'groq/', 'codex/']) {
+  for (const prefix of ['openrouter/', 'groq/', 'cortecs/', 'codex/']) {
     if (name.startsWith(prefix)) {
       name = name.slice(prefix.length);
       const slash = name.indexOf('/');
@@ -239,6 +240,8 @@ export function detectModelFamily(model: string): string {
   if (/^gpt-6\.1-sol(?:$|[-:])/.test(name)) return 'gpt-6.1-sol';
   // GPT-6.2 Astra and Sol share one family; only those two tiers, as on the server.
   if (/^gpt-6\.2-(?:astra|sol)(?:$|[-:])/.test(name)) return 'gpt-6.2';
+  // GPT-6.3 Astra; only that tier, as on the server.
+  if (/^gpt-6\.3-astra(?:$|[-:])/.test(name)) return 'gpt-6.3';
   // GPT-6 (Astra). Mirrors family_of() in src/shared/runtime/core/model_registry.py:
   // below the codex checks, above the gpt-5 prefixes.
   if (name.startsWith('gpt-6')) return 'gpt-6';

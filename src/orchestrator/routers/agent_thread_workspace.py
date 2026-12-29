@@ -34,6 +34,20 @@ def get_thread_workspace_dependencies(
     return request.app.state.thread_workspace_delivery_dependencies_factory()
 
 
+@router.post("/api/agents/mcp/selection")
+async def agent_mcp_selection(request: Request):
+    from fastapi.responses import JSONResponse
+    from orchestrator.services.mcp_policy import current_selection
+
+    dependencies = get_thread_workspace_dependencies(request)
+    await dependencies.require_internal(request)
+    handle = request.headers.get("X-SRW-MCP-Binding", "")
+    return JSONResponse(
+        await current_selection(dependencies.store, handle),
+        headers={"Cache-Control": "no-store"},
+    )
+
+
 @router.get("/api/agents/threads/{thread_id}/workspace")
 async def agent_get_thread_workspace(
     request: Request, thread_id: str
@@ -65,6 +79,7 @@ async def agent_get_thread_workspace(
             presented_runtime_generation=presented_runtime_generation,
             presented_attach_token=presented_attach_token,
             presented_cloud_mount_delivery=request_headers.get(DELIVERY_HEADER),
+            selection_capable=request_headers.get("X-SRW-MCP-Selection") == "1",
             dependencies=dependencies,
         )
     if payload.get("cloud_mount_agent_outdated"):
@@ -141,8 +156,49 @@ async def agent_report_cloud_mount_status(
     return {"ok": True}
 
 
+@router.post("/api/agents/threads/{thread_id}/cloud-files-put-aside")
+async def agent_report_cloud_files_put_aside(
+    request: Request, thread_id: str
+) -> dict[str, Any]:
+    """The agent reports which files of detached cloud folders the home folder
+    has, at each attach and as a whole: files that the person has taken are not
+    named any more. ``listed_at``: when it looked; without it, or if the record
+    knows a newer list, this one only adds. **Internal** (P4b) — requires
+    ``X-Internal-Key``. Ingress strips this path.
+
+    Kept beside what the Session's ends gave up
+    (``metadata.cloud_uploads_lost``), so the Session names them while it runs
+    and its next End names them too. ``mounted``: its cloud folders are up, so
+    files that waited for that (``waits``) do not any more. ``changed``: the
+    record did not say so before. ``folders``: what the home folder has by the
+    record now. True of the home folder whichever executor reports it, so the
+    report names no claim.
+    """
+    dependencies = get_thread_workspace_dependencies(request)
+    await dependencies.require_internal(request)
+    try:
+        body = await request.json()
+    except ValueError:
+        raise HTTPException(status_code=422, detail="body must be JSON") from None
+    try:
+        body = body if isinstance(body, dict) else {}
+        kept = await cloud_mount_status.record_files_put_aside(
+            dependencies.store,
+            thread_id,
+            body,
+            mounted=body.get("mounted") is True,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from None
+    if kept is None:
+        raise HTTPException(status_code=404, detail="thread not found")
+    changed, folders = kept
+    return {"ok": True, "changed": changed, "folders": folders}
+
+
 __all__ = [
     "agent_get_thread_workspace",
+    "agent_report_cloud_files_put_aside",
     "agent_report_cloud_mount_status",
     "get_thread_workspace_dependencies",
     "router",

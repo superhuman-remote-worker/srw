@@ -499,12 +499,15 @@ class NatsBridge:
         exact_absence: bool = False,
         workspace_storage: dict | None = None,
         retained_ready_stop_candidate: Mapping[str, Any] | None = None,
+        launcher_node: Mapping[str, str] | None = None,
+        any_generation: bool = False,
     ) -> Optional[dict]:
         """Query live VM status via NATS request/reply.
 
         Args:
             job_id: Job UUID whose VM to query.
             timeout: Seconds to wait for a reply.
+            any_generation: also a signed answer about another VM with this name.
 
         Returns:
             Status dict from the VM controller, or None if unavailable/timeout.
@@ -537,6 +540,8 @@ class NatsBridge:
             from shared.vm_workspace_storage import storage_binding
 
             payload["workspace_storage"] = storage_binding(workspace_storage)
+        if launcher_node is not None:
+            payload["launcher_node"] = dict(launcher_node)
         if retained_ready_stop_candidate is not None:
             from shared.vm_cancel_retention import valid_ready_retention_candidate
 
@@ -604,7 +609,8 @@ class NatsBridge:
             if self._lifecycle_hmac_secret is not None:
                 if (
                     result.get("job_id") != job_id
-                    or _provision_generation(result.get("provision_generation"))
+                    or not any_generation
+                    and _provision_generation(result.get("provision_generation"))
                     != generation
                 ):
                     logger.warning(
@@ -848,6 +854,9 @@ class NatsBridge:
             ):
                 if data.get(key) is not None:
                     updates[key] = data[key]
+            if updates["status"] == "waiting_capacity":
+                # The old VM of this name, or None: then the VM cap is full.
+                updates["waits_for_vm"] = data.get("waits_for_vm")
 
             # What the controller ACTUALLY did with the rootdisk, which is not
             # necessarily what we asked for: a controller without
@@ -880,6 +889,13 @@ class NatsBridge:
                     job_id,
                 )
                 return
+            if updates.get("rootdisk") == "kept":
+                # The controller says what it was asked for, also when the disk
+                # belonged to the VM and went with it.
+                from orchestrator.services.vm_provisioner import rootdisk_went
+
+                if rootdisk_went(await self._vm_record(job_id, is_thread)):
+                    updates["rootdisk"] = None
             if identity_updates:
                 identity_updates.update(
                     {
@@ -1311,6 +1327,14 @@ class NatsBridge:
     # =========================================================================
     # Helpers
     # =========================================================================
+
+    async def _vm_record(self, entity_id: str, is_thread: bool) -> dict[str, Any]:
+        """The VM record of one thread or job, or an empty one."""
+        row = await (self._db.get_thread if is_thread else self._db.get_job)(entity_id)
+        state = (row or {}).get("metadata" if is_thread else "context")
+        if isinstance(state, str):
+            state = json.loads(state)
+        return (state or {}).get("vm") or {}
 
     async def _vm_entity_is_thread(self, entity_id: str) -> Optional[bool]:
         """Resolve whether a VM's entity id names a thread or a job.

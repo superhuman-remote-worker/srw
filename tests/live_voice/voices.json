@@ -1,0 +1,340 @@
+[
+  {
+    "name": "ElevenLabs around a local talking model",
+    "engine": {
+      "language": "de",
+      "stt": {
+        "model": "scribe_v3",
+        "settings": {"keyterms": ["Beispielhof", "Halbpension"], "no_verbatim": true}
+      },
+      "llm": {
+        "model": "gemma-4-12b-it",
+        "thinking": "server",
+        "temperature": 0.4,
+        "top_p": 0.9,
+        "max_output_tokens": 280
+      },
+      "tts": {
+        "model": "eleven_multilingual_v2",
+        "voice": "voice/anna",
+        "voice_label": "Anna, warm",
+        "settings": {
+          "speed": 1.05,
+          "stability": 0.45,
+          "similarity_boost": 0.7,
+          "style": 0.2,
+          "clone_strength": 0.6,
+          "seed": 4711
+        }
+      },
+      "turn": {"smart_turn_stop_secs": 1.5},
+      "barge_in": {"min_speech_secs": 0.6}
+    },
+    "servers": {
+      "stt": {
+        "api": "elevenlabs",
+        "base_url": "https://eleven.example/v1",
+        "model": "scribe_v3",
+        "api_key": "stt-key-one"
+      },
+      "llm": {
+        "api": "openai-chat",
+        "base_url": "http://llm.example:8080/v1",
+        "model": "gemma-4-12b-it",
+        "context_window": 12288,
+        "max_talks": 1
+      },
+      "tts": {
+        "api": "elevenlabs",
+        "base_url": "https://eleven.example/v1",
+        "model": "eleven_multilingual_v2",
+        "api_key": "tts-key-one",
+        "sample_rate": 22050
+      }
+    },
+    "request_fields": {"temperature": 0.4, "top_p": 0.9, "max_tokens": 280},
+    "not_sent": ["tts.settings.clone_strength"],
+    "push": {
+      "model": "own:front-desk",
+      "language": "de",
+      "turn": {"smart_turn_stop_secs": 1.5},
+      "barge_in": {"min_speech_secs": 0.6},
+      "stt": {
+        "api": "elevenlabs",
+        "base_url": "https://eleven.example/v1",
+        "model": "scribe_v3",
+        "api_key": "stt-key-one",
+        "settings": {"keyterms": ["Beispielhof", "Halbpension"], "no_verbatim": true}
+      },
+      "llm": {
+        "api": "openai-chat",
+        "base_url": "http://llm.example:8080/v1",
+        "model": "gemma-4-12b-it",
+        "request_fields": {"temperature": 0.4, "top_p": 0.9, "max_tokens": 280},
+        "context_window": 12288,
+        "max_talks": 1
+      },
+      "tts": {
+        "api": "elevenlabs",
+        "base_url": "https://eleven.example/v1",
+        "model": "eleven_multilingual_v2",
+        "api_key": "tts-key-one",
+        "voice": "voice/anna",
+        "settings": {
+          "speed": 1.05,
+          "stability": 0.45,
+          "similarity_boost": 0.7,
+          "style": 0.2,
+          "clone_strength": 0.6,
+          "seed": 4711
+        },
+        "sample_rate": 22050
+      }
+    },
+    "requests": {
+      "stt": {
+        "path": "/v1/speech-to-text",
+        "header": ["xi-api-key", "stt-key-one"],
+        "form": [
+          ["model_id", "scribe_v3"],
+          ["language_code", "de"],
+          ["tag_audio_events", "false"],
+          ["keyterms", "Beispielhof"],
+          ["keyterms", "Halbpension"],
+          ["no_verbatim", "true"]
+        ]
+      },
+      "llm": {
+        "path": "/v1/chat/completions",
+        "header": ["Authorization", "Bearer none"],
+        "json": {
+          "model": "gemma-4-12b-it",
+          "temperature": 0.4,
+          "top_p": 0.9,
+          "max_tokens": 280
+        }
+      },
+      "tts": {
+        "path": "/v1/text-to-speech/voice%2Fanna/stream?output_format=pcm_22050",
+        "header": ["xi-api-key", "tts-key-one"],
+        "json": {
+          "text": "{text}",
+          "model_id": "eleven_multilingual_v2",
+          "seed": 4711,
+          "voice_settings": {
+            "speed": 1.05,
+            "stability": 0.45,
+            "similarity_boost": 0.7,
+            "style": 0.2
+          }
+        }
+      }
+    }
+  },
+  {
+    "name": "own servers, nothing set",
+    "engine": {
+      "stt": {"model": "faster-whisper-small"},
+      "llm": {"model": "gemma-4-12b-it"},
+      "tts": {"model": "piper-thorsten"}
+    },
+    "servers": {
+      "stt": {
+        "api": "openai-transcriptions",
+        "base_url": "http://stt.example:8000/v1",
+        "model": "Systran/faster-whisper-small",
+        "api_key": null
+      },
+      "llm": {
+        "api": "openai-chat",
+        "base_url": "http://llm.example:8080/v1",
+        "model": "gemma-4-12b-it"
+      },
+      "tts": {
+        "api": "openai-speech",
+        "base_url": "http://tts.example:8000/v1",
+        "model": "de_DE-mls-medium",
+        "response_format": "wav"
+      }
+    },
+    "request_fields": {
+      "max_tokens": 300,
+      "chat_template_kwargs": {"enable_thinking": false}
+    },
+    "not_sent": [],
+    "push": {
+      "model": "own:front-desk",
+      "stt": {
+        "api": "openai-transcriptions",
+        "base_url": "http://stt.example:8000/v1",
+        "model": "Systran/faster-whisper-small"
+      },
+      "llm": {
+        "api": "openai-chat",
+        "base_url": "http://llm.example:8080/v1",
+        "model": "gemma-4-12b-it",
+        "request_fields": {
+          "max_tokens": 300,
+          "chat_template_kwargs": {"enable_thinking": false}
+        }
+      },
+      "tts": {
+        "api": "openai-speech",
+        "base_url": "http://tts.example:8000/v1",
+        "model": "de_DE-mls-medium",
+        "response_format": "wav"
+      }
+    },
+    "requests": {
+      "stt": {
+        "path": "/v1/audio/transcriptions",
+        "header": ["Authorization", null],
+        "form": [
+          ["model", "Systran/faster-whisper-small"],
+          ["language", "de"],
+          ["response_format", "json"],
+          ["temperature", "0"]
+        ]
+      },
+      "llm": {
+        "path": "/v1/chat/completions",
+        "header": ["Authorization", "Bearer none"],
+        "json": {
+          "model": "gemma-4-12b-it",
+          "max_tokens": 300,
+          "chat_template_kwargs": {"enable_thinking": false}
+        }
+      },
+      "tts": {
+        "path": "/v1/audio/speech",
+        "header": ["Authorization", null],
+        "json": {
+          "model": "de_DE-mls-medium",
+          "input": "{text}",
+          "voice": "",
+          "response_format": "wav"
+        }
+      }
+    }
+  },
+  {
+    "name": "OpenAI's formats, with fields and exceptions from the catalog rows",
+    "engine": {
+      "language": "en",
+      "stt": {
+        "model": "gpt-transcribe",
+        "settings": {"prompt": "A call at a workshop.", "keywords": ["bottom bracket", "derailleur"], "temperature": 0.2}
+      },
+      "llm": {"model": "gpt-6-luna-fast", "thinking": "off", "max_output_tokens": 250},
+      "tts": {
+        "model": "house-voice",
+        "voice": "alma",
+        "settings": {"speed": 1.5, "instructions": "Friendly and calm."}
+      },
+      "filler": "Let me look.",
+      "hold_after_secs": 4
+    },
+    "servers": {
+      "stt": {
+        "api": "openai-transcriptions",
+        "base_url": "https://openai.example/v1",
+        "model": "gpt-transcribe",
+        "api_key": "stt-key-three"
+      },
+      "llm": {
+        "api": "openai-chat",
+        "base_url": "https://openai.example/v1",
+        "model": "gpt-6-luna",
+        "api_key": "llm-key-three",
+        "request_fields": {"service_tier": "priority", "max_completion_tokens": 200},
+        "note_role": "developer",
+        "context_window": 400000,
+        "timeout_secs": 5
+      },
+      "tts": {
+        "api": "openai-speech",
+        "base_url": "https://tts.example/v1",
+        "model": "house-voice-2",
+        "api_key": "tts-key-three",
+        "request_fields": {"stream_format": "audio"},
+        "not_taken": ["speed"]
+      }
+    },
+    "request_fields": {"max_completion_tokens": 250, "reasoning_effort": "none"},
+    "not_sent": ["tts.settings.speed"],
+    "push": {
+      "model": "own:front-desk",
+      "language": "en",
+      "filler": "Let me look.",
+      "hold_after_secs": 4,
+      "stt": {
+        "api": "openai-transcriptions",
+        "base_url": "https://openai.example/v1",
+        "model": "gpt-transcribe",
+        "api_key": "stt-key-three",
+        "settings": {"prompt": "A call at a workshop.", "keywords": ["bottom bracket", "derailleur"], "temperature": 0.2}
+      },
+      "llm": {
+        "api": "openai-chat",
+        "base_url": "https://openai.example/v1",
+        "model": "gpt-6-luna",
+        "api_key": "llm-key-three",
+        "request_fields": {
+          "max_completion_tokens": 200,
+          "reasoning_effort": "none",
+          "service_tier": "priority"
+        },
+        "note_role": "developer",
+        "context_window": 400000,
+        "timeout_secs": 5
+      },
+      "tts": {
+        "api": "openai-speech",
+        "base_url": "https://tts.example/v1",
+        "model": "house-voice-2",
+        "api_key": "tts-key-three",
+        "request_fields": {"stream_format": "audio"},
+        "not_taken": ["speed"],
+        "voice": "alma",
+        "settings": {"speed": 1.5, "instructions": "Friendly and calm."}
+      }
+    },
+    "requests": {
+      "stt": {
+        "path": "/v1/audio/transcriptions",
+        "header": ["Authorization", "Bearer stt-key-three"],
+        "form": [
+          ["model", "gpt-transcribe"],
+          ["languages[]", "en"],
+          ["response_format", "json"],
+          ["temperature", "0.2"],
+          ["prompt", "A call at a workshop."],
+          ["keywords[]", "bottom bracket"],
+          ["keywords[]", "derailleur"]
+        ]
+      },
+      "llm": {
+        "path": "/v1/chat/completions",
+        "header": ["Authorization", "Bearer llm-key-three"],
+        "json": {
+          "model": "gpt-6-luna",
+          "max_completion_tokens": 200,
+          "reasoning_effort": "none",
+          "service_tier": "priority"
+        }
+      },
+      "tts": {
+        "path": "/v1/audio/speech",
+        "header": ["Authorization", "Bearer tts-key-three"],
+        "json": {
+          "model": "house-voice-2",
+          "input": "{text}",
+          "voice": "alma",
+          "response_format": "pcm",
+          "instructions": "Friendly and calm.",
+          "stream_format": "audio"
+        }
+      }
+    }
+  }
+]

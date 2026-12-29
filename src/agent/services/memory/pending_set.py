@@ -41,6 +41,7 @@ _KNOWLEDGE_FIELDS = (
     "note_id",
     "title",
     "note_type",
+    "derived_type",
     "status",
     "priority",
     "confidence",
@@ -116,8 +117,9 @@ def serialize_pending_set(
                      "source_phase", "token_count", "job_id",
                      "source_turn_start", "source_turn_end"}, ...],
          "knowledge": [{"id", "project_id", "kb_id", "note_id", "title",
-                        "note_type", "status", "priority", "confidence",
-                        "tags", "phase", "content", "matched_arms"}, ...]}
+                        "note_type", "derived_type", "status", "priority",
+                        "confidence", "tags", "phase", "content",
+                        "matched_arms"}, ...]}
 
     Records keep their rank order. Past ``max_bytes`` the lowest-ranked
     knowledge notes go first, then the lowest-ranked memories.

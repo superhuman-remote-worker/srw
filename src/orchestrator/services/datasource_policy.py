@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from typing import Any, Iterable, Literal, Mapping
 from uuid import UUID
 
+from orchestrator.services.cloud_user_root import never_connected
 from shared.connectors.builtin import spec_for_row
 from shared.connectors.contract import read_only_ceiling
 from shared.connectors.platform import (
@@ -576,7 +577,9 @@ async def default_datasource_selection(
     omitted because this is an implicit default rather than an explicit user
     requirement. ``unattended`` work (a loop's iteration, an automation's
     fire, an officer's auto-pulled ticket) leaves the owner's outbox out:
-    nobody started it to receive its deliverables in a shared folder.
+    nobody started it to receive its deliverables in a shared folder. The
+    owner's own cloud is left out while they never connected it
+    (``cloud_user_root.never_connected``).
 
     The revision snapshot comes from the exact candidate rows used for the
     decision. Callers pass both values to the atomic creation API, which locks
@@ -628,6 +631,8 @@ async def default_datasource_selection(
         if execution_kind_refuses(row, execution_kind):
             continue
         if unattended and managed_kind(row) == CLOUD_OUTBOX:
+            continue
+        if never_connected(row):
             continue
         try:
             datasource_id = str(UUID(str(row["id"])))

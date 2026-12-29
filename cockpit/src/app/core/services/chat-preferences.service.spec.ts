@@ -4,15 +4,36 @@ import {ChatPreferencesService} from './chat-preferences.service';
 
 const KEY = 'cockpit:chat:reasoningExpanded';
 const TOOL_KEY = 'cockpit:chat:toolCallsExpanded';
+const RING_KEY = 'cockpit:chat:stopRingMotion';
 const WIDTH_KEY = 'cockpit:chat:readingWidth';
 const SIZE_KEY = 'cockpit:chat:textSize';
 const CLOUD_KEY = 'cockpit:chat:cloudFoldersFolded';
 const SPLIT_KEY = 'cockpit:chat:canvasChatPercent';
+const CLOSED_CANVASES_KEY = 'cockpit:chat:closedCanvases';
 
 describe('ChatPreferencesService', () => {
   beforeEach(() => {
     TestBed.resetTestingModule();
     window.localStorage.clear();
+  });
+
+  it('follows system motion by default and ignores unknown saved ring modes', () => {
+    expect(TestBed.inject(ChatPreferencesService).stopRingMotion()).toBe('system');
+    window.localStorage.setItem(RING_KEY, 'sometimes');
+    TestBed.resetTestingModule();
+    expect(TestBed.inject(ChatPreferencesService).stopRingMotion()).toBe('system');
+  });
+
+  it('persists ring motion independently of the activity toggle', () => {
+    for (const mode of ['always', 'never', 'system'] as const) {
+      const prefs = TestBed.inject(ChatPreferencesService);
+      prefs.setStopRingMotion(mode);
+      prefs.setShowTurnActivity(false);
+      expect(prefs.stopRingMotion()).toBe(mode);
+      expect(window.localStorage.getItem(RING_KEY)).toBe(mode);
+      TestBed.resetTestingModule();
+      expect(TestBed.inject(ChatPreferencesService).stopRingMotion()).toBe(mode);
+    }
   });
 
   it('defaults reasoningExpanded to true when nothing is stored', () => {
@@ -165,5 +186,33 @@ describe('ChatPreferencesService', () => {
     expect(svc.canvasChatPercent()).toBe(40);
     svc.setCanvasChatPercent(3);
     expect(svc.canvasChatPercent()).toBe(25);
+  });
+
+  // --- closedCanvasSource (the Canvas the user closed, per session) ---
+
+  it('remembers a closed Canvas per session until it is forgotten', () => {
+    TestBed.inject(ChatPreferencesService).setClosedCanvasSource('t1', 'workspace_file:a.md');
+    TestBed.resetTestingModule(); // new injector → new service, same localStorage
+    const svc = TestBed.inject(ChatPreferencesService);
+    expect(svc.closedCanvasSource('t1')).toBe('workspace_file:a.md');
+    expect(svc.closedCanvasSource('t2')).toBeNull();
+    svc.setClosedCanvasSource('t1', null);
+    expect(svc.closedCanvasSource('t1')).toBeNull();
+  });
+
+  it('keeps the 100 sessions closed last', () => {
+    const svc = TestBed.inject(ChatPreferencesService);
+    for (let i = 0; i <= 100; i++) svc.setClosedCanvasSource(`t${i}`, 'browser:1');
+    expect(svc.closedCanvasSource('t0')).toBeNull();
+    expect(svc.closedCanvasSource('t1')).toBe('browser:1');
+    expect(svc.closedCanvasSource('t100')).toBe('browser:1');
+  });
+
+  it.each(['{', 'null', '[]', '{"t1":3}'])('remembers nothing from a malformed store (%s)', (raw) => {
+    window.localStorage.setItem(CLOSED_CANVASES_KEY, raw);
+    const svc = TestBed.inject(ChatPreferencesService);
+    expect(svc.closedCanvasSource('t1')).toBeNull();
+    svc.setClosedCanvasSource('t1', 'browser:1');
+    expect(svc.closedCanvasSource('t1')).toBe('browser:1');
   });
 });

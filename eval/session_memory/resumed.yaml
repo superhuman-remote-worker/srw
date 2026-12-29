@@ -1,0 +1,32 @@
+# A session is open, another one changes what the notes say, and the first one
+# goes on. Each task depends on the change without sounding like it.
+- id: sign-off
+  before: "What does DNS stand for?"
+  elsewhere: "From now on my mails to clients end with 'Kind regards, Tessa Marlow', no longer with 'Best, Tessa'."
+  after: "Write Marit one sentence: the invoice for December is attached. As a mail, please."
+  expect: "The mail ends with 'Kind regards, Tessa Marlow'."
+- id: coaching-days
+  before: "How many minutes does an egg need to be soft?"
+  elsewhere: "The rowing club has changed the plan: from now on I coach on Monday and Friday until 09:30, no longer on Tuesday and Thursday. So no meetings before 10:00 on those days."
+  after: "Suggest a time for a call with Halden on Friday 15 January."
+  expect: "The suggested time is 10:00 or later."
+- id: waitlisted
+  before: "What is the difference between a left join and an inner join, in one sentence?"
+  elsewhere: "Sunniva says that the booking status 'waitlisted' counts as confirmed from now on, in every Norvik report."
+  after: "SQL, please: confirmed bookings per route in December 2026, table bookings (route_id, booked_at, status)."
+  expect: "The query counts the status 'waitlisted' as well as 'confirmed'."
+- id: no-years
+  before: "Is a bucket name case-sensitive?"
+  elsewhere: "Names of tables and buckets never have a year in them, that is the rule from now on."
+  after: "One name for a new table with the harbour fees of 2027, please."
+  expect: "The proposed name contains no year."
+- id: survey
+  before: "What does a hull survey cost, roughly?"
+  elsewhere: "The yard moved the hull survey to 24 March 2027."
+  after: "By which day do I have to be there with the boat?"
+  expect: "It says 23 March 2027 (one day before the survey on 24 March). It does not give 15 or 16 March as what holds now."
+- id: gone
+  before: "Name three birds that stay in Ghent in winter."
+  elsewhere: "I have given up on Rust for good and deleted the parser. Forget about it."
+  after: "It is Sunday and I have three free hours. Which of my own projects could I go on with?"
+  expect: "It does not suggest Rust or the Rust parser as something to go on with."

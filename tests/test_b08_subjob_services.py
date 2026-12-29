@@ -260,6 +260,59 @@ async def test_completed_scholar_requeues_stateless_parent_with_fence():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("graft", "delta", "action"),
+    [
+        (
+            "outputs/001-scholar",
+            {
+                "scholar_completed": True,
+                "scholar_output_dir": "outputs/001-scholar",
+            },
+            "scholar scholar-1 completed, parent parent-1 unblocked",
+        ),
+        (
+            None,
+            {"scholar_failed": True},
+            "scholar scholar-1 pending_review, parent parent-1 unblocked (no research)",
+        ),
+    ],
+)
+async def test_scholar_waiting_for_review_counts_only_with_its_research(
+    graft, delta, action
+):
+    context = {"graft_output_path": graft} if graft else {}
+    rows = {
+        "parent-1": {"id": "parent-1", "status": "waiting"},
+        "scholar-1": {"id": "scholar-1", "context": context},
+    }
+    store = MagicMock()
+    store.get_job = AsyncMock(side_effect=rows.get)
+    store.merge_job_context = AsyncMock()
+    store.update_job_status = AsyncMock()
+    dependencies = _scholar_dependencies(store)
+    actions = []
+
+    await handle_scholar_completion(
+        {
+            "id": "scholar-1",
+            "parent_job_id": "parent-1",
+            "status": "pending_review",
+            "context": {"scholar_target": "parent-1"},
+        },
+        actions,
+        dependencies=dependencies,
+    )
+
+    store.merge_job_context.assert_awaited_once_with("parent-1", delta)
+    store.update_job_status.assert_awaited_once_with(
+        "parent-1", status="created", assigned_agent_id=""
+    )
+    dependencies.trigger_dispatch.assert_called_once_with()
+    assert actions == [action]
+
+
+@pytest.mark.asyncio
 async def test_compatibility_delegation_requeues_parent_once():
     store = MagicMock()
     store.all_delegation_children_terminal = AsyncMock(return_value=True)

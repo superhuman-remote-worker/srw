@@ -528,6 +528,23 @@ _SERVER_BLOCK: Mapping[str, Any] = {
     },
 }
 
+
+def _graph_credentials(title, fields):
+    properties = {
+        "backend": {"const": "microsoft_graph"},
+        "tenant_id": {"type": "string"},
+        "client_id": {"type": "string"},
+        "mailbox": {"type": "string"},
+        **fields,
+    }
+    return {
+        "title": title,
+        "type": "object",
+        "properties": properties,
+        "required": list(properties),
+    }
+
+
 EMAIL_SPEC = DriverSpec(
     name="srw.email/v1",
     legacy_type="email",
@@ -545,6 +562,10 @@ EMAIL_SPEC = DriverSpec(
             "folders": {"type": "array", "items": {"type": "string", "minLength": 1}},
             "drafts_folder": {"type": "string", "minLength": 1},
             "from_address": {"type": ["string", "null"]},
+            "signature": {"type": "string", "maxLength": 4000},
+            "send_limit": {"type": "integer", "minimum": 1},
+            "tls_pins": {"type": "object"},
+            "allow_all_recipients": {"type": "boolean"},
             "recipient_allowlist": {
                 "type": "array",
                 "items": {"type": "string", "minLength": 1},
@@ -552,6 +573,16 @@ EMAIL_SPEC = DriverSpec(
             "unattended_send": {"type": "boolean"},
             "endpoint": _ENDPOINT,
             "backend": _MIRROR,
+            **{
+                name: _MIRROR
+                for name in (
+                    "tenant_id",
+                    "client_id",
+                    "mailbox",
+                    "certificate",
+                    "expires_on",
+                )
+            },
             "username": _MIRROR,
             "imap": {**_SERVER_BLOCK, "readOnly": True},
             "smtp": {**_SERVER_BLOCK, "readOnly": True},
@@ -563,13 +594,42 @@ EMAIL_SPEC = DriverSpec(
             "secret_string",
             {
                 "type": "object",
-                "required": ["username", "password", "imap"],
-                "properties": {
-                    "backend": {"const": "imap_smtp"},
-                    "username": {"type": "string"},
-                    "password": _SECRET,
-                    "imap": _SERVER_BLOCK,
-                },
+                "oneOf": [
+                    {
+                        "title": "IMAP / SMTP",
+                        "type": "object",
+                        "required": ["username", "password", "imap"],
+                        "properties": {
+                            "backend": {"const": "imap_smtp"},
+                            "username": {"type": "string"},
+                            "password": _SECRET,
+                            "imap": _SERVER_BLOCK,
+                        },
+                    },
+                    *(
+                        _graph_credentials(title, fields)
+                        for title, fields in (
+                            (
+                                "Microsoft 365 · Generate certificate",
+                                {"generate_certificate": {"const": True}},
+                            ),
+                            (
+                                "Microsoft 365 · Client secret",
+                                {
+                                    "client_secret": _SECRET,
+                                    "expires_on": {"type": "string"},
+                                },
+                            ),
+                            (
+                                "Microsoft 365 · Existing certificate",
+                                {
+                                    "certificate": {"type": "string"},
+                                    "private_key": _SECRET,
+                                },
+                            ),
+                        )
+                    ),
+                ],
             },
             required=True,
             update="replace",
@@ -589,32 +649,35 @@ EMAIL_SPEC = DriverSpec(
             0,
             f"Only the reading tools are bound, and {_EMAIL_TIER_CHECK}.",
             tools=_EMAIL_READ,
+            writes="none",
         ),
         AccessLevel(
             "read_write",
             1,
             f"Moving and flagging tools are added; {_EMAIL_TIER_CHECK}.",
             tools=_EMAIL_READ_WRITE,
+            writes="direct",
         ),
         AccessLevel(
             "draft",
             2,
-            f"Drafts are filed over IMAP, nothing is sent; {_EMAIL_TIER_CHECK}.",
+            f"Drafts are saved to the mailbox, nothing is sent; {_EMAIL_TIER_CHECK}.",
             tools=_EMAIL_DRAFT,
+            writes="direct",
         ),
         AccessLevel(
             "send",
             3,
-            "email_send needs a folder allowlist and pauses for a person's "
-            f"approval unless unattended sending is granted; {_EMAIL_TIER_CHECK}.",
+            "Sending requires a folder allowlist and explicit authorization. "
+            f"Use drafts for review. {_EMAIL_TIER_CHECK}.",
             tools=_EMAIL_SEND,
+            writes="direct",
         ),
     ),
     default_access="draft",
     supported_backends=ALL_BACKENDS,
     workspace_requirements="None: the agent process holds the mailbox connection.",
     publishable=False,
-    max_per_execution=1,
     holds_upstream_credentials=True,
 )
 
@@ -1446,9 +1509,9 @@ GIT_SWAP_SPEC = DriverSpec(
 #
 # A phone line: OpenAI's GPT-Live answers the SIP call; this driver's
 # standing pod accepts it at OpenAI when SRW hands the session over, holds
-# the session's sideband, journals it, applies the no-job fallback and the
-# maximum duration, and serves the job's voice subagent (the agent process,
-# by lease) the session's events and its controls. The pod gets the engine
+# the session's sideband, journals it, speaks for the job until it has joined,
+# applies the maximum duration, and serves the job's voice subagent (the agent
+# process, by lease) the session's events and its controls. The pod gets the engine
 # key from the lease exchange with its own identity; nothing secret reaches
 # the agent.
 # ---------------------------------------------------------------------------
@@ -1456,7 +1519,7 @@ GIT_SWAP_SPEC = DriverSpec(
 GPT_LIVE_SIP_SPEC = DriverSpec(
     name="srw.gpt-live-sip/v1",
     legacy_type="gpt_live_sip",
-    title="Phone line (GPT-Live over SIP)",
+    title="Voice line",
     plane="service",
     delivery_forms=("lease_token",),
     config_schema={
@@ -1477,6 +1540,10 @@ GPT_LIVE_SIP_SPEC = DriverSpec(
                 "maximum": 14400,
                 "default": 900,
             },
+            # A question before the job has joined: after this long the voice
+            # says that the answer takes longer, and the job answers when it
+            # joins. For a job that is over, or not there 90 s after the call
+            # began, it says ``live.texts.fallback`` instead.
             "no_job_fallback_s": {
                 "type": "integer",
                 "minimum": 1,
@@ -1490,13 +1557,13 @@ GPT_LIVE_SIP_SPEC = DriverSpec(
             },
             # When the pod sends the exact greeting after accept, and when it
             # re-sends it once if the engine has not spoken by then (0: never).
-            # GPT-Live needs the wait; an engine that speaks an exact greeting
-            # at once (SRW's voice gateway) can take 0 for both.
+            # Without a delay the pod takes the model's: 1500 for gpt-live-1, 0
+            # for the later ones, which begin by themselves, and for a voice of
+            # SRW's gateway. That one can take 0 for the retry too.
             "greeting_delay_ms": {
                 "type": "integer",
                 "minimum": 0,
                 "maximum": 10000,
-                "default": 1500,
             },
             "greeting_retry_ms": {
                 "type": "integer",
@@ -1519,6 +1586,15 @@ GPT_LIVE_SIP_SPEC = DriverSpec(
                 "minimum": 0,
                 "maximum": 5,
                 "default": 2,
+            },
+            # After this much quiet the pod hangs up (0: never). A nudge
+            # starts the quiet again, so with the defaults above the voice
+            # asks twice first.
+            "idle_hangup_s": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 600,
+                "default": 0,
             },
             # Server-derived from the model's endpoint: the pod's egress.
             "api_host": _MIRROR,
@@ -1776,6 +1852,47 @@ CLOUD_FOLDER_CHECKOUT_SPEC = DriverSpec(
     user_creatable=False,
 )
 
+#: A project's memories. Attaching it says which one: the request's
+#: ``memory``, stored on the session, job or automation
+#: (features/memory_connector.md §4.2, §4.3).
+MEMORY_SPEC = DriverSpec(
+    name="srw.memory/v1",
+    legacy_type="project_memory",
+    title="Memory",
+    guide_topic="memory-and-knowledge",
+    plane="harness",
+    delivery_forms=("memory",),
+    config_schema={
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["project_id"],
+        "properties": {
+            "project_id": {"type": "string", "format": "uuid", "readOnly": True},
+        },
+    },
+    access_levels=(
+        AccessLevel(
+            "ReadOnly",
+            0,
+            "SRW decides at every save: a viewer's session and an officer's "
+            "wake check are refused.",
+        ),
+        AccessLevel(
+            "ReadWrite",
+            1,
+            "SRW writes the picked memory for a session or job of an owner or "
+            "editor of the project, one commit per save.",
+        ),
+    ),
+    default_access="ReadWrite",
+    supported_backends=ALL_BACKENDS,
+    workspace_requirements="None: SRW reads and writes the memory itself.",
+    publishable=False,
+    live_attach=False,
+    live_detach="next_attach",
+    user_creatable=False,
+)
+
 # ---------------------------------------------------------------------------
 # Registered image drivers (connector drivers D6)
 #
@@ -1833,6 +1950,7 @@ PLATFORM_SPECS: tuple[DriverSpec, ...] = (
     CLOUD_FOLDER_SPEC,
     CLOUD_OUTBOX_SPEC,
     CLOUD_FOLDER_CHECKOUT_SPEC,
+    MEMORY_SPEC,
 )
 BUILTIN_SPECS: tuple[DriverSpec, ...] = (
     MANIFEST_SPECS

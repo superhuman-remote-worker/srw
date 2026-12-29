@@ -418,6 +418,9 @@ async def test_initial_ready_delete_accepts_ssh_zero_or_halted_with_exact_custod
             assert kwargs["require_ready"] is False
             return fresh[0]
 
+        async def _watch_guest_stop(self, *args):
+            pass
+
     parent = {
         "admission_id": frozen["cleanup_admission_id"],
         "request_id": frozen["cleanup_request_id"],

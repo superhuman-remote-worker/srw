@@ -307,6 +307,7 @@ def _voice_route_deps(*, db=None, ledger=None, approved=None):
     return _RouteDeps(
         store=store,
         operations=_OpDeps(store=store, logger=MagicMock(), ledger=ledger),
+        resolve_picker_grants=AsyncMock(return_value=None),
         require_approved_user=approved or _approved,
         require_thread_owner=_owner,
     )

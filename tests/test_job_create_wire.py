@@ -1047,6 +1047,7 @@ async def test_actual_create_json_keeps_row_nulls_extensions_and_serialization(
         # expert states no ``phases``, so admission writes the default.
         "config_override": {"workspace": {"backend": "sandbox"}, "phases": False},
         "workspace_contract": {"state": "unassigned"},
+        "file_source": "git",
         "existing_extension": {"nullable": None},
         "workspace_recovery": None,
         "vm_creation": None,
@@ -1057,6 +1058,9 @@ async def test_actual_create_json_keeps_row_nulls_extensions_and_serialization(
         # repository) and when; a new job has not been restored.
         "workspace_restored_from": None,
         "workspace_restored_at": None,
+        # Until when a finished job's saved files are kept.
+        "snapshot_kept_until": None,
+        "workspace_saved_copy": False,
     }
     wire.db.create_job.assert_awaited_once()
     wire.provision.assert_awaited_once()
@@ -1921,3 +1925,43 @@ async def test_model_only_override_is_still_admitted(wire):
     assert response.status_code == 200, response.text
     args = wire.db.create_job.await_args.kwargs
     assert args["config_override"]["llm"]["model"] == "fixture"
+
+
+@pytest.mark.asyncio
+async def test_job_tool_starts_a_scoped_root_with_project_defaults(wire, monkeypatch):
+    from orchestrator.services import runtime_actor
+    from shared.runtime_actor import RUNTIME_ACTOR_HEADER
+
+    monkeypatch.setattr(runtime_actor, "job_creator_grant", AsyncMock(return_value=JOB))
+    monkeypatch.setattr(
+        access_module, "mcp_scope_project_id", lambda user: UUID(PROJECT)
+    )
+    wire.defaults.return_value = ([EXPERT], {EXPERT: 17})
+    headers = {
+        "x-test-internal": "1",
+        "X-MCP-User-Id": USER,
+        "X-MCP-Scope": "project:" + PROJECT,
+        RUNTIME_ACTOR_HEADER: "test",
+    }
+    result = await submit(
+        wire,
+        body(
+            use_datasource_defaults=True,
+            workspace=None,
+            context={"creator_job_id": PARENT},
+        ),
+        **headers,
+    )
+    assert result.status_code == 200, result.text
+    kwargs = wire.db.create_job.await_args.kwargs
+    assert kwargs["creator_grant_id"] == JOB
+    assert kwargs["origin"] == "job"
+    assert kwargs["parent_job_id"] is kwargs["created_by_thread_id"] is None
+    assert not kwargs["wake_on_complete"]
+    assert kwargs["datasource_ids"] == [EXPERT]
+    assert kwargs["datasource_selection_provenance"]["origin"] == "default"
+    assert "creator_job_id" not in (kwargs["context"] or {})
+    assert kwargs["requested_workspace_backend"] == "none"
+    denied = await submit(wire, body(project_id=PARENT), **headers)
+    assert denied.status_code == 403
+    wire.db.create_job.assert_awaited_once()

@@ -185,6 +185,28 @@ async def test_openrouter_wraps_ids_with_prefix() -> None:
 
 
 @pytest.mark.asyncio
+async def test_cortecs_wraps_bare_ids_with_prefix() -> None:
+    """Cortecs serves bare IDs that would collide with the labs' own rows, so
+    discovery wraps them with ``cortecs/``; the family is the bare model's."""
+    factory = _mock_async_client(
+        {"data": [{"id": "glm-5.4", "owned_by": "z-ai", "context_size": 200000}]}
+    )
+    with patch("orchestrator.services.discovery.httpx.AsyncClient", factory):
+        candidates = await discovery.discover_models("cortecs", "ck-test")
+    assert "cortecs" in discovery.DISCOVERABLE_PROVIDERS
+    assert factory.return_value.get.await_args.args[0] == (
+        "https://api.cortecs.ai/v1/models"
+    )
+    assert factory.return_value.get.await_args.kwargs["headers"] == {
+        "Authorization": "Bearer ck-test"
+    }
+    assert candidates[0]["model_id"] == "cortecs/glm-5.4"
+    assert candidates[0]["detected_family"] == "glm-5.4"
+    assert candidates[0]["suggested_display_label"] == "glm-5.4"
+    assert candidates[0]["suggested_capabilities"] == ["chat", "auxiliary", "vision"]
+
+
+@pytest.mark.asyncio
 async def test_google_strips_models_prefix() -> None:
     """Google returns names like ``models/gemini-2.5-pro``; we strip the
     ``models/`` prefix to end up with the bare ID."""

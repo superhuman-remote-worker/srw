@@ -10,6 +10,7 @@ critic's approval leaves a captured diff waiting for its owner.
 
 from __future__ import annotations
 
+import asyncio
 import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -17,8 +18,13 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from agent.core.deliverables import format_cloud_connectors_block
+from orchestrator.services import job_cloud_baseline
 from orchestrator.services import job_cloud_checkout as checkout
-from orchestrator.services.cloud import ProjectFolderEntry
+from orchestrator.services.cloud import (
+    CloudBackendError,
+    CloudBackendErrorKind,
+    ProjectFolderEntry,
+)
 from orchestrator.services.job_cloud_baseline import (
     capture_checkout_diff,
     seed_project_folder_baseline,
@@ -430,10 +436,32 @@ class TestTheBrief:
             baseline={"state": "ready", "seeded": 0, "skipped_binary": 0, "failed": 0},
         )
         assert "the cloud folder was empty" in empty
+        assert "belong in it" not in empty
+        writable = self._block("reviewed", baseline={"state": "ready", "seeded": 0})
+        assert "Files meant for the cloud folder belong in it." in writable
         failed = self._block(
             "discarded", baseline=json.dumps({"state": "failed", "error": "boom"})
         )
         assert "could not be completed (boom)" in failed
+
+    @pytest.mark.parametrize("state", ["ready", "failed"])
+    def test_missing_files_are_named(self, state):
+        block = self._block(
+            "discarded",
+            baseline={
+                "state": state,
+                "seeded": 128,
+                "skipped_binary": 0,
+                "failed": 3,
+                "missing_files": ["notices/07.md", "b.pdf"],
+            },
+        )
+        assert (
+            "3 file(s) could not be copied and are missing:\n"
+            "- `projects/hand_book/notices/07.md`\n"
+            "- `projects/hand_book/b.pdf`\n"
+            "- and 1 more"
+        ) in block
 
     def test_the_outbox_names_what_reaches_the_shared_folder(self):
         block = format_cloud_connectors_block({"cloud_connectors": [outbox_entry()]})
@@ -526,6 +554,127 @@ class TestSeedRecord:
         )
         final = db.merge_job_context.await_args.args[1]["cloud_baseline"]
         assert (final["seeded"], final["skipped_binary"], final["failed"]) == (0, 0, 0)
+
+
+def _cloud_error(retryable: bool) -> CloudBackendError:
+    return CloudBackendError(
+        CloudBackendErrorKind.UNAVAILABLE
+        if retryable
+        else CloudBackendErrorKind.UNKNOWN,
+        "connection error",
+        backend="nextcloud",
+        retryable=retryable,
+    )
+
+
+class TestSeedRetries:
+    """A cloud that is slow for a moment must not leave holes in the copy."""
+
+    @pytest.fixture(autouse=True)
+    def pauses(self, monkeypatch):
+        sleep = AsyncMock()
+        monkeypatch.setattr(asyncio, "sleep", sleep)
+        return sleep
+
+    async def _seed(self, router, gitea, db, **kwargs):
+        await seed_project_folder_baseline(
+            job_id=JOB_ID,
+            project=PROJECT,
+            repo_name="job-x",
+            branch=None,
+            postgres_db=db,
+            gitea_client=gitea,
+            main_cloud_router=router,
+            include_binary=True,
+            **kwargs,
+        )
+        return db.merge_job_context.await_args.args[1]["cloud_baseline"]
+
+    @pytest.mark.asyncio
+    async def test_a_passing_hiccup_costs_no_file(self, pauses):
+        files = {"a.md": b"a", "b.md": b"b"}
+        router, gitea, db = _seed_doubles(files)
+        backend = router.for_backend.return_value
+        listing = backend.list_project_folder.return_value
+        backend.list_project_folder.side_effect = [_cloud_error(True), listing]
+        backend.get_project_folder_file_bytes.side_effect = [
+            _cloud_error(True),
+            _cloud_error(True),
+            files["a.md"],
+            files["b.md"],
+        ]
+
+        final = await self._seed(router, gitea, db)
+
+        assert final["state"] == "ready"
+        assert (final["seeded"], final["failed"]) == (2, 0)
+        assert "missing_files" not in final
+        assert pauses.await_count == 3
+
+    @pytest.mark.asyncio
+    async def test_every_try_checks_the_callers_authority(self):
+        router, gitea, db = _seed_doubles({"a.md": b"a"})
+        backend = router.for_backend.return_value
+        order = []
+        authority = AsyncMock(side_effect=lambda: order.append("permit"))
+        backend.get_project_folder_file_bytes.side_effect = [
+            _cloud_error(True),
+            b"a",
+        ]
+        read = backend.get_project_folder_file_bytes
+
+        async def _read(handle, path):
+            order.append("read")
+            return await read(handle, path=path)
+
+        backend.get_project_folder_file_bytes = _read
+
+        await self._seed(router, gitea, db, authority_check=authority)
+
+        reads = [i for i, step in enumerate(order) if step == "read"]
+        assert len(reads) == 2
+        assert all(order[i - 1] == "permit" for i in reads)
+
+    @pytest.mark.asyncio
+    async def test_what_stays_missing_is_named(self, pauses):
+        files = {f"notes/{i:02}.md": b"x" for i in range(25)}
+        router, gitea, db = _seed_doubles({**files, "ok.md": b"ok"})
+        backend = router.for_backend.return_value
+
+        def _read(_handle, path):
+            if path != "ok.md":
+                raise _cloud_error(False)
+            return b"ok"
+
+        backend.get_project_folder_file_bytes.side_effect = _read
+
+        final = await self._seed(router, gitea, db)
+
+        assert final["state"] == "ready"
+        assert (final["seeded"], final["failed"]) == (1, 25)
+        # A final error is not tried again, and the record stays small.
+        assert backend.get_project_folder_file_bytes.await_count == 26
+        assert pauses.await_count == 0
+        assert final["missing_files"] == sorted(files)[:20]
+
+    @pytest.mark.asyncio
+    async def test_a_cloud_that_stays_down_stops_costing_retries(self, monkeypatch):
+        """The walk must end before the stale-seed sweep gives up on it."""
+        clock = {"now": 0.0}
+        monkeypatch.setattr(job_cloud_baseline.time, "monotonic", lambda: clock["now"])
+        router, gitea, db = _seed_doubles({f"{i:03}.md": b"x" for i in range(100)})
+        backend = router.for_backend.return_value
+
+        def _read(_handle, path):
+            clock["now"] += 5  # the client's connect timeout
+            raise _cloud_error(True)
+
+        backend.get_project_folder_file_bytes.side_effect = _read
+
+        final = await self._seed(router, gitea, db)
+
+        assert final["failed"] == 100
+        assert clock["now"] < job_cloud_baseline.SEED_STALE_AFTER_SECONDS
 
 
 # =============================================================================

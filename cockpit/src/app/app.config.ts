@@ -38,20 +38,21 @@ registerLocaleData(localeDe, 'de-DE');
  * Keycloak. After successful auth the user lands back on the original
  * route via /auth/callback's `return_to` redirect.
  */
-function authBootstrap(
+export function authBootstrap(
   userService: UserService,
   i18n: I18nService,
   settings: SettingsService,
 ): () => Promise<void> {
   return async () => {
-    i18n.applyInitialLanguage();
+    const languageLoaded = i18n.applyInitialLanguage();
     // Never rejects: on a 401 the interceptor already kicked off the BFF
     // login redirect (the page is about to unload); any other failure sets
     // loadState 'failed' and the shell shows a Retry / Log out card.
     if (await userService.loadCurrentUser()) {
       userService.loadUsers();
-      settings.loadPreferences();
+      settings.loadPreferences({fillTimezone: true});
     }
+    await languageLoaded;
   };
 }
 

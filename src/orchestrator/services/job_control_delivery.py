@@ -13,9 +13,14 @@ import logging
 import os
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Any, Callable
+from typing import Any, Awaitable, Callable
 
 from fastapi import HTTPException
+from orchestrator.services import mcp_policy
+from orchestrator.database.postgres import (
+    _LEASE_RECOVERY_CONTEXT_KEY,
+    LEASE_RECOVERY_UNCHANGED_LIMIT,
+)
 from orchestrator.schemas.job_runtime import JobStartRequest
 from orchestrator.security.access import (
     externalize_gitea_url,
@@ -33,6 +38,7 @@ from orchestrator.services.config_resolver import (
 )
 from orchestrator.services.container_provisioner import WorkspaceRuntimeAuthorityError
 from orchestrator.services.datasource_policy import SHELL_WORKSPACE_DETAIL
+from orchestrator.services.dispatch_credentials import catalog_model_limits
 from orchestrator.services.grant_enforcement import GrantDenied
 from orchestrator.services.implied_project_knowledge import (
     with_implied_project_knowledge,
@@ -48,12 +54,26 @@ from orchestrator.services.managed_repository_authority import (
     ManagedRepositoryAuthorityError,
 )
 from orchestrator.services.manifest_runtime_ownership import uses_srw_runtime
+from orchestrator.services.person_timezone import (
+    delivered_timezone,
+    with_delivered_timezone,
+)
+from orchestrator.services.stored_config_check import (
+    REFUSAL_REASON as STORED_CONFIG_REFUSAL,
+    StoredConfigUnusable,
+    stored_config_check,
+)
 from orchestrator.services.workspace_tier_policy import LiteWorkspaceConfigError
 from shared.backend_kinds import LITE_BACKENDS
 from shared.connectors.builtin import needs_knowledge_profile
+from shared.content_redaction import sanitize_text
 from shared.runtime.core.loader import canonical_config_name
 from shared.workspace_contract import WORKSPACE_RUNTIME_CONTEXT_KEY
 from shared.workspace_restore_notice import NOTICE_ID_KEY
+from shared.phase_boundary_approval import (
+    PHASE_APPROVAL_CAPABILITY,
+    PHASE_APPROVAL_KEY,
+)
 from shared.pinned_job_delivery import (
     pinned_job_delivery_proof,
     pinned_job_projection_digest,
@@ -142,6 +162,27 @@ async def _clear_delivered_workspace_notice(
         )
 
 
+async def _write_after_accept(
+    dependencies: "JobDeliveryDependencies",
+    job_id: str,
+    write: Awaitable[Any],
+) -> None:
+    """A write that follows the confirmed ownership of an accepted delivery.
+
+    The agent runs the job, so a failure must not become "not accepted": the
+    caller would queue the job again and a second agent would run it too.
+    """
+    try:
+        await write
+    except Exception:
+        dependencies.logger.warning(
+            "Dispatch: a write after the agent accepted job %s failed; "
+            "the job keeps running",
+            job_id,
+            exc_info=True,
+        )
+
+
 def _job_llm_section(job_start: JobStartRequest) -> Mapping[str, Any]:
     """The ``llm`` section delivered with the job, as the harness reads it.
 
@@ -174,6 +215,15 @@ def _harness_refusal(
     release, and a job whose protocol is unknown is never refused for it.
     """
 
+    if (
+        mcp_policy.needs_selection(getattr(job_start, "datasources", None))
+        and capabilities.get(mcp_policy.CAPABILITY) is not True
+    ):
+        return (
+            "This harness cannot follow the tool selection of an MCP connector "
+            f"(capabilities.{mcp_policy.CAPABILITY} is not true). Detach the "
+            "job's MCP connectors, or use an image that supports it."
+        )
     if capabilities.get("jobs") is False:
         return "This harness does not run jobs (capabilities.jobs is false)."
     protocols = capabilities.get("model_protocols")
@@ -301,6 +351,44 @@ class JobDeliveryOperations:
         await initiate_pause(job, dependencies=self.dependencies)
 
 
+async def _hold_a_workspace_that_stays_away(
+    job: dict[str, Any],
+    agent_id: str,
+    reason: WorkspaceRuntimeAuthorityError,
+    *,
+    dependencies: JobDeliveryDependencies,
+) -> None:
+    """Hold a claimed Job whose workspace was refused in the last round too.
+
+    A refused claim runs out and the Job is claimed again, so a workspace that
+    is away for a moment costs nothing. The lease recovery would park the Job
+    after the last round as a livelock, which says nothing of the workspace.
+    It is held for a Resume instead, and nothing is deleted.
+    """
+    context = job.get("context") or {}
+    if isinstance(context, str):
+        context = json.loads(context)
+    rounds = (context.get(_LEASE_RECOVERY_CONTEXT_KEY) or {}).get(
+        "unchanged_recoveries"
+    )
+    if int(rounds or 0) + 1 < LEASE_RECOVERY_UNCHANGED_LIMIT:
+        return
+    held = await dependencies.store.hold_unavailable_workspace_recovery(
+        str(job["id"]),
+        expected_workspace=dependencies.get_container_context(job),
+        expected_agent_id=agent_id,
+        error_detail=str(reason),
+        answers=False,
+    )
+    if held is not None:
+        dependencies.logger.warning(
+            "Job %s is held for a Resume: its workspace was refused in %s rounds (%s)",
+            job["id"],
+            LEASE_RECOVERY_UNCHANGED_LIMIT,
+            reason,
+        )
+
+
 async def dispatch_job_to_agent(
     job: dict[str, Any], agent: dict[str, Any], *, dependencies: JobDeliveryDependencies
 ) -> bool:
@@ -355,6 +443,9 @@ async def dispatch_job_to_agent(
             "Dispatch: refusing unattested Kubernetes workspace for job %s (%s)",
             job_id,
             exc,
+        )
+        await _hold_a_workspace_that_stays_away(
+            job, agent_id, exc, dependencies=dependencies
         )
         return False
 
@@ -465,6 +556,12 @@ async def dispatch_job_to_agent(
                     expected_status="processing",
                 )
             return False
+        mcp_policy.bind_selection(
+            getattr(job_start, "datasources", None),
+            kind="job",
+            execution=job_id,
+            agent=agent_id,
+        )
         job_start = job_start.model_copy(update={"recipient": target.recipient})
         delivery_payload, delivery_intent = await _pinned_vm_delivery_intent(
             dependencies,
@@ -564,10 +661,14 @@ async def dispatch_job_to_agent(
             await record(ownership_confirmed=False)
             return False
         await _clear_delivered_workspace_notice(dependencies, job_id, notice_fields)
-        await dependencies.store.heartbeat(
-            agent_id=agent_id,
-            status="working",
-            current_job_id=job_id,
+        await _write_after_accept(
+            dependencies,
+            job_id,
+            dependencies.store.heartbeat(
+                agent_id=agent_id,
+                status="working",
+                current_job_id=job_id,
+            ),
         )
         await record(ownership_confirmed=True)
         dependencies.logger.info(
@@ -719,6 +820,9 @@ async def resume_job_on_agent(
             job_id,
             exc,
         )
+        await _hold_a_workspace_that_stays_away(
+            job, agent_id, exc, dependencies=dependencies
+        )
         return False
 
     # Never ship a workspace-backed job with no workspace to dial: the VM and
@@ -824,13 +928,15 @@ async def resume_job_on_agent(
 
         config_override = job.get("config_override")
         if isinstance(config_override, str):
-            config_override = json.loads(config_override)
+            with stored_config_check():
+                config_override = json.loads(config_override)
         # The override as stored: a flat resume's record diffs against it.
         stored_override = copy.deepcopy(config_override)
 
         from orchestrator.services.manifest_execution_snapshot import (
             apply_srw_delivery_bindings,
             delivered_network,
+            job_delivery_override,
             read_execution,
             srw_snapshot_config,
             with_delivered_network,
@@ -840,7 +946,7 @@ async def resume_job_on_agent(
         frozen_blob = frozen_policy = None
         if execution_snapshot is not None:
             frozen_blob, frozen_policy = srw_snapshot_config(execution_snapshot)
-            config_override = dict(frozen_policy)
+            config_override = job_delivery_override(frozen_blob, frozen_policy)
             run_record_capture.note_execution(
                 record_facts, execution_snapshot, frozen_blob
             )
@@ -896,25 +1002,31 @@ async def resume_job_on_agent(
                 container_ctx.get("provisioner", "k8s"),
             )
 
-        try:
-            (
-                git_remote_url,
-                repositories_payload,
-                managed_repository_credentials,
-            ) = await dependencies.authorize_job_repository_transport(
-                dependencies.store,
-                dependencies.gitea_client,
-                job,
-                repositories_payload,
-                backend=str(workspace_decision.effective_backend),
-            )
-        except ManagedRepositoryAuthorityError as exc:
-            dependencies.logger.warning(
-                "Resume dispatch: repository authority unavailable for job %s (%s)",
-                job_id,
-                exc.code,
-            )
-            return False
+        # As at first dispatch: repository keys only ever reach a shell-capable
+        # workspace. A Virtual or workspace-less job has nowhere to load them,
+        # and its agent refuses the whole start when it is sent one.
+        git_remote_url = job_context.get("git_remote_url")
+        managed_repository_credentials: list[dict[str, Any]] | None = None
+        if workspace_decision.effective_backend in {"sandbox", "vm"}:
+            try:
+                (
+                    git_remote_url,
+                    repositories_payload,
+                    managed_repository_credentials,
+                ) = await dependencies.authorize_job_repository_transport(
+                    dependencies.store,
+                    dependencies.gitea_client,
+                    job,
+                    repositories_payload,
+                    backend=str(workspace_decision.effective_backend),
+                )
+            except ManagedRepositoryAuthorityError as exc:
+                dependencies.logger.warning(
+                    "Resume dispatch: repository authority unavailable for job %s (%s)",
+                    job_id,
+                    exc.code,
+                )
+                return False
         # Connector keys only ever reach a shell-capable workspace.
         workspace_ssh_identities = (
             dependencies.build_workspace_ssh_identities(resolved_ds)
@@ -992,6 +1104,7 @@ async def resume_job_on_agent(
 
         # As at first dispatch: the job's network, read from its row now.
         network = await delivered_network(dependencies.store, job_id, "job")
+        timezone_name = await delivered_timezone(dependencies.store, job.get("user_id"))
 
         # Resolve the same complete, layered config used for a fresh dispatch,
         # after datasource/workspace overlays have been attached. The runtime
@@ -1032,20 +1145,21 @@ async def resume_job_on_agent(
                 )
                 return False
             try:
-                _resolved, _policy = apply_srw_delivery_bindings(
-                    frozen_blob, frozen_policy, config_override, network=network
-                )
-                if user_experts_enabled:
-                    await dependencies.enforce_dispatch_grants(
-                        _policy,
-                        runner_user_id=str(job["user_id"])
-                        if job.get("user_id")
-                        else None,
-                        project_ids=[str(job["project_id"])]
-                        if job.get("project_id")
-                        else [],
-                        runner_kind=str(job.get("runner_kind") or "user"),
+                with stored_config_check():
+                    _resolved, _policy = apply_srw_delivery_bindings(
+                        frozen_blob, frozen_policy, config_override, network=network
                     )
+                    if user_experts_enabled:
+                        await dependencies.enforce_dispatch_grants(
+                            _policy,
+                            runner_user_id=str(job["user_id"])
+                            if job.get("user_id")
+                            else None,
+                            project_ids=[str(job["project_id"])]
+                            if job.get("project_id")
+                            else [],
+                            runner_kind=str(job.get("runner_kind") or "user"),
+                        )
                 resolved_config = await inject_blob_credentials(
                     _resolved,
                     lambda co: dependencies.inject_dispatch_credentials(
@@ -1071,58 +1185,65 @@ async def resume_job_on_agent(
                 return False
         elif resolved_resume_supported or user_experts_enabled:
             try:
-                _rbase = canonical_config_name(job.get("config_name") or "worker_base")
-                _rcap: dict = {}
-                _skills_payload = await dependencies.gather_in_scope_skills(
-                    str(job["user_id"]) if job.get("user_id") else None,
-                    [str(job["project_id"])] if job.get("project_id") else None,
-                )
-                _req_override = await dependencies.seed_registry_model_overrides(
-                    config_override,
-                    user_id=str(job["user_id"]) if job.get("user_id") else None,
-                )
-                _rexpert_row = (
-                    await dependencies.store.get_expert_by_id(str(job["expert_id"]))
-                    if job.get("expert_id")
-                    else None
-                )
-                _resolved = resolve_config(
-                    base_config_name=_rbase,
-                    base_defaults=await dependencies.resolve_default_models(
-                        job.get("user_id")
-                    ),
-                    expert_row=_rexpert_row,
-                    request_override=_req_override,
-                    expert_type="worker",
-                    capture=_rcap,
-                    skills=_skills_payload,
-                    db_refs=await dependencies.prefetch_roster_refs(
-                        expert_row=_rexpert_row,
-                        overrides=(config_override,),
-                        user_id=str(job["user_id"]) if job.get("user_id") else None,
-                        project_ids=[str(job["project_id"])]
-                        if job.get("project_id")
-                        else [],
-                    ),
-                )
-                from shared.runtime.core.skill_resolution import filter_bound_skills
-
-                filter_bound_skills(_resolved)
-
-                # Resume PEP (decision 9, B3): a grant revoked since dispatch
-                # must still block the resume. Keep this check before credential
-                # injection and delivery, and fail closed on an explicit denial.
-                if user_experts_enabled:
-                    await dependencies.enforce_dispatch_grants(
-                        _rcap["merged_fragment"],
-                        runner_user_id=(
-                            str(job["user_id"]) if job.get("user_id") else None
-                        ),
-                        project_ids=[str(job["project_id"])]
-                        if job.get("project_id")
-                        else [],
-                        runner_kind=str(job.get("runner_kind") or "user"),
+                with stored_config_check():
+                    _rbase = canonical_config_name(
+                        job.get("config_name") or "worker_base"
                     )
+                    _rcap: dict = {}
+                    _skills_payload = await dependencies.gather_in_scope_skills(
+                        str(job["user_id"]) if job.get("user_id") else None,
+                        [str(job["project_id"])] if job.get("project_id") else None,
+                    )
+                    _req_override = await dependencies.seed_registry_model_overrides(
+                        config_override,
+                        user_id=str(job["user_id"]) if job.get("user_id") else None,
+                    )
+                    _rexpert_row = (
+                        await dependencies.store.get_expert_by_id(str(job["expert_id"]))
+                        if job.get("expert_id")
+                        else None
+                    )
+                    _rdefaults = await dependencies.resolve_default_models(
+                        job.get("user_id")
+                    )
+                    _resolved = resolve_config(
+                        base_config_name=_rbase,
+                        base_defaults=_rdefaults,
+                        expert_row=_rexpert_row,
+                        request_override=_req_override,
+                        expert_type="worker",
+                        capture=_rcap,
+                        skills=_skills_payload,
+                        model_limits=await catalog_model_limits(
+                            _rdefaults, expert_row=_rexpert_row
+                        ),
+                        db_refs=await dependencies.prefetch_roster_refs(
+                            expert_row=_rexpert_row,
+                            overrides=(config_override,),
+                            user_id=str(job["user_id"]) if job.get("user_id") else None,
+                            project_ids=[str(job["project_id"])]
+                            if job.get("project_id")
+                            else [],
+                        ),
+                    )
+                    from shared.runtime.core.skill_resolution import filter_bound_skills
+
+                    filter_bound_skills(_resolved)
+
+                    # Resume PEP (decision 9, B3): a grant revoked since dispatch
+                    # must still block the resume. Keep this check before credential
+                    # injection and delivery, and fail closed on an explicit denial.
+                    if user_experts_enabled:
+                        await dependencies.enforce_dispatch_grants(
+                            _rcap["merged_fragment"],
+                            runner_user_id=(
+                                str(job["user_id"]) if job.get("user_id") else None
+                            ),
+                            project_ids=[str(job["project_id"])]
+                            if job.get("project_id")
+                            else [],
+                            runner_kind=str(job.get("runner_kind") or "user"),
+                        )
 
                 if experts_db_enabled and resolved_resume_supported:
                     resolved_config = await inject_blob_credentials(
@@ -1231,9 +1352,13 @@ async def resume_job_on_agent(
             dependencies.store,
             project_id=str(job["project_id"]) if job.get("project_id") else None,
             user_id=str(job["user_id"]) if job.get("user_id") else None,
+            job_id=str(job["id"]),
         )
         resolved_config, config_override = with_delivered_network(
             resolved_config, config_override, network
+        )
+        resolved_config, config_override = with_delivered_timezone(
+            resolved_config, config_override, timezone_name
         )
         run_record_capture.note_delivery(
             record_facts,
@@ -1338,7 +1463,7 @@ async def resume_job_on_agent(
                 await _refuse_resume(
                     job,
                     reason="connector_bind_refused",
-                    message=str(exc)[:1000],
+                    message=sanitize_text(str(exc), limit=1000),
                     agent_id=agent_id,
                     workspace_authority=workspace_authority,
                     dependencies=dependencies,
@@ -1378,7 +1503,26 @@ async def resume_job_on_agent(
         )
         if target is None:
             return False
+        if (
+            mcp_policy.needs_selection(datasources_payload)
+            and target.capabilities.get(mcp_policy.CAPABILITY) is not True
+        ):
+            dependencies.logger.warning(
+                "Resume dispatch: agent %s cannot follow the MCP tool selection "
+                "of job %s",
+                agent_id,
+                job_id,
+            )
+            return False
+        mcp_policy.bind_selection(
+            datasources_payload, kind="job", execution=job_id, agent=agent_id
+        )
         resume_payload["recipient"] = target.recipient.model_dump(mode="json")
+        # Never consumed: the agent may die before it used the approval, and
+        # it is good for the one stop it names only.
+        approval = original_context.get(PHASE_APPROVAL_KEY)
+        if approval and target.capabilities.get(PHASE_APPROVAL_CAPABILITY) is True:
+            resume_payload[PHASE_APPROVAL_KEY] = approval
         delivery_payload, delivery_intent = await _pinned_vm_delivery_intent(
             dependencies,
             job_id=job_id,
@@ -1501,16 +1645,24 @@ async def resume_job_on_agent(
         elif consumed_context:
             # Consumed only once ownership is confirmed, like the command
             # path: a lost CAS leaves the feedback for the next resume.
-            await dependencies.store.delete_job_context_keys(
-                job_id, list(consumed_context)
+            await _write_after_accept(
+                dependencies,
+                job_id,
+                dependencies.store.delete_job_context_keys(
+                    job_id, list(consumed_context)
+                ),
             )
         # The same for the workspace notice; a lost CAS keeps it pending.
         await _clear_delivered_workspace_notice(dependencies, job_id, notice_fields)
 
-        await dependencies.store.heartbeat(
-            agent_id=agent_id,
-            status="working",
-            current_job_id=job_id,
+        await _write_after_accept(
+            dependencies,
+            job_id,
+            dependencies.store.heartbeat(
+                agent_id=agent_id,
+                status="working",
+                current_job_id=job_id,
+            ),
         )
         await record(ownership_confirmed=True)
 
@@ -1519,6 +1671,31 @@ async def resume_job_on_agent(
         )
         return True
 
+    except StoredConfigUnusable as unusable:
+        # Raised before anything was sent to the agent. The same row fails the
+        # same way at every dispatch, so the job ends with the cause instead
+        # of coming back at every tick.
+        dependencies.logger.error("Resume refused for job %s: %s", job_id, unusable)
+        try:
+            if not dependencies.completion_commands_enabled():
+                await dependencies.store.update_job_status(
+                    job_id, status="failed", error_message=str(unusable)
+                )
+            else:
+                await _refuse_resume(
+                    job,
+                    reason=STORED_CONFIG_REFUSAL,
+                    message=str(unusable),
+                    agent_id=agent_id,
+                    workspace_authority=workspace_authority,
+                    dependencies=dependencies,
+                )
+        except Exception:
+            # Callers expect a bool; the next dispatch refuses it again.
+            dependencies.logger.exception(
+                "Resume dispatch: refusal of job %s could not be recorded", job_id
+            )
+        return False
     except Exception as e:
         dependencies.logger.error(
             f"Dispatch: failed to resume job {job_id} on agent {agent_id}: {e}"

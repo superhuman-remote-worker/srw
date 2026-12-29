@@ -922,3 +922,34 @@ def test_restore_start_timeouts_are_not_in_public_session_responses():
     assert result["container_lifecycle"]["state"] == "waking"
     assert result["container_lifecycle"]["reason_code"] == "start_timed_out"
     assert json.loads(thread["metadata"]) == stored
+
+
+def test_a_missing_volume_record_is_not_in_public_session_responses():
+    """It names the released Pod. The owner reads the reason in
+    ``container_lifecycle``."""
+    thread = {
+        "id": THREAD_ID,
+        "status": "active",
+        "execution_lane": "stateless",
+        "runtime_generation": GENERATION,
+        "metadata": json.dumps(
+            {
+                "workspace_container": {
+                    "status": "suspended",
+                    "provisioner": "k8s",
+                    "_snapshot_restore_required": True,
+                    "_runtime_incarnation": POD_UID,
+                    "restore_volume_missing": {
+                        "replaces_uid": POD_UID,
+                        "at": "2026-12-09T04:00:00+00:00",
+                    },
+                }
+            }
+        ),
+    }
+
+    result = redact_thread_metadata(thread)
+
+    assert "restore_volume_missing" not in result["metadata"]["workspace_container"]
+    assert result["container_lifecycle"]["state"] == "waking"
+    assert result["container_lifecycle"]["reason_code"] == "volume_missing"

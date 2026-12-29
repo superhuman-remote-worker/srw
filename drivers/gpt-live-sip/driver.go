@@ -126,7 +126,7 @@ func (d *driver) accept(s *session) {
 	// Admission, including exchange calls, shares one 12-second budget.
 	ctx, cancel := context.WithTimeout(d.ctx, 12*time.Second)
 	defer cancel()
-	owned, until, err := d.x.claim(ctx, s.h.SessionID, false)
+	owned, until, over, err := d.x.claim(ctx, s.h.SessionID, false)
 	if err != nil || !owned {
 		s.initHTTP = 409
 		s.initCode = "not_owner"
@@ -142,7 +142,7 @@ func (d *driver) accept(s *session) {
 	}
 	s.mu.Lock()
 	s.owned = true
-	s.leaseUntil = until
+	s.leaseUntil, s.jobOver = until, over
 	s.journal = newJournal(d.x, s.h.SessionID)
 	s.mu.Unlock()
 	c, err := d.x.getCredential(ctx)
@@ -153,10 +153,28 @@ func (d *driver) accept(s *session) {
 		go s.run()
 		return
 	}
-	body := map[string]any{"session": map[string]any{"type": "live", "model": s.h.Model, "instructions": s.h.Accept.Instructions, "audio": map[string]any{"output": map[string]any{"voice": s.h.Accept.Voice}}, "delegation": map[string]any{"type": "client"}}}
-	failure := enginePost(ctx, d.client, c, s.h.ProviderID, "accept", body)
+	if s.h.page() {
+		s.mu.Lock()
+		s.view.Status = "active"
+		s.view.AcceptedAt = s.h.AcceptedAt
+		s.lastActivity = d.clock.Now()
+		s.journal.state(map[string]any{"status": "active", "accepted_at": s.h.AcceptedAt})
+		s.mu.Unlock()
+		d.log("page_talk", map[string]any{"session_id": s.h.SessionID, "status": "active"})
+		go s.run()
+		return
+	}
+	failure := enginePost(ctx, d.client, c, s.h.ProviderID, "accept", s.h.Accept.session(s.h.Model))
+	var switched *engineError
+	if b := s.h.Backup; failure != nil && b != nil && failure.stillRings() {
+		d.log("accept_backup", map[string]any{"session_id": s.h.SessionID, "status": failure.Status})
+		if failure.Backup = enginePost(ctx, d.client, c, s.h.ProviderID, "accept", b.Accept.session(b.Model)); failure.Backup == nil {
+			failure, switched = nil, failure
+		}
+	}
 	now := d.clock.Now()
 	s.mu.Lock()
+	s.switched = switched
 	if failure != nil {
 		s.failure = failure
 		s.view.Status = "failed"
@@ -167,6 +185,7 @@ func (d *driver) accept(s *session) {
 	} else {
 		s.view.Status = "active"
 		s.view.AcceptedAt = &now
+		s.lastActivity = now
 		s.journal.state(map[string]any{"status": "active", "accepted_at": now})
 		d.log("accepted", map[string]any{"session_id": s.h.SessionID, "status": "active"})
 	}
@@ -211,7 +230,7 @@ func (d *driver) adopt() {
 		func() {
 			defer d.admissions.Done()
 			defer close(s.initialized)
-			owned, until, err := d.x.claim(d.ctx, h.SessionID, false)
+			owned, until, over, err := d.x.claim(d.ctx, h.SessionID, false)
 			if err != nil || !owned {
 				d.remove(s)
 				s.cancel()
@@ -221,12 +240,16 @@ func (d *driver) adopt() {
 			}
 			s.mu.Lock()
 			s.owned = true
-			s.leaseUntil = until
+			s.leaseUntil, s.jobOver = until, over
 			s.view.Status = "active"
 			s.view.AcceptedAt = &a.AcceptedAt
 			s.view.AttachedAt = a.AttachedAt
 			for _, id := range a.SentIDs {
 				s.sent[id] = true
+				if h.page() && id == "srw_max_duration_"+h.SessionID {
+					// It was asked to end and still runs: the monitor asks again.
+					s.closeID = id
+				}
 			}
 			s.journal = newJournal(d.x, h.SessionID)
 			s.mu.Unlock()

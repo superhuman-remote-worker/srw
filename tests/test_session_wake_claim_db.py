@@ -569,6 +569,84 @@ async def test_settle_calls_only_touch_a_row_this_caller_claimed(db):
     assert (await _state(db, job_id))["wake_state"] == "pending"
 
 
+async def _thread(db, thread_id, **cols) -> None:
+    async with db.acquire() as conn:
+        await conn.execute(
+            "INSERT INTO threads (id) VALUES ($1) ON CONFLICT DO NOTHING", thread_id
+        )
+        for col, val in cols.items():
+            await conn.execute(
+                f"UPDATE threads SET {col} = $2 WHERE id = $1", thread_id, val
+            )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("wake_state", ["none", "pending", "sending"])
+@pytest.mark.parametrize(
+    "asleep",
+    [
+        {"status": "suspended"},
+        {"status": "ending"},
+        {"status": "active", "runtime_retirement_token": uuid.uuid4()},
+    ],
+    ids=["suspended", "ending", "retiring"],
+)
+async def test_a_wake_waits_for_a_sleeping_pinned_session(db, wake_state, asleep):
+    """That session refuses input, so a claim could only burn the retry budget:
+    eight sweeps later the wake would be dead and the session never told."""
+    await _thread(db, _TID, **asleep)
+    job = await _mk(db, wake_state=wake_state)
+    if wake_state == "sending":
+        async with db.acquire() as conn:
+            await conn.execute(
+                "UPDATE jobs SET wake_claimed_at = now() - interval '1 hour'"
+            )
+
+    for _ in range(9):
+        assert await db.claim_pending_job_wakes() == []
+    st = await _state(db, job)
+    assert (st["wake_state"], st["wake_attempts"]) == (wake_state, 0)
+
+    await _thread(db, _TID, status="active", runtime_retirement_token=None)
+    claimed = await db.claim_pending_job_wakes()
+    assert [str(row["id"]) for row in claimed] == [job]
+    assert claimed[0]["wake_attempts"] == 1
+
+
+@pytest.mark.asyncio
+async def test_sleeping_sessions_take_no_claim_slot_from_a_live_one(db):
+    await _thread(db, _TID, status="suspended")
+    await _thread(db, _OTHER_TID, status="active")
+    for _ in range(3):
+        await _mk(db, wake_state="pending")
+    live = await _mk(db, thread=_OTHER_TID, wake_state="pending")
+
+    claimed = await db.claim_pending_job_wakes(limit=1)
+    assert [str(row["id"]) for row in claimed] == [live]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "creator",
+    [
+        {"status": "suspended", "execution_lane": "stateless"},
+        {"status": "ended"},
+        # An officer's claim becomes an officer event; no runtime admits it.
+        {
+            "status": "suspended",
+            "metadata": '{"config_override": {"officer": {"enabled": true}}}',
+        },
+    ],
+    ids=["stateless-suspended", "pinned-ended", "officer-suspended"],
+)
+async def test_other_sessions_are_claimed_whatever_their_status(db, creator):
+    await _thread(db, _TID, **creator)
+    job = await _mk(db, wake_state="pending")
+
+    claimed = await db.claim_pending_job_wakes()
+    assert [str(row["id"]) for row in claimed] == [job]
+
+
 @pytest.mark.asyncio
 async def test_claim_orders_oldest_owed_first_and_honours_the_limit(db):
     async with db.acquire() as conn:

@@ -148,6 +148,64 @@ def test_operand_tag_is_pinned_not_floating():
         )
 
 
+def _operand_check(tmp_path, pinned: str, *, vector: str = "0.8.6"):
+    """Run the weekly check's script against a stand-in registry in which, as
+    upstream, the bare major tag stopped at 16.15 and 16.16 exists only under
+    tags that name the image type and the Debian release."""
+    job = yaml.safe_load(
+        (ROOT / ".github/workflows/postgres-operand-check.yml").read_text()
+    )["jobs"]["check-operand-freshness"]
+    script = next(step["run"] for step in job["steps"] if "run" in step)
+    fakes = {
+        "yq": f"""case "$2" in .databases.postgres.cnpgImage) echo "{pinned}";; esac""",
+        "docker": f"""case "$*" in
+          *vector.control*) echo "default_version = '{vector}'" ;;
+          *":16 "*) echo "postgres (PostgreSQL) 16.15 (Debian)" ;;
+          *":16-standard-"*) echo "postgres (PostgreSQL) 16.16 (Debian)" ;;
+          *) exit 125 ;;
+        esac""",
+    }
+    for name, body in fakes.items():
+        (tmp_path / name).write_text(f"#!/bin/sh\n{body}\n")
+        (tmp_path / name).chmod(0o755)
+    summary = tmp_path / "summary.md"
+    result = subprocess.run(
+        ["bash", "-c", script.replace("${{ matrix.ref }}", "main")],
+        capture_output=True,
+        text=True,
+        env={
+            "PATH": f"{tmp_path}:/usr/bin:/bin",
+            "GITHUB_STEP_SUMMARY": str(summary),
+        },
+    )
+    return result, summary.read_text()
+
+
+def test_the_weekly_check_sees_a_patch_that_only_named_tags_carry(tmp_path):
+    """The bare major tag is frozen upstream, so comparing against it reports
+    "up to date" however many patches appear."""
+    result, summary = _operand_check(tmp_path, f"{OPERAND.rsplit(':', 1)[0]}:16.15")
+    assert result.returncode == 0, result.stderr
+    assert "::warning::" in result.stdout and "16.16 is available" in result.stdout
+    assert "up to date" not in result.stdout
+    # What the person who bumps the pin must know.
+    assert "REINDEX" in summary and ":16.16-standard-bookworm" in summary
+
+
+def test_the_weekly_check_accepts_a_pin_that_names_its_debian_release(tmp_path):
+    result, summary = _operand_check(
+        tmp_path, f"{OPERAND.rsplit(':', 1)[0]}:16.16-standard-bookworm"
+    )
+    assert result.returncode == 0, result.stderr
+    assert "up to date" in result.stdout and "::warning::" not in result.stdout
+
+
+def test_the_weekly_check_still_fails_without_pgvector(tmp_path):
+    result, _ = _operand_check(tmp_path, OPERAND, vector="")
+    assert result.returncode == 1
+    assert "no longer bundles pgvector" in result.stdout
+
+
 # --- postgresql.parameters -------------------------------------------------
 
 

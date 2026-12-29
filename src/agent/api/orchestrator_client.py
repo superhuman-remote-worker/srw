@@ -45,8 +45,11 @@ from shared.session_subagent_authority import (
 )
 from shared.session_subagent_batch import session_subagent_batch_delivery_id
 from shared.session_attach_cleanup_identity import PreSetupWorkspaceIdentity
+from shared.task_status import could_not_do_reason
+from shared.personal_memory import ENTRIES_CAPABILITY
 from shared.workspace_upgrade import WORKSPACE_UPGRADE_SEED_CAPABILITY
 from shared import run_record_executor_identity
+from shared.worker_errors import WORKSPACE_UNAVAILABLE
 
 logger = logging.getLogger(__name__)
 
@@ -182,6 +185,15 @@ class WorkspaceSnapshotChanged(Exception):
         self.code = code
 
 
+class WorkspaceReadUnavailable(Exception):
+    """The orchestrator gave no answer to a workspace read.
+
+    A connection that failed or a 5xx, for example while the orchestrator
+    restarts. Raised only to callers that opt in: this says nothing about the
+    workspace, unlike the ``None`` other callers get.
+    """
+
+
 # The 409s the workspace endpoint answers when the workspace changed under one
 # read; the next read starts from a single snapshot. Dict details carry a code,
 # the attestation refusals a plain detail string.
@@ -228,6 +240,7 @@ class ClaimBundleError(Exception):
         code: WorkspaceRecoveryCode | None = None,
         recovery: WorkspaceRecoveryDisposition | None = None,
         model_unavailable_message: str | None = None,
+        workspace_unavailable: bool = False,
         retry_after: float | None = None,
     ) -> None:
         self.status_code = status_code
@@ -237,6 +250,9 @@ class ClaimBundleError(Exception):
         # The orchestrator refused the turn because a configured model cannot
         # run; the user-facing text (unavailable_model_handling.md §5).
         self.model_unavailable_message = model_unavailable_message
+        # The orchestrator could not hand over the Job's container. Not a
+        # ``code``: those start the recovery of a VM.
+        self.workspace_unavailable = workspace_unavailable
         # Seconds the orchestrator asked to wait before the next claim, on a
         # 425 only (a workspace upgrade still creating its container).
         self.retry_after = retry_after
@@ -312,6 +328,15 @@ def _model_unavailable_message(response: httpx.Response) -> str | None:
     except (ValueError, TypeError, AttributeError):
         return None
     return None
+
+
+def _workspace_unavailable(response: httpx.Response) -> bool:
+    """Whether a 409 says ``{detail: {code: "workspace_unavailable"}}``."""
+    try:
+        detail = response.json().get("detail")
+    except (ValueError, AttributeError):
+        return False
+    return isinstance(detail, dict) and detail.get("code") == WORKSPACE_UNAVAILABLE
 
 
 def _workspace_recovery_receipt(
@@ -494,11 +519,14 @@ class CanvasSetResult:
     ``strict_removed`` names the tags the strict renderer removes from the
     presented file (the ``X-Canvas-Strict-Removed`` advisory), filtered to
     the closed vocabulary below; empty when nothing is removed or the
-    orchestrator predates the advisory."""
+    orchestrator predates the advisory. ``unchanged`` says that the Canvas
+    already showed exactly this (``X-Canvas-Unchanged``); the set still
+    published a new revision, so ``changed`` stays true."""
 
     state: dict[str, Any]
     changed: bool
     strict_removed: tuple[str, ...] = ()
+    unchanged: bool = False
 
 
 #: The tags the orchestrator's advisory may name (its strict forbid lists
@@ -2113,6 +2141,7 @@ class OrchestratorClient:
         raise_on_denied: bool = False,
         raise_on_ending: bool = False,
         raise_on_snapshot_change: bool = False,
+        raise_on_unreachable: bool = False,
     ) -> dict | None:
         """Poll workspace container status for a thread.
 
@@ -2132,7 +2161,9 @@ class OrchestratorClient:
         retirement has begun) raises :class:`SessionEnding` instead of
         collapsing to ``None``. With ``raise_on_snapshot_change=True``, a 409
         saying the workspace changed during this read raises
-        :class:`WorkspaceSnapshotChanged`, so the caller reads again.
+        :class:`WorkspaceSnapshotChanged`, so the caller reads again. With
+        ``raise_on_unreachable=True``, a failed connection or a 5xx raises
+        :class:`WorkspaceReadUnavailable`: no answer is not "no workspace".
         """
         if not self._client:
             await self.connect()
@@ -2146,7 +2177,10 @@ class OrchestratorClient:
             # agent also attaches to the cloud folders a Pod's sidecars
             # mounted (D7); an older one does not say so and gets no cloud
             # payload it would misread.
-            headers: dict[str, str] = {"X-SRW-Cloud-Mount-Delivery": "sidecar"}
+            headers: dict[str, str] = {
+                "X-SRW-Cloud-Mount-Delivery": "sidecar",
+                "X-SRW-MCP-Selection": "1",
+            }
             if self.agent_id:
                 headers["X-Agent-ID"] = self.agent_id
             if self.session_runtime_generation:
@@ -2211,11 +2245,20 @@ class OrchestratorClient:
                     thread_id,
                     code if isinstance(code, str) else "(no code)",
                 )
+            if raise_on_unreachable and response.status_code >= 500:
+                raise WorkspaceReadUnavailable(f"HTTP {response.status_code}")
             return None
-        except (SessionGrantDenied, SessionEnded, WorkspaceSnapshotChanged):
+        except (
+            SessionGrantDenied,
+            SessionEnded,
+            WorkspaceSnapshotChanged,
+            WorkspaceReadUnavailable,
+        ):
             raise
         except Exception as e:
             logger.debug(f"Failed to get thread workspace: {e}")
+            if raise_on_unreachable and isinstance(e, httpx.TransportError):
+                raise WorkspaceReadUnavailable(type(e).__name__) from e
             return None
 
     async def get_claim_bundle(self, unit_id: str, lease_token: int) -> dict:
@@ -2243,7 +2286,9 @@ class OrchestratorClient:
             "pod_uid": os.environ.get("POD_UID", ""),
             # This executor can make a stateless workspace upgrade's copy;
             # without it, a Session that owes one answers 425.
-            "capabilities": WORKSPACE_UPGRADE_SEED_CAPABILITY,
+            "capabilities": WORKSPACE_UPGRADE_SEED_CAPABILITY
+            + ",mcp_tool_selection_v1,"
+            + ENTRIES_CAPABILITY,
         }
         # Which build this executor is, for the run record. An orchestrator
         # that predates the parameter ignores it.
@@ -2273,6 +2318,11 @@ class OrchestratorClient:
                 if response.status_code == 409 and recovery is None
                 else None
             ),
+            workspace_unavailable=(
+                response.status_code == 409
+                and recovery is None
+                and _workspace_unavailable(response)
+            ),
             retry_after=_too_early_retry_after(response),
         )
 
@@ -2301,6 +2351,30 @@ class OrchestratorClient:
             logger.debug("Failed to report cloud mount status: %s", e)
             return False
         return response.status_code == 200
+
+    async def report_cloud_files_put_aside(
+        self, thread_id: str, *, put_aside: dict[str, Any], mounted: bool
+    ) -> dict[str, Any] | None:
+        """Report the files of detached cloud folders that the home folder has
+        (``pending_uploads.put_aside_list``), and whether the folders of the
+        Session are up (``mounted``). Best effort: whether that is news to the
+        orchestrator (``changed``) and what it knows now (``folders``), None on
+        any failure."""
+        if not self._client:
+            await self.connect()
+        try:
+            response = await self._client.post(
+                f"{self.orchestrator_url}/api/agents/threads/{thread_id}"
+                "/cloud-files-put-aside",
+                json={**put_aside, "mounted": mounted},
+                timeout=15.0,
+            )
+            if response.status_code == 200:
+                answer = response.json()
+                return {name: answer[name] for name in ("changed", "folders")}
+        except Exception as e:
+            logger.debug("Failed to report cloud files put aside: %s", e)
+        return None
 
     def cloud_remote_token_fetcher(
         self,
@@ -2539,7 +2613,10 @@ class OrchestratorClient:
             )
         )
         return CanvasSetResult(
-            state=data, changed=changed, strict_removed=strict_removed
+            state=data,
+            changed=changed,
+            strict_removed=strict_removed,
+            unchanged=response.headers.get("X-Canvas-Unchanged") == "true",
         )
 
     async def clear_thread_canvas(self, thread_id: str) -> CanvasClearResult | None:
@@ -3974,6 +4051,8 @@ class OrchestratorClient:
         deliverables: list,
         confidence: float,
         notes: Optional[str] = None,
+        outcome: Optional[str] = None,
+        task_status: Optional[str] = None,
     ) -> dict[str, Any]:
         """Durably journal the job_complete decision before the tool returns.
 
@@ -3995,6 +4074,14 @@ class OrchestratorClient:
             "confidence": confidence,
             "notes": notes,
         }
+        if outcome is not None:
+            # Only a job whose expert declares outcomes sends one
+            # (shared.declared_outcomes); every other body is unchanged.
+            payload["outcome"] = outcome
+        if task_status is not None:
+            # Only a job that could not do its task sends one
+            # (shared.task_status).
+            payload["task_status"] = task_status
         try:
             response = await self._client.post(url, json=payload)
         except httpx.RequestError as e:
@@ -4595,7 +4682,8 @@ class OrchestratorClient:
                 target_config=config_name,
                 target_description=description,
                 deliverables_list=deliverables_list,
-                agent_summary=freeze_data.get("summary", "*(no summary provided)*"),
+                agent_summary=could_not_do_reason(freeze_data)
+                or freeze_data.get("summary", "*(no summary provided)*"),
                 agent_confidence=confidence_str,
             )
         except KeyError as e:

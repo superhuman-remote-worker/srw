@@ -991,7 +991,8 @@ class TestResetupDatasources:
         assert failed.email_access_tier == "send"
         assert failed.email_connection_failed is True
 
-        connection = SimpleNamespace(access="send", unattended_send=True)
+        # A session can ask a human to approve a send with unattended sending off.
+        connection = SimpleNamespace(access="send", unattended_send=False)
         with _harness({"email": connection}):
             await session.resetup_datasources([email])
         ready = session.tool_context.session_runtime_facts
@@ -1007,6 +1008,7 @@ class TestResetupDatasources:
         session._refresh_runtime_facts()
         clamped = session.tool_context.session_runtime_facts
         assert clamped.email_access_tier == "read"
+        assert clamped.email_direct_send_enabled is False
 
         with _harness():
             await session.resetup_datasources([])

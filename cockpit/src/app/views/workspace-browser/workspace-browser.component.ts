@@ -1,5 +1,6 @@
 import { Component, inject, signal, effect, computed } from '@angular/core';
 import { ApiService } from '../../core/services/api.service';
+import { TranslocoPipe } from '@jsverse/transloco';
 import { DataService } from '../../core/services/data.service';
 import { AppIconButtonComponent } from '../../ui/icon-button';
 
@@ -13,13 +14,13 @@ interface RepoEntry {
 /**
  * Workspace Browser component for navigating job workspace files.
  *
- * Displays a file tree from the job's Gitea repository and renders
+ * Displays a file tree from the job's selected file source and renders
  * file contents with basic formatting. Registered as a cockpit panel.
  */
 @Component({
   selector: 'app-workspace-browser',
   standalone: true,
-  imports: [AppIconButtonComponent],
+  imports: [AppIconButtonComponent, TranslocoPipe],
   template: `
     <div class="browser-container">
       <!-- Header -->
@@ -95,7 +96,7 @@ interface RepoEntry {
 
             @if (!isLoadingTree() && entries().length === 0 && currentJobId()) {
               <div class="empty-dir">
-                <span>Empty directory or repository not available</span>
+                <span>{{ (treeError() ? 'jobs.files.unavailable' : 'jobs.files.empty') | transloco }}</span>
               </div>
             }
           </div>
@@ -394,6 +395,8 @@ export class WorkspaceBrowserComponent {
   /** The selected file came back base64 (PDF, image, database). */
   readonly fileIsBinary = signal(false);
   readonly isLoadingTree = signal(false);
+  readonly treeError = signal(false);
+  private treeRequest = 0;
   readonly isLoadingFile = signal(false);
 
   readonly sortedEntries = computed(() => {
@@ -437,12 +440,23 @@ export class WorkspaceBrowserComponent {
     const jobId = this.currentJobId();
     if (!jobId) return;
 
+    const request = ++this.treeRequest;
     this.currentPath.set(path);
     this.isLoadingTree.set(true);
+    this.treeError.set(false);
+    this.entries.set([]);
 
-    this.api.listRepoContents(jobId, path).subscribe((entries) => {
-      this.entries.set(entries);
-      this.isLoadingTree.set(false);
+    this.api.listRepoContents(jobId, path).subscribe({
+      next: (entries) => {
+        if (request !== this.treeRequest || jobId !== this.currentJobId()) return;
+        this.entries.set(entries);
+        this.isLoadingTree.set(false);
+      },
+      error: () => {
+        if (request !== this.treeRequest || jobId !== this.currentJobId()) return;
+        this.treeError.set(true);
+        this.isLoadingTree.set(false);
+      },
     });
   }
 

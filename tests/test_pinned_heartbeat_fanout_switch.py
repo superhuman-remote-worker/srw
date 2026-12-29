@@ -100,6 +100,9 @@ class _Session:
             self.llm_with_tools = self._rebuilt.pop(0)
         return True
 
+    def ensure_tool_floor(self) -> None:
+        """These sessions have no stored tool calls."""
+
 
 @pytest.fixture
 def pinned(monkeypatch):

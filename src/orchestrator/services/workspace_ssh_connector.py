@@ -34,7 +34,7 @@ from __future__ import annotations
 import logging
 import os
 from dataclasses import dataclass
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 from uuid import UUID, uuid5
 
 from orchestrator.services.datasource_config import stored_json_object
@@ -485,8 +485,32 @@ def workspace_ssh_descriptor(
 _HOST_KEY_PROBE_TIMEOUT_S = 10
 
 
-async def fetch_ssh_host_key(host: str, port: int) -> str:
-    """Return the ``"<type> <base64>"`` host key ``host:port`` presents.
+def _host_key_preference(pinned: Sequence[str]) -> dict[str, str]:
+    """The probe's algorithm option for a connector pinned to ``pinned``.
+
+    A server presents one host key of the several it may hold, the one of the
+    type the client asks for first. Asking for a pinned type first is what
+    OpenSSH does in the workspace; without it a host pinned by its RSA key
+    answers with its Ed25519 key and looks as if its key had changed. The
+    other types stay allowed, so a host that lost the pinned key still
+    answers and the difference is reported.
+    """
+
+    types = dict.fromkeys(entry.split()[0] for entry in pinned)
+    algorithms = [
+        algorithm
+        for key_type in types
+        for algorithm in (
+            # An RSA key signs with SHA-2; "ssh-rsa" names the SHA-1 signature.
+            ("rsa-sha2-512", "rsa-sha2-256") if key_type == "ssh-rsa" else (key_type,)
+        )
+    ]
+    return {"server_host_key_algs": "^" + ",".join(algorithms)} if algorithms else {}
+
+
+async def fetch_ssh_host_key(host: str, port: int, pinned: Sequence[str] = ()) -> str:
+    """Return the ``"<type> <base64>"`` host key ``host:port`` presents,
+    of a ``pinned`` key's type when it has one.
 
     Only the key exchange runs; nothing authenticates and no connector key
     is offered. ``host`` is dialled as given (Test passes an address it
@@ -499,7 +523,9 @@ async def fetch_ssh_host_key(host: str, port: int) -> str:
     import asyncssh
 
     async with asyncio.timeout(_HOST_KEY_PROBE_TIMEOUT_S):
-        key = await asyncssh.get_server_host_key(host, port, config=None)
+        key = await asyncssh.get_server_host_key(
+            host, port, config=None, **_host_key_preference(pinned)
+        )
     if key is None:
         raise ValueError("the server presented no host key")
     exported = key.export_public_key("openssh").decode("ascii").split()
@@ -508,7 +534,12 @@ async def fetch_ssh_host_key(host: str, port: int) -> str:
 
 
 async def _pinned_host_key(
-    host: str, port: int, *, endpoint: str, allow_private: bool
+    host: str,
+    port: int,
+    *,
+    endpoint: str,
+    allow_private: bool,
+    pinned: Sequence[str] = (),
 ) -> str:
     """``host`` resolved once and every address checked as the provider
     calls check theirs (``provider_http.checked_addresses``), then the
@@ -535,11 +566,11 @@ async def _pinned_host_key(
     for index, address in enumerate(addresses):
         if index == len(addresses) - 1:
             # The last address has what remains of the caller's deadline.
-            return await fetch_ssh_host_key(str(address), port)
+            return await fetch_ssh_host_key(str(address), port, pinned)
         try:
             # One dead address of several never takes the whole deadline.
             async with asyncio.timeout(ADDRESS_CONNECT_SECONDS):
-                return await fetch_ssh_host_key(str(address), port)
+                return await fetch_ssh_host_key(str(address), port, pinned)
         except OSError:  # TimeoutError included
             continue
     raise OSError("no address to dial")  # checked_addresses returns at least one
@@ -621,6 +652,7 @@ async def probe_workspace_ssh_connector(
                 identity.port,
                 endpoint=endpoint,
                 allow_private=allow_private,
+                pinned=identity.known_hosts,
             )
     except ProviderError as exc:
         if exc.reason == "address_refused":

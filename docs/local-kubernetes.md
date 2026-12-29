@@ -15,18 +15,17 @@ and the bundled object store has no independent failure domain.
 
 ## Prerequisites
 
-The maintained helper targets Linux. Allocate at least:
+For the full development cluster on Linux, we recommend 8 vCPU and
+16 GiB RAM. For a smaller setup, see the [one-container trial](trial.md).
 
-- 8 vCPU;
-- 16 GiB RAM available to the cluster;
-- enough local disk for container images and persistent volumes; and
-- host port 5005, plus either 80/443 for multi-host or 8443 for single-origin.
+Leave space for container images and persistent volumes. The helper uses
+host port 5005, plus either 80/443 for multi-host or 8443 for single-origin.
 
 Install these tools on the host:
 
 - Docker Engine
 - kubectl
-- Helm 3.12 or newer
+- Helm 3.12 or newer, or Helm 4
 - k3d
 - mkcert (multi-host mode only)
 - OpenSSL
@@ -79,12 +78,14 @@ cp deployment/values-local.yaml.example deployment/values-local.yaml
 $EDITOR deployment/values-local.yaml
 ```
 
-Paste an [OpenRouter](https://openrouter.ai/keys) API key into
-`llm.seed.systemApiKeys.openrouter.value` near the end of the file. The file
-already declares a chat model, the Qwen3 embedding and reranker models, and
-their defaults on that key, which is everything SRW needs before it accepts
-sessions and jobs. [Models](models.md) explains the roles and how to use other
-providers. A key left empty is skipped: paste it later and run the upgrade
+The quickest way to get models is an [OpenRouter](https://openrouter.ai/keys)
+API key: paste it into `llm.seed.systemApiKeys.openrouter.value` near the end
+of the file. The file already declares a chat model, the Qwen3 embedding and
+reranker models, and their defaults on that key, which is everything SRW needs
+before it accepts sessions and jobs. OpenRouter is optional: the same block
+shows your own model server instead, and [Models](models.md) explains the
+roles, other providers and a fully self-hosted setup. A key left empty is
+skipped: paste it later and run the upgrade
 command from [Daily lifecycle](#daily-lifecycle). A Tavily key under `secrets.values` is optional and enables the
 corresponding web-search tools.
 
@@ -291,7 +292,7 @@ runtime startup, and WebSocket connection. Send a short prompt and confirm a
 streamed reply.
 
 If session creation reports that the system is not ready, the model setup is
-incomplete: usually the OpenRouter key was empty at install. The platform path
+incomplete: usually the model provider key was empty at install. The platform path
 can also be healthy while the reply reports an invalid provider key. In both
 cases, correct the key in `deployment/values-local.yaml` and run the upgrade
 command below. The local file marks the key `reconcile: true`, so the upgrade
@@ -336,6 +337,30 @@ does not wait for it. Move it with `scripts/nextcloud-sqlite-to-postgres.py`
 `--run --confirm MIGRATE-NEXTCLOUD-srw`), or keep SQLite with
 `nextcloud.database.type: sqlite`. `scripts/k3d-nextcloud-perf-gate.py` times
 Nextcloud requests and session creates before and after.
+
+## Call the API from a script
+
+Create a token as `test` in the Cockpit under **Settings → API Keys**, with the
+scopes your script needs, and send it as a Bearer token:
+
+```bash
+SRW_TOKEN=ak_...
+curl -s -H "Authorization: Bearer $SRW_TOKEN" https://localhost/api/auth/me
+# single-origin mode, whose certificate is self-signed:
+curl -sk -H "Authorization: Bearer $SRW_TOKEN" https://localhost:8443/api/auth/me
+```
+
+The answer names the user and the token. In multi-host mode
+<https://api.localhost/> serves the same API. The [srw CLI](cli.md) takes the
+same token: `srw login --server https://localhost`.
+[Automate SRW with the API](api.md) describes the token scopes and the common
+requests.
+
+Do not ask Keycloak for a token with a username and password: the Cockpit's
+client refuses that grant, and the API refuses the tokens of Keycloak's
+built-in `admin-cli` client. The gates in `scripts/`, which cannot click
+through the Cockpit, log in through a Keycloak client of their own
+(`scripts/k3d_gate_oauth.py`).
 
 ## Fast development with Tilt
 

@@ -54,6 +54,12 @@ jobs:
             exit 0
           fi
           REPO="${PINNED%:*}"; TAG="${PINNED##*:}"; MAJOR="${TAG%%.*}"
+          # 16.16 out of 16.16-standard-bookworm; a bare tag stays as it is.
+          VERSION="${TAG%%-*}"
+          # The floating tag upstream still moves. Bare tags ("16", "16.15")
+          # are deprecated there and frozen, so they never show a new patch.
+          FLAVOUR=standard-bookworm
+          LATEST="${REPO}:${MAJOR}-${FLAVOUR}"
 
           # Every database must agree, or a bump would silently leave one behind.
           MISMATCHED=$(yq -r '
@@ -70,13 +76,13 @@ jobs:
           # with no Link header, so enumerating "${MAJOR}.x" silently misses the
           # newest ones -- it reported 16.4 as newest while 16.15 was pinned,
           # i.e. it would have advised a downgrade every week. The floating
-          # "${MAJOR}" tag always points at the newest patch, so resolve that
-          # and read the version out of it.
-          UPSTREAM=$(docker run --rm "${REPO}:${MAJOR}" postgres --version | awk '{print $3}')
+          # tag always points at the newest patch, so resolve that and read
+          # the version out of it.
+          UPSTREAM=$(docker run --rm "$LATEST" postgres --version | awk '{print $3}')
 
           # Upstream dropping a bundled extension would break the vector cluster
           # at the next bump, and nothing else would notice until a query failed.
-          VECTOR=$(docker run --rm "${REPO}:${MAJOR}" sh -c \
+          VECTOR=$(docker run --rm "$LATEST" sh -c \
             'grep -h default_version /usr/share/postgresql/*/extension/vector.control 2>/dev/null' \
             | tr -d " '" | cut -d= -f2 || true)
 
@@ -91,13 +97,13 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
           if [ -z "$VECTOR" ]; then
-            echo "::error::${REPO}:${MAJOR} no longer bundles pgvector. The vector database depends on it being in the operand -- do NOT bump the pin until this is resolved."
+            echo "::error::${LATEST} no longer bundles pgvector. The vector database depends on it being in the operand -- do NOT bump the pin until this is resolved."
             echo >> "$GITHUB_STEP_SUMMARY"
             echo "**pgvector is missing from the upstream operand.** Do not bump." >> "$GITHUB_STEP_SUMMARY"
             exit 1
           fi
 
-          if [ "$TAG" = "$UPSTREAM" ]; then
+          if [ "$VERSION" = "$UPSTREAM" ]; then
             echo "up to date at ${TAG}"
             echo >> "$GITHUB_STEP_SUMMARY"
             echo "Up to date." >> "$GITHUB_STEP_SUMMARY"
@@ -107,11 +113,17 @@ jobs:
           # A warning, not a failure. This stays true every week between a
           # release and the window that takes it, and a job that is red for a
           # fortnight by design teaches people to ignore it.
-          echo "::warning::${{ matrix.ref }} pins PostgreSQL ${TAG}; ${UPSTREAM} is available. Bump databases.*.cnpgImage in helm/values.yaml -- every cluster rolls when you do, so schedule it."
+          echo "::warning::${{ matrix.ref }} pins PostgreSQL ${TAG}; ${UPSTREAM} is available. Bump databases.*.cnpgImage in helm/values.yaml -- every cluster rolls when you do, so schedule it. Newer patches are published only under tags that name the Debian release (${UPSTREAM}-${FLAVOUR}); moving to another Debian release needs a REINDEX."
           {
             echo
             echo "**A newer patch release is available.** Bump \`databases.*.cnpgImage\`"
             echo "in \`helm/values.yaml\`; every database's pin must move together."
+            echo "Upstream publishes newer patches only under tags that name the image"
+            echo "type and the Debian release, such as \`${REPO}:${UPSTREAM}-${FLAVOUR}\`."
+            echo
+            echo "**Bare tags such as \`16.15\` are built on Debian bullseye.** Another Debian"
+            echo "release brings another glibc, which can sort text differently: such a"
+            echo "bump needs a \`REINDEX\` of every database's text indexes."
             echo
             echo "Every Postgres cluster performs a rolling restart when this changes,"
             echo "so take it in a window rather than alongside unrelated work."

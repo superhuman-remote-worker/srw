@@ -118,6 +118,54 @@ def test_query_failure_is_visible_even_with_an_expired_previous_boot_clock():
     assert "attention" in result["error_message"].lower()
 
 
+@pytest.mark.parametrize("job_status", ["created", "paused"])
+@pytest.mark.parametrize(
+    "vm_status", ["waiting_capacity", "waiting_golden", "waiting_headscale"]
+)
+def test_a_waiting_job_says_that_the_vm_controller_cannot_be_reached(
+    job_status, vm_status
+):
+    vm = {
+        "status": vm_status,
+        "creation_observation": {
+            "outcome": "transport_unknown",
+            "request_id": "synthetic-private",
+        },
+    }
+    source = {"status": job_status, "context": {"vm": vm}}
+    result = redact(source)
+    assert result["error_message"] == (
+        "The VM controller cannot be reached. The job keeps waiting and tries again."
+    )
+    assert result["status"] == job_status
+    assert "synthetic-private" not in json.dumps(result)
+
+    # The next answered poll takes it back.
+    vm["creation_observation"] = {"outcome": "observed"}
+    assert redact(source).get("error_message") is None
+
+
+@pytest.mark.parametrize(
+    "vm",
+    [
+        {"status": "waiting_capacity", "creation_observation": None},
+        {"status": "waiting_capacity", "creation_observation": "transport_unknown"},
+        {"status": "waiting_capacity"},
+        # An ambiguous create that failed, or one that waits for its preparation.
+        {
+            "status": "failed",
+            "creation_observation": {"outcome": "transport_unknown"},
+        },
+        {
+            "status": "waiting_preparation",
+            "creation_observation": {"outcome": "transport_unknown"},
+        },
+    ],
+)
+def test_other_vm_waits_do_not_name_the_controller(vm):
+    assert projection.vm_provisioning_message(vm) is None
+
+
 def test_ready_identity_conflict_is_visible_after_initialization_completed():
     result = redact(
         {
@@ -273,6 +321,147 @@ def test_job_projection_preserves_shape_extensions_and_input(as_text):
         "workspace": {"backend": "remote", "mounts": [{"name": "safe"}]},
         "extension": {"nested": True},
     }
+
+
+# Synthetic, never real.
+ERROR_TOKEN = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b"
+RAW_ERROR = (
+    f"fatal: unable to access 'https://oauth2:{ERROR_TOKEN}@gitea.local/o/r.git/': 403"
+)
+SHOWN_ERROR = "fatal: unable to access 'https://[REDACTED]@gitea.local/o/r.git/': 403"
+
+
+@pytest.mark.parametrize("as_text", [False, True])
+def test_the_error_of_a_job_comes_back_without_a_credential_in_it(as_text):
+    """The same text stands in the structured error and in the records the
+    server keeps of a pause, a hold and a trip: one answer, one rule."""
+    details = {"type": "delivery_failed", "message": RAW_ERROR, "resume": False}
+    records = {
+        "infra_transient": {"attempts": 2, "last_error": RAW_ERROR},
+        "_operator_pause_hold": {
+            "source": "workspace_recovery_unavailable",
+            "attention": {"detail": RAW_ERROR, "recovery_attempts": 3},
+        },
+        "_lease_recovery_last_trip": {
+            "error_message": RAW_ERROR,
+            "error_details": details,
+        },
+        "last_freeze_data": {"freeze_type": "llm_outage", "error_summary": RAW_ERROR},
+        "job_outbox": {"outcome": "failed", "detail": RAW_ERROR},
+    }
+    freeze = {"freeze_type": "infra_transient", "last_error": RAW_ERROR, "attempts": 2}
+    context = {"instructions": "Use password: hunter2 in the demo", **records}
+    source = {
+        "status": "failed",
+        "error_message": RAW_ERROR,
+        "error_details": json.dumps(details) if as_text else details,
+        "freeze_data": json.dumps(freeze) if as_text else freeze,
+        "context": json.dumps(context) if as_text else context,
+        "workspace_contract": {"state": "ready"},
+    }
+    before = deepcopy(source)
+
+    result = redact(source)
+
+    assert source == before, "the stored value stays as it is"
+    assert ERROR_TOKEN not in repr(result)
+    assert result["error_message"] == SHOWN_ERROR
+    assert isinstance(result["error_details"], str if as_text else dict)
+    shown = result["error_details"]
+    assert (json.loads(shown) if as_text else shown) == {
+        **details,
+        "message": SHOWN_ERROR,
+    }
+    shown = result["freeze_data"]
+    assert (json.loads(shown) if as_text else shown) == {
+        **freeze,
+        "last_error": SHOWN_ERROR,
+    }
+    public = json.loads(result["context"]) if as_text else result["context"]
+    assert public == json.loads(json.dumps(context).replace(RAW_ERROR, SHOWN_ERROR))
+
+
+@pytest.mark.parametrize("error", [None, "", "Workspace ran out of memory (4 GiB)."])
+def test_an_error_without_a_credential_comes_back_as_it_is(error):
+    source = {"status": "failed", "error_message": error, "error_details": None}
+
+    result = redact(source)
+
+    assert result["error_message"] == error
+    assert result["error_details"] is None
+
+
+@pytest.mark.parametrize("config", [None, {"llm": {"model": "m"}}])
+@pytest.mark.parametrize("as_text", [False, True])
+def test_a_legacy_git_remote_comes_back_without_its_password(as_text, config):
+    context = {
+        "git_remote_url": "http://srw:synthetic-pw@srw-gitea:3000/srw/job.git",
+        "ordinary": {"urls": ["https://u:synthetic-pw@h/p?q=1", "ssh://alias/r.git"]},
+    }
+    source = {
+        "context": json.dumps(context) if as_text else context,
+        "config_override": config,
+    }
+    before = deepcopy(source)
+
+    result = redact(source)
+
+    assert source == before
+    assert isinstance(result["context"], str if as_text else dict)
+    assert (json.loads(result["context"]) if as_text else result["context"]) == {
+        "git_remote_url": "http://srw-gitea:3000/srw/job.git",
+        "ordinary": {"urls": ["https://h/p?q=1", "ssh://alias/r.git"]},
+    }
+
+
+def test_a_model_address_in_the_override_comes_back_without_its_password():
+    result = redact({"config_override": {"llm": {"base_url": "https://u:pw@llm/v1"}}})
+    assert result["config_override"] == {"llm": {"base_url": "https://llm/v1"}}
+
+
+@pytest.mark.parametrize("override", [None, {"llm": {"model": "m"}}])
+@pytest.mark.parametrize("as_text", [False, True])
+def test_the_frozen_configuration_comes_back_without_credentials(as_text, override):
+    """An agent that froze its own configuration left the delivered keys in it."""
+    public_agent = {
+        "phases": True,
+        "llm": {"model": "test-model", "base_url": "https://llm/v1"},
+        "auxiliary": {"model": "aux-model"},
+        "memory": {"reranker": {"model": "rerank-model"}},
+        "env_keys": {"EMBEDDING_MODEL": "embed-model"},
+        "workspace": {"backend": "remote"},
+        "_model_notices": [{"slot": "llm", "skipped": "other"}],
+    }
+    frozen = {"agent": deepcopy(public_agent), "prompts": {"persona": "You are kind."}}
+    agent = frozen["agent"]
+    agent["llm"]["base_url"] = "https://u:synthetic-private@llm/v1"
+    agent["llm"]["tls_pinned_cert"] = "synthetic-private"
+    agent["auxiliary"]["api_key"] = "synthetic-private"
+    agent["memory"]["reranker"]["api_key"] = "synthetic-private"
+    agent["env_keys"]["EMBEDDING_API_KEY"] = "synthetic-private"
+    agent["workspace"]["remote"] = {"host": "synthetic-private"}
+    source = {
+        "config_override": override,
+        "resolved_config": json.dumps(frozen) if as_text else frozen,
+    }
+    before = deepcopy(source)
+
+    result = redact(source)
+
+    assert source == before
+    assert isinstance(result["resolved_config"], str if as_text else dict)
+    public = result["resolved_config"]
+    assert (json.loads(public) if as_text else public) == {
+        "agent": public_agent,
+        "prompts": {"persona": "You are kind."},
+    }
+    assert "synthetic-private" not in repr(result)
+
+
+def test_a_job_without_a_readable_frozen_configuration():
+    assert redact({"resolved_config": "{invalid"})["resolved_config"] is None
+    assert redact({"resolved_config": None})["resolved_config"] is None
+    assert "resolved_config" not in redact({})
 
 
 RELEASED_POD_UID = "3f0c9a52-7d4e-4b1a-9c55-0a6f2e8d1b77"
@@ -577,18 +766,19 @@ def _restore(source):
 @pytest.mark.parametrize(
     ("record", "expected"),
     [
-        (_restore("git"), ("git", RESTORED_AT)),
-        (_restore("snapshot"), ("snapshot", RESTORED_AT)),
-        (_restore("kept"), (None, None)),
-        (None, (None, None)),
+        (_restore("git"), ("git", RESTORED_AT, False)),
+        (_restore("git") | {"saved_copy": True}, ("git", RESTORED_AT, True)),
+        (_restore("snapshot"), ("snapshot", RESTORED_AT, False)),
+        (_restore("kept"), (None, None, False)),
+        (None, (None, None, False)),
     ],
-    ids=["git", "snapshot", "kept", "no_record"],
+    ids=["git", "git_saved", "snapshot", "kept", "no_record"],
 )
 def test_public_job_says_where_its_workspace_came_from(as_text, record, expected):
-    source = (
-        released_job(as_text=as_text, workspace_restore=record)
-        if record is not None
-        else released_job(as_text=as_text)
+    source = released_job(
+        as_text=as_text,
+        snapshot={"status": "available"},
+        **({"workspace_restore": record} if record is not None else {}),
     )
 
     result = redact(source)
@@ -596,6 +786,7 @@ def test_public_job_says_where_its_workspace_came_from(as_text, record, expected
     assert (
         result["workspace_restored_from"],
         result["workspace_restored_at"],
+        result["workspace_saved_copy"],
     ) == expected
     public = json.loads(result["context"]) if as_text else result["context"]
     assert "workspace_restore" not in public
@@ -610,6 +801,7 @@ def test_public_job_says_where_its_workspace_came_from(as_text, record, expected
         redact(list_row)["workspace_restored_from"],
         redact(list_row)["workspace_restored_at"],
     ) == ("git", RESTORED_AT)
+    assert "workspace_saved_copy" not in redact(list_row)
 
 
 VM_STATE = {"state": "warm", "idle_expires_at": "2026-12-02T04:15:00+00:00"}

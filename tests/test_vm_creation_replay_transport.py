@@ -18,7 +18,9 @@ from tests.test_vm_creation_transport import fixture
 from tests.test_vm_creation_request import SECRET
 
 
-def replay_fixture(*, status="creation_pending", reason="capacity_wait", failure=None):
+def replay_fixture(
+    *, status="creation_pending", reason="capacity_wait", failure=None, more=None
+):
     _, resolved, _ = fixture()
     row = {
         **{
@@ -42,6 +44,7 @@ def replay_fixture(*, status="creation_pending", reason="capacity_wait", failure
         "provision_generation": row["provision_generation"],
         "status": status,
         "reason": reason,
+        **(more or {}),
     }
     if status == "created":
         reply.update(
@@ -113,6 +116,9 @@ def replay_fixture(*, status="creation_pending", reason="capacity_wait", failure
         ("creation_pending", "disk_wait", "dependency_wait"),
         ("creation_pending", "creation_observation_pending", "observation_wait"),
         ("creation_attention", "creation_evidence_unproven", "blocked"),
+        ("creation_attention", "retained_disk_changed", "blocked"),
+        ("creation_attention", "disk_unusable", "blocked"),
+        ("creation_attention", "something-private", "blocked"),
         ("created", None, "adopted"),
     ],
 )
@@ -125,10 +131,29 @@ async def test_frozen_replay_uses_dedicated_route_and_bounded_outcomes(
     before = deepcopy(row)
     result = await replay_vm_creation(client, row, secret=SECRET)
     assert result["outcome"] == outcome
+    if outcome == "blocked":
+        assert result["reason"] == (
+            reason
+            if reason in {"retained_disk_changed", "disk_unusable"}
+            else "creation_evidence_unproven"
+        )
     # Response identity is never an instruction to merge context or release queue.
     assert set(result) <= {"outcome", "reason"}
     assert row == before
     client.post.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("named", "reason"),
+    [(None, "capacity_wait"), ("agent-vm-old", "previous_vm_wait")],
+)
+async def test_a_wait_for_an_older_vm_is_told_from_the_count_limit(named, reason):
+    from orchestrator.services.vm_creation_transport import replay_vm_creation
+
+    row, client = replay_fixture(more={"waits_for_vm": named})
+    result = await replay_vm_creation(client, row, secret=SECRET)
+    assert result == {"outcome": "capacity_wait", "reason": reason}
 
 
 @pytest.mark.asyncio

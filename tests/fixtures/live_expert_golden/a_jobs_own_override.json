@@ -1,0 +1,48 @@
+{
+  "back_office": {
+    "briefing": "\n\nThe voice was briefed with these facts. It answers what they cover by itself and hands you everything else; rely on them in your answers too.\n<voice_facts>\nThe pool is closed.\n</voice_facts>",
+    "entry": "voice"
+  },
+  "order": [
+    "voice"
+  ],
+  "subagents": {
+    "default": null,
+    "llm": {},
+    "roster": {
+      "voice": {
+        "agent_id": "voice",
+        "description": "The guest on the line.",
+        "display_name": "voice",
+        "driver": "live",
+        "isolation": "shared",
+        "live": {
+          "answer_timeout_s": 12,
+          "facts": "The pool is closed.",
+          "greeting": "Front desk, you are speaking with an AI assistant.",
+          "persona": "You are the front desk of a small hotel.",
+          "texts": {
+            "fallback": "Tell the guest that nobody can look that up now.",
+            "follow_up": "Tell the guest that it takes a little longer.",
+            "goodbye": "Wish the guest a good day."
+          },
+          "voice": "ash"
+        },
+        "llm": {
+          "_inherit_llm": true,
+          "model": "golden-model-a"
+        },
+        "write_policy": "none"
+      }
+    }
+  },
+  "voice": {
+    "entry": "voice",
+    "fallback": "Tell the guest that nobody can look that up now.",
+    "greeting_instruction": "Greet the caller now with exactly these words, then listen: \"Front desk, you are speaking with an AI assistant.\"",
+    "instructions": "You are the front desk of a small hotel.\n\n## Facts\nThe pool is closed.\n\n<SRW's rules>",
+    "voice": "ash",
+    "voice_named": true
+  },
+  "warnings": null
+}

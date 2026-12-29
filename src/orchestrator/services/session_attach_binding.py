@@ -76,6 +76,7 @@ from uuid import UUID, uuid4
 
 import httpx
 
+from orchestrator.services import mcp_policy
 from orchestrator.services import connector_credential_leases, run_record_capture
 from orchestrator.services.container_provisioner import (
     WORKSPACE_RUNTIME_INCARNATION_KEY,
@@ -83,6 +84,7 @@ from orchestrator.services.container_provisioner import (
 from orchestrator.services.managed_repository_authority import (
     ManagedRepositoryAuthorityError,
 )
+from orchestrator.services.model_availability import ModelUnavailable
 from orchestrator.services.session_runtime_admission import (
     same_thread_runtime_authority,
     thread_runtime_authority,
@@ -402,6 +404,19 @@ async def reserve_session_attach_binding(
     return None
 
 
+def _captured_workspace_tuple(
+    workspace: Mapping[str, Any], binding: Mapping[str, Any]
+) -> tuple[str, str]:
+    """The workspace a thread (or its retirement context) names: the binding's
+    generation and the runtime's own identity, '' for what it lacks."""
+    runtime = (
+        workspace.get("_docker_workspace_lease_id")
+        if workspace.get("provisioner") == "docker"
+        else workspace.get(WORKSPACE_RUNTIME_INCARNATION_KEY)
+    )
+    return str(binding.get("generation") or ""), str(runtime or "")
+
+
 async def release_session_attach_binding(
     agent_id: str,
     thread_id: str,
@@ -423,7 +438,8 @@ async def release_session_attach_binding(
     the thread generation and resets the monotonic exposure bit in one
     proof-bearing transaction. ``pre_delivery`` is server-only and means the
     HTTP payload never crossed; the agent route must instead present strict
-    process-zero proof bound to the captured physical workspace.
+    process-zero proof bound to the captured physical workspace. Only an agent
+    that never entered setup may name no workspace at all.
     """
 
     class _AttachAbortCASLost(RuntimeError):
@@ -601,14 +617,8 @@ async def release_session_attach_binding(
                 binding = metadata.get("_workspace_binding") or {}
                 if not isinstance(ws, dict) or not isinstance(binding, dict):
                     return "unsafe"
-                captured_workspace_generation = str(binding.get("generation") or "")
-                captured_workspace_runtime = str(
-                    (
-                        ws.get("_docker_workspace_lease_id")
-                        if ws.get("provisioner") == "docker"
-                        else ws.get(WORKSPACE_RUNTIME_INCARNATION_KEY)
-                    )
-                    or ""
+                captured_workspace_generation, captured_workspace_runtime = (
+                    _captured_workspace_tuple(ws, binding)
                 )
                 if bool(captured_workspace_generation) != bool(
                     captured_workspace_runtime
@@ -641,11 +651,20 @@ async def release_session_attach_binding(
                         return "unsafe"
                     if local_quiescence_protocol != proof_protocol:
                         return "unsafe"
-                    if str(workspace_generation or "") != captured_workspace_generation:
-                        return "unsafe"
-                    if (
-                        str(workspace_runtime_incarnation or "")
-                        != captured_workspace_runtime
+                    presented = (
+                        str(workspace_generation or ""),
+                        str(workspace_runtime_incarnation or ""),
+                    )
+                    # An agent that never entered setup may have been handed
+                    # its attach before this workspace was published. It then
+                    # names none, and touched none: the receipt records the
+                    # captured one. Any other difference is another workspace.
+                    if presented != (
+                        captured_workspace_generation,
+                        captured_workspace_runtime,
+                    ) and not (
+                        proof_protocol == "agent_attach_not_started_v1"
+                        and presented == ("", "")
                     ):
                         return "unsafe"
 
@@ -845,6 +864,19 @@ async def acknowledge_retiring_failed_attach(
         # The agent owns this monotonic pre-setup latch.  Under T, zero
         # admitted input/control plus the captured physical tuple derives the
         # ordinary retirement protocol without changing its receipt schema.
+        if not workspace_generation and not workspace_runtime_incarnation:
+            # Delivered before the workspace was published (see
+            # release_session_attach_binding): T captured which one it is.
+            captured_workspace = context.get("workspace_container") or {}
+            captured_binding = context.get("workspace_binding") or {}
+            if isinstance(captured_workspace, Mapping) and isinstance(
+                captured_binding, Mapping
+            ):
+                generation, runtime = _captured_workspace_tuple(
+                    captured_workspace, captured_binding
+                )
+                workspace_generation = generation or None
+                workspace_runtime_incarnation = runtime or None
         receipt_protocol = (
             "workspace_process_zero_v1"
             if workspace_generation and workspace_runtime_incarnation
@@ -1008,13 +1040,23 @@ async def send_session_attach_locked(
         return False
     # What this attach delivers, for its run record row after the 200.
     record_facts = run_record_capture.StartFacts()
-    payload = await dependencies.assemble_session_attach_payload(
-        thread_id,
-        config_override=config_override,
-        config_name=config_name,
-        runtime_agent_id=agent_id,
-        run_record=record_facts,
-    )
+    try:
+        payload = await dependencies.assemble_session_attach_payload(
+            thread_id,
+            config_override=config_override,
+            config_name=config_name,
+            runtime_agent_id=agent_id,
+            run_record=record_facts,
+        )
+    except ModelUnavailable:
+        # Its text names the model; the caller shows it to the person.
+        raise
+    except Exception:
+        # As for the leases below: the reservation must be released.
+        logger.warning(
+            "Session attach: assembly failed for thread %s", thread_id, exc_info=True
+        )
+        payload = None
     if payload is not None:
         # Credential leases (connector drivers C2), under the datasource lock
         # the caller holds: a warm re-attach or a recycled pod receives the
@@ -1128,6 +1170,11 @@ async def send_session_attach_locked(
         agent_id=agent_id,
         runtime_generation=runtime_authority.generation,
         attach_token=attach_token,
+        **(
+            {"required_capability": mcp_policy.CAPABILITY}
+            if mcp_policy.needs_selection(payload.get("datasources"))
+            else {}
+        ),
         # The session agent Pod's images, from the attestation's own read.
         observations=[],
     )
@@ -1157,6 +1204,14 @@ async def send_session_attach_locked(
             )
         return release not in {"released", "already_detached"}
 
+    mcp_policy.bind_selection(
+        payload.get("datasources"),
+        kind="thread",
+        execution=thread_id,
+        agent=agent_id,
+        generation=runtime_authority.generation,
+        attach=attach_token,
+    )
     payload["_recipient"] = target.recipient
     agent_url = (
         f"http://{target.agent['pod_ip']}:"

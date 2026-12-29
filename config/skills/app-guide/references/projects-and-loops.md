@@ -40,13 +40,16 @@ The project page has tabs:
   also grants matching access to the project's git repositories.
 - **Loop** — configure and monitor continuous project improvement. Route setup,
   campaign, budget, and control questions to the focused project-loops guide.
-- **Centurion** — the project's standing officer. Provision him here (assign a
-  slot roster: named worker allocations with count, model, and workspace),
-  watch his status (next wake, queued events, pages used, digest), open his
-  log (his session transcript), open or rejoin the **conference** (an
-  interactive session wearing his identity — while it is open his background
-  loop holds), or retire him. He supervises jobs, owns the backlog, and pages
-  only when something genuinely needs the user.
+- **Officers** — set up a named wake check and worker. A scheduled check
+  records `wake` or `no_wake`. A wake request or failed check starts the
+  worker. Checks wait while a worker has unfinished work. Holding both
+  automations stops new runs. **Talk** opens a separate session with the
+  worker's settings. It leaves the schedule running. Editors can give the
+  worker a one-off prompt. Project members can read the jobs and the
+  officer's memory. Use a single-member project for a private mailbox.
+  Removing the officer keeps its memory unless you choose to delete it.
+- **Memories** — who works in this project and what they wrote down. See the
+  **Memory and knowledge** guide.
 - **Settings** — rename, default agent config, memory sharing across jobs, a
   link to the project's cloud folder under **Cloud Storage**, archive/delete.
   **Network** sets the default network for the project's new jobs and
@@ -68,8 +71,7 @@ no files.
 ## Practical guidance
 
 - Put ongoing work in a project even if you're solo—the knowledge base
-  provides durable context, and optional shared memory can add automatic
-  recall.
+  provides durable context.
 - Write the goal as an outcome ("users can X"), not a task list; agents plan
   the tasks themselves.
 - Attach connectors at the project level when several jobs need them.

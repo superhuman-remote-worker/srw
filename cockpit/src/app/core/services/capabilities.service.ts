@@ -116,6 +116,15 @@ export class CapabilitiesService {
     return g['unattended_operations'] === true;
   });
 
+  /** False only for a caller known to lack the grant to complete a job whose
+   * pull request is not merged. Everyone else is let through to the server,
+   * which decides and says why. Spec:
+   * knowledge-base/knowledge/features/merged_pr_completion_grant.md. */
+  readonly mayCompleteUnmergedPr = computed(() => {
+    const g = this.grants();
+    return !g || g['complete_unmerged_pr'] === true;
+  });
+
   /** permission_mode options at/below the user's ceiling (admin/loading ⇒ all). */
   readonly permissionModes = computed(() =>
     allowedEnumOptions(this.grants() ?? null, 'permission_mode', [...PERMISSION_MODES], this.catalog()),

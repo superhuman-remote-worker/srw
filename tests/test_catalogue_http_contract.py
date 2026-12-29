@@ -86,6 +86,8 @@ def catalogue(monkeypatch, tmp_path):
     store = MagicMock()
     # Restricted models: the admin list counts each row's access entries.
     store.count_model_access = AsyncMock(return_value={})
+    # No voice speaks with any of these models.
+    store.fetch = AsyncMock(return_value=[])
     for name in (
         "list_system_api_keys",
         "upsert_system_api_key",

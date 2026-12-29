@@ -42,6 +42,34 @@ def _is_image_block(item: Any) -> bool:
     return "image_url" in item or "source" in item
 
 
+#: What the images of one request may add up to, in bytes as sent (base64),
+#: when no setting says otherwise (``llm.max_request_image_bytes``).
+DEFAULT_MAX_REQUEST_IMAGE_BYTES = 25_000_000
+
+
+def is_image_block(item: Any) -> bool:
+    """True if a content-list item is an image block of any provider shape."""
+    return _is_image_block(item)
+
+
+def image_block_bytes(block: Any) -> int:
+    """How many bytes an image block adds to the request body.
+
+    The length of its base64 text (or of its URL, for an image the provider
+    fetches itself), so what goes over the wire and not the size of the file.
+    """
+    if not isinstance(block, dict):
+        return 0
+    source = block.get("source")
+    if isinstance(source, dict):
+        payload = source.get("data") or source.get("url")
+    else:
+        payload = block.get("image_url")
+        if isinstance(payload, dict):
+            payload = payload.get("url")
+    return len(payload) if isinstance(payload, str) else 0
+
+
 def split_text_and_image_blocks(content: Any) -> Tuple[str, List[Any]]:
     """Split content into ``(concatenated_text, [image_block_items])``.
 

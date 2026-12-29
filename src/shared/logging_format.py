@@ -21,12 +21,22 @@ _LIFECYCLE_AUTH = re.compile(
     r"(?i)\blifecycle_auth(\s{0,16}=\s{0,16})[^&\s\"',}{)#;]{1,4096}"
 )
 
-# key: <value> / key=<value> for secret-ish key names.
+# key: <value> / key=<value> for secret-ish key names. The value takes the word
+# of an auth scheme with it: `Authorization: Bearer <token>` would lose only
+# "Bearer" and keep the token.
 _KV_SECRET = re.compile(
     r"(?i)\b(authorization|api[_-]?key|secret|client[_-]?secret|password|passwd|"
     r"token|access[_-]?key|private[_-]?key|refresh[_-]?token)"
     r"(\"?\s{0,16}[:=]\s{0,16}\"?)"
-    r"([^\s\"',}{)]{1,4096})"
+    r"((?:(?:bearer|basic|token)[ \t]{1,16})?[^\s\"',}{)]{1,4096})"
+)
+# A key in a URL's query under a name the pattern above does not know:
+# ``?key=``, ``&sig=``. A model endpoint's URL may carry one, and the agent
+# logs the URL it calls. ``X-Amz-…`` are the secrets of a presigned S3 link:
+# whoever has it can read or write the object until the link expires.
+_URL_QUERY_KEY = re.compile(
+    r"(?i)([?&](?:key|sig|signature|auth"
+    r"|x-amz-(?:signature|credential))=)[^\s&#\"',}{)]{1,4096}"
 )
 # Standalone secret-shaped tokens. Every quantifier is bounded and the JWT is
 # anchored by a lookbehind outside its own alphabet: `\b` treats `-` as a
@@ -57,6 +67,7 @@ def redact(text: str) -> str:
         return text
     text = _LIFECYCLE_AUTH.sub(lambda m: f"lifecycle_auth{m.group(1)}{REDACTED}", text)
     text = _KV_SECRET.sub(lambda m: f"{m.group(1)}{m.group(2)}{REDACTED}", text)
+    text = _URL_QUERY_KEY.sub(lambda m: f"{m.group(1)}{REDACTED}", text)
     for pattern in _STANDALONE:
         text = pattern.sub(REDACTED, text)
     return text

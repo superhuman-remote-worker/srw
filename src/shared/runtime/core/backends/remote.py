@@ -77,6 +77,10 @@ logger = logging.getLogger(__name__)
 #: from a workspace file instead (``_spill_long_command``).
 _SEND_KEYS_INLINE_LIMIT = 8 * 1024
 
+#: Ctrl-V Ctrl-J: readline puts a newline into the line being edited instead of
+#: running it, so bash holds both lines before it runs the first.
+_QUOTED_NEWLINE = "\x16\n"
+
 # Stall/timeout constants, interactive-prompt patterns and message templates
 # are shared from shell_protocol (imported above) to keep the local and remote
 # shell backends in lock-step.
@@ -3790,10 +3794,8 @@ __SRW_WORKSPACE_UID_ZERO_PY__
                 pane_context=(tab_name, pane_id),
             )
         except ShellEndedError as ended:
-            # With a working_dir the typed text has a newline before the
-            # sentinel line, so bash runs the command before tmux sends
-            # Enter; a command that ends its own shell (``kill -9 $$``)
-            # fails that Enter every time.
+            # A multi-line command's typed text runs before tmux sends Enter;
+            # when it ends the pane's shell, that Enter fails every time.
             raise self._shell_ended_by_command(tab_name, session_reset=False) from ended
         except ShellSessionLostError as lost:
             self._ensure_shell()
@@ -3888,16 +3890,16 @@ __SRW_WORKSPACE_UID_ZERO_PY__
         """Free a shell tab whose interrupted command cannot report completion.
 
         Ctrl-C flushes the terminal's typeahead, which holds the completion
-        line of a command started with a ``working_dir``, and an interactive
-        shell drops the rest of a command line whose foreground child died of
-        SIGINT. The completion record of an interrupted command therefore
-        never prints, and its guard would refuse every later command on the
-        tab. Once the tab's shell is alone in the foreground again, the cancel
-        probe that ``shell_cancel`` uses (CAS on this guard, Ctrl-C, exact
-        completion record) proves it reads commands and frees the tab. While
-        anything else keeps the terminal (a REPL, an ssh session, a server
-        that ignores SIGINT or is still shutting down) the guard stays and
-        nothing is typed; unlike ``shell_cancel`` this never resets the tab.
+        line of a multi-line command started with a ``working_dir``, and an
+        interactive shell drops the rest of a command line whose foreground
+        child died of SIGINT. The completion record of such a command never
+        prints, and its guard would refuse every later command on the tab. Once
+        the tab's shell is alone in the foreground again, the cancel probe that
+        ``shell_cancel`` uses (CAS on this guard, Ctrl-C, exact completion
+        record) proves it reads commands and frees the tab. While anything else
+        keeps the terminal (a REPL, an ssh session, a server that ignores
+        SIGINT or is still shutting down) the guard stays and nothing is typed;
+        unlike ``shell_cancel`` this never resets the tab.
         Called with the tab lock held.
         """
         tab = self._tabs.get(tab_name)
@@ -4934,20 +4936,26 @@ __SRW_WORKSPACE_UID_ZERO_PY__
                 self._tab_sync_locks[tab_name] = lock
             return lock
 
-    def _spill_long_command(self, command: str) -> str:
+    def _spill_long_command(
+        self, command: str, typed: str
+    ) -> Tuple[str, Optional[str]]:
         """``command``, or a short line that runs it from a workspace file.
 
-        A command over ``_SEND_KEYS_INLINE_LIMIT`` is written over SFTP and
-        sourced in the same shell, so its cwd and variables behave as if it
-        had been typed. The file is removed afterwards and the command's exit
-        status is kept for the completion record.
+        A command whose ``typed`` form is over ``_SEND_KEYS_INLINE_LIMIT`` is
+        written over SFTP and sourced in the same shell, so its cwd and
+        variables behave as if it had been typed. The file is removed
+        afterwards and the command's exit status is kept for the completion
+        record. The second value is the file's shell-quoted path, if any.
         """
-        if len(command.encode("utf-8")) <= _SEND_KEYS_INLINE_LIMIT:
-            return command
+        if len(typed.encode("utf-8")) <= _SEND_KEYS_INLINE_LIMIT:
+            return command, None
         relative = posixpath.join(".srw", "shell", f"cmd-{uuid.uuid4().hex[:12]}.sh")
         self.write_file(relative, command if command.endswith("\n") else command + "\n")
         path = shlex.quote(self._resolve(relative))
-        return f". {path}; _srw_spill_rc=$?; rm -f {path}; (exit $_srw_spill_rc)"
+        return (
+            f". {path}; _srw_spill_rc=$?; rm -f {path}; (exit $_srw_spill_rc)",
+            path,
+        )
 
     def _build_guarded_shell_command(
         self,
@@ -4962,10 +4970,20 @@ __SRW_WORKSPACE_UID_ZERO_PY__
         a subshell first, so its ``exit`` sets the exit code as under
         ``bash -c``; a spilled command is sourced into the tab's shell, so the
         subshell goes on before the spill.
+
+        A one-line command with a ``working_dir`` is one quoted word for
+        ``eval``: a syntax error, a comment or an open quote stays inside it,
+        and a failed ``cd`` skips all of it. The restore line is typed into
+        the same readline buffer, so a command that reads the terminal cannot
+        swallow it. It stays a line of its own because interactive bash drops
+        the rest of a line whose foreground child died of SIGINT.
         """
-        command = self._with_credential_environment(
-            self._spill_long_command(confine_shell_exit(command))
+        command = confine_shell_exit(command)
+        evaluated = bool(working_dir) and "\n" not in command
+        command, spilled = self._spill_long_command(
+            command, shlex.quote(command) if evaluated else command
         )
+        command = self._with_credential_environment(command)
         if not working_dir:
             return build_sentinel_command(command, sentinel, start_marker)
 
@@ -4977,16 +4995,20 @@ __SRW_WORKSPACE_UID_ZERO_PY__
         if "\n" in command:
             outer_delim = f"SRW_DELIM_{uuid.uuid4().hex[:12]}"
             user_command = f'bash << "{outer_delim}"\n{command}\n{outer_delim}'
+            newline = "\n"
         else:
-            user_command = command
+            user_command = f"eval {shlex.quote(command)}"
+            newline = _QUOTED_NEWLINE
         # The marker prints before the cd, so a failed cd's error is output
         # too. Bash reads a heredoc body before it runs the line, so the
         # body's echoed lines still come before the marker.
         mark = f"{start_marker_command(start_marker)}; " if start_marker else ""
         root_dir = self._sandbox_cwd or self._remote_root
+        # After a failed cd or a SIGINT the command did not remove its file.
+        cleanup = f"rm -f {spilled}; " if spilled else ""
         return (
-            f"{mark}cd {shlex.quote(full_dir)} && {user_command}\n"
-            '_srw_rc=$?; _srw_cwd="$PWD"; '
+            f"{mark}cd {shlex.quote(full_dir)} && {user_command}{newline}"
+            f'_srw_rc=$?; _srw_cwd="$PWD"; {cleanup}'
             f"cd {shlex.quote(root_dir)} && "
             f'printf \'\\n{sentinel} %s %s\\n\' "$_srw_rc" "$_srw_cwd"'
         )

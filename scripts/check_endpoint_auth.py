@@ -136,12 +136,24 @@ GATE_NAMES = {
     "require_internal_service",
     "require_internal_or_job_access",
     "require_job_access",
+    # job-first then thread-owner gate for a session's archived model calls,
+    # filed under ``job_id = thread_id``.
+    "require_job_access_or_thread_owner",
     # The two job gates for a route that changes a job: visibility first, then
     # the job's owner, an admin, or a project editor (a viewer only reads).
     "require_internal_or_job_control",
     "require_job_control",
+    # The same two rules for a job that is planned (``scheduled_jobs``).
+    "require_scheduled_job_access",
+    "require_scheduled_job_control",
+    # Authenticates the caller of a job request (routers/job_lifecycle.py).
+    "clean_job_request",
     "require_project_member",
     "require_project_owner",
+    # The knowledge base API (security/knowledge_access.py): one base by role
+    # and token limit, or all the caller reaches.
+    "require_knowledge_base",
+    "require_knowledge_reader",
     "require_thread_owner",
     "require_datasource_access",
     "require_datasource_owner",
@@ -1116,10 +1128,16 @@ def _classify(
     priority = {
         "require_internal_or_job_access": 0,
         "require_job_access": 0,
+        "require_job_access_or_thread_owner": 0,
         "require_internal_or_job_control": 0,
         "require_job_control": 0,
+        "require_scheduled_job_access": 0,
+        "require_scheduled_job_control": 0,
+        "clean_job_request": 2,
         "require_project_owner": 0,
         "require_project_member": 0,
+        "require_knowledge_base": 0,
+        "require_knowledge_reader": 0,
         "require_thread_owner": 0,
         "require_datasource_owner": 0,
         "require_datasource_access": 0,

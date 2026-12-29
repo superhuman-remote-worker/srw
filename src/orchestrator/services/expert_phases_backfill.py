@@ -12,6 +12,8 @@ the shared catalogue's copies of the experts this release ships without
 phases (:data:`SHIPPED_WITHOUT_PHASES`), and a Project's frozen copy of one
 (inline, with its managed Expert child). A copy a user made of one of them is
 that user's own expert and is marked like any other.
+Centurion is exempt only when both stored views match recognised shipped
+content; an operator-edited Centurion is marked like any other edited Expert.
 
 An installation that has never created a job has nothing from before the
 setting: the pass marks nothing there and only records that it ran.
@@ -42,6 +44,7 @@ from __future__ import annotations
 from functools import partial
 import json
 import logging
+from pathlib import Path
 from typing import Any
 
 from orchestrator.services.manifest_phase_prompt_retirement import (
@@ -50,7 +53,12 @@ from orchestrator.services.manifest_phase_prompt_retirement import (
     _retire_project,
 )
 from orchestrator.services.manifest_store import ManifestStore
+from orchestrator.services.bundled_expert_upgrades import (
+    CENTURION_UPGRADES,
+    is_shipped_centurion,
+)
 from shared.job_phases import PHASES_KEY, is_phases_value
+from shared.runtime.core.loader import resolve_bundled_config_path
 from shared.runtime.core.srw_manifest_config import SRW_HARNESS_ADAPTER
 
 logger = logging.getLogger(__name__)
@@ -62,7 +70,13 @@ _MARKER_ACTOR = "startup:phases-backfill"
 #: Bundled experts this release ships without ``phases``. Their copies in the
 #: shared catalogue are not marked: they follow the default, as on a fresh
 #: installation.
-SHIPPED_WITHOUT_PHASES: tuple[str, ...] = ("general-worker", "engineer", "writer")
+SHIPPED_WITHOUT_PHASES: tuple[str, ...] = (
+    "general-worker",
+    "engineer",
+    "writer",
+    "centurion",
+    "centurion-wake",
+)
 
 _CANDIDATES = """
 SELECT id FROM srw_resources
@@ -142,12 +156,30 @@ async def backfill_existing_phases(db: Any) -> dict[str, int] | None:
         ("Expert", True, _retire_expert, mark_phases),
     ):
         for record in await db.fetch(
-            _CANDIDATES, kind, unmanaged_only, list(SHIPPED_WITHOUT_PHASES)
+            _CANDIDATES,
+            kind,
+            unmanaged_only,
+            [name for name in SHIPPED_WITHOUT_PHASES if name != "centurion"],
         ):
             try:
                 async with db.transaction_scope():
                     store = ManifestStore(db)
                     await store.lock_catalog()
+                    if kind == "Expert":
+                        row = await store.by_id(record["id"])
+                        if (
+                            row
+                            and row["scope_kind"] == "Catalog"
+                            and row["name"] == "centurion"
+                        ):
+                            path, _ = resolve_bundled_config_path("centurion")
+                            if any(
+                                is_shipped_centurion(
+                                    row, Path(path).parents[2], version=version
+                                )
+                                for version in CENTURION_UPGRADES
+                            ):
+                                continue
                     if await rewrite(db, store, record["id"], transform):
                         counts["projects" if kind == "Project" else "experts"] += 1
             except _Skip as exc:

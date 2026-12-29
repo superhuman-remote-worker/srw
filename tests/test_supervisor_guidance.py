@@ -23,6 +23,7 @@ Covered here:
   - restore_from_feedback archives in-flight todos instead of discarding them
 """
 
+from contextlib import nullcontext
 import asyncio
 import contextlib
 import tempfile
@@ -109,6 +110,7 @@ def _routing_db(job):
     db.get_user_settings.return_value = {}
     db.append_pending_guidance.return_value = True
     db.append_queued_reply.return_value = True
+    db.transaction_scope = nullcontext
     return db
 
 
@@ -385,7 +387,7 @@ class TestUrgentReplyRoutesToGuidance:
                 om, JOB_ID, "officer", "for the next boundary", urgent=False
             )
 
-        assert strategy == "next_strategic_phase"
+        assert strategy == "queued_until_next_break"
         resume.assert_not_awaited()
         db.append_pending_guidance.assert_not_awaited()
         db.append_queued_reply.assert_awaited_once()

@@ -22,6 +22,7 @@ from uuid import UUID
 
 import httpx
 from fastmcp import FastMCP
+from fastmcp.exceptions import ToolError
 from starlette.responses import JSONResponse
 
 # Shared-surface imports resolve through the installed package in every environment.
@@ -270,7 +271,17 @@ def _format_action_error(
 # update_project takes it as the project's default ("" clears it).
 # "20": get_job_run_record, a summary of a job's run record (digest, starts
 # with image digests and connectors, model-input hashes, not_recorded).
-MCP_TOOL_SCHEMA_REVISION = "20"
+# "21": named project officers built from two automations and ordinary
+# Centurion sessions.
+# "22": remove commission_officer. Existing posts can still be stood down.
+# "23": get_job_completion_report leads with the server's verdict and says what
+# became of each deliverable; the evidence tools name the kinds document,
+# recording and file.
+# "24": schedule_job plans a job for a later time; list_jobs shows planned jobs
+# first (status "planned": only them) and cancel_job takes their ID.
+# "25": schedule_job takes as_me, for a running agent that plans its own next
+# run; a person's token is refused.
+MCP_TOOL_SCHEMA_REVISION = "26"
 _tool_schema_cache: tuple[list[dict[str, Any]], str] | None = None
 
 
@@ -997,7 +1008,7 @@ async def query_table(
     Args:
         table_name: Table name (e.g., jobs, requirements, citations)
         limit: Rows per page (default: 50, max: 500)
-        offset: Pagination offset (default: 0)
+        offset: Rows to skip (default: 0)
 
     Returns:
         Row data with column names
@@ -1007,12 +1018,9 @@ async def query_table(
     elif limit > 500:
         limit = 500
 
-    # Convert offset to page number (1-indexed)
-    page = (offset // limit) + 1
-
     client = _get_client()
     try:
-        data = await client.get_table_data(table_name, page=page, page_size=limit)
+        data = await client.get_table_data(table_name, page_size=limit, offset=offset)
         return fmt.format_table_data(table_name, data)
     except Exception as e:
         return fmt.format_monitoring_error(f"query table '{table_name}'", e)
@@ -1423,7 +1431,40 @@ async def get_thread_log(
 # =============================================================================
 
 
+def _knowledge_errors(function):
+    """Keep the KB refusal and the MCP error flag across all seven tools."""
+
+    @functools.wraps(function)
+    async def invoke(*args, **kwargs):
+        try:
+            return await function(*args, **kwargs)
+        except httpx.HTTPStatusError as error:
+            response = error.response
+            try:
+                payload = response.json()
+            except ValueError:
+                payload = None
+            detail = payload.get("detail") if isinstance(payload, dict) else None
+            raise ToolError(
+                fmt.format_knowledge_error(
+                    response.status_code, detail, response.headers.get("Retry-After")
+                )
+            ) from None
+        except MutationOutcomeUnknown as error:
+            if error.method == "POST":
+                raise ToolError(
+                    "The refresh may have started. Check with get_knowledge_summary."
+                ) from None
+            raise ToolError(
+                "The change may have been written. Check with get_knowledge_note "
+                "before trying again."
+            ) from None
+
+    return invoke
+
+
 @mcp_tool
+@_knowledge_errors
 async def get_knowledge_summary(project_id: str) -> str:
     """Get knowledge base summary statistics for a project.
 
@@ -1442,6 +1483,7 @@ async def get_knowledge_summary(project_id: str) -> str:
 
 
 @mcp_tool
+@_knowledge_errors
 async def list_knowledge_notes(
     project_id: str,
     note_type: str | None = None,
@@ -1454,14 +1496,17 @@ async def list_knowledge_notes(
     """List knowledge notes for a project with optional filters.
 
     Shows note previews with type, status, tags, and confidence scores.
-    Use get_knowledge_note to read full content of a specific note.
+    job_id selects the job that created the note, from the job field in its header.
+    Use get_knowledge_note to read the full text.
 
     Args:
         project_id: Project UUID
-        note_type: Filter by type (insight, decision, pattern, issue, etc.)
+        note_type: Filter by type (plan, decision, learning, issue, etc.).
+            A note whose file names no type is found by the one its tag or
+            folder suggests, and marked "derived": it is no backlog ticket.
         status: Filter by status (active, resolved, superseded, archived)
         tag: Filter by tag
-        job_id: Filter by originating job UUID
+        job_id: UUID of the job that created the note (header field job)
         limit: Max results (1-200, default 50)
         offset: Pagination offset (default 0)
 
@@ -1482,11 +1527,13 @@ async def list_knowledge_notes(
 
 
 @mcp_tool
+@_knowledge_errors
 async def get_knowledge_note(project_id: str, note_id: str) -> str:
     """Get a single knowledge note with full content and relationships.
 
     Returns the complete note including content, metadata, tags, keywords,
-    confidence score, and the notes it links to or is linked from.
+    confidence score, the job that created it if recorded in the header,
+    and links in both directions.
 
     Args:
         project_id: Project UUID
@@ -1501,6 +1548,7 @@ async def get_knowledge_note(project_id: str, note_id: str) -> str:
 
 
 @mcp_tool
+@_knowledge_errors
 async def search_knowledge(
     project_id: str,
     query: str,
@@ -1510,7 +1558,9 @@ async def search_knowledge(
 
     Uses dense vector + sparse keyword search when embeddings are
     available, falls back to keyword-only search otherwise. Use this
-    to find relevant knowledge from previous jobs.
+    to find relevant knowledge from previous jobs. Also finds up to five
+    files by their paths, the labels of links in notes and, when a
+    picture model is configured, what the pictures show.
 
     Args:
         project_id: Project UUID
@@ -1518,7 +1568,7 @@ async def search_knowledge(
         limit: Max results (1-50, default 10)
 
     Returns:
-        Ranked search results with note previews
+        Ranked search results with note previews and file paths
     """
     client = _get_client()
     data = await client.search_knowledge(
@@ -1542,7 +1592,7 @@ async def list_projects(
 
     Shows project name, status, goal, and last update time. Archived
     projects are excluded by default — they are a historical record, and
-    dispatching work or commissioning an officer against one is almost
+    dispatching work or setting up an officer there is almost
     always a mistake. The count of hidden archives is reported in the
     footer, so nothing disappears silently.
 
@@ -1670,6 +1720,7 @@ async def create_project_job(
     workspace: str | dict[str, Any] | None = None,
     phases: bool | None = None,
     network_tier: NetworkTier | None = None,
+    memory: str | None = None,
 ) -> str:
     """Create a job within a project context.
 
@@ -1726,6 +1777,10 @@ async def create_project_job(
             than the agent's own or its project's. Without a workspace pod
             (workspace "none" or a virtual one) it only blocks the agent's
             web tools.
+        memory: The memory the job starts with, by name or ID: it goes on as
+            whoever that memory belongs to, reads it and writes it. One of
+            the project's memories (its page in the web app lists them).
+            Omit it for nobody in particular.
 
     Returns:
         Created job summary with ID
@@ -1761,6 +1816,7 @@ async def create_project_job(
         workspace_supplied=workspace_supplied,
         phases=phases,
         network_tier=network_tier,
+        **({"memory": memory} if memory else {}),
     )
     return fmt.format_created_job(result, choice.config_name, expert=choice.reference)
 
@@ -2103,7 +2159,9 @@ async def update_datasource(
         datasource_id: Connector UUID
         name: New label (optional)
         description: New description (optional)
-        connection_url: New connection string (optional)
+        connection_url: New connection string (optional). An address on
+            another host (scheme, host or port) needs ``credentials`` again:
+            a stored secret is not sent to a new address.
         credentials: New auth details (optional; omit to preserve stored secrets)
         cli_hint: New CLI hint (optional)
         default_branch: New default branch (optional)
@@ -2127,23 +2185,29 @@ async def update_datasource(
         Update confirmation
     """
     client = _get_client()
-    result = await client.update_datasource(
-        datasource_id=datasource_id,
-        name=name,
-        description=description,
-        connection_url=connection_url,
-        credentials=credentials,
-        cli_hint=cli_hint,
-        default_branch=default_branch,
-        config=config,
-        is_global=is_global,
-        read_only=read_only,
-        scope_mode=scope_mode,
-        project_ids=project_ids,
-        auto_attach=auto_attach,
-        policy_revision=policy_revision,
-        tool_name=tool_name,
-    )
+    try:
+        result = await client.update_datasource(
+            datasource_id=datasource_id,
+            name=name,
+            description=description,
+            connection_url=connection_url,
+            credentials=credentials,
+            cli_hint=cli_hint,
+            default_branch=default_branch,
+            config=config,
+            is_global=is_global,
+            read_only=read_only,
+            scope_mode=scope_mode,
+            project_ids=project_ids,
+            auto_attach=auto_attach,
+            policy_revision=policy_revision,
+            tool_name=tool_name,
+        )
+    except httpx.HTTPStatusError as e:
+        # The refusal says what to send instead (a secret entered again).
+        return fmt.format_action_error(
+            "update", datasource_id, e, target_kind="connector"
+        )
     status = result.get("status") or "updated"
     lines = [f"Connector {datasource_id} updated ({status})."]
     if result.get("policy_revision") is not None:
@@ -2246,6 +2310,7 @@ async def unlink_datasource_from_project(project_id: str, datasource_id: str) ->
 
 
 @mcp_tool
+@_knowledge_errors
 async def update_knowledge_note(
     project_id: str,
     note_id: str,
@@ -2276,90 +2341,39 @@ async def update_knowledge_note(
         add_tags=add_tags,
         remove_tags=remove_tags,
     )
-    s = result.get("status", "unknown")
-    return f"Knowledge note {note_id} updated ({s})."
+    action = "already up to date" if result.get("already_applied") else "updated"
+    return f"Knowledge note {note_id} {action}.\n{fmt.format_knowledge_note_detail(result, include_body=False)}"
 
 
 @mcp_tool
+@_knowledge_errors
 async def delete_knowledge_note(project_id: str, note_id: str) -> str:
-    """Permanently delete a knowledge note from both PostgreSQL and Neo4j.
-
-    This is irreversible.
+    """Delete a note. You can restore it under Deleted notes in the Cockpit.
 
     Args:
         project_id: Project UUID
         note_id: Note ID
-
-    Returns:
-        Deletion confirmation
     """
     client = _get_client()
     result = await client.delete_knowledge_note(project_id, note_id)
-    s = result.get("status", "unknown")
-    return f"Knowledge note {note_id} deleted ({s})."
-
-
-@mcp_tool
-async def export_knowledge(project_id: str) -> str:
-    """Export a project's knowledge base as Obsidian-compatible markdown.
-
-    Each note becomes a .md file with YAML frontmatter and wikilink
-    relationships. Requires Neo4j to be available.
-
-    Args:
-        project_id: Project UUID
-
-    Returns:
-        Export summary with path and note count
-    """
-    client = _get_client()
-    result = await client.export_knowledge(project_id)
-    path = result.get("path", "unknown")
-    count = result.get("note_count", 0)
-    name = result.get("project_name", "")
     return (
-        f"Knowledge base exported for project '{name}'.\n"
-        f"  Notes exported: {count}\n"
-        f"  Export path: {path}\n"
-        f"  Format: Obsidian-compatible markdown with YAML frontmatter"
+        f"Deleted {note_id} at {result['path']} (version {result['previous_version']}). "
+        "You can restore it under Deleted notes in the Cockpit."
     )
 
 
 @mcp_tool
+@_knowledge_errors
 async def reindex_knowledge(project_id: str, full: bool = False) -> str:
-    """Rebuild/refresh a project KB's chunk index from its vault repo.
-
-    The `kb reindex --full` operator hatch (OKF KB slice 3): incremental by
-    default (only notes whose git blob changed re-embed, via the per-KB commit
-    watermark); `full=True` re-embeds the whole vault — use after an embedding
-    model/chunker change or to recover a corrupt index.
+    """Schedule an index refresh. Check progress with get_knowledge_summary.
 
     Args:
         project_id: Project UUID
-        full: Re-embed every note instead of only changed blobs
-
-    Returns:
-        Reindex summary (status, commit,
-        upserted/deleted/skipped/skipped_duplicates/errors)
+        full: Re-embed every note instead of only changed files
     """
-    client = _get_client()
-    result = await client.reindex_knowledge(project_id, full=full)
-    status = result.get("status", "unknown")
-    commit = (result.get("indexed_commit") or "")[:12]
-    # `skipped_duplicates` is the reindexer's own counter for notes it declined
-    # to index because another path already holds the id. Omitting it made a
-    # partially-indexed vault read as a clean run: the notes are simply absent
-    # from search with nothing in the summary to say why. `.get` with a default
-    # so an older endpoint payload still renders.
-    return (
-        f"KB reindex: {status} (commit {commit or 'n/a'}, "
-        f"full={result.get('full', False)}).\n"
-        f"  Upserted: {result.get('upserted', 0)}, "
-        f"deleted: {result.get('deleted', 0)}, "
-        f"skipped: {result.get('skipped', 0)}, "
-        f"skipped_duplicates: {result.get('skipped_duplicates', 0)}, "
-        f"errors: {result.get('errors', 0)}"
-    )
+    result = await _get_client().reindex_knowledge(project_id, full=full)
+    kind = "Full" if full else "Incremental"
+    return f"{kind} knowledge index refresh {result['status']}. Check progress with get_knowledge_summary."
 
 
 # =============================================================================
@@ -2380,7 +2394,10 @@ async def reindex_knowledge(project_id: str, full: bool = False) -> str:
 @mcp_tool
 async def list_sudo_requests(
     job_id: str | None = None,
-    status: str | None = None,
+    status: Literal[
+        "pending", "approved", "denied", "expired", "auto_approved", "auto_denied"
+    ]
+    | None = None,
     limit: int = 20,
 ) -> str:
     """List sudo approval requests from agent VMs.
@@ -2560,18 +2577,22 @@ async def deny_sudo_request(
 
 
 @mcp_tool
-async def list_officers() -> str:
-    """List every project officer (centurion) you can see, vacant posts included.
+async def list_officers(project_id: str | None = None) -> str:
+    """List a project's officers and their wake and worker automations.
 
-    The roster answers "which of my projects has an officer, and is anything
-    waiting on him" in one call: commissioned / vacant / held, when he next
-    wakes, jobs in flight, events pending on him, pages he sent today.
+    New officers use centurion-wake for checks and centurion for work and Talk.
 
-    Returns:
-        One block per post, or a note that no project you can see has one.
+    Args:
+        project_id: Project UUID. Omit for the legacy roster of standing posts.
     """
     client = _get_client()
     try:
+        if project_id is not None:
+            rows = await client.list_project_officers(project_id)
+            return (
+                "\n\n".join(fmt.format_named_officer(row) for row in rows)
+                or "No officers in this project."
+            )
         data = await client.list_officers()
     except Exception as e:
         return _format_action_error("list_officers", "N/A", e)
@@ -2579,8 +2600,26 @@ async def list_officers() -> str:
 
 
 @mcp_tool
+async def get_officer(project_id: str, name: str) -> str:
+    """Read a named officer's wake check, worker and any queued run.
+
+    Args:
+        project_id: Project UUID.
+        name: Officer name from list_officers(project_id).
+    """
+    try:
+        return fmt.format_named_officer(
+            await _get_client().get_officer(project_id, name)
+        )
+    except Exception as exc:
+        return _format_action_error(
+            "get_officer", project_id, exc, target_kind="project"
+        )
+
+
+@mcp_tool
 async def get_project_officer(project_id: str, recent: int = 10) -> str:
-    """Get one project's officer: his post, his capacity, and his recent log.
+    """Read the legacy standing post. Use get_officer for a named officer.
 
     Reads the post card (commission state, hold, kit utilization with pool
     depth, next wake, page budget, digest ring, open conference) and, when the
@@ -2652,85 +2691,14 @@ async def send_officer_note(project_id: str, message: str) -> str:
 
 
 @mcp_tool
-async def commission_officer(
-    project_id: str,
-    model: str | None = None,
-    reasoning_level: str | None = None,
-    slots: dict[str, dict[str, Any]] | None = None,
-    auto_pull: bool | None = None,
-    sleep_min_minutes: int | None = None,
-    sleep_max_minutes: int | None = None,
-    daily_token_ceiling: int | None = None,
-    worker_spend_ceiling_daily: float | None = None,
-) -> str:
-    """Commission the project's officer (Centurion): a standing agent that runs the project.
-
-    MUTATION: starts a long-running agent with its own pod that wakes on a
-    timer and on project events, dispatches worker jobs into his slots,
-    reviews them, and reports to the project owner. It spends model tokens
-    until decommissioned. This is the only way to start a Centurion; a
-    session created with the centurion config is a plain chat without any of
-    that. Needs project ownership and the unattended_operations grant.
-
-    A post that held an officer before restores his state. Every field you
-    omit keeps the post's saved value. Give him his order afterwards with
-    send_officer_note; stand him down with decommission_officer.
-
-    Args:
-        project_id: Project UUID whose post to fill
-        model: His own model (list_models shows the choices)
-        reasoning_level: His reasoning effort, e.g. "low", "medium", "high"
-        slots: Worker capacity by slot name, e.g.
-            {"build": {"count": 1, "model": "gpt-6.1-sol"}}. Each slot takes
-            count (required), model, backend, category (researcher | tester |
-            executor, makes it an auto-pull pool) and spend_ceiling_daily.
-        auto_pull: Let the post fill categorized slots from ready tickets
-        sleep_min_minutes: Shortest sleep he may choose
-        sleep_max_minutes: Longest sleep he may choose
-        daily_token_ceiling: His own daily token budget
-        worker_spend_ceiling_daily: Daily USD ceiling on his workers' spend
-
-    Returns:
-        The commissioned thread, and whether earlier state was restored.
-    """
-    kit: dict[str, Any] = {}
-    brain = {
-        key: value
-        for key, value in (("model", model), ("reasoning_level", reasoning_level))
-        if value
-    }
-    if brain:
-        kit["brain"] = brain
-    for key, value in (
-        ("slots", slots),
-        ("auto_pull", auto_pull),
-        ("sleep_min_minutes", sleep_min_minutes),
-        ("sleep_max_minutes", sleep_max_minutes),
-        ("daily_token_ceiling", daily_token_ceiling),
-        ("worker_spend_ceiling_daily", worker_spend_ceiling_daily),
-    ):
-        if value is not None:
-            kit[key] = value
-    client = _get_client()
-    try:
-        result = await client.commission_officer(project_id, kit)
-    except Exception as e:
-        return _format_action_error(
-            "commission_officer", project_id, e, target_kind="project"
-        )
-    return fmt.format_officer_commission_result(result)
-
-
-@mcp_tool
 async def decommission_officer(
     project_id: str, force: bool = False, reason: str | None = None
 ) -> str:
-    """Decommission the project's officer: end his session and leave the post vacant.
+    """End the legacy officer's session and leave the post vacant.
 
-    MUTATION: his session ends; his state stays on the post, so
-    commission_officer later brings him back with it. Jobs he dispatched keep
-    running either way. Without force, a post with jobs in flight answers with
-    a warning listing them and does NOT decommission.
+    The post keeps its history. Use the Officers tab for a replacement.
+    Without force, a post with jobs in flight returns a warning and stays
+    active. Dispatched jobs keep running either way.
 
     Args:
         project_id: Project UUID whose officer to stand down
@@ -2753,21 +2721,24 @@ async def decommission_officer(
 
 
 @mcp_tool
-async def hold_officer(project_id: str, note: str | None = None) -> str:
-    """Put the project's officer on a maintenance hold (pause, not retire).
-
-    MUTATION: while held he gets no wakes and can dispatch nothing; events
-    queue for him. Only release_officer lifts it.
+async def hold_officer(
+    project_id: str, note: str | None = None, name: str | None = None
+) -> str:
+    """MUTATION. Pause both automations. A running job continues.
 
     Args:
-        project_id: Project UUID whose officer to hold
-        note: Shown on his card as the reason
-
-    Returns:
-        The hold, and whether he was told.
+        project_id: Project UUID.
+        note: Optional reason for a legacy post only.
+        name: Officer name. Omit only to target the legacy standing post.
     """
     client = _get_client()
     try:
+        if name is not None:
+            if note:
+                raise ValueError("Only a legacy post accepts a hold note.")
+            return fmt.format_named_officer(
+                await client.set_officer_hold(project_id, name, held=True)
+            )
         result = await client.hold_officer(project_id, note)
     except Exception as e:
         return _format_action_error(
@@ -2777,19 +2748,19 @@ async def hold_officer(project_id: str, note: str | None = None) -> str:
 
 
 @mcp_tool
-async def release_officer(project_id: str) -> str:
-    """Release the project officer's maintenance hold.
-
-    MUTATION: he resumes; events queued during the hold reach him at once.
+async def release_officer(project_id: str, name: str | None = None) -> str:
+    """MUTATION. Enable both automations and schedule the next wake check.
 
     Args:
-        project_id: Project UUID whose officer to release
-
-    Returns:
-        The release, and whether he was told.
+        project_id: Project UUID.
+        name: Officer name. Omit only to target the legacy standing post.
     """
     client = _get_client()
     try:
+        if name is not None:
+            return fmt.format_named_officer(
+                await client.set_officer_hold(project_id, name, held=False)
+            )
         result = await client.release_officer(project_id)
     except Exception as e:
         return _format_action_error(
@@ -2816,6 +2787,7 @@ async def create_persistent_thread(
     workspace: str | dict[str, Any] | None = None,
     datasource_access: dict[str, str] | None = None,
     network_tier: NetworkTier | None = None,
+    memory: str | None = None,
 ) -> str:
     """Create a new session (an interactive agent conversation; the API calls it
     a persistent thread).
@@ -2869,18 +2841,14 @@ async def create_persistent_thread(
             the default; a wider one is refused unless an administrator
             asks. Without a workspace pod (workspace "none" or a virtual
             one) it only blocks the agent's web tools.
+        memory: The memory the session starts with, by name or ID: the agent
+            goes on as whoever that memory belongs to, for the life of the
+            session. One of the session's project's memories. Everyone in the
+            project can read what it saves. Omit it for nobody in particular.
 
     Returns:
         Created thread ID and status
     """
-    if config_name.strip().lower().rsplit("/", 1)[-1] == "centurion":
-        # Seen on dev 2026-11-06: a GPT supervisor asked for a Centurion this
-        # way and got a plain stateless chat with the officer switched off.
-        return (
-            "Refusing to create the session: the Centurion runs only as a "
-            "commissioned project officer. Use commission_officer(project_id) "
-            "to start him and send_officer_note to give him orders."
-        )
     client = _get_client()
     # Same rule and words as the orchestrator's 422, checked here first so the
     # workspace lookup below never searches without the session's project.
@@ -2916,6 +2884,7 @@ async def create_persistent_thread(
             **extra,
             **({"datasource_access": datasource_access} if datasource_access else {}),
             **({"network_tier": network_tier} if network_tier else {}),
+            **({"memory": memory} if memory else {}),
         )
         return fmt.format_created_thread(result, config_name, title)
     except Exception as e:
@@ -2930,7 +2899,8 @@ async def list_persistent_threads(
     """List the authenticated user's sessions; an admin sees every user's.
 
     Returns every session with its status, config, and activity info: the
-    caller's 50 newest and, for an admin, other users' 50 newest too.
+    caller's 50 newest and, for an admin, other users' 50 newest too. A token
+    restricted to one project lists the caller's sessions of that project.
     Use filters to narrow results.
 
     Args:
@@ -2964,7 +2934,9 @@ async def get_persistent_thread(thread_id: str) -> str:
 
 
 @mcp_tool
-async def end_persistent_thread(thread_id: str, permanent: bool = False) -> str:
+async def end_persistent_thread(
+    thread_id: str, permanent: bool = False, force: bool = False
+) -> str:
     """End a session, or delete it permanently.
 
     MUTATION: If permanent=False (default), the thread is soft-ended and
@@ -2975,13 +2947,22 @@ async def end_persistent_thread(thread_id: str, permanent: bool = False) -> str:
     Args:
         thread_id: Thread UUID to end or delete
         permanent: If true, permanently delete instead of soft-end
+        force: End it although its agent is working or files of a cloud folder
+            are not uploaded yet: the running turn is stopped, and what is not
+            uploaded by then is lost (the result lists these files). A permanent
+            delete then also removes files that wait in the session's home folder
+            for the next message, or were put aside there
+            (~/unsent-cloud-files). The refusal names them: ask the person before
+            you use it for those
 
     Returns:
         Action result with status
     """
     client = _get_client()
     try:
-        result = await client.end_persistent_thread(thread_id, permanent=permanent)
+        result = await client.end_persistent_thread(
+            thread_id, permanent=permanent, force=force
+        )
         return fmt.format_thread_action_result(
             "delete_thread" if permanent else "end_thread", thread_id, result
         )

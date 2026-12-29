@@ -193,17 +193,11 @@ async def test_legacy_controller_create_cannot_inject_profile_without_durable_au
         )
 
 
-def test_profile_configuration_requires_explicit_immutable_compatible_image(
-    monkeypatch,
-):
+def test_profile_configuration_is_explicit_and_names_its_image(monkeypatch):
     from shared.vm_network_profile import NETWORK_PROFILE
 
     controller = _controller(monkeypatch)
     request = {**_request(), "network_profile": NETWORK_PROFILE}
-    monkeypatch.delenv("VM_NETWORK_PROFILE_ENABLED", raising=False)
-    monkeypatch.delenv("VM_NETWORK_PROFILE_IMAGE_ALLOWLIST", raising=False)
-    with pytest.raises(ValueError):
-        resolve_creation_configuration(controller, request)
     monkeypatch.setenv("VM_NETWORK_PROFILE_ENABLED", "true")
     monkeypatch.setenv("VM_NETWORK_PROFILE_IMAGE_ALLOWLIST", IMAGE)
     resolved = resolve_creation_configuration(controller, request)
@@ -220,14 +214,30 @@ def test_profile_configuration_requires_explicit_immutable_compatible_image(
         ]
         == NETWORK_PROFILE
     )
-    changed = deepcopy(request)
-    changed["vm_image"] = "registry.example/srw-vm:latest"
-    with pytest.raises(ValueError):
-        resolve_creation_configuration(controller, changed)
 
 
-def test_typed_thread_configuration_can_replay_frozen_profile_after_allowlist_drift(
-    monkeypatch,
+@pytest.mark.parametrize("entity_type", ["job", "thread"])
+def test_an_image_without_a_digest_is_still_refused(monkeypatch, entity_type):
+    """Also when an operator put it on the list like that."""
+    from shared.vm_network_profile import NETWORK_PROFILE
+
+    controller = _controller(monkeypatch)
+    for image in ("registry.example/srw-vm:latest", IMAGE[:-1], f"{IMAGE},{IMAGE}"):
+        monkeypatch.setenv("VM_NETWORK_PROFILE_IMAGE_ALLOWLIST", image)
+        request = {
+            **_request(),
+            "entity_type": entity_type,
+            "vm_image": image,
+            "network_profile": NETWORK_PROFILE,
+        }
+        with pytest.raises(ValueError, match="source is not admitted"):
+            resolve_creation_configuration(controller, request)
+
+
+@pytest.mark.parametrize("entity_type", ["job", "thread"])
+@pytest.mark.parametrize("admission", [False, True], ids=["", "resource_admission"])
+def test_a_frozen_profile_is_calculated_after_its_image_left_the_list(
+    monkeypatch, entity_type, admission
 ):
     from shared.vm_network_profile import NETWORK_PROFILE
     from tests.test_vm_resource_policy import enforcement_snapshot
@@ -240,33 +250,18 @@ def test_typed_thread_configuration_can_replay_frozen_profile_after_allowlist_dr
     )
     request = {
         **_request(),
-        "entity_type": "thread",
+        "entity_type": entity_type,
         "network_profile": NETWORK_PROFILE,
     }
-    policy = enforcement_snapshot()
     resolved = resolve_creation_configuration(
         controller,
         request,
-        _resource_policy_snapshot=policy,
+        _resource_policy_snapshot=enforcement_snapshot() if admission else None,
     )
     assert resolved["request"]["network_profile"] == NETWORK_PROFILE
     assert (
         resolved["controller_configuration"]["network_profile_policy"]["image"] == IMAGE
     )
-    with pytest.raises(ValueError):
-        resolve_creation_configuration(controller, request)
-    with pytest.raises(ValueError):
-        resolve_creation_configuration(
-            controller,
-            {**request, "entity_type": "job"},
-            _resource_policy_snapshot=policy,
-        )
-    with pytest.raises(ValueError):
-        resolve_creation_configuration(
-            controller,
-            {**request, "vm_image": "registry.example/srw-vm:latest"},
-            _resource_policy_snapshot=policy,
-        )
 
 
 @pytest.mark.asyncio

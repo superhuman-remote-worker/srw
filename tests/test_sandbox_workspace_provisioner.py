@@ -138,6 +138,9 @@ class _ReservingDb:
     async def fetchrow(self, *args):
         return None
 
+    async def get_job(self, _job_id):
+        return {"context": {}}
+
     async def reserve_managed_repository_workspace_creation(self, *args, **kwargs):
         self.reserved.append(kwargs)
         return None

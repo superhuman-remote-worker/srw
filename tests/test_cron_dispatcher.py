@@ -127,6 +127,8 @@ class TestValidateCronExpr:
             "not a cron",
             "99 * * * *",
             "* * * *",  # too few fields
+            "0 0 9 * * *",
+            "0 9 * * * 30 2027",
         ],
     )
     def test_rejects_invalid(self, expr: str) -> None:
@@ -156,6 +158,7 @@ def _make_mock_db(due_row: dict | None) -> MagicMock:
     helpers the dispatcher calls.
     """
     conn = MagicMock()
+    conn.execute = AsyncMock()
     conn.transaction = MagicMock(return_value=_AsyncCtx(MagicMock()))
 
     db = MagicMock()
@@ -236,6 +239,44 @@ def _make_row(
 
 
 class TestProcessOneDueAutomation:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "result, counted",
+        [
+            (None, False),  # the project is archived
+            (RuntimeError("broken"), True),
+            (cron_dispatcher._OfficerSkip("Skipped: the officer is busy."), False),
+            (
+                cron_dispatcher._OfficerSkip(
+                    cron_dispatcher.officer_loop.VAULT_PENDING
+                ),
+                True,
+            ),
+        ],
+    )
+    async def test_wake_fire_failure_counts_only_refusals(
+        self, monkeypatch, result, counted
+    ):
+        row = {
+            **_make_row(next_run_at=datetime.now(timezone.utc)),
+            "officer_role": "wake",
+        }
+        db = _make_mock_db(due_row=row)
+        db.refuse_automation_fire = AsyncMock()
+        create = (
+            AsyncMock(side_effect=result)
+            if isinstance(result, Exception)
+            else AsyncMock(return_value=result)
+        )
+        record = AsyncMock()
+        monkeypatch.setattr(cron_dispatcher, "_create_due_job", create)
+        monkeypatch.setattr(
+            cron_dispatcher.officer_loop, "record_wake_fire_failure", record
+        )
+        assert await _process_one_due_automation(db)
+        assert record.await_count == int(counted)
+        db.advance_automation_after_fire.assert_not_awaited()
+
     @pytest.mark.asyncio
     async def test_no_due_returns_false_without_side_effects(self) -> None:
         db = _make_mock_db(due_row=None)
@@ -944,3 +985,129 @@ class TestATransientErrorKeepsTheRowAFewTimes:
 
         reason = db.refuse_automation_fire.await_args.kwargs["reason"]
         assert reason == OWNER_CONNECTORS_UNAVAILABLE
+
+
+# ---------------------------------------------------------------------------
+# An officer's two automations in the tick
+# ---------------------------------------------------------------------------
+
+
+class TestOfficerRows:
+    """A due wake check asks the officer's rule before it fires; a due worker
+    (one with a schedule of its own) starts through the officer's one start
+    function. The rules themselves, on real rows, are in
+    ``tests/test_officer_loop_real_postgres.py``."""
+
+    def _due(self, role):
+        now = datetime.now(timezone.utc)
+        row = {
+            **_make_row(next_run_at=now, cron_expr="*/15 * * * *"),
+            "officer": "assistant",
+            "officer_role": role,
+        }
+        db = _make_mock_db(due_row=row)
+        db.refuse_automation_fire = AsyncMock()
+        return db, row, now
+
+    @pytest.mark.asyncio
+    async def test_a_wake_check_that_may_not_fire_is_skipped_with_its_reason(
+        self, monkeypatch
+    ) -> None:
+        from orchestrator.services import officer_loop
+
+        db, row, now = self._due("wake")
+        rule = AsyncMock(return_value="Skipped: the officer's worker job 1a2b3c4d …")
+        monkeypatch.setattr(officer_loop, "wake_check_may_fire", rule)
+
+        assert await _process_one_due_automation(db) is True
+
+        rule.assert_awaited_once()
+        assert rule.await_args.args[1] is row
+        db.create_job.assert_not_called()
+        # Not a fire: nothing is counted, nothing is switched off.
+        db.advance_automation_after_fire.assert_not_called()
+        db.auto_disable_automation.assert_not_called()
+        refused = db.refuse_automation_fire.await_args
+        assert refused.kwargs["reason"].startswith("Skipped: the officer's worker job")
+        # The next run is planned from now, not from the slot that was due.
+        assert refused.kwargs["next_run_at"] > now
+
+    @pytest.mark.asyncio
+    async def test_a_wake_check_that_may_fire_fires_like_any_automation(
+        self, monkeypatch
+    ) -> None:
+        from orchestrator.services import officer_loop
+
+        db, _row, _now = self._due("wake")
+        monkeypatch.setattr(
+            officer_loop, "wake_check_may_fire", AsyncMock(return_value=None)
+        )
+
+        assert await _process_one_due_automation(db) is True
+
+        db.create_job.assert_awaited_once()
+        created = db.create_job.await_args.kwargs
+        assert created["officer_role"] == "wake"
+        assert created["origin"] == "wake_check"
+        db.advance_automation_after_fire.assert_awaited_once()
+        db.refuse_automation_fire.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_a_worker_with_a_schedule_starts_through_the_officers_start(
+        self, monkeypatch
+    ) -> None:
+        from orchestrator.services import officer_loop
+
+        db, row, _now = self._due("worker")
+        job = {"id": "55555555-5555-5555-5555-555555555555"}
+        start = AsyncMock(return_value=officer_loop.StartResult(job=job))
+        monkeypatch.setattr(officer_loop, "start_officer_worker", start)
+        provision = _provision_adapter()
+
+        assert await _process_one_due_automation(db, provision_repo=provision) is True
+
+        # In the tick's own transaction, and not counted twice: the tick's
+        # advance counts the fire.
+        assert start.await_args.args[2] is row
+        assert start.await_args.kwargs == {"trigger_kind": "cron", "count": False}
+        db.create_job.assert_not_called()
+        advanced = db.advance_automation_after_fire.await_args.kwargs
+        assert advanced["job_id"] == job["id"]
+        provision.assert_awaited_once_with(job, db)
+
+    @pytest.mark.asyncio
+    async def test_a_worker_that_cannot_start_records_why_and_moves_on(
+        self, monkeypatch
+    ) -> None:
+        from orchestrator.services import officer_loop
+
+        db, _row, _now = self._due("worker")
+        refused = officer_loop.StartResult(
+            refusal=officer_loop.REFUSED_UNFINISHED,
+            detail="Not run: the officer's worker job 1a2b3c4d has not ended.",
+        )
+        monkeypatch.setattr(
+            officer_loop, "start_officer_worker", AsyncMock(return_value=refused)
+        )
+
+        assert await _process_one_due_automation(db) is True
+
+        db.advance_automation_after_fire.assert_not_called()
+        assert db.refuse_automation_fire.await_args.kwargs["reason"] == refused.detail
+
+    @pytest.mark.asyncio
+    async def test_an_ordinary_row_never_asks_the_officers_rules(
+        self, monkeypatch
+    ) -> None:
+        from orchestrator.services import officer_loop
+
+        rule, start = AsyncMock(), AsyncMock()
+        monkeypatch.setattr(officer_loop, "wake_check_may_fire", rule)
+        monkeypatch.setattr(officer_loop, "start_officer_worker", start)
+        db = _make_mock_db(due_row=_make_row(next_run_at=datetime.now(timezone.utc)))
+
+        assert await _process_one_due_automation(db) is True
+
+        rule.assert_not_awaited()
+        start.assert_not_awaited()
+        db.create_job.assert_awaited_once()

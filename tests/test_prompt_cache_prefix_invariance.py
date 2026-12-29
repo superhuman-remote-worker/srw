@@ -420,6 +420,61 @@ async def test_memory_that_arrives_a_request_late_keeps_the_prefix(
     assert text_occurrences(last, UPDATED_ITEM_MARKER) == expected["updated"]
 
 
+NAMED_MEMORY_CASES = [
+    pytest.param(scenario, family, id=f"{scenario}-{family}")
+    for scenario in ("worker-tool-loop", "session-two-turns")
+    for family in FAMILIES
+    if family not in SATURATED
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scenario,family_id", NAMED_MEMORY_CASES)
+async def test_a_memory_the_run_was_started_with_keeps_the_prefix(
+    scenario, family_id, tmp_path, monkeypatch
+):
+    """memory_connector.md §4.5: the text comes once, as the result of a call
+    SRW makes up, and a change from outside is added later. The request after
+    the change still starts with the one before it."""
+    from agent.core.context_injection import AgentMemory
+    from agent.tools import run_memory
+
+    _require_renderer(family_id)
+    family = FAMILIES[family_id]
+    control = await _violations(scenario, family, "control", tmp_path, monkeypatch)
+    reads = 0
+
+    async def read(_context, *, own, timeout=15.0):
+        nonlocal reads
+        reads += 1
+        text = "## Handled work\n- The first fact (2026-12-27)\n"
+        if reads > 1:
+            text += "- The second fact (2026-12-28)\n"
+        return AgentMemory(name="Anna", source="memory/a/MEMORY.md", content=text), None
+
+    monkeypatch.setattr(run_memory, "read_run_memories", read)
+    workdir = tmp_path / "named"
+    workdir.mkdir()
+    requests, turn_ends = await run_scenario(
+        scenario,
+        family,
+        sources=VARIANTS["injected"],
+        workdir=workdir,
+        monkeypatch=monkeypatch,
+    )
+    found = prefix_violations(family, requests, turn_ends=turn_ends)
+    caused = {n: v for n, v in found.items() if n not in control}
+    if caused:
+        raise PrefixViolation(
+            f"{scenario} / {family_id}, a named memory:\n" + "\n".join(caused.values())
+        )
+    assert text_occurrences(requests[0].body, "The first fact") == 1
+    assert text_occurrences(requests[0].body, "The second fact") == 0
+    last = requests[-1].body
+    assert text_occurrences(last, "The first fact") == 1
+    assert text_occurrences(last, "The second fact") == 1
+
+
 PREFETCH_CASES = [
     pytest.param(family, id=f"session-two-turns-prefetch-{family}")
     for family in FAMILIES

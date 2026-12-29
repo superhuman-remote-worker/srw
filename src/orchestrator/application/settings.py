@@ -281,6 +281,9 @@ def parse_git_swap_fallback(raw: str | None) -> str:
 class DeploymentSettings:
     #: Auto-assignment toggle (default on).
     auto_assign_enabled: bool
+    #: Messages an hour between the same two running agents (``message_peer``),
+    #: both directions together, and no text twice; 0 turns this brake off.
+    peer_messages_per_hour: int
     #: Session admission reads the same default-off gate that renders the
     #: generic stateless executor Deployment. Helm supplies this explicitly to
     #: the orchestrator; an unset/local process preserves pinned behavior.
@@ -327,6 +330,8 @@ class DeploymentSettings:
     #: a lane off reaches every stateless session at its next claim, while
     #: batches already in flight are still settled by the recovery path.
     session_subagent_fanout_lanes: frozenset[str] = frozenset()
+    session_composer: str = "off"
+    knowledge_file_max_bytes: int = 25 * 1024 * 1024
     #: The deployment's default SSH host-key pins
     #: (``orchestrator.workspaceSshKnownHosts``): known_hosts lines
     #: an SSH connector without a pin of its own is checked against.
@@ -398,6 +403,10 @@ class DeploymentSettings:
     #: The phone-line driver's image (srw.gpt-live-sip/v1); empty: not
     #: installed (live_session_jobs.md §5.1).
     connector_gpt_live_sip_image: str = ""
+    #: The voice gateway's audio socket is reachable for pages, so a live
+    #: automation may be talked to from one
+    #: (``voiceGateway.audioSocket.enabled``; browser_live_talk.md §4.1).
+    live_audio_socket_enabled: bool = False
     connector_git_swap_fallback: str = FALLBACK_TOKEN_IN_URL
     connector_driver_ca_dir: str = ""
     #: Provider-minted credentials (C5, ``connectors.providerMinting``):
@@ -476,6 +485,26 @@ class DeploymentSettings:
     def from_environment(cls) -> DeploymentSettings:
         return cls(
             auto_assign_enabled=_enabled("AUTO_ASSIGN_ENABLED", "true"),
+            knowledge_file_max_bytes=int(
+                min(
+                    100,
+                    parse_positive_number(
+                        "KNOWLEDGE_FILE_MAX_MB",
+                        os.environ.get("KNOWLEDGE_FILE_MAX_MB"),
+                        default=25,
+                        minimum=1,
+                    ),
+                )
+            )
+            * (1024 * 1024),
+            peer_messages_per_hour=int(
+                parse_positive_number(
+                    "PEER_MESSAGES_PER_HOUR",
+                    os.environ.get("PEER_MESSAGES_PER_HOUR"),
+                    default=20,
+                    minimum=0,
+                )
+            ),
             stateless_session_enabled=_enabled("STATELESS_SESSION_ENABLED"),
             stateless_worker_enabled=_enabled("STATELESS_WORKER_ENABLED"),
             stateless_worker_default_enabled=_enabled(
@@ -498,6 +527,7 @@ class DeploymentSettings:
                 0.0,
                 float(os.environ.get("COMPLETION_FINALIZER_INLINE_DELAY_SECONDS", "0")),
             ),
+            session_composer=os.environ.get("SESSION_COMPOSER", "off"),
             session_subagent_fanout_lanes=parse_session_subagent_fanout_lanes(
                 os.environ.get(SESSION_SUBAGENT_FANOUT_LANES_ENV)
             ),
@@ -577,6 +607,7 @@ class DeploymentSettings:
             connector_echo_driver_image=os.environ.get(
                 "CONNECTOR_ECHO_DRIVER_IMAGE", ""
             ).strip(),
+            live_audio_socket_enabled=_enabled("LIVE_AUDIO_SOCKET_ENABLED"),
             connector_gpt_live_sip_image=os.environ.get(
                 "CONNECTOR_GPT_LIVE_SIP_IMAGE", ""
             ).strip(),

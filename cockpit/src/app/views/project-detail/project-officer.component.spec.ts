@@ -39,6 +39,7 @@ import { ApiService } from '../../core/services/api.service';
 import { NotificationService } from '../../core/services/notification.service';
 import { ModelService } from '../../core/services/model.service';
 import type { OfficerPost } from '../../core/models/api.model';
+import { KNOWN_JOB_STATUSES } from '../jobs/job-filters';
 
 function translator(catalog: Record<string, unknown>) {
   return (key: string, params: Record<string, unknown> = {}): string => {
@@ -1077,6 +1078,16 @@ describe('ProjectOfficerComponent rendered authority and localization', () => {
       expect(managerRoot.querySelector('[data-testid="officer-commission"]')).not.toBeNull();
       expect(managerRoot.textContent).toContain(tr('officerCard.actions.commission'));
       manager.fixture.destroy();
+    });
+
+    it(`names every job status in words in ${lang}`, async () => {
+      const { fixture } = await renderComponent(vacantPost({ can_manage: false }), lang);
+      const words: Record<string, string> = (lang === 'de-DE' ? de : en).officerCard.status;
+      for (const status of KNOWN_JOB_STATUSES) {
+        expect(words[status], status).toBeTruthy();
+        expect(fixture.componentInstance.statusLabel(status)).toBe(words[status]);
+      }
+      fixture.destroy();
     });
 
     it(`renders ${lang} held, conference, backlog, and management states by capability`, async () => {

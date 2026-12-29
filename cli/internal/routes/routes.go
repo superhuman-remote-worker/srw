@@ -14,6 +14,16 @@ type Route struct {
 	Scope string
 }
 
+// Reads says that the route changes nothing although its method is POST. A
+// lost answer to such a call may be asked for again.
+func (r Route) Reads() bool {
+	switch r {
+	case ManifestValidate, ManifestPreview, ManifestExport, KnowledgeSearch:
+		return true
+	}
+	return false
+}
+
 // The routes of the commands built so far.
 var (
 	AuthMe  = Route{"GET", "/api/auth/me", "any"}
@@ -52,6 +62,11 @@ var (
 	JobRepoFile     = Route{"GET", "/api/jobs/{job_id}/repo/file", "jobs:read"}
 	JobRunRecord    = Route{"GET", "/api/jobs/{job_id}/run-record", "jobs:read"}
 
+	ScheduledJobList   = Route{"GET", "/api/scheduled-jobs", "jobs:read"}
+	ScheduledJobCreate = Route{"POST", "/api/scheduled-jobs", "jobs:write"}
+	ScheduledJobGet    = Route{"GET", "/api/scheduled-jobs/{scheduled_id}", "jobs:read"}
+	ScheduledJobCancel = Route{"DELETE", "/api/scheduled-jobs/{scheduled_id}", "jobs:write"}
+
 	SessionList      = Route{"GET", "/api/persistent/threads", "chat:read"}
 	SessionRunRecord = Route{"GET", "/api/persistent/threads/{thread_id}/run-record", "chat:read"}
 
@@ -59,6 +74,34 @@ var (
 	// the server also asks for chat:read.
 	ProjectRunRecords = Route{"GET", "/api/projects/{project_id}/run-records", "jobs:read"}
 
+	KnowledgeBases      = Route{"GET", "/api/knowledge/bases", "knowledge:read"}
+	KnowledgeNotes      = Route{"GET", "/api/knowledge/bases/{kb_id}/notes", "knowledge:read"}
+	KnowledgeNote       = Route{"GET", "/api/knowledge/bases/{kb_id}/notes/{note_id}", "knowledge:read"}
+	KnowledgeVersions   = Route{"GET", "/api/knowledge/bases/{kb_id}/notes/{note_id}/versions", "knowledge:read"}
+	KnowledgeDeleted    = Route{"GET", "/api/knowledge/bases/{kb_id}/deleted", "knowledge:read"}
+	KnowledgeSearch     = Route{"POST", "/api/knowledge/search", "knowledge:read"}
+	KnowledgeCreate     = Route{"POST", "/api/knowledge/bases/{kb_id}/notes", "knowledge:write"}
+	KnowledgeChange     = Route{"PATCH", "/api/knowledge/bases/{kb_id}/notes/{note_id}", "knowledge:write"}
+	KnowledgeDelete     = Route{"DELETE", "/api/knowledge/bases/{kb_id}/notes/{note_id}", "knowledge:write"}
+	KnowledgeRestore    = Route{"POST", "/api/knowledge/bases/{kb_id}/notes/{note_id}/restore", "knowledge:write"}
+	KnowledgeFiles      = Route{"GET", "/api/knowledge/bases/{kb_id}/files", "knowledge:read"}
+	KnowledgeFile       = Route{"GET", "/api/knowledge/bases/{kb_id}/files/{path:path}", "knowledge:read"}
+	KnowledgeUpload     = Route{"PUT", "/api/knowledge/bases/{kb_id}/files/{path:path}", "knowledge:write"}
+	KnowledgeMoveFile   = Route{"PATCH", "/api/knowledge/bases/{kb_id}/files/{path:path}", "knowledge:write"}
+	KnowledgeDeleteFile = Route{"DELETE", "/api/knowledge/bases/{kb_id}/files/{path:path}", "knowledge:write"}
+	KnowledgeBatch      = Route{"POST", "/api/knowledge/bases/{kb_id}/changes", "knowledge:write"}
+
+	OfficerMemoryGet      = Route{"GET", "/api/projects/{project_id}/officers/{name}/memory", "memory:read"}
+	OfficerMemoryEdits    = Route{"POST", "/api/projects/{project_id}/officers/{name}/memory/edits", "memory:write"}
+	ProjectMemories       = Route{"GET", "/api/projects/{project_id}/memories", "memory:read"}
+	ProjectMemoryNew      = Route{"POST", "/api/projects/{project_id}/memories", "memory:write"}
+	ProjectMemoryGet      = Route{"GET", "/api/projects/{project_id}/memories/{memory}", "memory:read"}
+	ProjectMemoryRename   = Route{"PATCH", "/api/projects/{project_id}/memories/{memory}", "memory:write"}
+	ProjectMemoryDelete   = Route{"DELETE", "/api/projects/{project_id}/memories/{memory}", "memory:write"}
+	ProjectMemoryEdits    = Route{"POST", "/api/projects/{project_id}/memories/{memory}/edits", "memory:write"}
+	ProjectMemoryHistory  = Route{"GET", "/api/projects/{project_id}/memories/{memory}/history", "memory:read"}
+	ProjectMemoryVersion  = Route{"GET", "/api/projects/{project_id}/memories/{memory}/history/{commit}", "memory:read"}
+	ProjectMemoryRestore  = Route{"POST", "/api/projects/{project_id}/memories/{memory}/restore", "memory:write"}
 	MemoryGet             = Route{"GET", "/api/me/memory", "memory:read"}
 	MemoryEdits           = Route{"POST", "/api/me/memory/edits", "memory:write"}
 	MemoryHistory         = Route{"GET", "/api/me/memory/history", "memory:read"}
@@ -84,8 +127,13 @@ var All = []Route{
 	ExpertList, ProjectList, ConnectorCatalog,
 	JobList, JobCreate, JobGet, JobDelete, JobProgress, JobTodos, JobFrozen, JobReport, JobAudit,
 	JobCancel, JobPause, JobResume, JobApprove, JobRepoContents, JobRepoFile, JobRunRecord,
+	ScheduledJobList, ScheduledJobCreate, ScheduledJobGet, ScheduledJobCancel,
 	SessionList, SessionRunRecord, ProjectRunRecords,
-	MemoryGet, MemoryEdits, MemoryHistory, MemoryVersion, MemoryRestore, MemoryPause, MemoryClear,
+	KnowledgeBases, KnowledgeNotes, KnowledgeNote, KnowledgeVersions, KnowledgeDeleted, KnowledgeSearch,
+	KnowledgeCreate, KnowledgeChange, KnowledgeDelete, KnowledgeRestore, KnowledgeBatch,
+	KnowledgeFiles, KnowledgeFile, KnowledgeUpload, KnowledgeMoveFile, KnowledgeDeleteFile,
+	OfficerMemoryGet, OfficerMemoryEdits, ProjectMemories, ProjectMemoryNew, ProjectMemoryGet, ProjectMemoryRename,
+	ProjectMemoryDelete, ProjectMemoryEdits, ProjectMemoryHistory, ProjectMemoryVersion, ProjectMemoryRestore, MemoryGet, MemoryEdits, MemoryHistory, MemoryVersion, MemoryRestore, MemoryPause, MemoryClear,
 	ProjectPersonalMemory, MemoryReview, MemoryReviewStatus,
 	Legion,
 }

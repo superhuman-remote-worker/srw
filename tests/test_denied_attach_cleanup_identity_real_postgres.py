@@ -223,9 +223,12 @@ async def test_denied_pre_setup_identity_reaches_real_release_cas(db, monkeypatc
         "noncanonical_generation",
     ],
 )
-async def test_unscoped_denial_identity_cannot_rotate_published_life(
+async def test_unscoped_denial_identity_never_reaches_the_receipt(
     db, monkeypatch, defect
 ):
+    """The agent drops a hint it can't trust and names no workspace. It never
+    entered setup, so the release passes, with the workspace the server knows.
+    """
     ids, _attestation = await _published_workspace(db)
     headers = _expected_headers(ids)
     if defect == "missing_contract":
@@ -263,18 +266,15 @@ async def test_unscoped_denial_identity_cannot_rotate_published_life(
         workspace_runtime_incarnation=receipt["workspace_runtime_incarnation"],
         dependencies=SimpleNamespace(store=db),
     )
-    assert result == "unsafe"
-    current = await db.get_thread(ids["thread"])
-    assert str(current["runtime_generation"]) == ids["session_generation"]
-    assert str(current["agent_id"]) == ids["agent"]
-    assert identity.session_generation == ids["session_generation"]
-    assert (
-        await db.fetchval(
-            "SELECT count(*) FROM thread_runtime_attach_abort_outcomes WHERE thread_id=$1::uuid",
-            ids["thread"],
-        )
-        == 0
+    assert result == "released"
+    outcome = await db.fetchrow(
+        "SELECT * FROM thread_runtime_attach_abort_outcomes WHERE thread_id=$1::uuid",
+        ids["thread"],
     )
+    assert str(outcome["runtime_generation"]) == ids["session_generation"]
+    assert str(outcome["workspace_generation"]) == ids["workspace_generation"]
+    assert str(outcome["workspace_runtime_incarnation"]) == ids["incarnation"]
+    assert identity.session_generation == ids["session_generation"]
 
 
 @pytest.mark.asyncio

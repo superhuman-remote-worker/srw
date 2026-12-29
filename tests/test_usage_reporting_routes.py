@@ -137,6 +137,50 @@ class TestAggregateUsage:
         assert body["total_cost_usd"] == 4.0
         assert body["cloud_estimates"] == []
 
+    @pytest.mark.parametrize("is_admin", [False, True])
+    def test_own_only_leaves_out_the_projects_and_the_fleet(self, is_admin):
+        """The page of one's own work: neither a colleague's spend in a shared
+        project nor, for an admin, everybody's."""
+        rollup = SimpleNamespace(
+            usage=AsyncMock(
+                side_effect=lambda **_: {"by_category": [], "total_cost_usd": 0.0}
+            )
+        )
+        deps = _dependencies(
+            user={"id": JOB_ID, "is_admin": is_admin},
+            reports=_reports(
+                usage_ledger=SimpleNamespace(
+                    is_available=True, query_usage=AsyncMock()
+                ),
+                usage_rollup=rollup,
+                visible_project_ids=AsyncMock(return_value=["p-shared"]),
+            ),
+        )
+        with _client(lambda: deps) as client:
+            assert client.get("/api/usage?own_only=true").status_code == 200
+            assert client.get("/api/usage").status_code == 200
+        own, usual = (c.kwargs for c in rollup.usage.await_args_list)
+        assert own["owner_user_id"] == JOB_ID
+        assert not own["visible_project_ids"]
+        assert usual["owner_user_id"] == (None if is_admin else JOB_ID)
+        assert usual["visible_project_ids"] == (None if is_admin else ["p-shared"])
+
+    def test_own_only_keeps_a_project_scoped_token_inside_its_project(self):
+        rollup = SimpleNamespace(usage=AsyncMock(return_value={"by_category": []}))
+        deps = _dependencies(
+            user={"id": JOB_ID, "is_admin": True},
+            reports=_reports(
+                usage_ledger=SimpleNamespace(
+                    is_available=True, query_usage=AsyncMock()
+                ),
+                usage_rollup=rollup,
+                scope_project_id=lambda _user: "p-scoped",
+            ),
+        )
+        with _client(lambda: deps) as client:
+            client.get("/api/usage?own_only=true")
+        assert rollup.usage.await_args.kwargs["scope_project_id"] == "p-scoped"
+
     def test_an_unparseable_window_is_a_400_not_a_500(self):
         deps = _dependencies(
             reports=_reports(

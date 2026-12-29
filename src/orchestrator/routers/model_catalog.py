@@ -87,7 +87,9 @@ async def admin_update_catalog_model(
     """Patch a catalog row. Only fields present in the body are written.
 
     Pass ``null`` to clear an optional column. The validator re-checks the
-    transport when ``provider_kind`` or ``provider_ref`` changes.
+    transport when ``provider_kind`` or ``provider_ref`` changes. Switching off
+    or renaming a live voice model that voices speak with answers a ``warning``
+    that names them.
     """
     await dependencies.require_admin(request)
     return await dependencies.service.update_catalog_model(
@@ -105,7 +107,8 @@ async def admin_delete_catalog_model(
     """Hard-delete a catalog row. Returns a warning when the row's model_id
     is currently referenced by a ``default_llm_models`` pointer (the pin
     becomes a dangling reference; the resolver's first-enabled-alphabetical
-    fallback handles it gracefully).
+    fallback handles it gracefully), and one that names the voices, experts and
+    automations that speak with a deleted live voice model.
     """
     await dependencies.require_admin(request)
     return await dependencies.service.delete_catalog_model(catalog_id=catalog_id)
@@ -149,13 +152,7 @@ async def admin_test_catalog_model(
 ) -> dict[str, Any]:
     """Probe a catalog row's transport.
 
-    For ``provider_kind='endpoint'``, calls ``GET {endpoint.base_url}/models``
-    via the existing endpoint-probe helper; on a 404 there an embedding or
-    rerank row is judged by one minimal call of its own capability. For
-    ``provider_kind='system'``,
-    confirms the ``system_api_keys`` row exists and returns ``ok=True``
-    without round-tripping the provider — vendor-specific health probes
-    are out of scope for v1.
+    Testing an embedding model measures and saves its vector length.
     """
     await dependencies.require_admin(request)
     return await dependencies.service.test_catalog_model(catalog_id=catalog_id)

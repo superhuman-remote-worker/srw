@@ -27,6 +27,7 @@ from orchestrator.security import access as access_module
 from orchestrator.services import (
     job_freeze_notifications as job_freeze_notifications_module,
 )
+from orchestrator.services import container_provisioner as container_provisioner_module
 from orchestrator.services import snapshot_service as snapshot_service_module
 from orchestrator.services import thread_retirement as thread_retirement_module
 import functools
@@ -105,6 +106,10 @@ async def client(stores, monkeypatch):
     monkeypatch.setattr(
         snapshot_service_module, "snapshot_service", SimpleNamespace(is_available=False)
     )
+    # As an orchestrator without Kubernetes has it: connected to the database.
+    provisioner = container_provisioner_module.container_provisioner
+    monkeypatch.setattr(provisioner, "_db", app_db)
+    assert provisioner.is_available is False
     app = FastAPI()
     app.state.job_control_route_dependencies_factory = functools.partial(
         controls_composition.job_mutation_route_dependencies, main.app.state.resources

@@ -737,7 +737,7 @@ async def test_a_self_retired_officer_is_stood_down_and_the_owner_paged(monkeypa
     """A pre-2026-11-06 agent image suspends its own officer thread when its
     pod is replaced. Nothing revives a suspended pinned officer, so the post
     is stood down like a decommission (state kept) and the owner is paged to
-    recommission, instead of an authorization page every two hours."""
+    set up a replacement."""
     from orchestrator.services import officer_watchdog
 
     thread = _self_retired_thread()
@@ -760,7 +760,7 @@ async def test_a_self_retired_officer_is_stood_down_and_the_owner_paged(monkeypa
     dependencies.stand_down_officer.assert_awaited_once_with(thread["id"], thread)
     page = dependencies.dispatch_officer_page.await_args
     assert page.kwargs["dedup_key"] == f"officer_self_retired:{thread['id']}"
-    assert "recommission" in page.kwargs["message_md"]
+    assert "Officers tab" in page.kwargs["message_md"]
     maintenance.assert_not_awaited()
     recycler.request_and_reconcile.assert_not_awaited()
 

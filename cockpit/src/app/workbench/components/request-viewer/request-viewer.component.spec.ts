@@ -91,6 +91,13 @@ describe('RequestViewerComponent', () => {
     expect(shown).toEqual(['rules', 'task', 'result', 'answer']);
   });
 
+  it('numbers the messages of the request from 1', () => {
+    const roles = Array.from(el().querySelectorAll('.message-role')).map((r) => r.textContent?.trim());
+    expect(roles.slice(0, 3).map((role) => role?.split(' · ')[0])).toEqual(['1', '2', '3']);
+    // The response is not one of them.
+    expect(roles[3]).not.toContain('·');
+  });
+
   it('has no Oldest/Newest button: a stored request does not grow', () => {
     expect(buttons().some((b) => /Oldest|Newest/.test(b.textContent ?? ''))).toBe(false);
   });

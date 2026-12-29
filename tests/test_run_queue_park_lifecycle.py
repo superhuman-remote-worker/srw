@@ -219,8 +219,8 @@ def test_deterministic_release_sql_parks_at_the_rows_own_budget():
     sql = q._RELEASE_DETERMINISTIC_SQL
     # Same exact-lease fence as every other disposition CAS.
     assert "lease_token = $2::bigint AND state = 'leased'" in sql
-    # The budget is deterministic FAILURES, never claims: attempts (which
-    # hand-backs and transient releases also bump) neither park nor count.
+    # The budget is refusals in a row, never claims: the claim count (attach
+    # failures and dead agents too) neither parks here nor is changed.
     assert "attempts_since_completion" not in sql
     assert "last_error_signature IS NOT DISTINCT FROM $8::text" in sql
     assert "THEN attach_failures + 1 ELSE 1 END AS failures" in sql
@@ -239,16 +239,13 @@ def test_deterministic_release_sql_parks_at_the_rows_own_budget():
 
 
 def test_transient_release_backoff_doubles_and_caps():
-    assert [q.transient_release_backoff_seconds(n) for n in range(1, 8)] == [
-        5.0,
-        10.0,
-        20.0,
-        40.0,
-        60.0,
-        60.0,
-        60.0,
-    ]
-    assert q.transient_release_backoff_seconds(0) == 5.0
+    waits = [0.0]
+    for _ in range(7):
+        waits.append(q.transient_release_backoff_seconds(waits[-1]))
+    assert waits[1:] == [5.0, 10.0, 20.0, 40.0, 60.0, 60.0, 60.0]
+    # A row whose wait was cut (new input) or that waited out a long one.
+    assert q.transient_release_backoff_seconds(-3.0) == 5.0
+    assert q.transient_release_backoff_seconds(1.0) == 5.0
     assert q.transient_release_backoff_seconds(10_000) == 60.0
 
 
@@ -470,7 +467,10 @@ async def test_list_parked_bounds_the_limit():
 
 
 def _claim(
-    attempts: int = 1, token: int = 7, kind: str = "session_turn"
+    attempts: int = 1,
+    token: int = 7,
+    kind: str = "session_turn",
+    last_wait_seconds: float = 0.0,
 ) -> ClaimedUnit:
     return ClaimedUnit(
         unit_id=UNIT,
@@ -481,6 +481,7 @@ def _claim(
         consumed_seq=74498,
         attempts_since_completion=attempts,
         leased_until=NOW,
+        last_wait_seconds=last_wait_seconds,
     )
 
 
@@ -701,12 +702,12 @@ async def test_transient_error_release_never_asks_to_park(executor, monkeypatch)
     journal = AsyncMock()
     monkeypatch.setattr(te, "append_system_frame", journal)
 
-    await executor._release(_claim(attempts=3), reason="bundle_503")
+    await executor._release(_claim(last_wait_seconds=10.0), reason="bundle_503")
 
     kwargs = release.await_args.kwargs
     assert "park_reason" not in kwargs
     assert kwargs["error"] is True
-    assert kwargs["backoff_seconds"] == 20.0  # 5 s x 2^(3-1)
+    assert kwargs["backoff_seconds"] == 20.0  # twice the last wait
     journal.assert_not_awaited()
     assert executor.test_conn.bumped == 0
     executor._clear_claim_tool_effect.assert_called_once()
@@ -714,23 +715,25 @@ async def test_transient_error_release_never_asks_to_park(executor, monkeypatch)
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "attempts,retry_after,expected",
+    "last_wait,retry_after,expected",
     [
-        (3, 1.0, 1.0),  # "not yet": the named wait, not 20 s of outage backoff
-        (6, 2.0, 2.0),
-        (3, 0.0, 0.1),  # never zero, which the queue reads as "default backoff"
-        (1, 120.0, 5.0),  # it only ever shortens the wait
-        (3, None, 20.0),  # a 425 that names no wait keeps the backoff
+        (10.0, 1.0, 1.0),  # "not yet": the named wait, not 20 s of outage backoff
+        (60.0, 2.0, 2.0),
+        (10.0, 0.0, 0.1),  # never zero, which the queue reads as "default backoff"
+        (0.0, 120.0, 5.0),  # it only ever shortens the wait
+        (10.0, None, 20.0),  # a 425 that names no wait keeps the backoff
     ],
 )
 async def test_a_too_early_release_waits_what_the_orchestrator_named(
-    executor, monkeypatch, attempts, retry_after, expected
+    executor, monkeypatch, last_wait, retry_after, expected
 ):
     release = AsyncMock(return_value="queued")
     monkeypatch.setattr(te, "release_unit", release)
 
     await executor._release(
-        _claim(attempts=attempts), reason="bundle_425", retry_after=retry_after
+        _claim(last_wait_seconds=last_wait),
+        reason="bundle_425",
+        retry_after=retry_after,
     )
 
     kwargs = release.await_args.kwargs

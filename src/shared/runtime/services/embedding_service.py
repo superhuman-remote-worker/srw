@@ -11,8 +11,9 @@ Provider-specific env vars:
 - local:       EMBEDDING_BASE_URL, EMBEDDING_API_KEY (falls back to OPENAI_API_KEY)
 - openrouter:  OPENROUTER_API_KEY
 
-Per-account provider override is injected by the orchestrator dispatcher
-via EMBEDDING_PROVIDER + the account's API key.
+A dispatched run carries the selected embedding model's endpoint and key as
+EMBEDDING_BASE_URL and EMBEDDING_API_KEY with EMBEDDING_PROVIDER=local, also for
+a model served by OpenRouter; "openrouter" is for an environment without one.
 """
 
 import asyncio
@@ -20,12 +21,21 @@ import hashlib
 import json
 import logging
 import os
+from contextlib import suppress
 from typing import List, Mapping, Optional
 from urllib.parse import urlsplit
 
 import openai
 from openai import AsyncOpenAI
 
+from shared.embedding_recipes import (
+    PREFIXES,
+    VECTOR_SIZE,
+    embedding_request,
+    min_score_for_model,
+    picture_content,
+    recipe_for_model,
+)
 from shared.tls_pinning import TlsPin, pinned_sdk_http_client
 
 logger = logging.getLogger(__name__)
@@ -35,7 +45,15 @@ _embedding_service: Optional["EmbeddingService"] = None
 _kb_embedding_service: Optional["EmbeddingService"] = None
 _kb_embedding_profile: Optional[
     tuple[
-        str, str, Optional[str], Optional[str], str, int, Optional[str], Optional[str]
+        str,
+        str,
+        Optional[str],
+        Optional[str],
+        str,
+        int,
+        Optional[str],
+        Optional[str],
+        Optional[str],
     ]
 ] = None
 KB_EMBEDDING_ENV_KEYS = (
@@ -45,6 +63,7 @@ KB_EMBEDDING_ENV_KEYS = (
     "KB_EMBEDDING_BASE_URL",
     "KB_EMBEDDING_API_KEY",
     "KB_EMBEDDING_DIMENSIONS",
+    "KB_EMBEDDING_RECIPE",
     "KB_EMBEDDING_PROFILE_ID",
     "KB_EMBEDDING_TLS_PINNED_CERT",
 )
@@ -83,6 +102,7 @@ def embedding_profile_fingerprint(
     provider: Optional[str],
     base_url: Optional[str],
     catalog_identity: Optional[str] = None,
+    api: str = "content",
 ) -> str:
     """Return a stable, non-secret identity for an embedding transport.
 
@@ -97,6 +117,8 @@ def embedding_profile_fingerprint(
             "catalog": str(catalog_identity or "").strip(),
             "endpoint": _normalize_embedding_base_url(base_url),
             "provider": str(provider or "local").strip().lower(),
+            # Keep existing content profiles byte-for-byte unchanged.
+            **({"api": api} if api != "content" else {}),
         },
         sort_keys=True,
         separators=(",", ":"),
@@ -105,23 +127,63 @@ def embedding_profile_fingerprint(
 
 
 class EmbeddingDimensionError(RuntimeError):
-    """Provider returned vectors that don't match the schema dimension.
+    """Provider returned vectors that don't match the model dimension.
 
-    Every memory/KB write and dense query would fail at INSERT/cast with a
-    raw DB error swallowed per call site, so the service latches degraded
-    and fails fast instead (knowledge-base/knowledge/issues/memory_bugs.md B4).
+    A different length can mean the server switched models. Latch the
+    failure so the next call cannot silently mix incompatible vectors.
     """
 
 
 class EmbeddingInvalidVectorError(RuntimeError):
-    """Provider returned a vector containing non-finite values (NaN/Inf).
+    """The provider returned an invalid batch or non-finite values (NaN/Inf).
 
-    pgvector rejects these at INSERT, and the generic per-caller swallow used
+    pgvector rejects non-finite values at INSERT, and the generic per-caller swallow used
     to collapse them into the same "skipping" state as an oversized batch —
     preventing targeted recovery. Typed so callers can count/report them
     separately (knowledge-base/knowledge/issues/
     embedding_batch_overflow_skips_citation_source_embeddings.md, fix 4).
     """
+
+
+def usable_vector(vector: list[float]) -> bool:
+    """Cosine distance needs a nonzero vector after rounding to binary16."""
+    # Halfway to the smallest subnormal (2**-24) rounds to even, i.e. zero.
+    return all(-65504 <= n <= 65504 for n in vector) and any(
+        abs(n) > 2**-25 for n in vector
+    )
+
+
+def single_vector(response: object) -> list[float]:
+    """Each picture or conversation must return exactly one vector."""
+    import math
+
+    data = response.get("data") if isinstance(response, dict) else None
+    if not isinstance(data, list) or len(data) != 1 or not isinstance(data[0], dict):
+        raise EmbeddingInvalidVectorError("The server must return exactly one vector.")
+    vector = data[0].get("embedding")
+    if (
+        not isinstance(vector, list)
+        or not vector
+        or not all(type(n) in (float, int) and math.isfinite(n) for n in vector)
+    ):
+        raise EmbeddingInvalidVectorError(
+            "The server returned an empty vector or invalid numbers."
+        )
+    return vector
+
+
+class _QueryClient(openai.DefaultAsyncHttpxClient):
+    """Meter each attempt while leaving retries and response handling to the SDK."""
+
+    async def send(self, *args, **kwargs):
+        result = None
+        try:
+            response = await super().send(*args, **kwargs)
+            with suppress(ValueError):
+                result = response.json()
+            return response
+        finally:
+            await self.record_usage(result, False, None)
 
 
 class EmbeddingService:
@@ -152,6 +214,9 @@ class EmbeddingService:
         profile_identity: Optional[str] = None,
         served_model: Optional[str] = None,
         tls_pin: Optional[TlsPin] = None,
+        recipe: Optional[str] = None,
+        picture_settings: Mapping | None = None,
+        api: str = "content",
     ):
         """Initialize the Embedding Service.
 
@@ -191,6 +256,7 @@ class EmbeddingService:
         self.provider = (provider or os.getenv("EMBEDDING_PROVIDER", "local")).lower()
         if model is None:
             served_model = served_model or served_model_from_env("EMBEDDING")
+            recipe = recipe or os.getenv("EMBEDDING_RECIPE")
         self.catalog_model = model or os.getenv("EMBEDDING_MODEL", "qwen3-embedding-8b")
         self.served_model = served_model or None
         # The request (and the vector stamp) carries the upstream string.
@@ -238,9 +304,16 @@ class EmbeddingService:
 
         self.model = wire_model_id(self.model, self.base_url)
 
-        # Schema columns are vector(4096); a provider returning any other
-        # dimensionality breaks every write/query. Override only together
-        # with a schema re-dimension (memory overhaul Phase 6 territory).
+        self.record_usage = None
+        self.display_label = self.catalog_model
+        if recipe and recipe.startswith("messages:"):
+            api, recipe = recipe.split(":", 1)
+        settings = picture_settings or {}
+        self.api = settings.get("api", api)
+        self.recipe = recipe or settings.get("recipe") or recipe_for_model(self.model)
+        self._picture_model = picture_settings is not None
+        self.min_score = settings.get("min_score", min_score_for_model(self.model))
+        self._query_prefix, self._text_prefix = PREFIXES[self.recipe]
         self.expected_dimensions = (
             expected_dimensions
             if expected_dimensions is not None
@@ -251,6 +324,7 @@ class EmbeddingService:
             self.provider,
             self.base_url,
             self.profile_identity,
+            self.api,
         )
         #: Set once a dimension mismatch is detected; latches for the
         #: process lifetime (a mismatch is config, not transient).
@@ -290,24 +364,21 @@ class EmbeddingService:
             f"wire={self.model}, base_url={self.base_url})"
         )
 
-    def _check_dimensions(self, vector: List[float]) -> None:
-        """Latch degraded + raise if the provider's dimensionality is wrong."""
-        if len(vector) == self.expected_dimensions:
+    def _padded(self, vector: List[float]) -> List[float]:
+        self._check_dimensions(vector)
+        if len(vector) < VECTOR_SIZE:
+            return vector + [0.0] * (VECTOR_SIZE - len(vector))
+        return vector
+
+    def _check_dimensions(self, vector: list[float]) -> None:
+        if len(vector) == self.expected_dimensions and 0 < len(vector) <= VECTOR_SIZE:
             return
         self.degraded_reason = (
-            f"provider '{self.provider}' model '{self.model}' returned "
-            f"{len(vector)}-dim vectors; schema expects "
-            f"vector({self.expected_dimensions})"
+            f"Provider '{self.provider}' model '{self.model}' returned "
+            f"{len(vector)}-dim vectors. Expected {self.expected_dimensions} "
+            f"numbers, at most {VECTOR_SIZE}. Test the model in Admin → Models."
         )
-        # Design: knowledge-base/knowledge/issues/memory_bugs.md B4.
-        logger.error(
-            "EMBEDDING DIMENSION MISMATCH: %s — every memory/KB write and "
-            "dense query would fail at INSERT, so the dense path is disabled "
-            "loudly instead. Fix EMBEDDING_MODEL/EMBEDDING_BASE_URL (or set "
-            "EMBEDDING_DIMENSIONS alongside a schema re-dimension) and "
-            "restart. See https://docs.superhuman-remote-worker.com/models/.",
-            self.degraded_reason,
-        )
+        logger.error("EMBEDDING DIMENSION MISMATCH: %s", self.degraded_reason)
         raise EmbeddingDimensionError(self.degraded_reason)
 
     def _fail_fast_if_degraded(self) -> None:
@@ -315,26 +386,82 @@ class EmbeddingService:
             raise EmbeddingDimensionError(self.degraded_reason)
 
     async def embed(self, text: str) -> List[float]:
-        """Generate embedding for a single text.
+        """Embed text for storage."""
+        return await self._embed_one(self._text_prefix + text)
 
-        Args:
-            text: Text to embed
+    async def embed_query(self, text: str) -> List[float]:
+        """Embed a question for retrieval."""
+        question = self._query_prefix + text
+        if self._picture_model:
+            return self._padded(await self._picture_request(question, None))
+        if self.record_usage and self.api == "content":
+            http = pinned_sdk_http_client(_QueryClient, self.tls_pin, self.base_url)
+            async with http or _QueryClient() as client:
+                client.record_usage = self.record_usage
+                sdk = self._client.with_options(http_client=client)
+                return await self._embed_one(question, client=sdk)
+        return await self._embed_one(question)
 
-        Returns:
-            Embedding vector as list of floats
+    async def embed_picture(
+        self, data: bytes, media_type: str, *, project_id: str | None = None
+    ) -> list[float]:
+        """One request. The worker owns retries and stores the original length."""
+        return await self._picture_request(
+            picture_content(data, media_type), project_id
+        )
 
-        Raises:
-            EmbeddingDimensionError: provider dimensionality doesn't match
-                the schema (latched — subsequent calls fail without I/O).
-        """
+    async def _picture_request(self, item, project_id):
         self._fail_fast_if_degraded()
-        response = await self._client.embeddings.create(
+        result = None
+        try:
+            result = await self._client.with_options(max_retries=0).post(
+                "/embeddings",
+                body=embedding_request(self.model, item, self.api, self.recipe),
+                cast_to=object,
+            )
+        except openai.APIStatusError as exc:
+            # A refusal can still report billable tokens.
+            with suppress(ValueError):
+                result = exc.response.json()
+            raise
+        finally:
+            if self.record_usage:
+                await self.record_usage(result, not isinstance(item, str), project_id)
+        vector = single_vector(result)
+        if not usable_vector(vector):
+            raise EmbeddingInvalidVectorError("This vector cannot be searched.")
+        self._check_dimensions(vector)
+        return vector
+
+    def same_model(self, other: "EmbeddingService") -> bool:
+        """Can the two searches share one embed_query result?"""
+        return (
+            self.catalog_model,
+            self.model,
+            self.profile_fingerprint,
+            self.expected_dimensions,
+            self.recipe,
+        ) == (
+            other.catalog_model,
+            other.model,
+            other.profile_fingerprint,
+            other.expected_dimensions,
+            other.recipe,
+        )
+
+    def short_query(self, query: list[float]) -> list[float]:
+        """Remove storage padding from this model's embed_query result."""
+        return query[: self.expected_dimensions]
+
+    async def _embed_one(self, text: str, *, client=None) -> List[float]:
+        if self.api == "messages":
+            return self._padded(await self._picture_request(text, None))
+        self._fail_fast_if_degraded()
+        response = await (client or self._client).embeddings.create(
             input=text,
             model=self.model,
         )
-        vector = response.data[0].embedding
-        self._check_dimensions(vector)
-        return vector
+        return self._padded(response.data[0].embedding)
 
     def _check_finite(self, vector: List[float], position: int) -> None:
         """Reject NaN/Inf vectors before they reach pgvector (typed)."""
@@ -361,11 +488,18 @@ class EmbeddingService:
 
         async def _attempt() -> List[List[float]]:
             response = await self._client.embeddings.create(
-                input=texts,
+                input=[self._text_prefix + text for text in texts],
                 model=self.model,
             )
-            sorted_data = sorted(response.data, key=lambda x: x.index)
-            return [item.embedding for item in sorted_data]
+            data = sorted(response.data, key=lambda x: x.index)
+            if len(data) != len(texts) or any(
+                item.index != i for i, item in enumerate(data)
+            ):
+                raise EmbeddingInvalidVectorError(
+                    f"Expected one vector per input for {len(texts)} texts. "
+                    f"The model returned {len(data)} vectors with missing or invalid indexes."
+                )
+            return [item.embedding for item in data]
 
         return await invoke_with_retry(
             _attempt,
@@ -377,7 +511,11 @@ class EmbeddingService:
                 # malformed input) re-fail identically — retrying them is pure
                 # backend load. The shared classifier defaults unknown 4xx to
                 # "transient", so pin them here per the never_retry doctrine.
-                never_retry=(UnprocessableEntityError, BadRequestError),
+                never_retry=(
+                    UnprocessableEntityError,
+                    BadRequestError,
+                    EmbeddingInvalidVectorError,
+                ),
             ),
             description=f"embedding batch ({len(texts)} inputs, {self.model})",
         )
@@ -401,8 +539,8 @@ class EmbeddingService:
 
         Raises:
             EmbeddingDimensionError: provider dimensionality doesn't match
-                the schema (latched — subsequent calls fail without I/O).
-            EmbeddingInvalidVectorError: provider returned NaN/Inf values.
+                the model (latched — subsequent calls fail without I/O).
+            EmbeddingInvalidVectorError: missing, duplicate or non-finite vectors.
         """
         self._fail_fast_if_degraded()
         if not texts:
@@ -410,11 +548,24 @@ class EmbeddingService:
 
         cap = self.max_batch_size if self.max_batch_size > 0 else len(texts)
         vectors: List[List[float]] = []
+        if self.api == "messages":
+            # Several user turns in one conversation still give only one vector.
+            cap = min(cap, 4)
+            for start in range(0, len(texts), cap):
+                batch = await asyncio.gather(
+                    *(self.embed(t) for t in texts[start : start + cap]),
+                    return_exceptions=True,
+                )
+                for result in batch:
+                    if isinstance(result, BaseException):
+                        raise result
+                    vectors.append(result)
+            return vectors
         for start in range(0, len(texts), cap):
             vectors.extend(await self._embed_slice(texts[start : start + cap]))
 
         for position, vector in enumerate(vectors):
-            self._check_dimensions(vector)
+            vectors[position] = self._padded(vector)
             self._check_finite(vector, position)
         return vectors
 
@@ -454,6 +605,36 @@ class EmbeddingService:
         }
 
 
+def validate_dispatched_profile(
+    prefix: str, env: Optional[Mapping[str, str]] = None
+) -> None:
+    """Prevent a broken dispatch from using SDK defaults or another slot's key.
+
+    The dispatcher gives even a keyless endpoint an explicit sentinel. Only
+    the OpenRouter provider knows its public URL without a dispatched one.
+    """
+    if env is None:
+        env = os.environ
+    if env.get(f"SRW_{prefix}_AVAILABLE") != "1":
+        return
+    fields = ["MODEL", "API_KEY"]
+    if (env.get(f"{prefix}_PROVIDER") or "").lower() != "openrouter":
+        fields.append("BASE_URL")
+    elif prefix == "EMBEDDING" and (url := env.get("EMBEDDING_BASE_URL")):
+        # The legacy openrouter provider ignores the env URL and calls the
+        # public endpoint. A key paired with another host must stay there.
+        from shared.runtime.core.transport_resolution import same_endpoint
+
+        if not same_endpoint(url, EmbeddingService.OPENROUTER_API_URL):
+            raise ValueError(
+                "EMBEDDING_BASE_URL does not match the OpenRouter provider"
+            )
+    for field in fields:
+        key = f"{prefix}_{field}"
+        if not (env.get(key) or "").strip():
+            raise ValueError(f"Configured embedding profile is missing {key}")
+
+
 def get_embedding_service() -> EmbeddingService:
     """Get or create the singleton EmbeddingService instance.
 
@@ -461,12 +642,21 @@ def get_embedding_service() -> EmbeddingService:
         EmbeddingService singleton
     """
     global _embedding_service
+    available = os.getenv("SRW_EMBEDDING_AVAILABLE")
+    if available == "0":
+        raise RuntimeError("Embedding model is not configured for this workload")
     if _embedding_service is None:
-        _embedding_service = EmbeddingService()
+        if available == "1":
+            validate_dispatched_profile("EMBEDDING")
+            _embedding_service = EmbeddingService(
+                api_key=os.environ["EMBEDDING_API_KEY"]
+            )
+        else:
+            _embedding_service = EmbeddingService()
     return _embedding_service
 
 
-def get_kb_embedding_service() -> EmbeddingService:
+def get_kb_embedding_service() -> Optional[EmbeddingService]:
     """Return the embedding service used for all knowledge-base vectors.
 
     External OKF repositories are indexed centrally by the orchestrator.  A
@@ -476,6 +666,7 @@ def get_kb_embedding_service() -> EmbeddingService:
     out).  Dispatch therefore supplies the orchestrator-owned profile under
     ``KB_EMBEDDING_*`` and this function keeps it on a separate singleton.
 
+    A deliberately absent system model returns None for text-only search.
     Older/local deployments that do not yet dispatch a dedicated profile keep
     the historical behaviour by falling back to ``get_embedding_service()``.
     A *partial* dedicated profile does not fall back: once a KB model is
@@ -484,6 +675,9 @@ def get_kb_embedding_service() -> EmbeddingService:
     the embedding call in the normal, visible way.
     """
     global _kb_embedding_profile, _kb_embedding_service
+    if os.getenv("SRW_KB_EMBEDDING_AVAILABLE") == "0":
+        return None
+    validate_dispatched_profile("KB_EMBEDDING")
 
     model = os.getenv("KB_EMBEDDING_MODEL")
     if not model:
@@ -496,6 +690,7 @@ def get_kb_embedding_service() -> EmbeddingService:
     base_url = os.getenv("KB_EMBEDDING_BASE_URL")
     api_key = os.getenv("KB_EMBEDDING_API_KEY", "")
     dimensions = int(os.getenv("KB_EMBEDDING_DIMENSIONS", "4096"))
+    recipe = os.getenv("KB_EMBEDDING_RECIPE")
     profile_identity = os.getenv("KB_EMBEDDING_PROFILE_ID")
     # With no KB base URL the service falls back to EMBEDDING_BASE_URL and its
     # own pin; a KB pin only travels with a KB URL.
@@ -511,6 +706,7 @@ def get_kb_embedding_service() -> EmbeddingService:
         base_url,
         api_key,
         dimensions,
+        recipe,
         profile_identity,
         tls_pin.sha256 if tls_pin else None,
     )
@@ -526,6 +722,7 @@ def get_kb_embedding_service() -> EmbeddingService:
             api_key=api_key,
             provider=provider,
             expected_dimensions=dimensions,
+            recipe=recipe,
             profile_identity=profile_identity,
             tls_pin=tls_pin,
         )

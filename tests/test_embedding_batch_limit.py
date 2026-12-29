@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import math
 import random
+import re
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -289,3 +290,29 @@ class TestEngineEmbeddingState:
 
         # Bookkeeping failure must not break the embed path.
         await engine._set_embedding_state(1, "complete", chunks=3)
+
+    @pytest.mark.asyncio
+    async def test_an_embedded_source_logs_how_long_it_took(self, caplog):
+        import logging
+        import uuid as uuid_mod
+
+        engine = self._engine()
+        engine._get_chunker = MagicMock(
+            return_value=MagicMock(chunk=MagicMock(return_value=["a", "b"]))
+        )
+        conn = MagicMock(execute=AsyncMock())
+        engine.db.acquire = MagicMock(
+            return_value=MagicMock(
+                __aenter__=AsyncMock(return_value=conn), __aexit__=AsyncMock()
+            )
+        )
+        service = MagicMock(embed_batch=AsyncMock(return_value=[[0.1], [0.2]]))
+
+        with caplog.at_level(logging.INFO, logger="agent.citation_engine.engine"):
+            await engine._embed_source_content(7, "content", uuid_mod.uuid4(), service)
+
+        assert re.fullmatch(
+            r"Embedded source \[7\]: 2 chunks in \d+\.\d\d s "
+            r"\(embedding service \d+\.\d\d s\)",
+            caplog.messages[-1],
+        )

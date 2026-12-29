@@ -29,9 +29,7 @@ def _fake_db(*, member_projects=(), links=None) -> MagicMock:
     The per-row methods are present so a test can assert they stay untouched.
     """
     db = MagicMock()
-    db.get_projects_for_user = AsyncMock(
-        return_value=[{"id": p} for p in member_projects]
-    )
+    db.list_member_project_ids = AsyncMock(return_value=list(member_projects))
     db.list_datasource_projects_bulk = AsyncMock(return_value=dict(links or {}))
     db.list_datasource_projects = AsyncMock(return_value=[])
     db.get_user_role_in_project = AsyncMock(return_value=None)
@@ -59,7 +57,7 @@ class TestFilterVisibleDatasources:
         assert out == rows
         # Unscoped admin short-circuits: no bulk fetch, no membership resolution.
         assert db.list_datasource_projects_bulk.call_count == 0
-        assert db.get_projects_for_user.call_count == 0
+        assert db.list_member_project_ids.call_count == 0
         _assert_no_per_row(db)
 
     @pytest.mark.asyncio

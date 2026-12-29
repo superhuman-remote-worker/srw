@@ -14,7 +14,8 @@ row's OWN ``max_attempts``, and the queue state, the epoch bump, the settled
 claimant authority and the ``turn.parked`` frame commit as one fact — a failed
 journal write leaves the lease untouched instead of splitting them. TRANSIENT
 failures (an orchestrator deploy blackout) never park and back off
-exponentially, and neither they nor shutdown hand-backs spend the budget.
+exponentially, and neither they nor shutdown hand-backs spend the budget of
+any path that parks: refusals, attach failures or dead agents.
 """
 
 from __future__ import annotations
@@ -29,12 +30,15 @@ import pytest_asyncio
 from testcontainers.postgres import PostgresContainer
 
 from agent.api import turn_executor as te
+from agent.api.session_contract import WorkspaceNotReady
 from shared.run_queue import (
     PARK_REASON_ATTACH_FAILED,
+    PARK_REASON_REAPER_MAX_ATTEMPTS,
     PARK_REASON_RETRY_EXHAUSTED,
     UNIT_KIND_SESSION_TURN,
     claim_unit,
     enqueue_unit,
+    reap_expired,
     record_input_seq,
     release_unit,
 )
@@ -158,8 +162,12 @@ async def _claim(pool, thread_id: UUID, *, pod: str = POD):
     """Claim the unit and stamp its credential-bound active claimant, as the
     claim bundle does before a pre-effect failure can release it."""
     async with pool.acquire() as conn:
+        # The wait passes: the whole row moves back, as if the clock had run.
         await conn.execute(
-            "UPDATE run_queue SET run_after = now() WHERE unit_id = $1", thread_id
+            "UPDATE run_queue SET run_after = LEAST(run_after, now()), "
+            "queued_at = queued_at - GREATEST(run_after - now(), interval '0') "
+            "WHERE unit_id = $1",
+            thread_id,
         )
         claim = await claim_unit(
             conn,
@@ -312,7 +320,7 @@ async def test_deterministic_release_under_budget_requeues_without_a_frame(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("reason", ["bundle_503", "bundle_error"])
+@pytest.mark.parametrize("reason", ["bundle_503", "bundle_error", "serve_crash"])
 async def test_orchestrator_outage_never_parks_and_backs_off(executor, pool, reason):
     """A deploy blackout (single-replica orchestrator, Recreate) fails every
     claim bundle with a 5xx or a connection error for a minute or more. The
@@ -332,8 +340,8 @@ async def test_orchestrator_outage_never_parks_and_backs_off(executor, pool, rea
 
     assert delays == [5, 10, 20, 40, 60, 60, 60, 60]
     row = await _queue(pool, thread_id)
-    assert row["attempts_since_completion"] == 8  # every claim still counted
-    assert row["attach_failures"] == 0  # none of them against the budget
+    # None of the eight counts against a budget.
+    assert (row["attempts_since_completion"], row["attach_failures"]) == (0, 0)
     assert (await _thread(pool, thread_id))["events_epoch"] == epoch_before
     assert await _frames(pool, thread_id) == []
 
@@ -376,14 +384,125 @@ async def test_hand_backs_and_transients_neither_consume_nor_reset_the_budget(
         assert (await _queue(pool, thread_id))["state"] == "queued", step
 
     row = await _queue(pool, thread_id)
-    assert row["attempts_since_completion"] == 6
-    assert row["attach_failures"] == 2
+    # The two refusals count, the four others do not.
+    assert (row["attempts_since_completion"], row["attach_failures"]) == (2, 2)
 
     await executor._release(await _claim(pool, thread_id), reason="bundle_409")
     row = await _queue(pool, thread_id)
     assert row["state"] == "parked" and row["attach_failures"] == 3
     payload = (await _frames(pool, thread_id))[-1]["payload"]
-    assert payload["failures"] == 3 and payload["attempts"] == 7
+    assert payload["failures"] == 3 and payload["attempts"] == 3
+
+
+async def _outage(executor, pool, thread_id: UUID, *, claims: int = 6) -> None:
+    """The orchestrator is away for ``claims`` claims in a row."""
+    for _ in range(claims):
+        claim = await _claim(pool, thread_id)
+        assert claim is not None
+        await executor._release(claim, reason="bundle_error")
+        assert (await _queue(pool, thread_id))["state"] == "queued"
+
+
+@pytest.mark.asyncio
+async def test_a_restart_of_srw_leaves_a_waiting_session_its_tries(executor, pool):
+    """F143, seen on k3d on 2026-12-25: a Session was waking while the
+    orchestrator restarted. One refusal, four claims without an orchestrator,
+    then one attach that met the workspace being made anew: parked until the
+    person pressed Retry."""
+    thread_id = await _seed(pool)
+
+    await executor._release(await _claim(pool, thread_id), reason="bundle_409")
+    await _outage(executor, pool, thread_id, claims=4)
+    await executor._release_attach_failure(
+        await _claim(pool, thread_id),
+        WorkspaceNotReady("Workspace identity changed during attach"),
+    )
+
+    row = await _queue(pool, thread_id)
+    assert (row["state"], row["park_reason"]) == ("queued", None)
+    assert row["attach_failures"] == 1
+    assert await _frames(pool, thread_id) == []
+    # Two counted failures, so the second step of the schedule.
+    assert round(await _backoff(pool, thread_id)) == 15
+    assert await _claim(pool, thread_id) is not None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "failures",
+    [
+        ["same", "same", "same"],
+        ["one", "other", "one", "other", "one"],
+    ],
+    ids=["same-three-times", "different-in-turn"],
+)
+async def test_attach_failures_still_park_with_outages_between(
+    executor, pool, failures
+):
+    thread_id = await _seed(pool)
+    await _outage(executor, pool, thread_id)
+
+    for nth, message in enumerate(failures, start=1):
+        await executor._release_attach_failure(
+            await _claim(pool, thread_id), RuntimeError(message)
+        )
+        row = await _queue(pool, thread_id)
+        expected = "parked" if nth == len(failures) else "queued"
+        assert row["state"] == expected, (nth, message)
+        if row["state"] == "queued":
+            await _outage(executor, pool, thread_id, claims=2)
+
+    assert row["park_reason"] == PARK_REASON_ATTACH_FAILED
+    assert [frame["kind"] for frame in await _frames(pool, thread_id)] == [
+        "turn.parked"
+    ]
+
+
+@pytest.mark.asyncio
+async def test_dead_agents_park_at_the_budget_and_an_outage_is_no_death(executor, pool):
+    thread_id = await _seed(pool)
+    await _outage(executor, pool, thread_id)
+
+    states = []
+    for _ in range(5):
+        assert await _claim(pool, thread_id) is not None
+        async with pool.acquire() as conn:
+            await conn.execute(
+                "UPDATE run_queue SET leased_until = now() - interval '1 hour' "
+                "WHERE unit_id = $1",
+                thread_id,
+            )
+            await reap_expired(conn)
+        states.append((await _queue(pool, thread_id))["state"])
+
+    assert states == ["queued"] * 4 + ["parked"]
+    row = await _queue(pool, thread_id)
+    assert row["park_reason"] == PARK_REASON_REAPER_MAX_ATTEMPTS
+
+
+@pytest.mark.asyncio
+async def test_agents_that_stop_hand_a_session_back_uncounted(executor, pool):
+    """The same restart also rolls the agents: each one that stops gives the
+    Session back, on the stop boundary or out of the running turn."""
+    thread_id = await _seed(pool)
+    boundary, turn = {"backoff_seconds": 0.0}, {"error": True}
+    waits = []
+    for kwargs in (boundary, turn, turn, turn, boundary, turn):
+        claim = await _claim(pool, thread_id)
+        async with pool.acquire() as conn:
+            await release_unit(
+                conn, unit_id=thread_id, lease_token=claim.lease_token, **kwargs
+            )
+        waits.append(round(await _backoff(pool, thread_id)))
+
+    # Nor does the wait grow: the message is answered soon after the rollout.
+    assert waits == [0, 5, 5, 5, 0, 5]
+    await executor._release_attach_failure(
+        await _claim(pool, thread_id), RuntimeError("first failure")
+    )
+
+    row = await _queue(pool, thread_id)
+    assert (row["state"], row["attach_failures"]) == ("queued", 1)
 
 
 @pytest.mark.asyncio

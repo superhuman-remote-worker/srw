@@ -39,22 +39,18 @@ THREE PIECES OF WIRING HERE ARE LOAD-BEARING AND HAVE NO OTHER ENFORCER.
 Each is a sibling module's capability that is inert until this file calls
 it, so nothing in that sibling's own test suite can catch its removal:
 
-1. ``narrow_signature_algorithms(key)`` in ``validate_public_key``.
-   ``signature_algs`` is advisory on asyncssh's server side --
-   ``SSHServerConnection.validate_public_key`` calls ``key.verify()``
-   (``connection.py:6217``) and ``SSHKey.verify()`` gates on the KEY's own
-   ``all_sig_algorithms`` (``public_key.py:587``), never on the listener's
-   policy list. Registered RSA user keys are accepted down to 3072 bits, so
-   without this call a client that ignores the advisory ``server-sig-algs``
-   hint authenticates with SHA-1 ``ssh-rsa``.
+1. ``narrow_signature_algorithms(key)`` in ``validate_public_key``. Registered
+   RSA user keys are accepted down to 3072 bits, and an RSA key verifies a
+   SHA-1 ``ssh-rsa`` signature. The listener's ``signature_algs`` refuses one
+   first since asyncssh 2.25.0; this call keeps it refused without that list.
 2. ``auth_completed`` bumping ``last_used_at``. That column is the
    stolen-key detection signal, and splitting its write out of the resolver
    (so that merely *offering* a key no longer stamps it) only pays off if
    something stamps it after the key actually verifies. This is that
    something.
-3. ``try_open_channel``/``close_channel``. asyncssh ships no ``MaxSessions``
-   equivalent -- 300 concurrent session channels on one connection were
-   measured on 2.24.0 -- and 300 channels would exhaust the workspace
+3. ``try_open_channel``/``close_channel``. ``server_options`` turns asyncssh's
+   own ``max_sessions`` off so that this cap is the only one, and without it
+   one connection could open any number of sessions: 300 would exhaust the workspace
    sshd's ``MaxSessions 16`` and present as workspace death.
 """
 

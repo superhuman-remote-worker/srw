@@ -83,8 +83,8 @@ function strictDriver(over: Partial<ConnectorDriver> = {}): ConnectorDriver {
 describe('the strict access rule', () => {
   it('is strict only when every level says what it lets through', () => {
     expect(strictAccess(strictDriver())).toBe(true);
-    // Only the main cloud's folders are, of the built-in drivers.
     expect(matrix.drivers.filter((driver) => strictAccess(driver)).map((d) => d.name)).toEqual([
+      'srw.email/v1',
       'srw.cloud-folder/v1',
       'srw.cloud-outbox/v1',
       'srw.cloud-folder-checkout/v1',
@@ -139,10 +139,10 @@ describe('the strict access rule', () => {
     expect(strictAccessLevel(defaulted, {readOnly: false, offered: ['read_write']})).toBeNull();
   });
 
-  it('leaves every built-in driver on the older rule', () => {
+  it('keeps legacy MCP behavior and refuses a mailbox with no read-only level', () => {
     // An MCP server's one level still binds a read-only link (pinned server-side).
     expect(offeredAccess(byName('srw.mcp/v1'))!.readWrite?.id).toBe('ReadWrite');
-    expect(offeredAccess(byName('srw.email/v1'), ['draft', 'send'])!.readOnly?.id).toBe('draft');
+    expect(offeredAccess(byName('srw.email/v1'), ['draft', 'send'])!.readOnly).toBeNull();
   });
 });
 

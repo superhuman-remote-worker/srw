@@ -950,15 +950,43 @@ class SessionInputRuntime:
         self._awaiting_input = True
         try:
             if plan.timeout_seconds is None:
-                return await self.wait_for_input(queue)
+                return self._shown(await self.wait_for_input(queue))
             try:
-                return await self.wait_for_input(queue, timeout=plan.timeout_seconds)
+                return self._shown(
+                    await self.wait_for_input(queue, timeout=plan.timeout_seconds)
+                )
             except asyncio.TimeoutError:
                 if plan.on_timeout is None:
                     raise
                 return plan.on_timeout()
         finally:
             self._awaiting_input = False
+
+    def _shown(self, item: Any) -> Any:
+        """Show an open Cockpit what starts this turn when no person did.
+
+        The orchestrator writes a finished job, a planned wake or a message of
+        another agent straight into the transcript, which an open page reads
+        only when it loads. Without this line the agent seems to talk to
+        itself. The ID is the row's, so a page that has the row shows it once.
+        A recovered delegation batch has its own line and is left out.
+        """
+        if (
+            isinstance(item, dict)
+            and item.get("role") == "event"
+            and item.get("id")
+            and item.get("delivery_id")
+            and item.get("supersedes_input_seq") is None
+        ):
+            self._ports.broadcast(
+                "session.event",
+                {
+                    "content": str(item.get("content") or ""),
+                    "id": str(item["id"]),
+                    "role": "event",
+                },
+            )
+        return item
 
     # --- Interrupts ------------------------------------------------------------
 

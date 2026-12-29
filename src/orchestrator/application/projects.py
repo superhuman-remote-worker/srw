@@ -23,7 +23,9 @@ from orchestrator.routers import (
     citations as citations_routes,
     datasources as datasources_routes,
     knowledge as knowledge_routes,
+    knowledge_bases as knowledge_bases_routes,
     media as media_routes,
+    project_officers as project_officers_routes,
     projects as projects_routes,
 )
 from orchestrator.security import access, auth
@@ -70,6 +72,9 @@ def knowledge_index_dependencies(
             preparation_composition.dispatch_credential_dependencies,
             resources,
         ),
+        wake_embedder=resources.kb_embedder.wake,
+        wake_picture_embedder=resources.kb_picture_embedder.wake,
+        usage_ledger=resources.usage_ledger,
     )
 
 
@@ -77,6 +82,7 @@ def datasources_dependencies(
     resources: ApplicationResources,
 ) -> datasources_routes.DatasourcesDependencies:
     """Compose the connector CRUD adapters over the current stores."""
+    hosting = connectors_composition.service_hosting_settings(resources)
     return datasources_routes.DatasourcesDependencies(
         store=resources.postgres_db,
         operations=datasources_operations.DatasourceDependencies(
@@ -93,6 +99,11 @@ def datasources_dependencies(
             ),
             # A registered driver's Test runs its check in a driver pod (D6).
             driver_check_runner=connector_bind_time.run_check,
+            catalog_host=connectors_composition.connector_service_reconciler_builder(
+                resources, hosting
+            )
+            if hosting
+            else None,
             is_protected_cloud_mode_enabled=(
                 deployment_gates.is_protected_cloud_mode_enabled
             ),
@@ -186,6 +197,28 @@ def projects_dependencies(
     )
 
 
+def project_officers_dependencies(
+    resources: ApplicationResources,
+) -> project_officers_routes.ProjectOfficersDependencies:
+    """The officers of a project (two automations each): the store and the
+    two project gates, read for members and write for the owner."""
+    from orchestrator.application.sessions import thread_admission_dependencies
+    from orchestrator.application.personal_memory import personal_memory_dependencies
+    from orchestrator.services import thread_admission
+
+    return project_officers_routes.ProjectOfficersDependencies(
+        provisioning=project_provisioning_dependencies(resources),
+        memory=personal_memory_dependencies(resources),
+        create_thread=functools.partial(
+            thread_admission.create_thread,
+            dependencies=thread_admission_dependencies(resources),
+        ),
+        store=resources.postgres_db,
+        require_project_member=access.require_project_member,
+        require_project_owner=access.require_project_owner,
+    )
+
+
 def knowledge_projection_dependencies(
     resources: ApplicationResources,
 ) -> knowledge_projection_operations.KnowledgeProjectionDependencies:
@@ -202,23 +235,43 @@ def knowledge_projection_dependencies(
     )
 
 
+def _knowledge_operations(
+    resources: ApplicationResources,
+) -> knowledge_operations_module.KnowledgeOperationDependencies:
+    return knowledge_operations_module.KnowledgeOperationDependencies(
+        store=resources.postgres_db,
+        vector_db=resources.vector_db,
+        gitea_client=resources.gitea_client,
+        logger=logger,
+        graph=resources.knowledge_graph if resources.knowledge_graph.enabled else None,
+        turns=resources.kb_write_turns,
+        knowledge_index=knowledge_index_dependencies(resources),
+        file_budget=resources.kb_file_budget,
+        knowledge_file_max_bytes=resources.settings.knowledge_file_max_bytes,
+    )
+
+
 def knowledge_dependencies(
     resources: ApplicationResources,
 ) -> knowledge_routes.KnowledgeDependencies:
     """Compose the project knowledge reads and commands."""
     return knowledge_routes.KnowledgeDependencies(
         store=resources.postgres_db,
-        operations=knowledge_operations_module.KnowledgeOperationDependencies(
-            store=resources.postgres_db,
-            vector_db=resources.vector_db,
-            gitea_client=resources.gitea_client,
-            logger=logger,
-            graph=resources.knowledge_graph,
-            knowledge_index=knowledge_index_dependencies(resources),
-        ),
+        operations=_knowledge_operations(resources),
         require_project_member=access.require_project_member,
         # The KB write lane refuses a call the MCP server makes for a user (G2).
         require_internal_service=access.require_internal_service,
+    )
+
+
+def knowledge_bases_dependencies(
+    resources: ApplicationResources,
+) -> knowledge_bases_routes.KnowledgeBasesDependencies:
+    """Compose the knowledge base API over the current stores."""
+    return knowledge_bases_routes.KnowledgeBasesDependencies(
+        store=resources.postgres_db,
+        service=_knowledge_operations(resources),
+        feeds=resources.kb_feeds,
     )
 
 

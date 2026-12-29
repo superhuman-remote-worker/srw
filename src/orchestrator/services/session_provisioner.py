@@ -12,6 +12,7 @@ import asyncio
 import inspect
 import json
 import logging
+import time
 from collections.abc import Callable
 from typing import Any, Optional
 from uuid import uuid4
@@ -32,6 +33,9 @@ from orchestrator.services.session_runtime_admission import (
     same_thread_runtime_authority,
     thread_runtime_authority,
 )
+from orchestrator.services.vm_thread_legacy_absence import (
+    settle_legacy_failed_vm_absence,
+)
 from orchestrator.services.workspace_binding import (
     ensure_virtual_thread_workspace_binding,
 )
@@ -45,6 +49,8 @@ from orchestrator.services.workspace_suspension import (
     WORKSPACE_SNAPSHOT_RESTORE_REQUIRED_KEY,
 )
 from shared.backend_kinds import LITE_BACKENDS, VM_BACKENDS
+from shared.pinned_vm_creation_retirement import legacy_failed_vm_generation
+from shared.vm_disk_unusable import DISK_UNUSABLE
 
 logger = logging.getLogger(__name__)
 
@@ -77,6 +83,12 @@ def _thread_backend(thread: dict) -> Optional[str]:
     return (co.get("workspace") or {}).get("backend")
 
 
+#: Sessions whose VM could not be made: until when the sweep does not ask for the
+#: next one, and how long it waits after that one.
+_vm_pauses: dict[str, tuple[float, float]] = {}
+_FIRST_VM_PAUSE_S, _LONGEST_VM_PAUSE_S = 120.0, 3600.0
+
+
 async def ensure_session_workspace(
     thread_id: str,
     *,
@@ -87,6 +99,7 @@ async def ensure_session_workspace(
     expected_runtime_generation: str | None = None,
     _pinned_runtime_lock_held: bool = False,
     _restore_pod_given_back: bool = False,
+    _by_the_sweep: bool = False,
 ) -> Optional[EnsureResult]:
     """Idempotently drive a session's *container* workspace toward ready.
 
@@ -133,6 +146,7 @@ async def ensure_session_workspace(
                         _workspace_lifecycle_lock_held=(_workspace_lifecycle_lock_held),
                         expected_runtime_generation=expected_runtime_generation,
                         _pinned_runtime_lock_held=True,
+                        _by_the_sweep=_by_the_sweep,
                     )
 
     if thread.get("execution_lane") == "stateless":
@@ -158,11 +172,14 @@ async def ensure_session_workspace(
     # Checked BEFORE the backend arms because an UPGRADED thread still declares
     # its original backend ('virtual'/'sandbox' — the upgrade endpoints never
     # rewrite it), so the declared string cannot be allowed to hide the disk.
-    # Safe from the reconcile sweep: it selects status='active' threads only,
-    # and a suspended thread is 'suspended' — this fires from /prepare
-    # (reconnect) alone. Double-fire converges: restore sets vm.status=
-    # 'restoring' immediately, which this condition excludes.
+    # The reconcile sweep selects status='active' threads only, so a suspended
+    # one gets here from /prepare (reconnect) alone. An active one reads like
+    # this once its last creation is proven to have failed (just below), and
+    # then the sweep asks for its next VM too. Double-fire converges: restore
+    # sets vm.status='restoring' immediately, which this condition excludes.
     vm_ctx = _thread_metadata(thread).get("vm") or {}
+    if vm_ctx.get("status") == "ready":
+        _vm_pauses.pop(thread_id, None)
     if pinned_authority is not None and vm_ctx.get("status") != "ready":
         from orchestrator.services.vm_thread_retained_resume import (
             ensure_retained_thread_vm,
@@ -176,11 +193,42 @@ async def ensure_session_workspace(
         if retained is not None:
             return EnsureResult(EnsureOutcome.PENDING, status="restoring")
 
+    if (
+        pinned_authority is not None
+        and vm_ctx.get("status")
+        in ("failed", "retiring_process_zero", "provisioning", "ssh_unreachable")
+        and vm_ctx.get("error_code") != DISK_UNUSABLE
+        and legacy_failed_vm_generation(vm_ctx) is None
+    ):
+        # The last start on a kept disk failed, or was never finished (it counts
+        # only without any VM, and after a while). Once it is proven to have left
+        # nothing, the record is as before it, and the next one can follow. A
+        # disk that was refused is not asked for again by itself.
+        absence = await settle_legacy_failed_vm_absence(
+            thread,
+            store=db,
+            vm_provisioner=getattr(suspension, "_vm_provisioner", None),
+            logger=logger,
+        )
+        if absence in ("pending", "held"):
+            return EnsureResult(EnsureOutcome.PENDING, status="restoring")
+        if absence == "proven":
+            thread = await db.get_thread(thread_id)
+            vm_ctx = _thread_metadata(thread).get("vm") or {}
+            _, pause = _vm_pauses.get(thread_id, (0.0, 0.0))
+            _vm_pauses[thread_id] = (
+                time.monotonic() + pause,
+                min(2 * pause or _FIRST_VM_PAUSE_S, _LONGEST_VM_PAUSE_S),
+            )
+
     if vm_ctx.get("rootdisk") == "kept" and vm_ctx.get("status") in (
         "suspended",
         "deleted",
         "deleting",
     ):
+        if _by_the_sweep and time.monotonic() < _vm_pauses.get(thread_id, (0.0,))[0]:
+            # The last ones could not be made. A person who opens it asks at once.
+            return EnsureResult(EnsureOutcome.PENDING, status=vm_ctx.get("status"))
         logger.info(
             "session %s has a kept VM rootdisk (vm.status=%s) — restoring the VM",
             thread_id,
@@ -368,6 +416,11 @@ async def _stateless_creation_arguments(
     deadline, or stopped before it was ready, is given back once that Pod is
     retired (the answer then carries :data:`_RESTORE_POD_GIVEN_BACK`, and the
     caller reads the reset record again before it creates).
+
+    A restore that would ask for its Pod in this pass does so only while the
+    claim its files are on is there. Without it nothing is begun: the
+    provisioner records that the volume is gone, and End and Delete need no
+    restore then.
     """
 
     if not requires_runtime_attestation:
@@ -425,6 +478,7 @@ async def _stateless_creation_arguments(
     attempted = marker.get("attempted")
     if not isinstance(generation, str) or type(attempted) is not bool:
         return {"stateless_creation_refused": True}
+    given_back = False
     if (
         marker.get("mode") == "restore"
         and plan.get("state") == "pending"
@@ -437,15 +491,13 @@ async def _stateless_creation_arguments(
             )
             if answer == "given_back":
                 # The refused restore was given back: this pass creates again.
-                return {
-                    "stateless_creation_generation": generation,
-                    "allow_stateless_create": True,
-                }
+                attempted = False
+                given_back = True
             if answer == "waiting":
                 # The cluster refused this restore's Pod: wait out the
                 # refusal's pause without creating or logging on each poll.
                 return {"stateless_creation_refused": True}
-    if marker.get("mode") == "restore":
+    if marker.get("mode") == "restore" and not given_back:
         # A restore's new Pod that did not become ready within the restore
         # start deadline, or stopped before it was ready: published (its
         # record names it) or, once its retirement settled, no longer named
@@ -469,6 +521,15 @@ async def _stateless_creation_arguments(
                 # Its retirement is in flight: nothing re-arms or creates
                 # over that Pod until it settles.
                 return {"stateless_creation_refused": True}
+    if marker.get("mode") == "restore" and attempted is False:
+        released = marker.get("replaces_uid")
+        volume_is_present = getattr(provisioner, "restore_volume_is_present", None)
+        if (
+            isinstance(released, str)
+            and callable(volume_is_present)
+            and not await volume_is_present(WorkspaceOwner.session(thread_id), released)
+        ):
+            return {"stateless_creation_refused": True}
     return {
         "stateless_creation_generation": generation,
         # This is only candidacy. ContainerProvisioner performs the durable
@@ -492,7 +553,11 @@ async def reconcile_session_workspaces(*, db, provisioner, suspension) -> int:
         tid = t["id"] if isinstance(t, dict) else t
         try:
             res = await ensure_session_workspace(
-                str(tid), db=db, provisioner=provisioner, suspension=suspension
+                str(tid),
+                db=db,
+                provisioner=provisioner,
+                suspension=suspension,
+                _by_the_sweep=True,
             )
             if res is not None:
                 ensured += 1

@@ -96,6 +96,15 @@ async def db(pg_dsn):
         )
         await conn.execute(
             """
+            CREATE TABLE IF NOT EXISTS thread_input_deliveries (
+                message_id uuid PRIMARY KEY,
+                admitted_turn_number bigint,
+                source text
+            )
+            """
+        )
+        await conn.execute(
+            """
             CREATE TABLE IF NOT EXISTS completion_effects (
                 producer_kind text NOT NULL,
                 producer_id uuid NOT NULL,
@@ -147,6 +156,7 @@ async def db(pg_dsn):
                 seq bigint NOT NULL,
                 kind text NOT NULL,
                 payload jsonb NOT NULL,
+                created_at timestamptz NOT NULL DEFAULT now(),
                 control_request_id uuid,
                 interrupt_request_id uuid,
                 UNIQUE (thread_id, epoch, seq)
@@ -745,7 +755,7 @@ async def test_effect_retry_rejects_destination_identity_drift(db):
 
 @pytest.mark.asyncio
 async def test_rewind_cannot_tombstone_an_unfinished_effect_source(db):
-    input_id = await _seed_turn_boundary(db, "rewind-effect-boundary", 14)
+    input_id = await _seed_turn_boundary(db, "rewind-effect-boundary", 14, role="human")
     lease = LeaseHandle()
     lease.update(_TID, 17)
     context_token = current_lease.set(lease)

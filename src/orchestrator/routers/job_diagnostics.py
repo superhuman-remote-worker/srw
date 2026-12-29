@@ -9,7 +9,11 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 
-from orchestrator.security.access import require_job_access, require_thread_owner
+from orchestrator.security.access import (
+    require_job_access,
+    require_job_access_or_thread_owner,
+    require_thread_owner,
+)
 from orchestrator.services import job_diagnostics
 
 router = APIRouter()
@@ -135,7 +139,9 @@ async def get_job_llm_requests(
 
     Returns model, timestamp, token usage, tool call names, call_type, and
     iteration for each request. Use the _id with GET /api/requests/{doc_id} to
-    get the full request/response.
+    get the full request/response. A session's requests are listed under its
+    thread ID, for its owner and admins; an access token then also needs
+    ``chat:read``.
 
     Query params:
         call_type: filter by call type; ``all``/omitted returns main +
@@ -143,7 +149,13 @@ async def get_job_llm_requests(
         status: pass ``error`` to return only failed calls (auxiliary failures
             carry ``status="error"``).
     """
-    await dependencies.require_job_access(request, dependencies.store, job_id)
+    await require_job_access_or_thread_owner(
+        request,
+        dependencies.store,
+        job_id,
+        job_gate=dependencies.require_job_access,
+        thread_gate=dependencies.require_thread_owner,
+    )
     return await job_diagnostics.get_job_llm_requests(
         job_id=job_id,
         limit=limit,

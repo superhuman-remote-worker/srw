@@ -13,6 +13,7 @@ Covers the two halves of knowledge-base/knowledge/issues/project_page_open_block
 """
 
 import asyncio
+import gc
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -311,8 +312,10 @@ def _projects_deps():
 @pytest.fixture(autouse=True)
 def _reset_repair_state():
     _repair_state().bg_repair_last.clear()
+    _repair_state().bg_repair_warned.clear()
     yield
     _repair_state().bg_repair_last.clear()
+    _repair_state().bg_repair_warned.clear()
 
 
 async def _drain_repair_tasks():
@@ -522,3 +525,62 @@ class TestGetProjectOffCriticalPath:
         # Background repair did the real resolution and persisted it.
         backend.resolve_user_identity.assert_awaited_once()
         fake_db.merge_user_cloud_identity.assert_awaited()
+
+    @pytest.mark.asyncio
+    async def test_a_cloud_that_is_down_serves_the_fallback_and_warns_once(
+        self, user_a, project_a, fake_db, fake_request, caplog
+    ):
+        """Many default projects opened during one outage: same answer, one
+        warning, and no task error left for asyncio to report."""
+        from orchestrator.routers.projects import get_project
+
+        project_a["is_default"] = True
+        fake_db.get_user_cloud_identity = AsyncMock(return_value={})
+        backend = _fake_backend()
+        backend.resolve_user_identity.side_effect = CloudBackendError(
+            CloudBackendErrorKind.UNAVAILABLE, "connection error", backend=BACKEND_ID
+        )
+        backend.get_default_home_browser_url = MagicMock(
+            return_value="https://cloud/default"
+        )
+        loop = asyncio.get_running_loop()
+        reported: list[dict] = []
+        previous = loop.get_exception_handler()
+        loop.set_exception_handler(lambda _loop, context: reported.append(context))
+
+        try:
+            with (
+                _patch_caller_and_db(user_a, fake_db),
+                patch(
+                    "orchestrator.main.app.state.resources.main_cloud_router"
+                ) as router,
+            ):
+                router.for_project_optional.return_value = backend
+                for owner_id in ("owner-1", "owner-2", "owner-3"):
+                    owner = {
+                        "user_id": owner_id,
+                        "role": "owner",
+                        "email": f"{owner_id}@example.test",
+                    }
+                    fake_db.get_project_members = AsyncMock(return_value=[owner])
+                    result = await get_project(
+                        fake_request,
+                        str(project_a["id"]),
+                        dependencies=_projects_deps(),
+                    )
+                    assert result["cloud_storage_url"] == "https://cloud/default"
+                    # Only waited for: the test must not read the errors itself.
+                    if tasks := set(_repair_state().bg_repair_tasks):
+                        await asyncio.wait(tasks, timeout=10)
+                    del tasks
+                    await asyncio.sleep(0)
+            assert backend.resolve_user_identity.await_count == 3
+            gc.collect()
+            await asyncio.sleep(0)
+        finally:
+            loop.set_exception_handler(previous)
+
+        assert reported == []
+        warnings = [r for r in caplog.records if "connection error" in r.getMessage()]
+        assert len(warnings) == 1
+        assert warnings[0].exc_info is None

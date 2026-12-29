@@ -21,6 +21,19 @@ export interface LiveSession {
   usage_seconds: number;
   from_number: string | null;
   to_number: string | null;
+  /** Where a talk from a page is held; such a talk has no numbers. */
+  place?: string | null;
+  /** Who speaks, by the name it had when the talk began; `id` is null for a
+   *  voice that is not a stored one. Absent or null for an older talk. */
+  voice?: {id: string | null; name: string} | null;
+  /** The backup voice had to speak: `since` when it took over in the talk (null:
+   *  it began), and why the first voice failed. */
+  backup?: {
+    since: string | null;
+    stage: 'stt' | 'llm' | 'tts' | null;
+    reason: string;
+    voice: {id: string | null; name: string} | null;
+  } | null;
 }
 
 export type LiveSessionEventKind =

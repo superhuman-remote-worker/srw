@@ -78,8 +78,13 @@ async def prepared_at_cloud_init_refusal(workspace, store):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("disk", "claim"),
+    # What CDI says of a finished clone, and of one whose volume is gone since.
+    [("Succeeded", "Bound"), ("Succeeded", "Lost"), ("Failed", "Lost")],
+)
 async def test_retained_completed_clone_releases_source_but_keeps_exact_attachment(
-    db, workspace
+    db, workspace, disk, claim
 ):
     ctrl, api, _, payload, service = workspace
     store, row = await bridge(db, workspace[:4])
@@ -98,7 +103,13 @@ async def test_retained_completed_clone_releases_source_but_keeps_exact_attachme
         "metadata": {"resourceVersion": "1"},
         "items": [],
     }
-    await CreationDisposer(ctrl).run(disposition_identity(current))
+    for unfinished in (None, ("Failed", "Pending"), ("Failed", "Bound")):
+        if unfinished:
+            api.objects["DataVolume", root]["status"] = {"phase": unfinished[0]}
+            api.objects["PersistentVolumeClaim", root]["status"] = {
+                "phase": unfinished[1]
+            }
+        await CreationDisposer(ctrl).run(disposition_identity(current))
     assert creation_held(await service.store.get(allocation.name))
     assert (
         "rootdisk"
@@ -110,8 +121,8 @@ async def test_retained_completed_clone_releases_source_but_keeps_exact_attachme
         pins(api.read("DataVolume", source["name"]))[current["request_id"]]["state"]
         == "active"
     )
-    api.objects["DataVolume", root]["status"] = {"phase": "Succeeded"}
-    api.objects["PersistentVolumeClaim", root]["status"] = {"phase": "Bound"}
+    api.objects["DataVolume", root]["status"] = {"phase": disk}
+    api.objects["PersistentVolumeClaim", root]["status"] = {"phase": claim}
     await CreationDisposer(ctrl)._run(disposition_identity(current), {})
     allocation = await service.store.get(allocation.name)
     assert not creation_held(allocation)

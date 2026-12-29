@@ -16,6 +16,7 @@ from orchestrator.schemas.expert_catalog import (
 )
 from orchestrator.services.expert_catalog import ExpertCatalogService
 from orchestrator.services.expert_authoring import (
+    expert_for_reader,
     SKILL_IMPORT_MAX_UPLOAD_BYTES,
     ExpertAuthoringService,
 )
@@ -63,7 +64,11 @@ router = APIRouter()
 
 @router.get("/api/experts")
 async def list_experts(
-    request: Request, type: str | None = None, *, deps: CatalogDeps
+    request: Request,
+    type: str | None = None,
+    driver: Literal["live"] | None = None,
+    *,
+    deps: CatalogDeps,
 ) -> list[dict[str, Any]]:
     """List experts: bundled (disk) + DB rows visible to the caller (owned +
     project-linked + global), each tagged with ``source``. **P4e** — approved
@@ -76,9 +81,13 @@ async def list_experts(
     ``subagent``. Without ``type`` the listing is unchanged: bundled experts
     + DB rows, never the library. A bundled expert's role is inferred from
     its chain root; every entry's ``tags`` includes its role.
+
+    Each row says its ``driver``: ``live`` for a voice of a live job, which no
+    job, chat or project can run on, else null. Voices are listed only with
+    ``?driver=live``, and then nothing else; such a row carries its ``engine``.
     """
     user = await deps.require_approved_user(request)
-    return await deps.catalog.list_experts(type=type, user=user)
+    return await deps.catalog.list_experts(type=type, driver=driver, user=user)
 
 
 @router.post("/api/experts/reload")
@@ -138,8 +147,10 @@ async def create_expert(
     The stored ``tags`` always carry the role (``tags ∪ {expert_type}``, U1)."""
     deps.catalog.require_experts_db()
     user = await deps.require_approved_user(request)
-    return await deps.authoring.create_expert(
-        body=body, user=user, write_policy=deps.write_policy_factory(request)
+    return expert_for_reader(
+        await deps.authoring.create_expert(
+            body=body, user=user, write_policy=deps.write_policy_factory(request)
+        )
     )
 
 
@@ -150,12 +161,13 @@ async def update_expert(
     """Update an owned DB expert (owner or admin). Bundled experts have no row."""
     deps.catalog.require_experts_db()
     user = await deps.require_approved_user(request)
-    return await deps.authoring.update_expert(
+    updated = await deps.authoring.update_expert(
         expert_id=expert_id,
         body=body,
         user=user,
         write_policy=deps.write_policy_factory(request),
     )
+    return expert_for_reader(updated) if updated else updated
 
 
 @router.delete("/api/experts/{expert_id}")
@@ -177,8 +189,12 @@ async def duplicate_expert(
     scholar' (decision 4: copy, not live link)."""
     deps.catalog.require_experts_db()
     user = await deps.require_approved_user(request)
-    return await deps.authoring.duplicate_expert(
-        expert_id=expert_id, user=user, write_policy=deps.write_policy_factory(request)
+    return expert_for_reader(
+        await deps.authoring.duplicate_expert(
+            expert_id=expert_id,
+            user=user,
+            write_policy=deps.write_policy_factory(request),
+        )
     )
 
 
@@ -213,8 +229,10 @@ async def import_expert(
     as create; fork-on-import (name collision -> suffix)."""
     deps.catalog.require_experts_db()
     user = await deps.require_approved_user(request)
-    return await deps.authoring.import_expert(
-        body=body, user=user, write_policy=deps.write_policy_factory(request)
+    return expert_for_reader(
+        await deps.authoring.import_expert(
+            body=body, user=user, write_policy=deps.write_policy_factory(request)
+        )
     )
 
 
@@ -434,15 +452,20 @@ async def import_skill(
 
 @router.get("/api/projects/{project_id}/experts")
 async def list_project_experts(
-    request: Request, project_id: str, *, deps: CatalogDeps
+    request: Request,
+    project_id: str,
+    driver: Literal["live"] | None = None,
+    *,
+    deps: CatalogDeps,
 ) -> list[dict[str, Any]]:
-    """List DB-backed experts linked to a project.
+    """List DB-backed experts linked to a project; its voices with
+    ``?driver=live``.
 
     During the safe migration, an old project's ``experts/`` directory remains
     a read-only fallback when it has no structured links yet.
     """
     await deps.require_project_member(request, project_id)
-    return await deps.catalog.list_project_experts(project_id=project_id)
+    return await deps.catalog.list_project_experts(project_id=project_id, driver=driver)
 
 
 @router.get("/api/projects/{project_id}/experts/{expert_name}")

@@ -200,7 +200,7 @@ codexProxy:
 # until chat, auxiliary, embedding and rerank each have an enabled model and a
 # default, and the embedding model must return 4096-dimensional vectors. One
 # OpenRouter key covers all four (docs/models.md). The seed Job below inserts
-# them at install; set enabled: false to add models in Admin → Models instead.
+# them at install; set enabled: false to add models in Settings → Models instead.
 # Create the key's Secret before installing:
 #   kubectl -n <ns> create secret generic srw-llm-seed \
 #     --from-literal=openrouter_api_key=sk-or-v1-...

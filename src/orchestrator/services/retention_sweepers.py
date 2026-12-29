@@ -10,7 +10,8 @@ waits on.
 
 import asyncio
 import logging
-import os
+
+from orchestrator.services.env_int import env_int
 
 logger = logging.getLogger(__name__)
 
@@ -27,7 +28,7 @@ async def thread_events_prune_sweeper(shutdown_event: asyncio.Event, *, store) -
 
     Best-effort. Survives transient DB errors by logging and continuing.
     """
-    interval_s = int(os.environ.get("THREAD_EVENTS_PRUNE_INTERVAL_S", "300"))
+    interval_s = env_int("THREAD_EVENTS_PRUNE_INTERVAL_S", 300)
     logger.info("Thread-events prune sweeper started (interval=%ds)", interval_s)
     while not shutdown_event.is_set():
         try:
@@ -105,8 +106,8 @@ async def security_events_prune_sweeper(
     is tied to a real account, but retention still caps the worst case.
     Best-effort: survives transient DB errors by logging and continuing.
     """
-    interval_s = int(os.environ.get("SECURITY_EVENTS_PRUNE_INTERVAL_S", "3600"))
-    retention_days = int(os.environ.get("SECURITY_EVENTS_RETENTION_DAYS", "90"))
+    interval_s = env_int("SECURITY_EVENTS_PRUNE_INTERVAL_S", 3600)
+    retention_days = env_int("SECURITY_EVENTS_RETENTION_DAYS", 90)
     logger.info(
         "Security-events prune sweeper started (interval=%ds, retention=%dd)",
         interval_s,
@@ -143,8 +144,8 @@ async def ssh_attachments_prune_sweeper(
     nothing. Best-effort: survives transient DB errors by logging and
     continuing.
     """
-    interval_s = int(os.environ.get("SSH_ATTACHMENTS_PRUNE_INTERVAL_S", "3600"))
-    retention_days = int(os.environ.get("SSH_ATTACHMENTS_RETENTION_DAYS", "90"))
+    interval_s = env_int("SSH_ATTACHMENTS_PRUNE_INTERVAL_S", 3600)
+    retention_days = env_int("SSH_ATTACHMENTS_RETENTION_DAYS", 90)
     logger.info(
         "SSH-attachments prune sweeper started (interval=%ds, retention=%dd)",
         interval_s,

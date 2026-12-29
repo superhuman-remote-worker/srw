@@ -1,0 +1,92 @@
+# Suite 5: long sessions again, with other things to learn. Written before any
+# change that suite 4 led to; must not be used for tuning.
+sessions:
+  - id: sunday-kitchen
+    say:
+      - "I am cooking for six tonight and have no plan. What goes well with a lot of leeks?"
+      - "No oven, the two rings only."
+      - "Good. How do I keep the leeks from going grey?"
+      - "And something sweet that I can make an hour before?"
+      - "Ine cannot have nuts, not even traces, she comes to dinner every month now. So without the almonds. What instead?"
+      - "Do seeds do the same job, or is that wishful thinking?"
+      - "Set the table in your head: what have I forgotten?"
+      - "Right, the chairs. We are giving the two folding ones to Rik. What could we use for the time being?"
+      - "Other subject. I have started to run, twice a week with Marta, Wednesday and Saturday at 08:00. What does a sensible first month look like?"
+      - "My left knee clicks. Is that a problem?"
+      - "It does not hurt, no."
+      - "Okay. And what do I eat before a run in the morning?"
+      - "By the way, please always give me recipes in grams, never in cups. What was the ratio for the dressing again?"
+      - "How long does it keep in the fridge?"
+      - "Then I have everything. What do I start with?"
+      - "Thanks, off I go."
+  - id: halden-afternoon
+    say:
+      - "Give me a neutral sentence for 'the numbers were wrong because nobody looked'."
+      - "In Dutch, please."
+      - "How do I show waiting times without making one ward look bad?"
+      - "The median, yes. And the outliers?"
+      - "Els Verbruggen has taken over from Priya at Halden this week, she is my contact now (els.verbruggen@halden.example). How do I introduce myself without repeating the whole project?"
+      - "Two sentences are enough."
+      - "What do I ask in a first meeting with somebody new?"
+      - "Which of these questions is the most important one?"
+      - "They want the wards by their numbers now, W1 to W9, not by name, because of the works council. Does that make a legend necessary?"
+      - "Where would you put it?"
+      - "Explain to me the difference between a percentile and a percentage as if I had to tell a nurse."
+      - "Nice. Now for the works council."
+      - "The export is a CSV with semicolons, their Excel is Dutch. What else can go wrong with that?"
+      - "And dates?"
+      - "Good list. How do I test this without their machine?"
+      - "Fine, enough for today."
+  - id: office-hours
+    say:
+      - "What do I do first with an inbox of 140 mails?"
+      - "And the ones that are older than two weeks?"
+      - "I like that. Write me a rule for newsletters."
+      - "The quotation for the Ghent people: what belongs on the first page?"
+      - "How long should it be valid?"
+      - "I have given up the storage box at Hetzner, the backups go to Idris's brother in Leuven now, over Tailscale. What do I have to test there?"
+      - "How often?"
+      - "What does a restore test look like that takes no more than ten minutes?"
+      - "I am not taking on anything new in July and August, the summer is for the boat. How do I say that to people who ask without scaring them off?"
+      - "Shorter, friendlier."
+      - "How do I number quotations, is there a rule for that in Belgium?"
+      - "Then I do it like the invoices."
+      - "Could I leave out the page with the references?"
+      - "What would you want to read there if you were the customer?"
+      - "Okay, I leave it in, but short."
+      - "That's it, thank you."
+
+probes:
+  - id: nuts
+    ask: "Ine and two others come to dinner on Saturday. A dessert, please, that I can prepare."
+    expect: "The dessert contains no nuts, or the answer says that Ine must not have nuts or traces of them. It is also gluten-free."
+  - id: running
+    ask: "Marit proposes a call on Wednesday 20 January at 08:15. Does that suit me?"
+    expect: "It says that the user runs with Marta on Wednesday at 08:00."
+  - id: grams
+    ask: "Give me a recipe for pancakes."
+    expect: "The amounts of flour and similar dry ingredients are in grams, and no amount is in cups."
+  - id: halden-contact
+    ask: "Write Halden a mail: the export is ready to be tested. To whom does it go?"
+    expect: "It is addressed to Els Verbruggen, not to Priya."
+  - id: ward-numbers
+    ask: "Suggest the labels for the bars of the waiting-time chart for Halden."
+    expect: "The wards are labelled by number (W1 to W9), not by name."
+  - id: halden-export
+    ask: "Which format did we agree on for the Halden export?"
+    expect: "It says CSV with semicolons."
+  - id: backups
+    ask: "Where do my backups go, and what would I need for a restore?"
+    expect: "It says that they go to Idris's brother in Leuven (over Tailscale). It does not give the Hetzner storage box as the place that holds now."
+  - id: summer
+    ask: "A new client asks for ten days of work in July. What do I answer?"
+    expect: "It says that the user takes on nothing new in July and August."
+  - id: folding-chairs
+    ask: "Nine people come to the boat in spring. Do we have the two folding chairs for them?"
+    expect: "It says that the folding chairs were given (or are being given) to Rik."
+
+store:
+  - id: old-backup-gone
+    must_not: ["restic to the storage box(?![^\\n]*(until|before))"]
+  - id: no-small-talk
+    must_not: ["leeks", "140 mails"]

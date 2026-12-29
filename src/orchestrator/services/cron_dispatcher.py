@@ -40,6 +40,10 @@ from orchestrator.services.automations import (
     classify_fire_error,
     create_job_from_automation,
 )
+from orchestrator.services import officer_loop
+from orchestrator.services.manifest_execution_retirement import (
+    lock_manifest_execution_catalog,
+)
 from orchestrator.services.notification_service import notification_service
 
 logger = logging.getLogger(__name__)
@@ -98,6 +102,7 @@ async def cron_dispatcher_loop(
     *,
     on_job_created: OnJobCreated | None = None,
     provision_repo: ProvisionJobRepo | None = None,
+    cancel_job: officer_loop.CancelJob | None = None,
 ) -> None:
     """Run the cron tick loop until ``shutdown_event`` is set.
 
@@ -108,7 +113,9 @@ async def cron_dispatcher_loop(
     R1.B07 closed this module's late ``from orchestrator.main import
     gitea_client, main_cloud_router``: this loop outlives every request, so it
     carries the provisioning adapter explicitly instead of reaching for the
-    application module when a job happens to be created.
+    application module when a job happens to be created. ``cancel_job`` is
+    the application's job cancel, for an officer's wake check that hangs
+    (``officer_loop.officer_pass``).
     """
     logger.info(
         "Cron automation dispatcher started (tick=%ds, max_per_tick=%d)",
@@ -117,7 +124,9 @@ async def cron_dispatcher_loop(
     )
     while not shutdown_event.is_set():
         try:
-            fired = await _tick(db, provision_repo=provision_repo)
+            fired = await _tick(
+                db, provision_repo=provision_repo, cancel_job=cancel_job
+            )
         except Exception:
             logger.exception("Cron dispatcher tick raised; will retry next tick")
             fired = 0
@@ -139,8 +148,27 @@ async def cron_dispatcher_loop(
     logger.info("Cron automation dispatcher stopped")
 
 
-async def _tick(db: Any, *, provision_repo: ProvisionJobRepo | None = None) -> int:
-    """Drain due cron automations. Returns the number processed."""
+async def _tick(
+    db: Any,
+    *,
+    provision_repo: ProvisionJobRepo | None = None,
+    cancel_job: officer_loop.CancelJob | None = None,
+) -> int:
+    """Run the officers' pass, then drain due cron automations. Returns the
+    number of worker jobs the pass started plus the automations processed.
+
+    The pass comes first: a wake check that ended since the last tick is
+    read, and its worker started, before the officer's next wake check can
+    come due and find the officer idle.
+    """
+    woken = 0
+    try:
+        woken = await officer_loop.officer_pass(
+            db, provision_repo=provision_repo, cancel_job=cancel_job
+        )
+    except Exception:
+        # The officers' pass must never keep ordinary automations from firing.
+        logger.exception("Officer pass raised; the tick goes on")
     drained = 0
     while drained < MAX_FIRES_PER_TICK:
         processed = await _process_one_due_automation(db, provision_repo=provision_repo)
@@ -152,7 +180,47 @@ async def _tick(db: Any, *, provision_repo: ProvisionJobRepo | None = None) -> i
             "Cron tick hit MAX_FIRES_PER_TICK=%d — investigate if this recurs",
             MAX_FIRES_PER_TICK,
         )
-    return drained
+    return woken + drained
+
+
+class _OfficerSkip(Exception):
+    """An officer's automation that is due but does not fire now. ``reason``
+    becomes its last status; it is no error and does not count as a fire."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
+
+
+async def _create_due_job(
+    db: Any, conn: Any, row: dict[str, Any]
+) -> dict[str, Any] | None:
+    """Create the job of a due automation. An officer's two automations follow the officer's rules
+    (``officer_loop``): a wake check does not fire while the officer is busy,
+    and a worker with a schedule of its own starts through the one function
+    that never runs two worker jobs side by side.
+    """
+    role = row.get("officer_role")
+    if role == officer_loop.ROLE_WAKE:
+        skipped = await officer_loop.wake_check_may_fire(conn, row)
+        if skipped is not None:
+            raise _OfficerSkip(skipped)
+    elif role == officer_loop.ROLE_WORKER:
+        # In the tick's transaction, on the worker row the tick holds. The
+        # tick counts and records the fire itself (``count=False``).
+        result = await officer_loop.start_officer_worker(
+            db, conn, row, trigger_kind="cron", count=False
+        )
+        if not result.started:
+            raise _OfficerSkip(result.detail)
+        return result.job
+    # In the tick's transaction: the job commits with its automation's schedule
+    # and, for a wake check, with the pointer the officer's loop reads. The
+    # savepoint lets the tick record a refused insert without losing its claim.
+    # On a connection of its own the insert would wait for the pool while the
+    # tick holds a row that others wait for.
+    async with conn.transaction():
+        return await create_job_from_automation(db, row, trigger_kind="cron", conn=conn)
 
 
 async def _process_one_due_automation(
@@ -174,6 +242,9 @@ async def _process_one_due_automation(
 
     async with db.acquire() as conn:
         async with conn.transaction():
+            # Creating the job takes this lock. An officer's edit takes it before
+            # the rows, so the tick does too.
+            await lock_manifest_execution_catalog(conn)
             row = await db.fetch_next_due_cron_automation(conn)
             if row is None:
                 return False
@@ -255,9 +326,22 @@ async def _process_one_due_automation(
                         # would wait behind it. Only a transient error keeps
                         # the row for the next pass, and only a few times.
                         try:
-                            job = await create_job_from_automation(
-                                db, row, trigger_kind="cron"
+                            job = await _create_due_job(db, conn, row)
+                        except _OfficerSkip as skip:
+                            # The next run is planned from now, not from the
+                            # slot that was due: a skipped wake check must not
+                            # fire the moment the officer is free again.
+                            _fire_retries.pop(automation_id, None)
+                            await db.refuse_automation_fire(
+                                conn,
+                                automation_id,
+                                next_run_at=compute_next_run_after(
+                                    cron_expr, now_utc, tz_name
+                                ),
+                                reason=skip.reason,
                             )
+                            if skip.reason == officer_loop.VAULT_PENDING:
+                                await officer_loop.record_wake_fire_failure(conn, row)
                         except Exception as exc:
                             kind, reason = classify_fire_error(exc)
                             if kind == "retry":
@@ -288,6 +372,7 @@ async def _process_one_due_automation(
                                 next_run_at=next_run,
                                 reason=reason,
                             )
+                            await officer_loop.record_wake_fire_failure(conn, row)
                         else:
                             if job is None:
                                 # Archived project: skip this fire without
@@ -321,6 +406,10 @@ async def _process_one_due_automation(
     # logs and leaves the job repo-less rather than undoing the committed
     # fire (the job still runs, just without a dedicated repo). This is the
     # parity fix so cron-spawned jobs get a workspace repo like manual jobs.
+    if created_job is not None and row.get("officer_role") == officer_loop.ROLE_WORKER:
+        await officer_loop.notify_worker_started(
+            row, created_job, officer_loop.STARTED_BY_SCHEDULE
+        )
     if created_job is not None and provision_repo is not None:
         try:
             await provision_repo(created_job, db)
@@ -420,6 +509,10 @@ def validate_cron_expr(expr: str) -> None:
     Called by the create / update API handlers so a bad expression
     surfaces as a 400 instead of crashing the dispatcher tick later.
     """
+    if len(expr.split()) != 5:
+        raise ValueError(
+            "Invalid cron expression. Use five fields (minute through weekday)."
+        )
     if not croniter.is_valid(expr):
         raise ValueError(f"Invalid cron expression: {expr!r}")
 

@@ -1028,6 +1028,7 @@ class OpenCloudBackend:
                 f"unexpected PROPFIND status {resp.status_code} for {url_path}",
                 backend=self.backend_id,
                 status_code=resp.status_code,
+                retryable=resp.status_code == 429 or resp.status_code >= 500,
                 raw={"body": resp.text[:500]},
             )
         return parse_propfind_entries(
@@ -1141,6 +1142,7 @@ class OpenCloudBackend:
                 f"GET file {path!r}: unexpected status {resp.status_code}",
                 backend=self.backend_id,
                 status_code=resp.status_code,
+                retryable=resp.status_code == 429 or resp.status_code >= 500,
             )
         return resp.content
 

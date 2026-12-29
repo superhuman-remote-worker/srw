@@ -17,8 +17,8 @@ it referenced. A retirement removes all of it:
 4. ``forge_account``: delete the forge account found by subject, with
    ``purge`` (what it owns goes too). The service account and forge admins
    are never deleted.
-5. ``user_row``: delete the user row (``user_memories`` cascades); the cloud
-   root's credential is revoked afterwards.
+5. ``user_row``: delete the user row (``agent_memories`` cascades for their
+   own notes); the cloud root's credential is revoked afterwards.
 6. ``personal_project``: decide the personal project's deletion, which lifts
    the default-project refusal for this reason only, and drive it. The
    project deletion removes the managed repositories (the vault with
@@ -62,8 +62,8 @@ class StepPending(Exception):
 class RetirementDependencies:
     store: Any
     forge: Any
-    #: ``(thread_id, thread, *, permanent, force, ahead_of_permanent_delete)``:
-    #: the thread End flow.
+    #: ``(thread_id, thread, *, permanent, force, ahead_of_permanent_delete,
+    #: leave_another_claim, abandon_uploads)``: the thread End flow.
     end_thread_flow: Callable[..., Awaitable[Any]]
     #: ``(job_id, *, job)``: the job cancel operation.
     cancel_job: Callable[..., Awaitable[Any]]
@@ -153,6 +153,7 @@ async def _end_work(row: dict[str, Any], deps: RetirementDependencies) -> None:
                 thread,
                 permanent=False,
                 force=True,
+                abandon_uploads=True,
                 ahead_of_permanent_delete=True,
             )
         except Exception as exc:  # noqa: BLE001 - checked again below
@@ -178,7 +179,14 @@ async def _delete_sessions(row: dict[str, Any], deps: RetirementDependencies) ->
         if thread is None:
             continue
         try:
-            await deps.end_thread_flow(thread_id, thread, permanent=True, force=True)
+            await deps.end_thread_flow(
+                thread_id,
+                thread,
+                permanent=True,
+                force=True,
+                leave_another_claim=True,
+                abandon_uploads=True,
+            )
         except Exception as exc:  # noqa: BLE001 - checked again below
             deps.log.info("retirement: deleting session %s: %s", thread_id, exc)
     left = await store.retiring_user_thread_ids(user_id, live_only=False)

@@ -16,6 +16,7 @@ from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
 import shared.personal_memory as lines
 from agent.core.context_injection import (
+    AgentMemory,
     ContextSources,
     plan_context_entries,
     scan_presence,
@@ -36,16 +37,21 @@ NOTE = (
 )
 
 
-def plan(messages: List[Any], note: str | None):
+def plan(messages: List[Any], note: str | None, memory: AgentMemory | None = None):
     planned = plan_context_entries(
-        messages, ContextSources(personal_memory=note), model="gpt-4o", max_memories=5
+        messages,
+        ContextSources(personal_memory=note, agent_memory=memory),
+        model="gpt-4o",
+        max_memories=5,
     )
     return [e for e in planned.entries if entry_kind(e) == PERSONAL_MEMORY_KIND]
 
 
-def run(history: List[Any], note: str | None) -> List[Any]:
+def run(
+    history: List[Any], note: str | None, memory: AgentMemory | None = None
+) -> List[Any]:
     """One request build: plan, then append what was planned."""
-    entries = plan(history, note)
+    entries = plan(history, note, memory)
     history.extend(entries)
     return entries
 
@@ -116,6 +122,32 @@ class TestTheRules:
         ]
         assert run(history, saved) == []
 
+    def test_an_officers_save_is_no_change_of_the_users_note(self):
+        """In a talk the memory tools write the officer's file. The next turn
+        must not tell the model that a line left its notes about the user."""
+        history = [user()]
+        run(history, NOTE)
+        history += [
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {"id": "c1", "name": "memory_add", "args": {"text": "Inbox done"}}
+                ],
+            ),
+            ToolMessage(
+                content="Saved. Your notes have 3 of 200 lines.\nAdded:\n- Inbox done (2026-12-27)",
+                tool_call_id="c1",
+            ),
+            user(),
+        ]
+        assert run(history, NOTE, AgentMemory(name="north", content="")) == []
+        # The user's own page can still change the note during the talk.
+        changed = NOTE + "- Prefers tabs (2026-12-27)\n"
+        (diff,) = run(history, changed, AgentMemory(name="north", content=""))
+        assert entry_body(diff) == (
+            "Your notes about this user changed:\nAdded:\n- Prefers tabs (2026-12-27)"
+        )
+
     def test_a_save_by_another_session_is_restated(self):
         history = [user()]
         run(history, NOTE)
@@ -150,7 +182,7 @@ class TestTheRules:
         ]
         assert refreshed
         presence = scan_presence(history)
-        assert presence.personal_memory_lines == [note.strip()]
+        assert presence.personal_memory.lines == [note.strip()]
 
     def test_an_over_cap_note_is_cut_in_the_entry_with_a_notice(self, monkeypatch):
         monkeypatch.setattr(lines, "MAX_LINES", 2)
@@ -187,8 +219,8 @@ class TestPersistence:
             for m in history
         ]
         assert (
-            scan_presence(restored).personal_memory_lines
-            == scan_presence(history).personal_memory_lines
+            scan_presence(restored).personal_memory.lines
+            == scan_presence(history).personal_memory.lines
         )
         restored.append(user())
         assert plan(restored, changed) == []
@@ -209,11 +241,12 @@ class TestTheSessionLoop:
 
         reads: List[int] = []
 
-        async def read(_context, *, timeout=5.0):
+        async def read(_context, *, own, timeout=5.0):
+            assert own is True
             reads.append(1)
-            return NOTE
+            return None, NOTE
 
-        monkeypatch.setattr("agent.tools.personal_memory.read_personal_memory", read)
+        monkeypatch.setattr("agent.tools.run_memory.read_run_memories", read)
         monkeypatch.setattr(
             harness,
             "SESSION_TOOLS",
@@ -271,10 +304,10 @@ class TestTheSessionLoop:
         from tests import _prompt_cache_prefix_harness as harness
         from tests import test_session_restore_round_trip as round_trip
 
-        async def read(_context, *, timeout=5.0):
+        async def read(*_args, **_kwargs):
             raise AssertionError("read without the grant")
 
-        monkeypatch.setattr("agent.tools.personal_memory.read_personal_memory", read)
+        monkeypatch.setattr("agent.tools.run_memory.read_memory_body", read)
         family = harness.FAMILIES["openai-chat"]
         captured = await round_trip._run_session(
             family,

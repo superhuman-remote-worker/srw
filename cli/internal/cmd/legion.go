@@ -56,10 +56,19 @@ type legionCentury struct {
 	ProjectName *string     `json:"project_name"`
 	OwnerName   *string     `json:"owner_name"`
 	Officer     *legionDot  `json:"officer"`
+	Officers    []legionDot `json:"officers"`
 	Units       []legionDot `json:"units"`
 	More        struct {
 		Count int `json:"count"`
 	} `json:"more"`
+}
+
+// A server can return a commissioned session alongside the named officers.
+func (c legionCentury) officerDots() []legionDot {
+	if c.Officer == nil {
+		return c.Officers
+	}
+	return append([]legionDot{*c.Officer}, c.Officers...)
 }
 
 // legionDot is what a unit's or an officer's dot shows: its state and its
@@ -94,10 +103,10 @@ func (a *App) legionCommand() *cobra.Command {
 	command := &cobra.Command{
 		Use:   "legion",
 		Short: "Show your jobs, automations and sessions as dots, one block per project",
-		Long: "Show your legion, as the Cockpit does: one block per project, its officer alone\n" +
-			"in a first row, then one dot per job, automation or session in the colour of\n" +
+		Long: "Show your legion, as the Cockpit does: one block per project, its officers\n" +
+			"first, then one dot per job, automation or session in the colour of\n" +
 			"its model. A ringed dot (⊙) is working or waiting for you. A block shows at\n" +
-			"most 13 dots; +N counts the rest. The legend names the models with the dots\n" +
+			"most 13 unit dots. +N counts the rest. The legend names the models with the dots\n" +
 			"of each, and counts all units by state.\n\n" +
 			"Models can share a colour (a maker's, the same default pick, or an admin's\n" +
 			"choice); the legend names every model of a colour. Without colour (NO_COLOR,\n" +
@@ -350,8 +359,8 @@ func legendEntries(read legionRead) ([]*legendEntry, func(*string) *legendEntry)
 		add(&id)
 	}
 	for _, century := range read.Centuries {
-		if century.Officer != nil {
-			add(century.Officer.Model)
+		for _, officer := range century.officerDots() {
+			add(officer.Model)
 		}
 		for _, unit := range century.Units {
 			add(unit.Model)
@@ -384,8 +393,8 @@ func legendEntries(read legionRead) ([]*legendEntry, func(*string) *legendEntry)
 		return byID[*model]
 	}
 	for _, century := range read.Centuries {
-		if century.Officer != nil {
-			entryOf(century.Officer.Model).dots++
+		for _, officer := range century.officerDots() {
+			entryOf(officer.Model).dots++
 		}
 		for _, unit := range century.Units {
 			entryOf(unit.Model).dots++
@@ -443,22 +452,26 @@ func legionGrid(read legionRead, style legionStyle, mark func(legionDot) (string
 			}
 		}
 		lines = append(lines, plainLine(cut(name, nameColumns)))
-		if century.Officer != nil {
-			var officer lineBuilder
-			lines = append(lines, officer.painted(mark(*century.Officer)).line())
-		}
 		var row *lineBuilder
-		for position, unit := range century.Units {
-			if position%perRow == 0 {
-				if row != nil {
-					lines = append(lines, row.line())
+		draw := func(dots []legionDot) {
+			for position, unit := range dots {
+				if position%perRow == 0 {
+					if row != nil {
+						lines = append(lines, row.line())
+					}
+					row = &lineBuilder{}
+				} else {
+					row.plain(" ")
 				}
-				row = &lineBuilder{}
-			} else {
-				row.plain(" ")
+				row.painted(mark(unit))
 			}
-			row.painted(mark(unit))
 		}
+		draw(century.officerDots())
+		if row != nil {
+			lines = append(lines, row.line())
+			row = nil
+		}
+		draw(century.Units)
 		if century.More.Count > 0 {
 			more := "+" + strconv.Itoa(century.More.Count)
 			switch {
@@ -541,7 +554,7 @@ func legionLegend(read legionRead, entries []*legendEntry, style legionStyle, le
 	for _, each := range models {
 		legend = append(legend, layout(each))
 	}
-	legend = append(legend, fit(ring), fit("Alone in a block's first row: the officer"), textLine{}, fit("Units by state"))
+	legend = append(legend, fit(ring), fit("Officers appear above the other dots"), textLine{}, fit("Units by state"))
 	for _, each := range states {
 		legend = append(legend, layout(each))
 	}

@@ -9,5 +9,5 @@
     "scripts/lock_dependencies.py": "c3b0733a66f018d7c92ee92f362dd49bc09300312b9f4dfef1c085c32bb8fba7",
     "src/vm_controller/requirements.txt": "685e36be6d864031dfa058a10b56bbef27fbe68a93cb31e03933a0a8ed6bb278"
   },
-  "lock_sha256": "cc6e7291f23d599c559e1a957497d377d2c7980381aa15f9c2a28f6b31ecb66a"
+  "lock_sha256": "400ba4b873deccfa44030dd4214d5ced76490c99422752ff806aee978580bf52"
 }

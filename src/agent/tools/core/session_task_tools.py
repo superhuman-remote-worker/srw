@@ -1,6 +1,5 @@
-"""Session task tools for persistent interactive agents.
+"""The agent's own task list, in a session and in a job.
 
-Provides lightweight task tracking during interactive sessions.
 Unlike the phase-based todo tools, these have no phase coupling,
 no minimum/maximum constraints, and no archiving.
 """
@@ -25,7 +24,7 @@ def get_session_task_metadata() -> Dict[str, Dict[str, Any]]:
 
 
 def create_session_task_tools(context: ToolContext) -> List[Any]:
-    """Create session task tools with injected context."""
+    """Create the task list tools with injected context."""
     task_mgr = context.session_task_manager
     if not task_mgr:
         raise ValueError("ToolContext must have a session_task_manager for task tools")
@@ -34,10 +33,10 @@ def create_session_task_tools(context: ToolContext) -> List[Any]:
     async def task_add(
         description: str, priority: Literal["high", "medium", "low"] = "medium"
     ) -> str:
-        """Add a task to track during this session.
+        """Add a task to your task list.
 
         Use this to organize your work into discrete steps the user can
-        follow. Tasks appear in the UI as a checklist.
+        follow. The list appears in the UI as a checklist.
 
         Args:
             description: What needs to be done (e.g., "Refactor auth middleware")
@@ -58,7 +57,7 @@ def create_session_task_tools(context: ToolContext) -> List[Any]:
 
     @tool
     async def task_complete(task_id: str, notes: str = "") -> str:
-        """Mark a session task as completed.
+        """Mark a task on your list as completed.
 
         Args:
             task_id: The task ID (e.g., "task_1")
@@ -74,7 +73,7 @@ def create_session_task_tools(context: ToolContext) -> List[Any]:
 
     @tool
     async def task_list() -> str:
-        """List all session tasks with their status.
+        """List all your tasks with their status.
 
         Returns:
             Formatted task list showing pending, in-progress, and completed items.

@@ -466,12 +466,13 @@ async def test_retired_successor_preflight_keeps_disk_proof_and_boot_history(db,
         )
     request, fresh = candidate(job)
     store = VMCreationPreflightStore(db)
-    if proof != "valid":
+    if proof not in {"valid", "purged_disk"}:
         with pytest.raises(VMCreationRetryConflict):
             await store.begin(job_id=str(job), request=request, fresh_context=fresh)
         return
     value = await store.begin(job_id=str(job), request=request, fresh_context=fresh)
-    assert value["expected_pvc_uid"] == pvc_uid
+    # A completed delete of exactly that disk proves that there is none to keep.
+    assert value["expected_pvc_uid"] == (None if proof == "purged_disk" else pvc_uid)
     async with db.acquire() as conn:
         context = json.loads(
             await conn.fetchval("SELECT context FROM jobs WHERE id=$1", job)

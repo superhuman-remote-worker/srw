@@ -374,9 +374,9 @@ async def handle_interrupt(
 async def handle_approve(request: Request, ports: SessionHttpPorts) -> JSONResponse:
     """Resolve a pending permission gate by UPDATEing the
     thread_permission_requests row. Body: {decision: approve|deny,
-    approval_id?}. If approval_id is omitted, the most-recent-pending
-    row for this thread is resolved (legacy single-pending-at-a-time
-    contract). The DB trigger emits NOTIFY → agent's permission_check
+    approval_id?}. If approval_id is omitted, the thread's pending row is
+    resolved when it is the only one; with several the answer is 404 and
+    nothing is decided. The DB trigger emits NOTIFY → agent's permission_check
     wakes up."""
     runtime = ports.runtime
     if runtime.stateless_mode():

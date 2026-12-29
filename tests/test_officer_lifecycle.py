@@ -63,8 +63,6 @@ from orchestrator.services.officer_post_views import (
 from orchestrator.services.persistent_recycler import PersistentRecycleResult
 from tests._route_inventory import mounted_routes
 from orchestrator.application import controls as controls_composition
-from orchestrator.application import sessions as sessions_composition
-from orchestrator.application.resources import bound
 from orchestrator.services import officer_conference as officer_conference_module
 from orchestrator.services import (
     officer_post_lifecycle as officer_post_lifecycle_module,
@@ -74,7 +72,6 @@ from orchestrator.services import (
 )
 from orchestrator.services import pinned_retirement as pinned_retirement_module
 from orchestrator.services import session_wake as session_wake_module
-from orchestrator.services import thread_admission as thread_admission_module
 from orchestrator.services import thread_retirement as thread_retirement_module
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -515,12 +512,7 @@ def db(monkeypatch):
 
 @pytest.fixture
 def deps(db) -> OfficerPostLifecycleDependencies:
-    """The Post's lifecycle collaborators, taken explicitly. Every field is
-    bound to what ``main._officer_post_lifecycle_dependencies()`` binds, so an
-    unsteered test runs the same collaborator the application does; a test
-    steers ``create_thread`` / ``end_thread_flow`` / the recycler / the release
-    fence HERE, because rebinding them on ``orchestrator.main`` no longer
-    reaches the operation."""
+    """Construct the same controls as the application."""
     return OfficerPostLifecycleDependencies(
         store=db,
         persistent_provisioner=persistent_provisioner_module.persistent_provisioner,
@@ -532,11 +524,6 @@ def deps(db) -> OfficerPostLifecycleDependencies:
         ),
         kick_officer_event_drain=session_wake_module.kick_event_drain,
         deliver_officer_note=session_wake_module.deliver_officer_note,
-        create_thread=bound(
-            thread_admission_module.create_thread,
-            sessions_composition.thread_admission_dependencies,
-            orch_main.app.state.resources,
-        ),
         end_thread_flow=controls_composition.thread_retirement_operations(
             orch_main.app.state.resources
         ).end_thread_flow,
@@ -951,17 +938,12 @@ class TestPatchEndpoint:
 
 
 class TestCommissionCapabilityGate:
-    """Commissioning is gated on the `unattended_operations` capability grant
-    (knowledge-history/done/unattended_operations_grant.md). The config PDP refuses
-    `officer.enabled` downstream too, but only after the kit has been written —
-    so the point of this gate is that it fires FIRST and touches nothing."""
+    """Check grants before giving the migration response. Neither path writes."""
 
     @pytest.mark.asyncio
     async def test_missing_grant_403s_before_anything_mutates(
         self, db, as_project_admin, quiet_side_channels, req, deps
     ):
-        create = AsyncMock()
-        deps.create_thread = create
         db.user_can_run_unattended_operations = AsyncMock(return_value=False)
 
         with pytest.raises(HTTPException) as exc:
@@ -969,7 +951,6 @@ class TestCommissionCapabilityGate:
 
         assert exc.value.status_code == 403
         assert "unattended_operations" in str(exc.value.detail)
-        create.assert_not_awaited()
         db.update_project_officer_post.assert_not_awaited()
         db.merge_project_officer_config.assert_not_awaited()
 
@@ -980,7 +961,6 @@ class TestCommissionCapabilityGate:
         """Project scope is the axis an operator most wants ("this team may run
         officers, that one may not"), so the project id must reach the read —
         dropping it would silently reduce the key to a user-only capability."""
-        deps.create_thread = AsyncMock()
         db.user_can_run_unattended_operations = AsyncMock(return_value=False)
 
         with pytest.raises(HTTPException):
@@ -990,398 +970,22 @@ class TestCommissionCapabilityGate:
         assert project_id == PROJECT_ID
 
 
-class TestCommissionEndpoint:
+class TestRetiredCommission:
     @pytest.mark.asyncio
-    async def test_dark_release_gate_refuses_commission_true_without_mutation(
-        self, db, as_project_admin, quiet_side_channels, req, deps
+    @pytest.mark.parametrize(
+        "body", [None, {"auto_pull": True}, {"brain": {"model": "old"}}]
+    )
+    async def test_no_new_commission_or_write(
+        self, db, as_project_admin, quiet_side_channels, req, body
     ):
-        deps.policy.auto_pull_release_enabled = lambda: False
-        create = AsyncMock()
-        deps.create_thread = create
+        db.user_can_run_unattended_operations = AsyncMock(return_value=True)
         with pytest.raises(HTTPException) as exc:
-            await commission_project_officer(req, PROJECT_ID, {"auto_pull": True})
-        assert exc.value.status_code == 409
-        create.assert_not_awaited()
+            await commission_project_officer(req, PROJECT_ID, body)
+        assert exc.value.status_code == 410
+        assert "Officers" in str(exc.value.detail)
         db.get_or_create_project_officer.assert_not_awaited()
         db.update_project_officer_post.assert_not_awaited()
-
-    @pytest.mark.asyncio
-    async def test_dark_release_gate_refuses_recommission_of_standing_true(
-        self, db, as_project_admin, quiet_side_channels, req, deps
-    ):
-        deps.policy.auto_pull_release_enabled = lambda: False
-        create = AsyncMock()
-        deps.create_thread = create
-        db.get_or_create_project_officer = AsyncMock(
-            return_value=_post_row(config_override={"officer": {"auto_pull": True}})
-        )
-        with pytest.raises(HTTPException) as exc:
-            await commission_project_officer(req, PROJECT_ID, None)
-        assert exc.value.status_code == 409
-        create.assert_not_awaited()
-        db.update_project_officer_post.assert_not_awaited()
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize("legacy_true", ["true", "True", 1])
-    async def test_dark_release_gate_refuses_legacy_truthy_recommission(
-        self, db, as_project_admin, quiet_side_channels, legacy_true, req, deps
-    ):
-        deps.policy.auto_pull_release_enabled = lambda: False
-        create = AsyncMock()
-        deps.create_thread = create
-        db.get_or_create_project_officer = AsyncMock(
-            return_value=_post_row(
-                config_override={"officer": {"auto_pull": legacy_true}}
-            )
-        )
-        with pytest.raises(HTTPException) as exc:
-            await commission_project_officer(req, PROJECT_ID, None)
-        assert exc.value.status_code == 409
-        create.assert_not_awaited()
-
-    @pytest.mark.asyncio
-    async def test_standing_officer_409s_before_any_create(
-        self, db, as_project_admin, quiet_side_channels, req, deps
-    ):
-        create = AsyncMock()
-        deps.create_thread = create
-        db.get_officer_thread_for_project = AsyncMock(return_value=_officer_thread())
-        with pytest.raises(HTTPException) as exc:
-            await commission_project_officer(req, PROJECT_ID, None)
-        assert exc.value.status_code == 409
-        create.assert_not_awaited()
-
-    @pytest.mark.asyncio
-    async def test_released_commission_carries_auto_pull_and_spend_layers(
-        self, db, as_project_admin, quiet_side_channels, req, deps
-    ):
-        deps.policy.auto_pull_release_enabled = lambda: True
-        new_tid = str(uuid4())
-
-        async def create_with_continuity(create_request, _request):
-            create_request._officer_commission_result = {
-                "brief_enqueued": True,
-                "while_vacant": [],
-                "while_vacant_dropped": 0,
-                "state_restored": False,
-            }
-            return {"thread_id": new_tid, "status": "created"}
-
-        create = AsyncMock(side_effect=create_with_continuity)
-        deps.create_thread = create
-        original = _post_row(config_override={"officer": {}})
-        commissioned_config = {
-            "officer": {
-                "auto_pull": True,
-                "worker_spend_ceiling_daily": 20.0,
-                "slots": {
-                    "research": {
-                        "count": 1,
-                        "category": "researcher",
-                        "spend_ceiling_daily": 8.5,
-                    }
-                },
-            }
-        }
-        updated = _post_row(config_override=commissioned_config)
-        db.get_or_create_project_officer = AsyncMock(return_value=original)
-        db.update_project_officer_post = AsyncMock(
-            return_value={
-                "post": updated,
-                "thread": None,
-                "applied_to_thread": False,
-            }
-        )
-
-        await commission_project_officer(
-            req,
-            PROJECT_ID,
-            {
-                "auto_pull": True,
-                "worker_spend_ceiling_daily": 20,
-                "slots": {
-                    "research": {
-                        "count": 1,
-                        "category": "researcher",
-                        "spend_ceiling_daily": 8.5,
-                    }
-                },
-            },
-        )
-
-        db.update_project_officer_post.assert_awaited_once_with(
-            PROJECT_ID,
-            config_updates=commissioned_config,
-            communication_policy_patch=None,
-            expected_vacant_updated_at=original["updated_at"],
-        )
-        create_request = create.await_args.args[0]
-        officer = create_request.config_override["officer"]
-        assert "auto_pull" not in officer
-        assert "worker_spend_ceiling_daily" not in officer
-        assert "slots" not in officer
-        assert create_request._officer_post_config_snapshot == commissioned_config
-
-    @pytest.mark.asyncio
-    async def test_bad_kit_400s_before_any_create(
-        self, db, as_project_admin, quiet_side_channels, req, deps
-    ):
-        create = AsyncMock()
-        deps.create_thread = create
-        with pytest.raises(HTTPException) as exc:
-            await commission_project_officer(
-                req, PROJECT_ID, {"slots": {"line": {"count": "many"}}}
-            )
-        assert exc.value.status_code == 400
-        create.assert_not_awaited()
         db.merge_project_officer_config.assert_not_awaited()
-
-    @pytest.mark.asyncio
-    async def test_commission_goes_through_the_funnel_with_the_rows_kit(
-        self, db, as_project_admin, quiet_side_channels, req, deps
-    ):
-        new_tid = str(uuid4())
-        continuity = {
-            "brief_enqueued": True,
-            "while_vacant": [{"job_id": "j1", "status": "completed"}],
-            "while_vacant_dropped": 2,
-            "state_restored": True,
-            "payload": {"vacant_since": "2026-08-10T00:00:00+00:00"},
-        }
-
-        async def create_with_continuity(create_request, _request):
-            create_request._officer_commission_result = continuity
-            return {"thread_id": new_tid, "status": "created"}
-
-        create = AsyncMock(side_effect=create_with_continuity)
-        deps.create_thread = create
-        row = _post_row(
-            config_override={
-                "officer": {
-                    "enabled": True,
-                    "conference": False,
-                    "slots": {"line": {"count": 2}},
-                    "sleep_min_minutes": 5,
-                },
-                "llm": {"model": "MiniMax-M3", "reasoning_level": "high"},
-                "workspace": {"backend": "sandbox"},
-                "interactive": {"permission_mode": "autonomous"},
-            },
-            state={"sitrep_fingerprints": {"j": "fp"}, "while_vacant": [{"x": 1}]},
-            incarnations=[
-                {
-                    "thread_id": str(uuid4()),
-                    "decommissioned_at": "2026-08-10T00:00:00+00:00",
-                }
-            ],
-        )
-        db.get_or_create_project_officer = AsyncMock(return_value=row)
-        db.update_project_officer_post = AsyncMock(
-            return_value={"post": row, "thread": None, "applied_to_thread": False}
-        )
-        db.get_project_officer = AsyncMock(return_value=row)
-        db.drain_project_officer_while_vacant = AsyncMock(
-            return_value={
-                "entries": [{"job_id": "j1", "status": "completed"}],
-                "dropped": 2,
-            }
-        )
-
-        body = {"max_actions_per_wake": 4}
-        out = await commission_project_officer(req, PROJECT_ID, body)
-
-        # Body validated + merged into the row under the post lock FIRST.
-        db.update_project_officer_post.assert_awaited_once_with(
-            PROJECT_ID,
-            config_updates={"officer": {"max_actions_per_wake": 4}},
-            communication_policy_patch=None,
-            expected_vacant_updated_at=row["updated_at"],
-        )
-        # One funnel: the create-thread endpoint, with the row's kit.
-        create_request = create.await_args.args[0]
-        assert create_request.project_id == PROJECT_ID
-        assert create_request.title == "Centurion — Throwaway"
-        assert create_request.model == "MiniMax-M3"
-        assert create_request.reasoning_level == "high"
-        assert create_request.permission_mode == "autonomous"
-        # The expert IS the job surface. Without an explicit config_name the
-        # request falls to session_base and the officer boots with NO
-        # job_control plane — he cannot dispatch, steer, approve or read
-        # evidence. Found live on the Resavio change of command 2026-08-15:
-        # the endpoint-commissioned officer had 34 tools, none of which could
-        # create a job.
-        assert create_request.config_name == "centurion"
-        # An officer is headless: a supervised gate can never be answered, so
-        # every tool call parks the turn and he executes nothing at all. The
-        # row pinned "autonomous" here, so it travels; the absent case is
-        # covered by test_headless_officer_defaults_to_autonomous below.
-        officer_frag = create_request.config_override["officer"]
-        assert officer_frag["enabled"] is True
-        assert "conference" not in officer_frag
-        assert "slots" not in officer_frag
-        assert create_request._officer_post_config_snapshot["officer"]["slots"][
-            "line"
-        ] == {"count": 2}
-        assert create_request.config_override["workspace"] == {"backend": "sandbox"}
-
-        # Continuity was already restored/drained/enqueued inside registration's
-        # post-locked transaction. The endpoint performs no split follow-up writes.
-        assert create_request._officer_commission_result == continuity
-        db.merge_thread_officer_state.assert_not_awaited()
-        db.drain_project_officer_while_vacant.assert_not_awaited()
-        db.enqueue_session_wake_event.assert_not_awaited()
-        db.confirm_project_officer_incarnation.assert_awaited_once_with(
-            PROJECT_ID, new_tid
-        )
-        assert out["status"] == "commissioned"
-        assert out["thread_id"] == new_tid
-        assert out["brief_enqueued"] is True
-        assert out["while_vacant"] == 1
-
-    @pytest.mark.asyncio
-    async def test_headless_officer_defaults_to_autonomous(
-        self, db, as_project_admin, quiet_side_channels, req, deps
-    ):
-        """A post that pins no permission mode must NOT inherit the create
-        endpoint's ``supervised`` default.
-
-        An officer runs headless — there is no session in which a human could
-        answer a permission prompt — so a supervised gate parks every turn on
-        its first tool call and strips the rest as orphans. He then cycles
-        forever executing nothing: no reads, no dispatches, no sleep filed,
-        empty assistant text, zero tool results. Observed live on the Resavio
-        change of command 2026-08-15, where it read as a model defect rather
-        than a config one. An explicitly pinned mode still wins.
-        """
-        new_tid = str(uuid4())
-
-        async def create_with_continuity(create_request, _request):
-            create_request._officer_commission_result = {
-                "brief_enqueued": True,
-                "while_vacant": [],
-                "while_vacant_dropped": 0,
-                "state_restored": False,
-            }
-            return {"thread_id": new_tid, "status": "created"}
-
-        create = AsyncMock(side_effect=create_with_continuity)
-        deps.create_thread = create
-        # No "interactive" block at all — the shape a fresh post has.
-        row = _post_row(config_override={"officer": {"enabled": True}})
-        db.get_or_create_project_officer = AsyncMock(return_value=row)
-        db.update_project_officer_post = AsyncMock(
-            return_value={"post": row, "thread": None, "applied_to_thread": False}
-        )
-        db.get_project_officer = AsyncMock(return_value=row)
-
-        await commission_project_officer(req, PROJECT_ID, None)
-
-        create_request = create.await_args.args[0]
-        assert create_request.permission_mode == "autonomous"
-        assert create_request.config_name == "centurion"
-
-    @pytest.mark.asyncio
-    async def test_commission_asks_the_funnel_for_connector_defaults(
-        self, db, as_project_admin, quiet_side_channels, req, deps
-    ):
-        """The third field this endpoint forgot, after config_name and
-        permission_mode.
-
-        It hand-builds the funnel request, so anything the cockpit supplies and
-        this call site does not is silently absent. Without the flag the post
-        falls to ``omitted_compat`` and persists ``datasource_ids: []`` — and an
-        empty list is authoritative on the inheritance path, so it is not a
-        blank to be filled in later but a standing instruction to attach
-        nothing. Found live on Better Resavio 2026-08-15: the officer's workers
-        came up with no repository checkout and he idled a whole watch.
-        """
-        new_tid = str(uuid4())
-
-        async def create_with_continuity(create_request, _request):
-            create_request._officer_commission_result = {
-                "brief_enqueued": True,
-                "while_vacant": [],
-                "while_vacant_dropped": 0,
-                "state_restored": False,
-            }
-            return {"thread_id": new_tid, "status": "created"}
-
-        create = AsyncMock(side_effect=create_with_continuity)
-        deps.create_thread = create
-        row = _post_row(config_override={"officer": {"enabled": True}})
-        db.get_or_create_project_officer = AsyncMock(return_value=row)
-        db.update_project_officer_post = AsyncMock(
-            return_value={"post": row, "thread": None, "applied_to_thread": False}
-        )
-        db.get_project_officer = AsyncMock(return_value=row)
-
-        await commission_project_officer(req, PROJECT_ID, None)
-
-        create_request = create.await_args.args[0]
-        assert create_request.use_datasource_defaults is True
-        assert "datasource_ids" not in create_request.model_fields_set
-
-    @pytest.mark.asyncio
-    async def test_cleared_row_fields_do_not_travel_to_the_funnel(
-        self, db, as_project_admin, quiet_side_channels, req, deps
-    ):
-        """After a PATCH null-clear the row carries JSON nulls; commission
-        must drop them — the funnel spells 'default' by omission, and its
-        validator 400s on null ints/slots."""
-        new_tid = str(uuid4())
-
-        async def create_with_continuity(create_request, _request):
-            create_request._officer_commission_result = {
-                "brief_enqueued": True,
-                "while_vacant": [],
-                "while_vacant_dropped": 0,
-                "state_restored": False,
-            }
-            return {"thread_id": new_tid, "status": "created"}
-
-        create = AsyncMock(side_effect=create_with_continuity)
-        deps.create_thread = create
-        row = _post_row(
-            config_override={
-                "officer": {
-                    "enabled": True,
-                    "slots": None,
-                    "daily_token_ceiling": None,
-                    "max_actions_per_wake": 2,
-                },
-                "llm": {"model": None, "reasoning_level": None},
-            }
-        )
-        db.get_or_create_project_officer = AsyncMock(return_value=row)
-        db.get_project_officer = AsyncMock(return_value=row)
-        db.update_project_officer_post = AsyncMock(
-            return_value={"post": row, "thread": None, "applied_to_thread": False}
-        )
-
-        await commission_project_officer(req, PROJECT_ID, None)
-
-        create_request = create.await_args.args[0]
-        officer_frag = create_request.config_override["officer"]
-        assert "slots" not in officer_frag
-        assert "daily_token_ceiling" not in officer_frag
-        assert officer_frag["max_actions_per_wake"] == 2
-        assert officer_frag["enabled"] is True
-        assert create_request.model is None
-        assert create_request.reasoning_level is None
-
-    @pytest.mark.asyncio
-    async def test_funnel_409_propagates(
-        self, db, as_project_admin, quiet_side_channels, req, deps
-    ):
-        """The registration claim inside the funnel is the rival authority —
-        commission inherits its 409 instead of double-claiming."""
-        create = AsyncMock(
-            side_effect=HTTPException(status_code=409, detail="already commissioned")
-        )
-        deps.create_thread = create
-        with pytest.raises(HTTPException) as exc:
-            await commission_project_officer(req, PROJECT_ID, None)
-        assert exc.value.status_code == 409
         db.enqueue_session_wake_event.assert_not_awaited()
 
 
@@ -1693,11 +1297,6 @@ class TestEndThreadReroute:
             AsyncMock(return_value=False),
         )
         monkeypatch.setattr(
-            thread_retirement_module,
-            "release_thread_resources",
-            AsyncMock(),
-        )
-        monkeypatch.setattr(
             officer_conference_module, "conclude_conference_if_any", AsyncMock()
         )
         db.get_project_officer = AsyncMock(return_value=_post_row(thread_id=THREAD_ID))
@@ -1758,11 +1357,6 @@ class TestEndThreadReroute:
             AsyncMock(return_value=False),
         )
         monkeypatch.setattr(
-            thread_retirement_module,
-            "release_thread_resources",
-            AsyncMock(),
-        )
-        monkeypatch.setattr(
             officer_conference_module, "conclude_conference_if_any", AsyncMock()
         )
         monkeypatch.setattr(
@@ -1779,6 +1373,76 @@ class TestEndThreadReroute:
             ).end_thread_flow(THREAD_ID, thread, permanent=False, force=False)
         db.end_thread.assert_not_awaited()
         db.settle_pinned_thread_retirement.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("jobs_run", (True, False))
+    async def test_a_delete_asks_for_the_jobs_and_the_files_at_once(
+        self, db, monkeypatch, jobs_run
+    ):
+        """The yes to the files is a force, and that does not ask for the jobs."""
+        job = {"job_id": "j1", "status": "processing", "slot": "line", "title": "x"}
+        db.officer_jobs_in_flight = AsyncMock(return_value=[job] if jobs_run else [])
+        monkeypatch.setattr(
+            thread_retirement_module,
+            "thread_turn_in_flight",
+            AsyncMock(return_value=False),
+        )
+        place = "~/unsent-cloud-files/old-20261225T010000Z"
+        files = {"folder": "old", "count": 1, "files": ["a.odt"], "kept_in": place}
+        thread = _officer_thread(execution_lane="pinned")
+        thread["metadata"]["cloud_uploads_lost"] = {"folders": [files]}
+        db.get_thread = AsyncMock(return_value=thread)
+        delete = controls_composition.thread_retirement_operations(
+            orch_main.app.state.resources
+        ).end_thread_flow
+
+        if jobs_run:
+            assert await delete(THREAD_ID, thread, permanent=True, force=False) == {
+                "status": "in_flight",
+                "warning": "1 job(s) in flight on this post. Decommission leaves them "
+                "running; retry with force=true to proceed. Files of a cloud folder "
+                f"that were not uploaded are in {place} in the session's home folder. "
+                "A permanent delete removes them. To keep them, resume the session if "
+                "it has ended, and copy them.",
+                "in_flight_jobs": [job],
+                "folders": [files],
+            }
+        else:
+            with pytest.raises(HTTPException) as refused:
+                await delete(THREAD_ID, thread, permanent=True, force=False)
+            assert refused.value.detail["code"] == "cloud_uploads_pending"
+        db.officer_jobs_in_flight.assert_awaited_once_with(PROJECT_ID, THREAD_ID)
+        db.decommission_project_officer.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("force", (False, True))
+    async def test_a_delete_during_a_wake_does_not_ask_for_the_files(
+        self, db, monkeypatch, force
+    ):
+        """A yes to the files would be refused at once: the VM is not there yet."""
+        monkeypatch.setattr(
+            thread_retirement_module, "refuse_over_a_found_disk", AsyncMock()
+        )
+        waking = {"id": uuid4(), "phase": "waking", "ends": False}
+        conn = db.acquire.return_value.__aenter__.return_value
+        conn.fetchrow = AsyncMock(return_value=waking)
+        files = {"folder": "old", "count": 1, "files": ["a.odt"], "kept_in": "~/old"}
+        thread = _officer_thread(execution_lane="pinned")
+        thread["metadata"] |= {
+            "vm": {"provision_generation": str(uuid4())},
+            "cloud_uploads_lost": {"folders": [files]},
+        }
+        db.officer_jobs_in_flight = AsyncMock(return_value=[])
+        db.get_thread = AsyncMock(return_value=thread)
+
+        with pytest.raises(HTTPException) as refused:
+            await controls_composition.thread_retirement_operations(
+                orch_main.app.state.resources
+            ).end_thread_flow(THREAD_ID, thread, permanent=True, force=force)
+
+        assert refused.value.status_code == 409
+        assert refused.value.detail["code"] == "session_vm_is_starting"
+        db.begin_pinned_thread_retirement.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_direct_end_returns_post_locked_in_flight_warning_without_cleanup(
@@ -1806,11 +1470,7 @@ class TestEndThreadReroute:
             "thread_turn_in_flight",
             AsyncMock(return_value=False),
         )
-        release = AsyncMock()
         conclude = AsyncMock()
-        monkeypatch.setattr(
-            thread_retirement_module, "release_thread_resources", release
-        )
         monkeypatch.setattr(
             officer_conference_module, "conclude_conference_if_any", conclude
         )
@@ -1839,7 +1499,7 @@ class TestEndThreadReroute:
             retirement_generation=RETIREMENT_GENERATION,
             retirement_settle_status="ended",
         )
-        release.assert_not_awaited()
+        db.settle_pinned_thread_retirement.assert_not_awaited()
         conclude.assert_not_awaited()
         db.end_thread.assert_not_awaited()
 
@@ -1858,11 +1518,6 @@ class TestEndThreadReroute:
             thread_retirement_module,
             "thread_turn_in_flight",
             AsyncMock(return_value=False),
-        )
-        monkeypatch.setattr(
-            thread_retirement_module,
-            "release_thread_resources",
-            AsyncMock(),
         )
         monkeypatch.setattr(
             officer_conference_module, "conclude_conference_if_any", AsyncMock()
@@ -1894,11 +1549,6 @@ class TestEndThreadReroute:
             thread_retirement_module,
             "thread_turn_in_flight",
             AsyncMock(return_value=False),
-        )
-        monkeypatch.setattr(
-            thread_retirement_module,
-            "release_thread_resources",
-            AsyncMock(),
         )
         monkeypatch.setattr(
             officer_conference_module, "conclude_conference_if_any", AsyncMock()
@@ -2046,11 +1696,6 @@ class TestEndThreadReroute:
             thread_retirement_module,
             "thread_turn_in_flight",
             AsyncMock(return_value=False),
-        )
-        monkeypatch.setattr(
-            thread_retirement_module,
-            "release_thread_resources",
-            AsyncMock(),
         )
         monkeypatch.setattr(
             officer_conference_module, "conclude_conference_if_any", AsyncMock()

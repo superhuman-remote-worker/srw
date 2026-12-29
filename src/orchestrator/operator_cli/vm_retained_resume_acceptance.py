@@ -772,6 +772,9 @@ class LiveScenario:
             async def attest_vm_cleanup_stop(self, candidate):
                 return await delegate.attest_vm_cleanup_stop(candidate)
 
+            async def rootdisk_went_with_vm(self, *args):
+                return await delegate.rootdisk_went_with_vm(*args)
+
         task = asyncio.create_task(
             recycle_provisioning_vm(
                 self.args.job_id,

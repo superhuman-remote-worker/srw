@@ -8,6 +8,8 @@ import {NotificationAction} from '../../core/models/notification.model';
 export interface NotificationActEvent {
   type: string;
   params: Record<string, unknown>;
+  /** To be called once the server took the action: clears its input. */
+  accepted: () => void;
 }
 
 /**
@@ -94,6 +96,8 @@ export interface NotificationActEvent {
 })
 export class NotificationActionsComponent {
   readonly actions = input<NotificationAction[]>([]);
+  /** The feed row of the actions: a typed text stays with its row. */
+  readonly rowId = input('');
   readonly resolved = input(false);
   readonly busy = input(false);
   readonly act = output<NotificationActEvent>();
@@ -106,7 +110,7 @@ export class NotificationActionsComponent {
   });
 
   private key(action: NotificationAction): string {
-    return action.input_name || action.type;
+    return `${this.rowId()}:${action.input_name || action.type}`;
   }
 
   valueFor(action: NotificationAction): string {
@@ -139,7 +143,11 @@ export class NotificationActionsComponent {
     if (action.input && action.input_name) {
       params[action.input_name] = this.valueFor(action).trim();
     }
-    this.act.emit({type: action.type, params});
-    if (action.input) this.setValue(action, '');
+    // A refused answer keeps its text; so does one that was changed meanwhile.
+    const key = this.key(action);
+    const sent = this.values()[key];
+    const accepted = () =>
+      this.values.update((m) => (m[key] === sent ? {...m, [key]: ''} : m));
+    this.act.emit({type: action.type, params, accepted});
   }
 }

@@ -1,3 +1,5 @@
+import { LiveTalkLine, continues, spaceBetween } from '../../core/audio/live-talk-client';
+import { TalkTurn } from '../../core/audio/talk-turns';
 import { LiveSession, LiveSessionEvent } from '../../core/models/live-session.model';
 
 export interface TranscriptBubble {
@@ -23,7 +25,14 @@ export interface CallSystemLine {
   text: string;
 }
 
-export type CallTimelineEntry = TranscriptBubble | BackOfficeCard | CallSystemLine;
+/** How long an answer took, under it. */
+export interface TurnEntry {
+  type: 'turn';
+  id: string;
+  turn: TalkTurn;
+}
+
+export type CallTimelineEntry = TranscriptBubble | BackOfficeCard | CallSystemLine | TurnEntry;
 export interface CallFollowUp {
   id: number;
   text: string;
@@ -44,28 +53,30 @@ export function projectCallTimeline(events: readonly LiveSessionEvent[]): {
   );
   const timeline: CallTimelineEntry[] = [];
   const cards = new Map<string, BackOfficeCard>();
+  /** Each side's last bubble, and the last piece in it. */
+  const lastOf = new Map<LiveSessionEvent['speaker'], { bubble: TranscriptBubble; event: LiveSessionEvent }>();
   const explicitFollowUps: CallFollowUp[] = [];
   const followUpKeys = new Set<string>();
   let previous: LiveSessionEvent | null = null;
 
   for (const event of ordered) {
     if (event.kind === 'transcript') {
-      const last = timeline.at(-1);
-      if (
-        previous?.kind === 'transcript' &&
-        previous.speaker === event.speaker &&
-        last?.type === 'transcript'
-      ) {
-        // Deltas already carry their own whitespace; inserting spaces breaks
+      const own = lastOf.get(event.speaker);
+      const goesOn = previous?.kind === 'transcript' && previous.speaker === event.speaker;
+      if (own && (goesOn || continues(own.event, event))) {
+        // Pieces already carry their own whitespace; inserting spaces breaks
         // partial words such as "Schwimm" + "bad".
-        last.text += event.text;
+        own.bubble.text += spaceBetween(own.bubble.text, own.event, event, event.text) + event.text;
+        own.event = event;
       } else {
-        timeline.push({
+        const bubble: TranscriptBubble = {
           type: 'transcript',
           id: event.id,
           speaker: event.speaker,
           text: event.text,
-        });
+        };
+        timeline.push(bubble);
+        lastOf.set(event.speaker, { bubble, event });
       }
     } else if (['delegation', 'question', 'answer', 'fallback', 'follow_up'].includes(event.kind)) {
       const key = event.delegation_id ?? `event:${event.id}`;
@@ -124,6 +135,33 @@ export function projectCallTimeline(events: readonly LiveSessionEvent[]): {
   return { timeline, followUps: [...explicitFollowUps, ...unanswered].sort((a, b) => a.id - b.id) };
 }
 
+/** The talk of this tab, as its page hears it; `turns` when it is a voice's test. */
+export function talkTimeline(
+  lines: readonly LiveTalkLine[],
+  turns: readonly TalkTurn[] = [],
+): (TranscriptBubble | TurnEntry)[] {
+  const timeline: (TranscriptBubble | TurnEntry)[] = [];
+  let answering: TalkTurn[] = [];
+  const place = () => {
+    timeline.push(...answering.map((turn) => ({ type: 'turn' as const, id: `turn-${turn.turn}`, turn })));
+    answering = [];
+  };
+  lines.forEach(({ speaker, text }, id) => {
+    const who = speaker === 'user' ? 'caller' : 'assistant';
+    const last = timeline.at(-1);
+    // The gateway sends sentences; one that goes on from the last begins with the space between.
+    if (last?.type === 'transcript' && last.speaker === who && /^\s/.test(text)) last.text += text;
+    else {
+      if (who === 'caller') place();
+      timeline.push({ type: 'transcript', id, speaker: who, text: text.trimStart() });
+    }
+    answering.push(...turns.filter((turn) => turn.line === id));
+  });
+  answering.push(...turns.filter((turn) => turn.line === null));
+  place();
+  return timeline;
+}
+
 export function sessionDuration(call: LiveSession, now: number): string | null {
   let seconds: number;
   if (call.status === 'ringing') return null;
@@ -140,6 +178,11 @@ export function sessionDuration(call: LiveSession, now: number): string | null {
         : call.usage_seconds;
   }
   if (!Number.isFinite(seconds) || seconds < 0) return null;
+  return clockTime(seconds);
+}
+
+/** `0:42`, `12:05`, `1:01:01`. */
+export function clockTime(seconds: number): string {
   const total = Math.floor(seconds);
   const minutes = Math.floor(total / 60);
   const remainder = String(total % 60).padStart(2, '0');

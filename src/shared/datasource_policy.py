@@ -7,6 +7,7 @@ from typing import Any, Dict, List, Tuple
 from shared.connectors.builtin import (
     EMAIL_SPEC,
     spec_for_type,
+    spec_for_row,
     tool_map,
     tool_map_entry,
 )
@@ -151,3 +152,35 @@ def resolve_repo_clone_names(
         used.add(name)
         names.append(name)
     return names
+
+
+def narrow_mail_access(rows, choices):
+    """Lower the payload and tool set together. Never raise a connector's ceiling."""
+    if not isinstance(choices, dict):
+        return rows
+    for row in rows:
+        if spec_for_row(row) is not EMAIL_SPEC:
+            continue
+        key = str(row["id"])
+        if key not in choices:
+            continue
+        choice = choices[key]
+        if isinstance(choice, dict):
+            choice = choice.get("access", email_effective_access(row))
+        if choice not in EMAIL_TIER_ORDER:
+            choice = "read"
+        level = min(choice, email_effective_access(row), key=EMAIL_TIER_ORDER.index)
+        row["config"] = {**(row.get("config") or {}), "access": level}
+    return rows
+
+
+def narrow_mail_tools(categories, tools):
+    """An explicit email tool list is a ceiling, including an explicit empty list."""
+    if "email" in categories and isinstance(tools, dict):
+        allowed = tools.get("email")
+        if isinstance(allowed, list) and "*" not in allowed:
+            categories = {
+                **categories,
+                "email": [tool for tool in categories["email"] if tool in allowed],
+            }
+    return categories

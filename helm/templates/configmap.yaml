@@ -1,4 +1,5 @@
 {{- $remoteIngress := .Values.infrastructureMetering.remoteIngress | default dict -}}
+{{- $retention := .Values.checkpointer.retention | default dict -}}
 {{- if and (.Values.agent.stateless.worker.enabled | default false) (not (.Values.agent.stateless.enabled | default false)) }}
 {{- fail "agent.stateless.worker.enabled requires agent.stateless.enabled so worker_batch units have a stateless executor pool" }}
 {{- end }}
@@ -360,6 +361,11 @@ data:
   # orchestrator/deployment.yaml). Default postgres (cross-pod resume on);
   # set checkpointer.backend=sqlite to fall back to the legacy pod-local store.
   CHECKPOINTER_BACKEND: {{ .Values.checkpointer.backend | default "postgres" | quote }}
+  CHECKPOINT_RETENTION_KEEP: {{ $retention.keep | default 3 | int64 | quote }}
+  CHECKPOINT_RETENTION_INTERVAL_S: {{ $retention.intervalSeconds | default 600 | int64 | quote }}
+  CHECKPOINT_RETENTION_PASS_BUDGET_S: {{ $retention.passBudgetSeconds | default 300 | int64 | quote }}
+  CHECKPOINT_PRUNE_BATCH_BYTES: {{ $retention.batchBytes | default 33554432 | int64 | quote }}
+  CHECKPOINT_PRUNE_WAL_RATE_BYTES_S: {{ $retention.walRateBytesPerSecond | default 0 | int64 | quote }}
 
   # The generic stateless executor gate is also the session-admission gate.
   # Keeping one rendered value prevents admission without an executor pool.
@@ -406,6 +412,7 @@ data:
   OFFICER_AUTO_PULL_RELEASE_ENABLED: {{ .Values.orchestrator.officerAutoPullReleaseEnabled | default false | quote }}
   # Session subagent fan-out lanes. Consumed only by the orchestrator, which
   # advertises the per-lane switch at every claim/attach; empty is off.
+  SESSION_COMPOSER: {{ .Values.orchestrator.sessionComposer | default "off" | quote }}
   SESSION_SUBAGENT_FANOUT_LANES: {{ .Values.orchestrator.sessionSubagentFanoutLanes | default "" | quote }}
   WORKER_BATCH_MIN_WALL_SECONDS: {{ .Values.agent.stateless.worker.batchMinWallSeconds | default 300 | quote }}
 
@@ -659,6 +666,8 @@ data:
 
   # Orchestrator settings
   AUTO_ASSIGN_ENABLED: {{ .Values.orchestrator.autoAssignEnabled | quote }}
+  KNOWLEDGE_FILE_MAX_MB: {{ .Values.orchestrator.knowledgeFileMaxMb | default 25 | quote }}
+  PEER_MESSAGES_PER_HOUR: {{ .Values.orchestrator.peerMessagesPerHour | quote }}
   # Infrastructure metering gates and bounded Slice 1 collection settings.
   INFRASTRUCTURE_METERING_V2_READS_ENABLED: {{ .Values.infrastructureMetering.v2ReadsEnabled | default false | quote }}
   INFRASTRUCTURE_METERING_SOURCE_AWARE_READS_ENABLED: {{ .Values.infrastructureMetering.sourceAwareReadsEnabled | default false | quote }}
@@ -741,6 +750,7 @@ data:
   SMTP_USE_TLS: {{ .Values.email.smtp.useTls | quote }}
   SMTP_TRUST_SELF_SIGNED: {{ .Values.email.smtp.trustSelfSigned | quote }}
   SMTP_FROM: {{ .Values.email.smtp.from | quote }}
+  SMTP_TIMEOUT_SECONDS: {{ .Values.email.smtp.timeoutSeconds | int | quote }}
 
   # Notification — IMAP
   IMAP_HOST: {{ .Values.email.imap.host | quote }}
@@ -883,6 +893,10 @@ data:
   WORKSPACE_STARTUP_GATE: {{ include "srw.workspaceStartupGateJson" . | quote }}
   WORKSPACE_CUSTOM_IMAGES_PRIVILEGED: {{ ternary "true" "false" .Values.workspace.customImages.privileged | quote }}
   WORKSPACE_IMAGE_PULL_TIMEOUT_SECONDS: {{ .Values.workspace.imagePullTimeoutSeconds | int | quote }}
+  # New starts of a Job's workspace that ran out of time; 0 waits for a person.
+  WORKSPACE_START_RETRIES: {{ .Values.workspace.startRetries | int | quote }}
+  # Days a finished Job's unsaved workspace is kept; 0 until the Job is deleted.
+  WORKSPACE_UNSAVED_KEEP_DAYS: {{ .Values.workspace.unsavedKeepDays | int | quote }}
   # A memory-killed Job's next Resume doubles its memory limit once, up to this.
   # Empty switches it off.
   WORKSPACE_MEMORY_GROW_MAX: {{ .Values.workspace.memoryGrowth.max | default "" | quote }}

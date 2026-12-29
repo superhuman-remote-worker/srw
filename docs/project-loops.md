@@ -61,11 +61,14 @@ deadline, stop request, or failure condition is reached.
 
 ### Officer
 
-Officer scheduling delegates the next-work decision to the project's enabled
-Centurion. It does not use the normal iteration/deadline requirement; the
-officer's judgment and configured daily limits become the brake. This is the
-most autonomous mode and should be enabled only after the ordinary bounded
-workflow is understood.
+Officer scheduling is retired. Starting, converting or resuming a loop in
+this mode returns 410. You can still inspect, pause or stop an existing
+loop. To continue with a loop, stop it and start a Standard or Campaign loop
+with an iteration limit or deadline.
+
+A named [project officer](concepts.md#officers) uses two automations. It can
+run without a loop. Holding those automations leaves any existing project
+loop unchanged. Pause the loop separately if you want to stop new stages.
 
 ## Operations and safety
 
@@ -80,5 +83,4 @@ workflow is understood.
 
 Use a concrete project goal and definition of done. Attach only required
 connectors, prefer review-gated jobs while tuning a cycle, inspect the git diff
-and evidence rather than trusting summaries, and treat any move to Officer
-scheduling as a separate autonomy decision.
+and evidence, and check the budget before resuming a loop.

@@ -142,13 +142,16 @@ async def gate_candidate(
     ADD), adjudicates, and resolves ``target_indices`` back to neighbour records.
     Pure orchestration — the caller (``kb_write``) applies the decision.
     """
-    embedding = await knowledge_store.embedding_service.embed(content)
-    neighbours = await knowledge_store.find_similar_many(
-        project_id,
-        embedding,
-        k=service.top_k,
-        min_similarity=service.review_floor,
-    )
+    # A text-only KB has no semantic neighbours for this optional check.
+    neighbours = []
+    if knowledge_store.embedding_service is not None:
+        embedding = await knowledge_store.embedding_service.embed(content)
+        neighbours = await knowledge_store.find_similar_many(
+            project_id,
+            embedding,
+            k=service.top_k,
+            min_similarity=service.review_floor,
+        )
     verdict = await service.adjudicate(
         content=content, neighbours=neighbours, prompt=prompt
     )

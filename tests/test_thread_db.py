@@ -629,15 +629,17 @@ class TestListThreads:
         assert "LIMIT 50" in sql
 
     @pytest.mark.asyncio
-    async def test_user_id_filter_includes_null(self):
-        """user_id filter includes threads with matching user_id AND user_id IS NULL."""
+    async def test_user_id_filter_leaves_ownerless_sessions_out(self):
+        """An ownerless session is admin-only to open, so no user's own list
+        names it."""
         conn = _mock_conn()
         conn.fetch = AsyncMock(return_value=[])
         db = _make_db_with_conn(conn)
 
         await db.list_threads(user_id="user-1")
         sql = " ".join(conn.fetch.call_args[0][0].split())
-        assert "user_id = $1 OR user_id IS NULL" in sql
+        assert "kind = 'session' AND user_id = $1 ORDER BY" in sql
+        assert "user_id IS NULL" not in sql
 
     @pytest.mark.asyncio
     async def test_project_id_filter(self):
@@ -692,8 +694,8 @@ class TestListThreads:
         )
         sql = " ".join(conn.fetch.call_args[0][0].split())
         own, others = sql.split(" UNION ALL ")
-        assert "(user_id = $1 OR user_id IS NULL)" in own
-        assert "user_id <> $1" in others
+        assert "user_id = $1" in own
+        assert "user_id IS DISTINCT FROM $1" in others
         for half in (own, others):
             assert "kind = 'session'" in half
             assert "project_id = $2" in half

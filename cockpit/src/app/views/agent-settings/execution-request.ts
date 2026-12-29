@@ -10,8 +10,10 @@
  * - Task- and session-level settings (autonomy, critic, permission mode …) are
  *   not Expert content; they travel separately in `config_override`.
  */
-import {deepMergeConfig} from './config-merge';
+import {clearNulledLlm, deepMergeConfig} from './config-merge';
 import type {ExpertTemplateSource} from '../../core/models/api.model';
+import {liftLegacyTiers} from '../experts/expert-config';
+import type {StartingInference} from './inference-reset';
 
 export type {ExpertTemplateSource};
 
@@ -28,7 +30,8 @@ export interface InlineExpertSelection {
 
 /**
  * The complete Expert the form describes: the template's runtime config with
- * the form's changes deep-set into its authored `config` fragment. Everything
+ * the form's changes deep-set into its authored `config` fragment (an `llm` key
+ * the form cleared, `null`, is taken out). Everything
  * else (`config_name`, the installed `asset_name`, `layers`) is kept as is.
  *
  * `instructions` is the edited instructions text, or null when the form has no
@@ -40,7 +43,9 @@ export function inlineExpertSelection(
   instructions: string | null,
 ): InlineExpertSelection {
   const runtimeConfig = clone(template.runtimeConfig);
-  runtimeConfig.config = deepMergeConfig(runtimeConfig.config ?? {}, clone(expertOverrides));
+  runtimeConfig.config = clearNulledLlm(
+    deepMergeConfig(runtimeConfig.config ?? {}, clone(expertOverrides)), expertOverrides,
+  );
   if (instructions !== null) {
     const prompts: Record<string, unknown> = {...(runtimeConfig.prompts ?? {})};
     if (instructions.trim()) prompts['instructions'] = instructions;
@@ -50,6 +55,18 @@ export function inlineExpertSelection(
   const inline: InlineExpertSelection['inline'] = {runtime: {adapter: 'srw/v1', config: runtimeConfig}};
   if (template.workspacePreference?.backend) inline.workspacePreference = {backend: template.workspacePreference.backend};
   return {inline};
+}
+
+/** The template's own `llm` values and the model it names, for the form that
+ *  starts from it. Null while the template is not loaded. */
+export function templateInference(template: ExpertTemplateSource | null): StartingInference | null {
+  return template ? authoredInference(template.runtimeConfig.config ?? {}) : null;
+}
+
+/** The same, of an authored config fragment. */
+export function authoredInference(fragment: Record<string, unknown>): StartingInference {
+  const llm = (liftLegacyTiers(fragment)['llm'] ?? {}) as Record<string, unknown>;
+  return {model: (llm['model'] as string | undefined) ?? null, llm};
 }
 
 function clone<T>(value: T): T {
@@ -69,6 +86,8 @@ export interface ManifestView {
   workspace?: unknown;
   /** The request's `network_tier`: absent = the project's default. */
   network?: string | null;
+  /** The name of the picked memory: absent = nobody in particular. */
+  memory?: string | null;
   /** `access`: the level chosen for a connector with access levels (a
    *  Session's cloud folder); omitted, its project link's default. */
   connectors: Array<{id: string; name: string; access?: string | null}>;
@@ -86,6 +105,7 @@ export function executionManifest(view: ManifestView): Record<string, unknown> {
   else if (view.expert) execution['expert'] = view.expert;
   if (view.workspace !== undefined) execution['workspace'] = view.workspace;
   if (view.network) execution['network'] = view.network;
+  if (view.memory) execution['memory'] = view.memory;
   const connectors: Record<string, unknown> = {};
   for (const c of view.connectors) {
     const entry: Record<string, unknown> = {inline: {driver: 'srw.datasource/v1', config: {datasourceId: c.id}}};

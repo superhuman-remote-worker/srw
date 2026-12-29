@@ -25,6 +25,7 @@ import {
     DatasourceIndexStatus,
     DatasourceReindexResult,
     DatasourceTestEdits,
+    McpCatalog,
     DatasourceTestResult,
     DatasourceUpdateRequest,
     EligibleDatasource,
@@ -65,10 +66,6 @@ import {
     JobRejectResult,
     JobReviewSessionResult,
     JobStatistics,
-    KnowledgeListResponse,
-    KnowledgeNoteDetail,
-    KnowledgeSearchResponse,
-    KnowledgeSummary,
     MemoryListResponse,
     MemoryStats,
     OfficerCommissionResult,
@@ -109,6 +106,7 @@ import {
     VoiceCapabilities,
     WorkspaceTemplateList,
 } from '../models/api.model';
+import type {JobResult} from '../models/job-result.model';
 import type {
   AdminCapacity,
   CloudRootConnectStart,
@@ -148,9 +146,10 @@ import {
   TtsLibrarySetting,
 } from '../models/tts-voices';
 import {
-  ManifestApplyResult, WorkspaceBinding, WorkspaceTemplateDocument, WorkspaceTemplateItem,
+  ManifestApplyResult, ResourceDocument, ResourceItem, WorkspaceBinding, WorkspaceTemplateItem,
   WorkspaceTemplateItems, WorkspaceTemplateSpec,
 } from '../models/workspace-template.model';
+import {Voice, VoiceChoices, VoiceDetails, VoiceLive, VoiceTalkStart, VoiceUse} from '../models/voice.model';
 import {
   ConnectorDriverMatrix,
   RegisterConnectorDriverRequest,
@@ -215,9 +214,11 @@ export interface IdeSessionStatus {
   status: 'unavailable' | 'available' | 'ready' | 'restoring' | 'active' | 'idle' | 'expired' | 'failed';
   code_server_url?: string | null;
   access_lease_id?: string;
+  /** The VM is awake and its IDE is not running: start it on this lease. */
+  requires_activation?: boolean;
   workspace_lifecycle?: WorkspaceLifecycleView | null;
   /** The IDE was opened from the Git repository: files that were never
-   *  committed are missing. */
+   *  pushed are missing. */
   git_fallback?: boolean;
     gitea_url?: string | null;
   snapshot_type?: string;
@@ -393,6 +394,27 @@ function toHttpParams(query: JobListParams): HttpParams {
   return params;
 }
 
+/** How a decision about a job reports back: by default in toasts. */
+export interface JobDecisionOptions {
+  /** False when the caller says itself that it worked. */
+  announce?: boolean;
+  /** Takes the reason of a refusal, which then has no toast. */
+  refused?: (reason: string) => void;
+}
+
+/**
+ * A finished job whose files could not be saved keeps its workspace, and a
+ * Resume is refused (`409 workspace_files_not_saved`).
+ */
+export interface JobResumeOptions extends JobDecisionOptions {
+  /** Called for that refusal alone, in place of `refused` and the toast, so
+   *  the caller can offer `discard`. */
+  unsaved?: () => void;
+  /** Delete the workspace with those files: the job starts again from its Git
+   *  repository. */
+  discard?: boolean;
+}
+
 @Injectable({ providedIn: 'root' })
 export class ApiService {
   private readonly http = inject(HttpClient);
@@ -403,6 +425,12 @@ export class ApiService {
 
   private t(key: string, params?: Record<string, unknown>): string {
     return this.transloco.translate(key, params);
+  }
+
+  /** Say why a decision was refused: to who asked for it, else in a toast. */
+  private refuse(reason: string, options: JobDecisionOptions): void {
+    if (options.refused) options.refused(reason);
+    else this.toast.danger(reason);
   }
 
   /**
@@ -1227,6 +1255,12 @@ export class ApiService {
     );
   }
 
+  discoverMcpTools(draft: DatasourceTestEdits & {
+    type: string; datasource_id?: string; read_only?: boolean;
+  }): Observable<McpCatalog> {
+    return this.http.post<McpCatalog>(`${this.baseUrl}/datasources/mcp-tools`, draft);
+  }
+
   /**
    * Test connectivity to a datasource. ``edits`` is what the connector form
    * is editing (an SSH endpoint, an MCP server's URL and credentials): Test
@@ -1758,10 +1792,13 @@ export class ApiService {
    * previews); Kokoro/OpenAI return `[]` (the cockpit holds their static
    * catalogs locally). Never rejects — a failure degrades to
    * `{backend: null, voices: []}` so Settings still renders.
+   * With `model`, the voices of that model of the catalog instead, asked with
+   * the grants of these projects.
    */
-  listTtsVoices(): Observable<TtsVoicesResponse> {
+  listTtsVoices(model?: string, projectIds: readonly string[] = []): Observable<TtsVoicesResponse> {
+    const params = model ? new HttpParams({fromObject: {model, project_id: projectIds}}) : undefined;
     return this.http
-      .get<TtsVoicesResponse>(`${this.baseUrl}/settings/tts/voices`)
+      .get<TtsVoicesResponse>(`${this.baseUrl}/settings/tts/voices`, {params})
       .pipe(
         catchError((error) => {
           console.error('Failed to list TTS voices:', error);
@@ -2122,10 +2159,12 @@ export class ApiService {
     jobId: string,
     feedback?: string,
     agentId?: string,
+    options: JobResumeOptions = {},
   ): Observable<{ status: string; job_id: string; agent_id: string } | null> {
-    const body: { feedback?: string; agent_id?: string } = {};
+    const body: { feedback?: string; agent_id?: string; discard_unsaved_files?: true } = {};
     if (feedback) body.feedback = feedback;
     if (agentId) body.agent_id = agentId;
+    if (options.discard) body.discard_unsaved_files = true;
 
     return this.http
       .post<{ status: string; job_id: string; agent_id: string }>(
@@ -2133,10 +2172,16 @@ export class ApiService {
         body,
       )
       .pipe(
-        tap(() => this.toast.success(this.t('toasts.jobs.resumed'))),
+        tap(() => {
+          if (options.announce !== false) this.toast.success(this.t('toasts.jobs.resumed'));
+        }),
         catchError((error) => {
           console.error(`Failed to resume job ${jobId}:`, error);
-          this.toast.danger(this.errors.translate(error, 'errors.jobs.resumeFailed'));
+          if (options.unsaved && error?.error?.detail?.code === 'workspace_files_not_saved') {
+            options.unsaved();
+            return of(null);
+          }
+          this.refuse(this.errors.translate(error, 'errors.jobs.resumeFailed'), options);
           return of(null);
         }),
       );
@@ -2220,11 +2265,14 @@ export class ApiService {
   }
 
   /**
-   * Start an IDE session for a job (restores snapshot into a fresh VM).
+   * Start an IDE session for a job (restores snapshot into a fresh VM). With
+   * the lease of an earlier start, start the IDE of the woken VM on that lease.
    */
-  startIdeSession(jobId: string): Observable<IdeSessionStatus | null> {
+  startIdeSession(jobId: string, leaseId?: string): Observable<IdeSessionStatus | null> {
     return this.http
-      .post<IdeSessionStatus>(`${this.baseUrl}/jobs/${jobId}/ide`, {})
+      .post<IdeSessionStatus>(`${this.baseUrl}/jobs/${jobId}/ide`, {}, {
+        params: leaseId ? {lease_id: leaseId} : {},
+      })
       .pipe(
         catchError((error) => {
           console.error(`Failed to start IDE session for ${jobId}:`, error);
@@ -2405,10 +2453,12 @@ export class ApiService {
             );
     }
 
-    /** A user gesture admits one pinned VM IDE tab and may wake its workspace. */
-    startThreadIdeSession(threadId: string): Observable<IdeSessionStatus | null> {
+    /** A user gesture admits one pinned VM IDE tab and may wake its workspace.
+     *  With that tab's lease, start the IDE of the woken VM on it. */
+    startThreadIdeSession(threadId: string, leaseId?: string): Observable<IdeSessionStatus | null> {
         return this.http.post<IdeSessionStatus>(
             `${this.baseUrl}/persistent/threads/${threadId}/ide`, {},
+            {params: leaseId ? {lease_id: leaseId} : {}},
         ).pipe(catchError(() => of(null)));
     }
 
@@ -2451,10 +2501,12 @@ export class ApiService {
    * Approve a frozen job (pending_review → completed).
    * @param jobId The job ID to approve
    * @param notes Optional reviewer notes
+   * @param options `announce: false` for a page that says so itself
    */
   approveJob(
     jobId: string,
     notes?: string,
+    options: JobDecisionOptions = {},
   ): Observable<{ status: string; job_id: string; summary: string; deliverables: string[] } | null> {
     const body: { notes?: string } = {};
     if (notes) body.notes = notes;
@@ -2465,10 +2517,12 @@ export class ApiService {
         body,
       )
       .pipe(
-        tap(() => this.toast.success(this.t('toasts.jobs.approved'))),
+        tap(() => {
+          if (options.announce !== false) this.toast.success(this.t('toasts.jobs.approved'));
+        }),
         catchError((error) => {
           console.error(`Failed to approve job ${jobId}:`, error);
-          this.toast.danger(this.errors.translate(error, 'errors.jobs.approveFailed'));
+          this.refuse(this.errors.translate(error, 'errors.jobs.approveFailed'), options);
           return of(null);
         }),
       );
@@ -2480,6 +2534,7 @@ export class ApiService {
    */
   upgradeJobToVm(
     jobId: string,
+    options: JobDecisionOptions = {},
   ): Observable<{ status: string; job_id: string; vm_provisioner_mode: string } | null> {
     return this.http
       .post<{ status: string; job_id: string; vm_provisioner_mode: string }>(
@@ -2490,9 +2545,38 @@ export class ApiService {
         tap(() => this.toast.success(this.t('toasts.jobs.vmUpgradeStarted'))),
         catchError((error) => {
           console.error(`Failed to upgrade job ${jobId} to VM:`, error);
-          this.toast.danger(this.errors.translate(error, 'errors.jobs.upgradeVmFailed'));
+          this.refuse(this.errors.translate(error, 'errors.jobs.upgradeVmFailed'), options);
           return of(null);
         }),
+      );
+  }
+
+  /**
+   * What the job handed in, checked by the server. Errors reach the caller:
+   * 404 means the job never reported a result, anything else is a failure
+   * the page offers to retry.
+   */
+  getJobResult(jobId: string): Observable<JobResult> {
+    return this.http.get<JobResult>(`${this.baseUrl}/jobs/${jobId}/result`);
+  }
+
+  /** The bytes of one deliverable or piece of evidence, by its result ID, and
+   *  the encoding the server found in a text (a blob's own type drops it). */
+  getJobResultItem(
+    jobId: string,
+    itemId: string,
+  ): Observable<{ blob: Blob; charset: string | null }> {
+    return this.http
+      .get(`${this.baseUrl}/jobs/${jobId}/result/items/${encodeURIComponent(itemId)}/content`, {
+        params: { 'ngsw-bypass': 'true' },
+        responseType: 'blob',
+        observe: 'response',
+      })
+      .pipe(
+        map((response) => ({
+          blob: response.body ?? new Blob(),
+          charset: /charset=([\w.:-]+)/i.exec(response.headers.get('Content-Type') ?? '')?.[1] ?? null,
+        })),
       );
   }
 
@@ -2653,7 +2737,7 @@ export class ApiService {
   // ===== Repo Browser Endpoints (Gitea proxy) =====
 
   /**
-   * List directory contents from a job's Gitea repository.
+   * List files from a job's workspace store or committed Git branch.
    * @param jobId Job ID
    * @param path Directory path within the repo (empty for root)
    */
@@ -2666,17 +2750,11 @@ export class ApiService {
       .get<{ name: string; path: string; type: string; size: number }[]>(
         `${this.baseUrl}/jobs/${jobId}/repo/contents`,
         { params },
-      )
-      .pipe(
-        catchError((error) => {
-          console.error(`Failed to list repo contents for job ${jobId} path=${path}:`, error);
-          return of([]);
-        }),
       );
   }
 
   /**
-   * Get file content from a job's Gitea repository.
+   * Read a job file from its workspace store or committed Git branch.
    * A file that is not UTF-8 text (PDF, image, database) arrives with
    * `encoding: 'base64'`, its bytes base64-encoded and `size` in bytes.
    * @param jobId Job ID
@@ -2692,6 +2770,14 @@ export class ApiService {
           return of(null);
         }),
       );
+  }
+
+  /** Download a job file from the same source as its file browser. */
+  downloadJobFile(jobId: string, path: string): Observable<Blob> {
+    const params = new HttpParams().set('path', path).set('download', 'true');
+    return this.http.get(`${this.baseUrl}/jobs/${jobId}/repo/file`, {
+      params, responseType: 'blob',
+    });
   }
 
   // ===== Statistics Endpoints =====
@@ -2936,14 +3022,14 @@ export class ApiService {
     return this.http.get<WorkspaceTemplateItems>(`${this.baseUrl}/resources`, {params});
   }
 
-  getResource(uid: string): Observable<WorkspaceTemplateItem> {
-    return this.http.get<WorkspaceTemplateItem>(`${this.baseUrl}/resources/${uid}`);
+  getResource<Item extends ResourceItem = WorkspaceTemplateItem>(uid: string): Observable<Item> {
+    return this.http.get<Item>(`${this.baseUrl}/resources/${uid}`);
   }
 
   /** Creates or replaces a resource. An update must send the version it read,
    *  keyed `Kind/ScopeKind/ScopeName/name`; a stale one gets 409. */
   applyManifest(
-    document: WorkspaceTemplateDocument,
+    document: ResourceDocument,
     expectedVersions?: Record<string, number>,
   ): Observable<ManifestApplyResult> {
     const body: Record<string, unknown> = {source: JSON.stringify(document), format: 'json'};
@@ -2954,6 +3040,50 @@ export class ApiService {
   deleteResource(uid: string, expectedVersion: number): Observable<{deleted: boolean; uid: string}> {
     const params = new HttpParams().set('expected_version', String(expectedVersion));
     return this.http.delete<{deleted: boolean; uid: string}>(`${this.baseUrl}/resources/${uid}`, {params});
+  }
+
+  /** The voices the caller may use: the experts a live job speaks with and
+   *  nothing else, which every other expert list leaves out. */
+  listVoices(): Observable<Voice[]> {
+    return this.http.get<Voice[]>(`${this.baseUrl}/experts`, {params: new HttpParams().set('driver', 'live')});
+  }
+
+  /** What a voice pipeline can be made of: the models of each stage the caller
+   *  may use (with the grants of these projects), their settings, and the voice
+   *  gateways that could speak with them. */
+  getVoiceChoices(projectIds: readonly string[] = []): Observable<VoiceChoices> {
+    const params = new HttpParams({fromObject: {project_id: projectIds}});
+    return this.http.get<VoiceChoices>(`${this.baseUrl}/live/voice-models`, {params});
+  }
+
+  /**
+   * Starts a talk with a voice as it stands in its form. `offer` is this page's
+   * WebRTC offer, for GPT-Live. A refusal names the `field` it is about.
+   */
+  startVoiceTalk(live: VoiceLive, offer?: string): Observable<VoiceTalkStart> {
+    return this.http.post<VoiceTalkStart>(`${this.baseUrl}/experts/voice-tests/talk`, {live, ...(offer ? {offer} : {})});
+  }
+
+  /** The automations and experts that name a voice; null from a server that
+   *  does not say. */
+  getVoiceUses(id: string): Observable<VoiceUse[] | null> {
+    return this.getVoiceDetails(id).pipe(map(({uses}) => uses));
+  }
+
+  getVoiceDetails(id: string): Observable<VoiceDetails> {
+    return this.http
+      .get<{uses?: VoiceUse[]; voice_warnings?: string[]; is_global?: boolean; owner_id?: string | null; config?: {live?: VoiceLive}}>(`${this.baseUrl}/experts/${id}`)
+      .pipe(map((voice) => ({
+        uses: voice.uses ?? null, warnings: voice.voice_warnings ?? [], shared: voice.is_global === true, owner: voice.owner_id ?? null,
+        live: voice.config?.live ?? null,
+      })));
+  }
+
+  /** Lets everybody use a voice, or takes that back; the answer is its
+   *  resource's version. A 409 says in `blockers` who else speaks with it. */
+  shareVoice(id: string, shared: boolean): Observable<number | null> {
+    return this.http.put<{manifest_resource_version?: number}>(`${this.baseUrl}/experts/${id}`, {is_global: shared})
+      .pipe(map((voice) => voice.manifest_resource_version ?? null));
   }
 
   /** Runs a recipe through the same selection admission uses (A1/A2b), so the
@@ -3174,9 +3304,10 @@ export class ApiService {
     );
   }
 
-  getProjectJobs(id: string, status?: string, limit: number = 100): Observable<Job[]> {
+  getProjectJobs(id: string, status?: string, limit: number = 100, origins: readonly string[] = []): Observable<Job[]> {
     let params = new HttpParams().set('limit', limit.toString());
     if (status) params = params.set('status', status);
+    for (const origin of origins) params = params.append('origin', origin);
     return this.http.get<Job[]>(`${this.baseUrl}/projects/${id}/jobs`, { params }).pipe(
       catchError(() => of([])),
     );
@@ -3558,64 +3689,6 @@ export class ApiService {
           return of(null);
         }),
       );
-  }
-
-  // ===== Knowledge Base Endpoints =====
-
-  getKnowledgeSummary(projectId: string): Observable<KnowledgeSummary | null> {
-    return this.http.get<KnowledgeSummary>(
-      `${this.baseUrl}/projects/${projectId}/knowledge/summary`,
-    ).pipe(catchError(() => of(null)));
-  }
-
-  getKnowledgeNotes(
-    projectId: string,
-    filters?: { type?: string; status?: string; tag?: string; job_id?: string; limit?: number; offset?: number },
-  ): Observable<KnowledgeListResponse | null> {
-    let params = new HttpParams();
-    if (filters?.type) params = params.set('type', filters.type);
-    if (filters?.status) params = params.set('status', filters.status);
-    if (filters?.tag) params = params.set('tag', filters.tag);
-    if (filters?.job_id) params = params.set('job_id', filters.job_id);
-    if (filters?.limit) params = params.set('limit', filters.limit.toString());
-    if (filters?.offset) params = params.set('offset', filters.offset.toString());
-    return this.http.get<KnowledgeListResponse>(
-      `${this.baseUrl}/projects/${projectId}/knowledge`, { params },
-    ).pipe(catchError(() => of(null)));
-  }
-
-  getKnowledgeNote(projectId: string, noteId: string): Observable<KnowledgeNoteDetail | null> {
-    return this.http.get<KnowledgeNoteDetail>(
-      `${this.baseUrl}/projects/${projectId}/knowledge/${noteId}`,
-    ).pipe(catchError(() => of(null)));
-  }
-
-  searchKnowledge(projectId: string, query: string, limit: number = 10): Observable<KnowledgeSearchResponse | null> {
-    return this.http.post<KnowledgeSearchResponse>(
-      `${this.baseUrl}/projects/${projectId}/knowledge/search`,
-      { query, limit },
-    ).pipe(catchError(() => of(null)));
-  }
-
-  updateKnowledgeNote(
-    projectId: string, noteId: string,
-    body: { status?: string; add_tags?: string[]; remove_tags?: string[] },
-  ): Observable<{ status: string } | null> {
-    return this.http.patch<{ status: string }>(
-      `${this.baseUrl}/projects/${projectId}/knowledge/${noteId}`, body,
-    ).pipe(catchError(() => of(null)));
-  }
-
-  deleteKnowledgeNote(projectId: string, noteId: string): Observable<{ status: string } | null> {
-    return this.http.delete<{ status: string }>(
-      `${this.baseUrl}/projects/${projectId}/knowledge/${noteId}`,
-    ).pipe(catchError(() => of(null)));
-  }
-
-  exportKnowledge(projectId: string): Observable<{ status: string; path: string; note_count: number } | null> {
-    return this.http.post<{ status: string; path: string; note_count: number }>(
-      `${this.baseUrl}/projects/${projectId}/knowledge/export`, {},
-    ).pipe(catchError(() => of(null)));
   }
 
   // ===== Memory Endpoints =====

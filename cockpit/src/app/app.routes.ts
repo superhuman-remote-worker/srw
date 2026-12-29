@@ -1,8 +1,10 @@
-import {Routes} from '@angular/router';
+import {inject} from '@angular/core';
+import {Router, Routes} from '@angular/router';
 import {ChatPageComponent} from './views/chat/chat-page.component';
 import {authGuard} from './core/guards/auth.guard';
 import {adminGuard} from './core/guards/admin.guard';
 import {projectAccessGuard} from './core/guards/project-access.guard';
+import {uuidParam} from './core/util/uuid-param';
 import {workbenchJobGuard} from './workbench/workbench-job';
 
 const loadSettings = () =>
@@ -61,6 +63,19 @@ export const routes: Routes = [
       import('./views/job-review/job-review-page.component').then((m) => m.JobReviewPageComponent),
     canActivate: [authGuard],
   },
+  // One job's own address (the Inbox's Open button, the officer's last job):
+  // the Jobs list narrowed to that job, with its panel open. `full`, or it
+  // would swallow jobs/:jobId/messages/:threadId below.
+  {
+    path: 'jobs/:jobId',
+    pathMatch: 'full',
+    redirectTo: ({params}) => {
+      const job = uuidParam(params['jobId']);
+      return inject(Router).createUrlTree(['/jobs'], {
+        queryParams: job ? {search: job, origin: 'all', job} : {},
+      });
+    },
+  },
   {
     path: 'inbox',
     loadComponent: () =>
@@ -75,6 +90,8 @@ export const routes: Routes = [
   },
   {
     path: 'projects/:id',
+    runGuardsAndResolvers: 'paramsOrQueryParamsChange',
+    canDeactivate: [(page: {canLeaveKnowledge(): boolean}) => page.canLeaveKnowledge()],
     loadComponent: () =>
       import('./views/project-detail/project-detail.component').then((m) => m.ProjectDetailPageComponent),
     canActivate: [authGuard, projectAccessGuard],
@@ -139,6 +156,25 @@ export const routes: Routes = [
       import('./views/workspaces/workspace-template-editor.component').then((m) => m.WorkspaceTemplateEditorComponent),
     canActivate: [authGuard],
   },
+  // The voices a live job speaks with, the sixth Customize tab.
+  {
+    path: 'voice-pipelines',
+    loadComponent: () =>
+      import('./views/voice-pipelines/voice-pipelines-page.component').then((m) => m.VoicePipelinesPageComponent),
+    canActivate: [authGuard],
+  },
+  {
+    path: 'voice-pipelines/new',
+    loadComponent: () =>
+      import('./views/voice-pipelines/voice-pipeline-editor.component').then((m) => m.VoicePipelineEditorComponent),
+    canActivate: [authGuard],
+  },
+  {
+    path: 'voice-pipelines/:uid',
+    loadComponent: () =>
+      import('./views/voice-pipelines/voice-pipeline-editor.component').then((m) => m.VoicePipelineEditorComponent),
+    canActivate: [authGuard],
+  },
   // Automations loads on demand: the schedule editor is the only screen that
   // needs cronstrue + cron-parser, and both are CommonJS, so keeping the route
   // eager taxed every page load with a cron library it would never call.
@@ -162,6 +198,15 @@ export const routes: Routes = [
     canActivate: [authGuard],
   },
   {path: 'legion', redirectTo: 'settings/legion'},
+  // The usage page for the user's own work. The guard is only sign-in: the
+  // usage API answers each caller for their own rows.
+  {
+    path: 'settings/usage',
+    loadComponent: () =>
+      import('./views/admin/usage/admin-usage.component').then((m) => m.AdminUsageComponent),
+    canActivate: [authGuard],
+    data: {own: true},
+  },
   // Settings is one page per section, all rendered by SettingsComponent from
   // the route's `section` (navigation_fixed_rail.md §5). Loaded on demand,
   // keeping account and subscription controls out of the initial chat bundle

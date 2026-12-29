@@ -11,23 +11,28 @@ protocol, Resume, the restore lookup and the cluster objects' lifecycle run
 their production code against the real schema.
 """
 
+import json
 import logging
 from dataclasses import replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
+from uuid import uuid4
 
 import pytest
 from fastapi import HTTPException
 
 from orchestrator.services import stateless_session_retirement as protocol
 from orchestrator.services.session_provisioner import ensure_session_workspace
+from orchestrator.services.snapshot_service import SnapshotService
 from orchestrator.services.ssh_helpers import EXTRACT_HOME_REMOTE_CMD
 from orchestrator.services.thread_retirement import end_thread_flow
 from orchestrator.services.workspace_lifecycle import EnsureOutcome
 from orchestrator.services.workspace_suspension import WorkspaceSuspensionService
 from tests import test_stateless_failed_start_end_real_postgres as initial
 from tests import test_stateless_workspace_continuation_real_postgres as continuation
+from tests.test_non_pinned_workspace_lifecycle_real_postgres import _execute_pre_0195
+from tests.test_snapshot_service import FakeS3
 from tests.test_workspace_pull_failure_real_postgres import _precondition
 from tests.test_workspace_report_after_automatic_cleanup_real_postgres import (
     _field,
@@ -332,10 +337,10 @@ async def test_restore_after_end_is_refused_while_the_old_pod_is_not_proven_gone
     assert workspace["status"] == "retiring_process_zero"
     assert workspace["_runtime_incarnation"] == case.pod_uid
 
-    # The workspace gate refuses a Session whose Pod is retiring.
+    # A Resume first finishes the End it finds, and this one cannot be finished.
     with pytest.raises(HTTPException) as refused_resume:
         await initial.resume_case(database, case, actor)
-    assert refused_resume.value.status_code == 409
+    assert refused_resume.value.status_code == 503
     assert await database.get_thread(case.thread_id) == pending
 
     passes = await ensure_passes(case, database)
@@ -605,15 +610,112 @@ async def test_a_permanent_delete_removes_the_claim_an_earlier_runtime_left_behi
 
 
 @pytest.mark.asyncio
-async def test_a_volume_session_whose_claim_is_gone_resumes_on_a_new_empty_one(
+async def test_end_of_an_awake_session_on_a_volume_is_unchanged(
+    database, actor, monkeypatch
+):
+    """Nothing is restored after such an End: Resume creates a Pod on the
+    claim, as before Sessions on a volume fell asleep."""
+    case = await ready_session(database, actor, monkeypatch, pvc_enabled=True)
+    assert await end(case, database) == {"status": "ended"}
+
+    assert await initial.resume_case(database, case, actor)
+
+    resumed = await database.get_thread(case.thread_id)
+    assert metadata(resumed)["workspace_container"]["_runtime_creation"] == {
+        "generation": str(resumed["runtime_generation"]),
+        "mode": "create",
+        "attempted": False,
+        "replaces_uid": None,
+    }
+    passes = await ensure_passes(case, database)
+    assert passes[-1].outcome == EnsureOutcome.READY
+    assert case.cluster.objects["pvc"].metadata.uid == case.pvc_uid
+    case.suspension._extract_snapshot.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_session_ended_with_a_volume_that_is_gone_is_not_resumed(
+    database, actor, monkeypatch
+):
+    """It would come back on a new, empty volume (D6: stop and say so)."""
+    case = await ready_session(database, actor, monkeypatch, pvc_enabled=True)
+    assert await end(case, database) == {"status": "ended"}
+    del case.cluster.objects["pvc"]
+    before = await database.get_thread(case.thread_id)
+
+    with pytest.raises(HTTPException) as refused:
+        await initial.resume_case(database, case, actor)
+
+    assert (refused.value.status_code, refused.value.detail) == (
+        409,
+        "The storage of this Session is gone, so it can't be resumed; "
+        "start a new Session",
+    )
+    assert await database.get_thread(case.thread_id) == before
+    assert before["status"] == "ended"
+    assert await delete(case, database) == {"status": "deleted"}
+    assert await database.get_thread(case.thread_id) is None
+    assert case.cluster.objects == {}
+
+
+@pytest.mark.asyncio
+async def test_a_session_ended_while_awake_resumes_on_a_claim_from_a_backup(
     database, actor, monkeypatch, caplog
 ):
-    case = await ended_with_a_volume_then_volumes_off(database, actor, monkeypatch)
-    del case.cluster.objects["pvc"]
+    """A restore from a backup gives every claim a new UID, under its name and
+    with its labels. Nothing of this Session was asleep: it takes that claim."""
+    case = await ready_session(database, actor, monkeypatch, pvc_enabled=True)
+    assert await end(case, database) == {"status": "ended"}
+    from_the_backup = str(uuid4())
+    case.cluster.objects["pvc"].metadata.uid = from_the_backup
     caplog.set_level(logging.WARNING, logger=PROVISIONER_LOGGER)
     caplog.clear()
 
     await resume_until_ready(case, database, actor)
+
+    assert case.cluster.objects["pvc"].metadata.uid == from_the_backup
+    assert claim_name_of_the_home(case.cluster.objects["pod"]) == (
+        f"pvc-ws-thread-{str(case.thread_id)[:12]}"
+    )
+    binding = metadata(await database.get_thread(case.thread_id))["_workspace_binding"]
+    assert binding["backing_id"] == f"k8s-pvc:agent-workspaces:{from_the_backup}"
+    assert new_claim_warnings(caplog) == []
+    assert await end(case, database) == {"status": "ended"}
+    assert await delete(case, database) == {"status": "deleted"}
+    assert case.cluster.objects == {}
+
+
+@pytest.mark.asyncio
+async def test_a_session_ended_while_awake_does_not_take_the_claim_of_another(
+    database, actor, monkeypatch
+):
+    case = await ready_session(database, actor, monkeypatch, pvc_enabled=True)
+    assert await end(case, database) == {"status": "ended"}
+    claim = case.cluster.objects["pvc"]
+    claim.metadata.uid = str(uuid4())
+    claim.metadata.labels = {**claim.metadata.labels, "srw/thread-id": str(uuid4())}
+    before = await database.get_thread(case.thread_id)
+
+    with pytest.raises(HTTPException) as refused:
+        await initial.resume_case(database, case, actor)
+
+    assert refused.value.status_code == 503
+    assert await database.get_thread(case.thread_id) == before
+
+
+@pytest.mark.asyncio
+async def test_a_volume_session_whose_claim_goes_after_its_resume_gets_a_new_empty_one(
+    database, actor, monkeypatch, caplog
+):
+    case = await ended_with_a_volume_then_volumes_off(database, actor, monkeypatch)
+    assert await initial.resume_case(database, case, actor)
+    del case.cluster.objects["pvc"]
+    caplog.set_level(logging.WARNING, logger=PROVISIONER_LOGGER)
+    caplog.clear()
+
+    passes = await ensure_passes(case, database)
+
+    assert passes[-1].outcome == EnsureOutcome.READY
 
     pvc_name = f"pvc-ws-thread-{str(case.thread_id)[:12]}"
     assert claim_name_of_the_home(case.cluster.objects["pod"]) == pvc_name
@@ -624,3 +726,223 @@ async def test_a_volume_session_whose_claim_is_gone_resumes_on_a_new_empty_one(
     (warning,) = new_claim_warnings(caplog)
     assert pvc_name in warning
     assert str(case.thread_id) in warning
+
+
+# The clean-up of old archives follows the period an admin set for ended
+# Sessions. An archive is needed again only by a Session without a volume.
+async def ended_and_expired(database, actor, monkeypatch, *, pvc_enabled, asleep):
+    """A Session that ended, while awake or from its sleep, and whose archive
+    the clean-up has claimed since."""
+    if asleep:
+        # Imported here: that module imports this one.
+        from tests import test_stateless_idle_release_real_postgres as release
+
+        case = await release.asleep_session(
+            database, actor, monkeypatch, pvc_enabled=pvc_enabled
+        )
+    else:
+        case = await ready_session(
+            database, actor, monkeypatch, pvc_enabled=pvc_enabled
+        )
+    assert await end(case, database) == {"status": "ended"}
+    now = datetime.now(timezone.utc)
+    assert await database.mark_snapshot_expired(
+        case.thread_id,
+        entity_type="threads",
+        cutoff=now + timedelta(days=1),
+        expired_at=now,
+    )
+    return case
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asleep", [False, True], ids=["awake", "asleep"])
+async def test_resume_after_the_archive_expired_is_refused(
+    database, actor, monkeypatch, asleep
+):
+    case = await ended_and_expired(
+        database, actor, monkeypatch, pvc_enabled=False, asleep=asleep
+    )
+    before = await database.get_thread(case.thread_id)
+    pods_created = case.cluster.pod_create_calls
+
+    with pytest.raises(HTTPException) as refused:
+        await initial.resume_case(database, case, actor)
+
+    assert (refused.value.status_code, refused.value.detail) == (
+        409,
+        {
+            "code": "session_archive_expired",
+            "message": (
+                "This Session's saved files were deleted after the retention "
+                "period, so it can't be resumed; start a new Session"
+            ),
+        },
+    )
+    assert await database.get_thread(case.thread_id) == before
+    assert before["status"] == "ended"
+    assert case.cluster.pod_create_calls == pods_created
+    assert await delete(case, database) == {"status": "deleted"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asleep", [False, True], ids=["awake", "asleep"])
+async def test_a_session_on_a_volume_resumes_although_its_archive_expired(
+    database, actor, monkeypatch, asleep
+):
+    case = await ended_and_expired(
+        database, actor, monkeypatch, pvc_enabled=True, asleep=asleep
+    )
+
+    await resume_until_ready(case, database, actor)
+
+    assert case.cluster.objects["pvc"].metadata.uid == case.pvc_uid
+    case.suspension._extract_snapshot.assert_not_awaited()
+
+
+async def store_with(archives, database, *, stored_at):
+    """The clean-up over a store in memory, with a period of 30 days."""
+    store = SnapshotService()
+    store._available, store._bucket, store._db = True, "snapshots", database
+    store._s3 = FakeS3()
+    store._s3.store.update(archives)
+    store._s3.modified.update(dict.fromkeys(archives, stored_at))
+    await database.merge_system_setting(
+        "snapshot_retention",
+        {"ended_session_days": 30},
+        damaged_value={},
+        updated_by="admin@example.test",
+    )
+    return store
+
+
+async def set_ended_at(case, database, when):
+    async with database.acquire() as conn:
+        await _execute_pre_0195(
+            conn,
+            "UPDATE threads SET ended_at=$2 WHERE id=$1::uuid",
+            case.thread_id,
+            when,
+        )
+
+
+async def clean_up_31_days_later(store):
+    stats = {"soft_deleted": 0, "purged": 0, "errors": 0}
+    await store._gc_soft_delete(
+        datetime.now(timezone.utc) + timedelta(days=31),
+        {"ended_job_days": 0, "ended_session_days": 30},
+        stats,
+    )
+    assert stats["errors"] == 0
+    return stats["soft_deleted"]
+
+
+@pytest.mark.asyncio
+async def test_an_end_that_took_longer_than_the_period_starts_it_at_its_finish(
+    database, actor, monkeypatch
+):
+    """An End that waits for its snapshot keeps everything, however long ago it
+    began: an archive under ``history/`` can be the only copy of the files. When
+    it is finished at last, the period starts; after that all of it goes."""
+    case = await ready_session_without_volume(database, actor, monkeypatch)
+    prefix = f"threads/{case.thread_id}"
+    long_ago = datetime.now(timezone.utc) - timedelta(days=400)
+    # The archive of an End carries the time the End began.
+    manifest = json.dumps({"created_at": long_ago.isoformat()}).encode()
+    archives = {
+        f"{prefix}/env.tar.zst": b"of its last sleep",
+        f"{prefix}/manifest.json": manifest,
+        f"{prefix}/history/completion-1/env.tar.zst": b"of this End, not recorded",
+        f"{prefix}/history/completion-1/manifest.json": manifest,
+    }
+    store = await store_with(archives, database, stored_at=long_ago)
+
+    case.snapshots.capture_vm_snapshot.return_value = False
+    with pytest.raises(HTTPException) as unfinished:
+        await end(case, database)
+    assert unfinished.value.status_code == 503
+    await set_ended_at(case, database, long_ago)
+    before = await database.get_thread(case.thread_id)
+    assert before["status"] == "ended"
+    assert "_stateless_workspace_retirement_pending" in metadata(before)
+
+    assert (await store.run_gc())["soft_deleted"] == 0
+
+    assert store._s3.store == archives
+    assert await database.get_thread(case.thread_id) == before
+
+    case.snapshots.capture_vm_snapshot.return_value = True
+    assert await end(case, database) == {"status": "ended"}
+    # What the End does to the store: it writes both objects once more.
+    for name in ("env.tar.zst", "manifest.json"):
+        key = f"{prefix}/{name}"
+        store._s3.put_object("snapshots", key, store._s3.store[key])
+    before = await database.get_thread(case.thread_id)
+
+    assert (await store.run_gc())["soft_deleted"] == 0
+
+    assert store._s3.store == archives
+    assert await database.get_thread(case.thread_id) == before
+
+    assert await clean_up_31_days_later(store) == 1
+
+    folder = long_ago.strftime("%Y%m%dT%H%M%S.%fZ")
+    assert store._s3.store == {
+        key.replace(prefix, f"gc/pending_delete/{prefix}/{folder}"): data
+        for key, data in archives.items()
+    }
+    with pytest.raises(HTTPException) as refused:
+        await initial.resume_case(database, case, actor)
+    assert refused.value.detail["code"] == "session_archive_expired"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("then", ["resumed", "a_period_later"])
+async def test_the_period_starts_when_the_pod_is_proven_gone(
+    database, actor, monkeypatch, then
+):
+    """The snapshot was stored at once, but the Pod's node was lost and its
+    deletion is proven 40 days later. Only then the Session can be resumed, so
+    its archive is not removed on that day."""
+    case = await ready_session_without_volume(database, actor, monkeypatch)
+
+    def node_is_lost(*, name, body=None, **_):
+        case.cluster._read("pod", name).metadata.deletion_timestamp = datetime.now(
+            timezone.utc
+        )
+
+    monkeypatch.setattr(case.cluster, "delete_namespaced_pod", node_is_lost)
+    monkeypatch.setenv("STATELESS_TERMINAL_RELEASE_TIMEOUT_S", "3")
+    with pytest.raises(HTTPException) as unfinished:
+        await end(case, database)
+    assert unfinished.value.status_code == 503
+    begun = datetime.now(timezone.utc) - timedelta(days=40)
+    await set_ended_at(case, database, begun)
+    prefix = f"threads/{case.thread_id}"
+    archives = {
+        f"{prefix}/env.tar.zst": b"files",
+        f"{prefix}/manifest.json": json.dumps(
+            {"created_at": begun.isoformat()}
+        ).encode(),
+    }
+    store = await store_with(archives, database, stored_at=begun)
+    assert (await store.run_gc())["soft_deleted"] == 0
+
+    del case.cluster.objects["pod"]
+    assert await end(case, database) == {"status": "ended"}
+    before = await database.get_thread(case.thread_id)
+    assert before["ended_at"] == begun
+    assert "_stateless_workspace_retirement_pending" not in metadata(before)
+
+    assert (await store.run_gc())["soft_deleted"] == 0
+
+    assert store._s3.store == archives
+    assert await database.get_thread(case.thread_id) == before
+    if then == "resumed":
+        await resume_until_ready(case, database, actor)
+        case.suspension._extract_snapshot.assert_awaited_once()
+        return
+    assert await clean_up_31_days_later(store) == 1
+    with pytest.raises(HTTPException) as refused:
+        await initial.resume_case(database, case, actor)
+    assert refused.value.detail["code"] == "session_archive_expired"

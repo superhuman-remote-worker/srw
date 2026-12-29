@@ -340,24 +340,50 @@ async def my_capabilities(
 # =============================================================================
 
 
+#: What only an admin reads about another user. The rest is the directory every
+#: approved user may read, to find a person and add them to a project.
+_ADMIN_USER_FIELDS = frozenset(
+    {
+        "is_admin",
+        "can_use_vm",
+        "is_approved",
+        "approved_at",
+        "approved_by",
+        "keycloak_sub",
+    }
+)
+
+
+def _user_as_seen_by(
+    viewer: Mapping[str, Any], user: Mapping[str, Any]
+) -> dict[str, Any]:
+    if viewer.get("is_admin"):
+        return dict(user)
+    return {key: value for key, value in user.items() if key not in _ADMIN_USER_FIELDS}
+
+
 async def list_users(
-    *, dependencies: UserAdministrationDependencies
+    *, viewer: Mapping[str, Any], dependencies: UserAdministrationDependencies
 ) -> list[dict[str, Any]]:
-    """List all users."""
+    """List all users, as ``viewer`` may see them."""
     try:
-        return await dependencies.store.list_users()
+        users = await dependencies.store.list_users()
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e)) from e
+    return [_user_as_seen_by(viewer, user) for user in users]
 
 
 async def get_user(
-    *, user_id: str, dependencies: UserAdministrationDependencies
+    *,
+    viewer: Mapping[str, Any],
+    user_id: str,
+    dependencies: UserAdministrationDependencies,
 ) -> dict[str, Any]:
-    """Get a single user by ID."""
+    """Get a single user by ID, as ``viewer`` may see them."""
     user = await dependencies.store.get_user(user_id)
     if not user:
         raise HTTPException(status_code=404, detail=f"User '{user_id}' not found")
-    return user
+    return _user_as_seen_by(viewer, user)
 
 
 async def create_user(

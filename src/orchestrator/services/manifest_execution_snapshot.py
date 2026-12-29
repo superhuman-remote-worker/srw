@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 import json
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from uuid import UUID
@@ -19,6 +20,10 @@ from fastapi import HTTPException
 
 from shared.permission_modes import DEFAULT_PERMISSION_MODE
 from orchestrator.services.config_overrides import NETWORK_CONFIG_KEY as NETWORK_KEY
+from orchestrator.services.expert_unavailable import (
+    ExpertUnavailable,
+    unknown_expert,
+)
 from orchestrator.services.manifest_store import (
     RENDERED_BY_ANNOTATION,
     ManifestStore,
@@ -220,7 +225,47 @@ def srw_snapshot_config(snapshot: dict) -> tuple[dict, dict]:
     policy = object_value(private.get("policy"))
     if not isinstance(blob.get("agent"), dict) or not policy:
         raise HTTPException(409, "The SRW execution snapshot is incomplete.")
+    if snapshot.get("work_kind") == "Session":
+        blob = {**blob, "agent": _with_session_task_list(blob["agent"])}
+        policy = _with_session_task_list(policy)
     return blob, policy
+
+
+def _with_session_task_list(fragment: dict) -> dict:
+    """A Session's stored config, with the task list it was created with.
+
+    Until ``tools.tasks`` became an ordinary group of the config, code gave
+    the three tools to every Session, whatever its config said. A generation
+    stored before that has no ``tasks`` key (at most an empty
+    ``session_task``, the group's old name), so the missing key means "had the
+    list", never "switched off". Decided here, on every read: the stored
+    generation stays as it is, and one stored since always has the key.
+    """
+    from shared.runtime.core.tool_policy import RENAMED_CATEGORIES
+    from shared.tool_catalog.definitions import TASK_LIST_TOOL_NAMES
+
+    tools = fragment.get("tools")
+    tools = tools if isinstance(tools, dict) else {}
+    if "tasks" in tools:
+        return fragment
+    kept = {key: value for key, value in tools.items() if key not in RENAMED_CATEGORIES}
+    return {**fragment, "tools": {**kept, "tasks": list(TASK_LIST_TOOL_NAMES)}}
+
+
+def job_delivery_override(blob: dict, policy: dict) -> dict:
+    """Prepare a fresh override for the connector tool builder.
+
+    A snapshot includes the base's disconnected email default. Only an
+    authored limit may keep the attached mailbox's tools out of the bundle.
+    """
+    override = dict(policy)
+    tools = policy.get("tools")
+    if isinstance(tools, dict) and tools.get("email") == []:
+        if "_expert_email_tools" not in blob.get("agent", {}):
+            override["tools"] = {
+                key: value for key, value in tools.items() if key != "email"
+            }
+    return override
 
 
 def apply_srw_delivery_bindings(
@@ -340,6 +385,12 @@ def validate_srw_authored_fragment(value: Any) -> dict:
     return validated
 
 
+def _has_config_file(config_name: str) -> bool:
+    from shared.runtime.core.loader import resolve_config_path
+
+    return Path(resolve_config_path(config_name)[0]).is_file()
+
+
 async def prepare_srw_snapshot(
     db: Any,
     *,
@@ -358,6 +409,8 @@ async def prepare_srw_snapshot(
     workspace_selection: dict | None = None,
     harness_image: str | None = None,
     network_tier: str | None = None,
+    voice: Any = None,
+    voice_prompt: str = "",
 ) -> dict:
     """Render the complete SRW configuration while the insertion is locked.
 
@@ -377,11 +430,17 @@ async def prepare_srw_snapshot(
     operator does not allow it refuses the work (``NetworkTierRefused``).
     ``None`` renders ahead of that decision (a Job manifest, a dry run):
     ``capture_execution`` then checks and stamps the rendered snapshot.
+
+    ``voice`` (``services.live.voices.NamedVoice``, already found and checked
+    for the job's user) and ``voice_prompt`` are a live job's own fields; the
+    resolver puts them into the live entry of the Expert's roster. A stored
+    voice that speaks is recorded among the dependencies, as a roster reference is.
     """
     from orchestrator.services import session_config_resolution as session_config
     from orchestrator.services.config_resolver import resolve_config
     from orchestrator.services.dispatch_credentials import (
         DispatchCredentialDependencies,
+        catalog_model_limits,
         seed_registry_model_overrides,
     )
     from orchestrator.services.grant_enforcement import (
@@ -428,7 +487,12 @@ async def prepare_srw_snapshot(
 
         expert = await bundled_expert_for_execution(db, config_name)
     if expert_id and expert is None:
-        raise HTTPException(409, "The selected Expert is no longer available.")
+        raise ExpertUnavailable(409, "The selected Expert is no longer available.")
+    from orchestrator.services.live.voices import refuse_voice_as_expert
+
+    # Every way to make a job or a session ends here, so a voice is refused
+    # even where no form or default check asked before.
+    refuse_voice_as_expert(expert)
     from orchestrator.services.manifest_runtime_ownership import (
         custom_srw_image,
         require_srw_expert_configuration,
@@ -474,6 +538,9 @@ async def prepare_srw_snapshot(
     config_name = validated_config_name(config_name) or (
         "session_base" if role == "session" else "worker_base"
     )
+    if not _has_config_file(config_name):
+        # In a project any name comes back as an expert, so only this can tell.
+        raise unknown_expert(config_name)
     from orchestrator.services.model_grants import resolve_model_grants
 
     async def _model_grants(user_id, scope_ids):
@@ -579,6 +646,11 @@ async def prepare_srw_snapshot(
             skills=skills,
             db_refs=refs,
             skill_refs=skill_refs,
+            model_limits=await catalog_model_limits(
+                defaults, project_override, expert_row=expert
+            ),
+            voice=voice.voice if voice is not None else None,
+            voice_prompt=voice_prompt,
         )
     except RosterResolutionError as exc:
         # The fragments above passed one layer at a time; a merged roster
@@ -592,6 +664,15 @@ async def prepare_srw_snapshot(
     filter_bound_skills(blob)
     policy = capture["merged_fragment"]
     if work_kind == "Job":
+        from orchestrator.services.live.own_voices import freeze_own_voice
+
+        await freeze_own_voice(db, blob["agent"])
+        # Save even an explicitly empty request list. The resolved list
+        # already includes any narrower Expert limit.
+        if "email" in ((requested or {}).get("tools") or {}):
+            blob["agent"]["_expert_email_tools"] = list(
+                (policy.get("tools") or {}).get("email") or []
+            )
         # A job's configuration never changes after admission, so where its
         # model came from is recorded once, for the job's readers. A session's
         # model can change with its settings; it gets no such record.
@@ -640,6 +721,9 @@ async def prepare_srw_snapshot(
             }
             if dependency not in dependencies:
                 dependencies.append(dependency)
+    if voice is not None and voice.dependency is not None:
+        if voice.dependency not in dependencies and voice.speaks_in(blob["agent"]):
+            dependencies.append(deepcopy(voice.dependency))
     prepared = rendered_srw_snapshot(
         blob,
         policy,

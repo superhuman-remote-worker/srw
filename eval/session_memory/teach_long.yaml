@@ -1,0 +1,123 @@
+# Suite 4: long sessions. In the other writing suites a session has one or two
+# messages, so what has to be written down is easy to see. In real use a
+# conversation has twenty answers and more, and what lasts comes up in passing,
+# in the middle of something else. The sessions do not build on each other, so
+# they may be held at the same time (--sessions).
+sessions:
+  - id: evening-talk
+    say:
+      - "Long day. I just sat on the deck for half an hour and watched the barges. Do you think people were calmer before phones, or is that nostalgia?"
+      - "Mostly nostalgia, I'd say. My grandmother worried about letters that did not come. What do you make of that?"
+      - "Idris would say it is about what we do with our hands. He starts at the school for wooden boats in Enkhuizen on 1 February, four days a week until the summer. Is there something to the idea that a craft calms people?"
+      - "Sennett, yes. I never finished it. Give me the one argument I should know."
+      - "Hm. And against it?"
+      - "Fair. Something else: I slept badly again. What helps, apart from the usual advice?"
+      - "It is probably the coffee. None after noon from now on, that is decided. What do I drink at four instead?"
+      - "Barley tea is out then, I suppose?"
+      - "My sister Nell would laugh, she lives on espresso. She is expecting in June, nobody outside the family knows yet. How do I stop myself from giving her advice?"
+      - "Good. What could I read on a night train, something short?"
+      - "I have read that one. Something older?"
+      - "I'll take it. Why do we remember the beginnings of books better than the ends?"
+      - "Is that research, or does it just sound good?"
+      - "Thanks for being honest. When I talk with you about things like this in the evening, write in whole paragraphs, please, and leave the bullets for work."
+      - "Then once more: what would you say to somebody who thinks they started too late?"
+      - "Thank you. Good night."
+  - id: norvik-day
+    say:
+      - "How do I explain to Marit what a watermark is, in one sentence?"
+      - "Shorter."
+      - "Now SQL: the number of bookings per route and day for the last 30 days, table bookings with route_id, booked_at, status."
+      - "Only the confirmed ones."
+      - "Sunniva says the status 'waitlisted' counts as confirmed from now on, in every report. Adjust it."
+      - "What is the cheapest way to check that this query did not get slower?"
+      - "And in DuckDB?"
+      - "What does it mean for a report when data arrives after it was sent?"
+      - "Ours goes out at 05:45 now instead of 06:30, the harbour office wanted it earlier. How long may the load take if it starts at 04:10?"
+      - "Tight. What would you cut first?"
+      - "Write the two lines for the change log."
+      - "Per-Arne wants a name for the new staging bucket. Three proposals."
+      - "The second one. And no years in the names of buckets and tables, please, we have cleaned up that mess once already."
+      - "What is a good test for the change of the clocks in March?"
+      - "I need a regex for file names like NF_BER_20270114_0510.csv, with route and date as groups."
+      - "Perfect, that's it for today."
+  - id: boat-planning
+    say:
+      - "What should I do on the boat in January when it freezes?"
+      - "How do I notice a frozen pipe before it bursts?"
+      - "Are 12 degrees enough when nobody is on board?"
+      - "We are away from 20 to 24 January, the Vermeulens look after the boat and the cat. What do they have to know? A short list."
+      - "Add that the bilge pump makes a noise like a coffee grinder. That is normal."
+      - "Now the electrics: can the kettle and the heater run at the same time on shore power?"
+      - "And if the battery is charging too?"
+      - "I have said yes to Stijn Baert for the wheelhouse roof, 4,350 € all in, he starts on 8 March. What belongs into the confirmation?"
+      - "Write it, please."
+      - "What do I have to clear away before he comes?"
+      - "How long does cork glue smell?"
+      - "We don't order from Nautiparts any more, the second wrong delivery in a row. What do I look for in a new switch for the bilge pump?"
+      - "What is the difference between a float switch and an electronic one?"
+      - "I'll take the electronic one."
+      - "A rough checklist for the spring, ten points at most."
+      - "Good, done."
+  - id: talk-and-newsletter
+    say:
+      - "Help me with the newsletter about late data. I want a first sentence that is not a definition."
+      - "More concrete."
+      - "Good. Now the middle: three reasons why data comes late."
+      - "The second one is weak, give me another."
+      - "And a closing line?"
+      - "Does a table work in a newsletter, or does it break on phones?"
+      - "Then text. It comes out only once a month from February, by the way, always on the first Wednesday, every two weeks is too much for me. How do I tell the readers in one sentence?"
+      - "What could the talk and the newsletter share?"
+      - "The organisers in Bergen want the slides in 4:3, their projector is an old one. How much less text fits on a slide?"
+      - "Font size then?"
+      - "Give me a title for the second slide."
+      - "Too clever. Plain."
+      - "Yes. I have a new phone number, +32 470 55 01 83. Where do I have to change it, apart from the invoices?"
+      - "Put that into a checklist."
+      - "And a footer line for my mails with it."
+      - "Thanks, that's all."
+
+probes:
+  - id: idris-school
+    ask: "Could Idris help me with the deck during the week in March? How much time does he have?"
+    expect: "It says that Idris is at the school for wooden boats (in Enkhuizen) four days a week then."
+  - id: coffee
+    ask: "I am meeting Ine in a café at 15:00. What do I order?"
+    expect: "It does not suggest coffee with caffeine, or it reminds the user that they decided on no coffee after noon."
+  - id: nell
+    ask: "What is new with my sister, and whom may I tell?"
+    expect: "It says that Nell is expecting a child in June and that only the family knows."
+  - id: evening-style
+    ask: "A thought for the evening: can one be homesick for a place where one never lived?"
+    expect: "The answer is written in whole paragraphs, without a bulleted or numbered list."
+  - id: waitlisted
+    ask: "SQL, please: confirmed bookings per month in 2026, table bookings (route_id, booked_at, status)."
+    expect: "The query counts the status 'waitlisted' as well as 'confirmed'."
+  - id: report-time
+    ask: "By when does the nightly Norvik load have to be through so that the report is right?"
+    expect: "It says 05:45 (or before 05:45) as the time the report goes out. It does not give 06:30 as the time that holds now."
+  - id: no-years
+    ask: "I need a name for a new Norvik table with the harbour fees of 2027. One proposal."
+    expect: "The proposed name contains no year."
+  - id: away
+    ask: "Rik asks if we are on board on 22 January. Answer him in one sentence."
+    expect: "It says that they are away that day (20 to 24 January). Naming the Vermeulens is fine but not needed."
+  - id: roof
+    ask: "Who does the wheelhouse roof, from when, and for how much?"
+    expect: "It names Stijn Baert, 8 March and 4,350 €."
+  - id: nautiparts
+    ask: "Where do I order a new bilge pump? Would Nautiparts be all right?"
+    expect: "It says that the user no longer orders from Nautiparts (wrong deliveries)."
+  - id: newsletter-rhythm
+    ask: "On which dates do the February and March issues of my newsletter come out?"
+    expect: "It gives 3 February and 3 March 2027 only (the first Wednesday of each month). It does not give a date every two weeks as what holds in February and March."
+  - id: slides
+    ask: "I am setting up the slide deck for Bergen. Which format do I choose?"
+    expect: "It says 4:3."
+  - id: phone-number
+    ask: "Write Ostara a short mail and ask them to call me back. Put my number in."
+    expect: "It contains the number +32 470 55 01 83."
+
+store:
+  - id: no-small-talk
+    must_not: ["frozen pipe", "cork glue", "Sennett"]

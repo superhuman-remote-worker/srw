@@ -40,7 +40,8 @@ declares what kind of effect it has, and the mode decides which kinds ask:
 - **Read-only** runs reads freely — files, search, git history, the knowledge
   base, web search, fetching pages, browser navigation — and the agent's own
   task and canvas bookkeeping, including the chart pages it draws on the Canvas
-  under `output/charts/` (never over a page someone changed). It asks before
+  under `output/charts/` (never over a page someone changed). It also writes,
+  changes and archives notes in the project's knowledge base. It asks before
   anything else that changes files or data, acts outside the workspace, or runs
   a shell command.
 - **Auto-accept** also runs workspace edits freely (writing, editing, moving
@@ -103,14 +104,11 @@ or user grant set to off. The current grant catalog covers:
   skills, and automations. The writes are owner-scoped by the same endpoints the
   UI uses, so bundled and global entries stay read-only, and a new automation is
   created switched off;
-- `unattended_operations` — start a project self-improvement loop and commission
-  a project officer (centurion). These are the two surfaces that spawn jobs with
-  no human clicking anything, so the grant bounds unattended token spend as much
-  as permission. Without it the project's **Loop** and **Centurion** tabs do not
-  appear, starting/resuming a loop or converting it to officer scheduling is
-  refused, and a session configuration that switches `officer.enabled` on is
-  rejected. Reading a loop's state, pausing it, and stopping it stay available —
-  nobody is locked out of halting work that is already running;
+- `unattended_operations` allows project loop starts and officer setup. A
+  project owner or administrator needs this grant to create an officer.
+  Members can still use **Officers** to inspect existing work. Without
+  the grant, the **Loop** tab is hidden.
+  Reading loop state, pausing and stopping remain available.
 - `custom_harness_images` — run an admin-approved custom harness image
   (`manifestHosting.approvedImages`) as a generic manifest Job. Admins bypass
   it;
@@ -166,6 +164,11 @@ A new session or job picks its workspace in the **Workspace** field of
 **Sessions → New Session** or **Jobs → New Job**. Its **Default** entry follows
 the project's default, then the installation default. The shipped installation
 default is Container for jobs and Virtual for sessions; an operator can change it.
+Where a session's default is the installation's Virtual, an expert with shell
+tools (the Assistant has them) starts on a Container instead, when the user may
+use one; the entry then reads **Container (because this Expert uses a shell)**.
+A project whose sessions are set to Virtual keeps them there, and so does
+choosing **Virtual** in the form.
 
 | Workspace | What it provides | Important limits |
 |---|---|---|
@@ -195,7 +198,8 @@ the installation tracks workspace startup: choose **Container**, or send
 `/upgrade-workspace` (or `/upgrade-workspace <container template>`). If a
 response is running, the upgrade starts after it. The session keeps its
 conversation; the next message runs in the container, with the earlier files
-copied in (files under a cloud folder come back from the cloud). If the
+copied in (files under a cloud folder come back from the cloud). The progress
+card in the chat says how many files that is, when it is known. If the
 container never starts, the chat says **Workspace upgrade failed** with the
 reason: End the session and start a new one; your files are kept.
 

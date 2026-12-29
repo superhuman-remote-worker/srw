@@ -124,6 +124,14 @@ def _project_aliases(doc, number):
         (("spec", "team", "slots", name), slot)
         for name, slot in team.get("slots", {}).items()
     )
+    for name, officer in spec.get("officers", {}).items():
+        for role in ("wake", "worker"):
+            binding = dict(officer.get(role, {}))
+            if binding.get("workspace") in ("none", "virtual"):
+                binding.pop("workspace")
+            if isinstance(binding.get("connectors"), dict):
+                binding.pop("connectors")
+            bindings.append((("spec", "officers", name, role), binding))
     for path, binding in bindings:
         for field, kind in (
             ("expert", "experts"),

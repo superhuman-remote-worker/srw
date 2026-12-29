@@ -13,18 +13,21 @@ import logging
 import os
 import uuid
 from datetime import datetime, timezone
-from typing import Any, List, Optional
+from typing import Annotated, Any, List, Literal, Optional
 
 import httpx
 from langchain_core.tools import tool
 
 from agent.tools.context import ToolContext
+from agent.tools.vocabulary import KEEP_ORDER
 
 from shared.tool_catalog.definitions import (
     COMMUNICATION_TOOLS_METADATA as COMMUNICATION_TOOLS_METADATA,
 )
 
 logger = logging.getLogger(__name__)
+
+MessagePurposeValue = Literal["question", "blocker", "update"]
 
 
 def _mask_email(email: str) -> str:
@@ -87,9 +90,9 @@ def create_communication_tools(context: ToolContext) -> List[Any]:
         to: str,
         subject: str,
         message: str,
-        mode: str = "async",
+        mode: Literal["async", "blocking"] = "async",
         thread_id: Optional[str] = None,
-        purpose: Optional[str] = None,
+        purpose: Optional[Annotated[MessagePurposeValue, KEEP_ORDER]] = None,
     ) -> str:
         """Send a message to a human via email.
 

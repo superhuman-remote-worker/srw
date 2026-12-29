@@ -133,7 +133,8 @@ async def log_security_event(
     method: str | None = None,
     path: str | None = None,
 ) -> None:
-    """Record a denied-access event. Never raises.
+    """Record a security event: a denied access, or a token created, rotated
+    or revoked. Never raises.
 
     Emits the structured log line first, then the DB row, so a database
     outage still leaves a trace in pod logs. A failed insert is loud
@@ -186,7 +187,7 @@ async def log_security_event(
             client_ip=client_ip,
         )
     except Exception as exc:
-        logger.error("security-event DB write failed (deny proceeds): %s", exc)
+        logger.error("security-event DB write failed (request proceeds): %s", exc)
 
 
 async def require_admin(
@@ -571,8 +572,7 @@ async def user_visible_project_ids(
     scope_pid = _scope_project_id(user)
     if user.get("is_admin"):
         return {scope_pid} if scope_pid else "all"
-    rows = await db.get_projects_for_user(str(user["id"]))
-    visible = {row["id"] for row in rows}
+    visible = set(await db.list_member_project_ids(str(user["id"])))
     if scope_pid:
         return visible & {scope_pid}
     return visible
@@ -619,13 +619,15 @@ async def require_project_member(
     project_id: str,
     *,
     min_role: Role = "viewer",
+    include_role: bool = False,
     allow_archived: bool = True,
     allow_deleting: bool = False,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Require caller to be a project member at ``min_role`` or higher.
 
-    Returns ``(user, project)``. Admins bypass the role check. An MCP
-    token with a ``project:<uuid>`` scope must match ``project_id`` or
+    Return (user, project). With include_role the project carries the
+    checked role. Admins count as owners. An MCP token with a
+    ``project:<uuid>`` scope must match ``project_id`` or
     the call is denied. Raises 404 if the project doesn't exist, 403
     otherwise.
 
@@ -653,6 +655,7 @@ async def require_project_member(
             resource_id=project_id,
             detail="Access denied by MCP token scope",
         )
+    role = "owner"
     if not user.get("is_admin"):
         role = await db.get_user_role_in_project(project_id, str(user["id"]))
         if not _role_satisfies(role, min_role):
@@ -668,6 +671,8 @@ async def require_project_member(
         raise HTTPException(status_code=409, detail=PROJECT_DELETING_DETAIL)
     if not allow_archived and project_is_archived(project):
         raise await _archived_conflict(request, db, user, resource_id=project_id)
+    if include_role:
+        project = {**project, "role": role}
     return user, project
 
 
@@ -738,30 +743,44 @@ async def require_job_access(
     job = await db.get_job(job_id)
     if not job:
         raise HTTPException(status_code=404, detail=f"Job '{job_id}' not found")
+    await _require_visible_job(request, db, user, job, "job", job_id)
+    return user, job
+
+
+async def _require_visible_job(
+    request: Request,
+    db,
+    user: dict[str, Any],
+    job: dict[str, Any],
+    resource_type: str,
+    resource_id: str,
+) -> None:
+    """The rule of :func:`require_job_access` for a loaded row with ``user_id``
+    and ``project_id``: a job, or one that is planned."""
     if not _scope_permits_project(user, job.get("project_id")):
         raise await _denied(
             request,
             db,
             user,
-            resource_type="job",
-            resource_id=job_id,
+            resource_type=resource_type,
+            resource_id=resource_id,
             detail="Access denied by MCP token scope",
         )
     if user.get("is_admin"):
-        return user, job
+        return
     if str(job.get("user_id") or "") == str(user["id"]):
-        return user, job
+        return
     project_id = job.get("project_id")
     if project_id:
         role = await db.get_user_role_in_project(str(project_id), str(user["id"]))
         if role:
-            return user, job
+            return
     raise await _denied(
         request,
         db,
         user,
-        resource_type="job",
-        resource_id=job_id,
+        resource_type=resource_type,
+        resource_id=resource_id,
         detail="Not authorized to access this job",
     )
 
@@ -817,6 +836,59 @@ async def require_job_control(
             "change this job"
         ),
     )
+
+
+async def require_scheduled_job_access(
+    request: Request, db, scheduled_id: str
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """:func:`require_job_access` for a job that is planned (``scheduled_jobs``)."""
+    from orchestrator.database.repositories import scheduled_jobs
+
+    user = await require_approved_user(request, db)
+    row = await scheduled_jobs.get(db, scheduled_id)
+    if row is None:
+        raise HTTPException(
+            status_code=404, detail=f"Planned job '{scheduled_id}' not found"
+        )
+    await _require_visible_job(request, db, user, row, "scheduled_job", scheduled_id)
+    return user, row
+
+
+async def require_scheduled_job_control(
+    request: Request, db, scheduled_id: str
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """:func:`require_job_control` for a job that is planned."""
+    user, row = await require_scheduled_job_access(request, db, scheduled_id)
+    if await _may_change_job(user, db, row):
+        return user, row
+    raise await _denied(
+        request,
+        db,
+        user,
+        resource_type="scheduled_job",
+        resource_id=scheduled_id,
+        detail=(
+            f"Project role '{JOB_CONTROL_MIN_ROLE}' or higher required to "
+            "change this job"
+        ),
+    )
+
+
+async def user_may_delete_job(user: dict[str, Any], db, job: dict[str, Any]) -> bool:
+    """The job's owner, its project's owner, or an admin.
+
+    The rule for what cannot be undone: the job itself and its snapshots.
+    Visibility and an MCP ``project:`` scope are the caller's to check first.
+    """
+    if user.get("is_admin"):
+        return True
+    if str(job.get("user_id") or "") == str(user["id"]):
+        return True
+    project_id = job.get("project_id")
+    if not project_id:
+        return False
+    role = await db.get_user_role_in_project(str(project_id), str(user["id"]))
+    return role == "owner"
 
 
 async def user_can_access_any_job(
@@ -911,6 +983,36 @@ async def require_thread_owner(
             detail="Not your thread",
         )
     return user, thread
+
+
+async def require_job_access_or_thread_owner(
+    request: Request,
+    db,
+    work_id: str,
+    *,
+    job_gate: Callable[..., Awaitable[Any]] = require_job_access,
+    thread_gate: Callable[..., Awaitable[Any]] = require_thread_owner,
+) -> None:
+    """Require caller to be able to read the model requests of ``work_id``.
+
+    The audit store files a session's calls under ``job_id = thread_id``. An
+    id that is no job is therefore tried as a thread, whose content only its
+    owner and admins read; an access token also needs ``chat:read`` for it,
+    because the routes themselves ask for the job scope. Raises the job's 404
+    when the id is neither.
+    """
+    try:
+        await job_gate(request, db, work_id)
+        return
+    except HTTPException as exc:
+        if exc.status_code != 404:
+            raise
+        not_found = exc
+    try:
+        user, _ = await thread_gate(request, db, work_id)
+    except HTTPException as exc:
+        raise (not_found if exc.status_code == 404 else exc) from None
+    token_scopes.require_scopes(user, "chat:read")
 
 
 # =============================================================================
@@ -1382,7 +1484,7 @@ async def filter_visible_datasources(
     * project-scoped token → rows linked to the scoped project the caller sees.
 
     Membership is sourced from the same ``project_members`` table as the per-row
-    path (via ``user_visible_project_ids`` → ``get_projects_for_user``), so the
+    path (via ``user_visible_project_ids`` → ``list_member_project_ids``), so the
     visible set matches ``get_user_role_in_project`` truthiness.
     """
     if not rows:

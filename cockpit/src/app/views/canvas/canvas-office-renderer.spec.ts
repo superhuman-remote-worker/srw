@@ -83,6 +83,11 @@ describe('Canvas Office iframe boundary', () => {
     TestBed.resetTestingModule();
   });
 
+  it('keeps the document out of the Cockpit colour scheme', () => {
+    const iframe = fixture.nativeElement.querySelector('iframe') as HTMLIFrameElement;
+    expect(getComputedStyle(iframe).colorScheme).toBe('normal');
+  });
+
   it('binds the frame before form-posting only the standard token fields', async () => {
     const iframe = fixture.nativeElement.querySelector('iframe') as HTMLIFrameElement;
     const form = fixture.nativeElement.querySelector('form') as HTMLFormElement;

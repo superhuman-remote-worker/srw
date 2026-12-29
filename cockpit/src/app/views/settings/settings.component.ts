@@ -16,6 +16,7 @@ import { UserService } from '../../core/services/user.service';
 import { ViewModeService } from '../../core/services/view-mode.service';
 import { ApiService } from '../../core/services/api.service';
 import { SettingsService } from '../../core/services/settings.service';
+import { browserTimezone, timezoneChoices } from '../../core/util/zoned-time';
 import { chatModelLabel, listedChatModelIds, ModelService } from '../../core/services/model.service';
 import { CapabilitiesService } from '../../core/services/capabilities.service';
 import { normalizePermissionMode } from '../../core/models/permission-mode';
@@ -35,9 +36,10 @@ import {
 } from '../../core/models/api.model';
 import {
   voicesForModelId,
-  voiceLanguageTag,
+  voiceOptionLabel,
   ttsBackendForModelId,
   TtsAccountVoice,
+  accountVoiceLabel,
   TtsLibraryVoice,
 } from '../../core/models/tts-voices';
 import { SidebarToggleComponent } from '../../shell/sidebar-toggle/sidebar-toggle.component';
@@ -165,6 +167,16 @@ const EXPIRY_OPTIONS = [
                     <option value="expanded">{{ 'settings.chatDisplay.expanded' | transloco }}</option>
                   </app-select>
                 </app-form-field>
+                <app-form-field [label]="'settings.chatDisplay.stopRingMotion' | transloco"
+                                [hint]="'settings.chatDisplay.stopRingMotionHint' | transloco">
+                  <app-select [value]="chatPrefs.stopRingMotion()"
+                              [ariaLabel]="'settings.chatDisplay.stopRingMotion' | transloco"
+                              (changed)="onStopRingMotionChange($event)">
+                    <option value="system">{{ 'settings.chatDisplay.motionSystem' | transloco }}</option>
+                    <option value="always">{{ 'settings.chatDisplay.motionAlways' | transloco }}</option>
+                    <option value="never">{{ 'settings.chatDisplay.motionNever' | transloco }}</option>
+                  </app-select>
+                </app-form-field>
                 <app-form-field [label]="'settings.chatDisplay.readingWidth' | transloco">
                   <app-select [value]="chatPrefs.readingWidth()"
                               [ariaLabel]="'settings.chatDisplay.readingWidth' | transloco"
@@ -217,6 +229,21 @@ const EXPIRY_OPTIONS = [
                   <app-select [value]="i18n.activeLang()" (changed)="onLanguageChange($any($event))">
                     <option value="en">English</option>
                     <option value="de-DE">Deutsch</option>
+                  </app-select>
+                </app-form-field>
+              </div>
+            </section>
+
+            <!-- Time zone -->
+            <section class="settings-section" data-testid="settings-timezone">
+              <h2 class="section-title">{{ 'settings.timezone.title' | transloco }}</h2>
+              <p class="section-desc">{{ 'settings.timezone.desc' | transloco }}</p>
+              <div class="form-block">
+                <app-form-field [label]="'settings.timezone.label' | transloco" forId="settings-timezone">
+                  <app-select inputId="settings-timezone" [value]="settingsService.timezone()" (changed)="onTimezoneChange($any($event))">
+                    @for (zone of timezones(); track zone) {
+                      <option [value]="zone">{{ zone }}</option>
+                    }
                   </app-select>
                 </app-form-field>
               </div>
@@ -821,34 +848,6 @@ const EXPIRY_OPTIONS = [
                       }
                     </app-select>
                   </app-form-field>
-                  <app-form-field
-                    [label]="'settings.preferences.embeddingProvider' | transloco"
-                    [hint]="'settings.preferences.embeddingProviderHint' | transloco"
-                  >
-                    <app-select
-                      [value]="prefEmbeddingProvider() ?? resolved().embedding_provider ?? ''"
-                      (changed)="
-                        onPrefChange(prefEmbeddingProvider, resolved().embedding_provider, $event)
-                      "
-                    >
-                      <option value="local">
-                        {{ 'settings.preferences.providerLocal' | transloco
-                        }}{{
-                          !prefEmbeddingProvider() && resolved().embedding_provider === 'local'
-                            ? ' (' + ('common.default' | transloco) + ')'
-                            : ''
-                        }}
-                      </option>
-                      <option value="openrouter">
-                        {{ 'settings.preferences.providerOpenrouter' | transloco
-                        }}{{
-                          !prefEmbeddingProvider() && resolved().embedding_provider === 'openrouter'
-                            ? ' (' + ('common.default' | transloco) + ')'
-                            : ''
-                        }}
-                      </option>
-                    </app-select>
-                  </app-form-field>
                 </div>
 
                 <div class="actions-row">
@@ -903,6 +902,15 @@ const EXPIRY_OPTIONS = [
                     "
                     (changed)="onPaModelChange($event)"
                   />
+                </app-form-field>
+                <app-form-field
+                  [label]="'settings.persistent.enterAction' | transloco"
+                  [hint]="(enterAction() === 'steer' ? 'settings.persistent.steerWarning' : 'settings.persistent.enterHint') | transloco">
+                  <app-select [value]="enterAction()" (changed)="setEnterAction($event)">
+                    <option value="model_default">{{ 'settings.persistent.modelDefault' | transloco }}</option>
+                    <option value="steer">{{ 'settings.persistent.alwaysSteer' | transloco }}</option>
+                    <option value="queue">{{ 'settings.persistent.alwaysQueue' | transloco }}</option>
+                  </app-select>
                 </app-form-field>
                 <app-form-field
                   [label]="'settings.persistent.permissionMode' | transloco"
@@ -2455,11 +2463,9 @@ export class SettingsComponent implements OnInit, OnDestroy {
   /** The user's chosen voice ('' = follow the admin/per-language default). */
   readonly ttsVoice = computed(() => this.settingsService.preferences().default_tts_voice ?? '');
 
-  /** Option label for a voice: the raw id plus a language tag when known
-   * (e.g. `af_bella [EN-US]`). The `<option>` value stays the raw id. */
+  /** Option label for a voice. The `<option>` value stays the raw id. */
   voiceOptionLabel(voice: string): string {
-    const tag = voiceLanguageTag(this.ttsModel(), voice);
-    return tag ? `${voice} [${tag}]` : voice;
+    return voiceOptionLabel(this.ttsModel(), voice);
   }
 
   // ── ElevenLabs account voices ─────────────────────────────────────
@@ -2479,13 +2485,9 @@ export class SettingsComponent implements OnInit, OnDestroy {
     () => this.elevenVoices().find((v) => v.id === this.ttsVoice()) ?? null,
   );
 
-  /** Option label for an ElevenLabs voice: name + its own accent/gender labels
-   * (e.g. `Sarah — american · female`) — strictly better than prefix-decoding.
-   * The `<option>` value is the opaque account `voice_id`. */
-  elevenVoiceLabel(v: TtsAccountVoice): string {
-    const tags = [v.labels?.['accent'], v.labels?.['gender']].filter(Boolean).join(' · ');
-    return tags ? `${v.name} — ${tags}` : v.name;
-  }
+  /** Option label for an ElevenLabs voice. The `<option>` value is the opaque
+   * account `voice_id`. */
+  readonly elevenVoiceLabel = accountVoiceLabel;
 
   /** Play the selected voice's hosted `preview_url` (a public ElevenLabs CDN
    * mp3) — a zero-cost audition, distinct from the synth preview which spends
@@ -2790,7 +2792,6 @@ export class SettingsComponent implements OnInit, OnDestroy {
   readonly prefVisionModel = signal<string | null>(null);
   readonly prefWhisperModel = signal<string | null>(null);
   readonly prefEmbeddingModel = signal<string | null>(null);
-  readonly prefEmbeddingProvider = signal<string | null>(null);
   readonly savingPrefs = signal(false);
   readonly prefsSaved = signal(false);
 
@@ -2818,12 +2819,18 @@ export class SettingsComponent implements OnInit, OnDestroy {
       [this.prefVisionModel(), saved.default_vision_model],
       [this.prefWhisperModel(), saved.default_whisper_model],
       [this.prefEmbeddingModel(), saved.default_embedding_model],
-      [this.prefEmbeddingProvider(), saved.embedding_provider],
     ];
     return pairs.some(([current, stored]) => (current || null) !== (stored || null));
   });
 
   // Persistent Agent form state — null = use resolved default
+  readonly enterAction = signal<'model_default' | 'queue' | 'steer'>('model_default');
+
+  setEnterAction(value: string | null): void {
+    this.enterAction.set(value === 'queue' || value === 'steer' ? value : 'model_default');
+    this.paSaved.set(false);
+  }
+
   readonly paModel = signal<string | null>(null);
   readonly paPermissionMode = signal<string | null>(null);
   /** The resolved default mode; a stored preference may still say `supervised`. */
@@ -2897,7 +2904,6 @@ export class SettingsComponent implements OnInit, OnDestroy {
         this.prefVisionModel.set(prefs.default_vision_model ?? null);
         this.prefWhisperModel.set(prefs.default_whisper_model ?? null);
         this.prefEmbeddingModel.set(prefs.default_embedding_model ?? null);
-        this.prefEmbeddingProvider.set(prefs.embedding_provider ?? null);
 
         // Seed the read-aloud rewrite draft (prefs only change on load/save, so
         // this never clobbers a mid-edit draft — same as the sub-objects below).
@@ -2905,6 +2911,7 @@ export class SettingsComponent implements OnInit, OnDestroy {
         this.readAloudReasoning.set((ra?.reasoning_level as ReadAloudReasoningLevel) ?? 'off');
         this.readAloudPromptDraft.set(ra?.custom_prompt ?? '');
 
+        this.enterAction.set(prefs.session_enter_action ?? 'model_default');
         // Sync persistent agent preferences
         const pa = prefs.persistent_agent;
         if (pa) {
@@ -3191,7 +3198,6 @@ export class SettingsComponent implements OnInit, OnDestroy {
     settings['default_vision_model'] = this.prefVisionModel() || null;
     settings['default_whisper_model'] = this.prefWhisperModel() || null;
     settings['default_embedding_model'] = this.prefEmbeddingModel() || null;
-    settings['embedding_provider'] = this.prefEmbeddingProvider() || null;
 
     this.settingsService.updatePreferences(settings).subscribe({
       next: () => {
@@ -3208,6 +3214,14 @@ export class SettingsComponent implements OnInit, OnDestroy {
 
   onLanguageChange(lang: SupportedLang): void {
     this.i18n.setLanguage(lang).subscribe();
+  }
+
+  readonly timezones = computed(() => timezoneChoices([this.settingsService.timezone(), browserTimezone()]));
+
+  onTimezoneChange(timezone: string): void {
+    this.settingsService.updatePreferences({timezone}).subscribe({
+      error: (err) => this.toast.danger(this.preferenceSaveError(err)),
+    });
   }
 
   // ── New chat screen (account) ──────────────────────────────────
@@ -3236,6 +3250,12 @@ export class SettingsComponent implements OnInit, OnDestroy {
   onChatToolCallsChange(value: string | null): void {
     if (value === 'expanded' || value === 'collapsed') {
       this.chatPrefs.setToolCallsExpanded(value === 'expanded');
+    }
+  }
+
+  onStopRingMotionChange(value: string | null): void {
+    if (value === 'system' || value === 'always' || value === 'never') {
+      this.chatPrefs.setStopRingMotion(value);
     }
   }
 
@@ -3360,6 +3380,7 @@ export class SettingsComponent implements OnInit, OnDestroy {
     this.paSaved.set(false);
 
     const settings: Record<string, unknown> = {
+      session_enter_action: this.enterAction(),
       persistent_agent: {
         model: this.paModel()?.trim() || null,
         permission_mode: this.paPermissionMode() || null,
@@ -3395,7 +3416,6 @@ export class SettingsComponent implements OnInit, OnDestroy {
       },
       channels: {
         email: this.commChannelEmail(),
-        cockpit: true,
         ntfy: this.commChannelNtfy(),
         slack_webhook: this.commChannelSlack(),
         discord_webhook: this.commChannelDiscord(),

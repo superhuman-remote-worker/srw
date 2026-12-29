@@ -1,3 +1,4 @@
+import contextlib
 import subprocess
 
 import asyncssh
@@ -85,8 +86,7 @@ def test_no_sha1_anywhere():
 
 
 def test_plain_ssh_rsa_is_not_accepted():
-    """asyncssh registers ssh-rsa with default=True, so SHA-1 RSA signatures are
-    accepted unless we pin the list. OpenSSH disabled these in 8.8."""
+    """OpenSSH disabled SHA-1 RSA signatures in 8.8, asyncssh in 2.25.0."""
     assert "ssh-rsa" not in SIGNATURE_ALGS
     assert "rsa-sha2-512" in SIGNATURE_ALGS
 
@@ -203,18 +203,9 @@ def test_orchestrator_url_strips_trailing_slash():
 
 
 def test_server_options_does_not_pass_server_host_key_algs():
-    """asyncssh.SSHServerConnectionOptions has no `server_host_key_algs`
-    parameter -- confirmed by reading the installed 2.24.0 source
-    (connection.py's SSHServerConnectionOptions.prepare() signature) and
-    empirically via SSHServerConnectionOptions.construct(). It exists ONLY on
-    SSHClientConnectionOptions (and the client-facing probe functions
-    connect/get_server_host_key/get_server_auth_methods), where it means
-    "host-key algorithms the client will accept FROM a server" -- the
-    opposite direction from what a server config needs. Including it in the
-    kwargs handed to asyncssh.run_server raises TypeError on the very first
-    connection: 'prepare() got an unexpected keyword argument
-    server_host_key_algs'. See test_server_options_are_accepted_by_asyncssh
-    below for the empirical proof."""
+    """The Ed25519-only policy is enforced on the key files at startup
+    (test_load_config_rejects_a_non_ed25519_host_key), so the option asyncssh
+    has taken since 2.25.0 stays out: a second list to keep in step."""
     opts = server_options(load_config(BASE_ENV))
     assert "server_host_key_algs" not in opts
 
@@ -351,10 +342,8 @@ def _sign_and_verify(key, pub, algorithm: bytes, data: bytes) -> bool:
 
 
 def test_narrow_signature_algorithms_rejects_sha1_rsa_but_keeps_sha2():
-    """signature_algs never reaches SSHKey.verify() server-side (see
-    narrow_signature_algorithms's own docstring for the full citation
-    trail); the only way to actually refuse a SHA-1 RSA signature is to
-    narrow the key object itself. Both directions in one test: narrowing
+    """The second layer behind signature_algs: SSHKey.verify() knows only the
+    key's own algorithms, so the key object is narrowed. Both directions in one test: narrowing
     must reject what it's supposed to reject AND keep what it's supposed to
     keep, or a helper that narrows too aggressively would break every RSA
     key using SIGNATURE_ALGS's own rsa-sha2-256/512 entries."""
@@ -369,10 +358,8 @@ def test_narrow_signature_algorithms_rejects_sha1_rsa_but_keeps_sha2():
 
 
 def test_unnarrowed_rsa_key_accepts_sha1_as_the_negative_control():
-    """Without narrow_signature_algorithms, the exact vulnerability
-    Important 1 identified: an RSA key accepts a SHA-1 ssh-rsa signature
-    exactly as readily as rsa-sha2-256, with SIGNATURE_ALGS excluding
-    ssh-rsa having no effect on this at all. This is what proves the test
+    """Without narrow_signature_algorithms an RSA key accepts a SHA-1 ssh-rsa
+    signature exactly as readily as rsa-sha2-256. This is what proves the test
     above is discriminating -- if narrow_signature_algorithms silently
     became a no-op, its rejection assertion would start matching this
     test's acceptance instead."""
@@ -382,6 +369,82 @@ def test_unnarrowed_rsa_key_accepts_sha1_as_the_negative_control():
 
     assert _sign_and_verify(key, pub, b"ssh-rsa", data) is True
     assert _sign_and_verify(key, pub, b"rsa-sha2-256", data) is True
+
+
+class _AcceptsAnyKey(asyncssh.SSHServer):
+    """Accepts every key as it is offered, without narrowing it."""
+
+    def begin_auth(self, username):
+        return True
+
+    def public_key_auth_supported(self):
+        return True
+
+    def validate_public_key(self, username, key):
+        return True
+
+
+@contextlib.asynccontextmanager
+async def _connection(options, key, **client):
+    """A real client logged in to a real listener that runs on ``options``."""
+
+    async def wait_for_eof(process):
+        await process.stdin.read()
+        process.exit(0)
+
+    server = await asyncssh.listen(
+        "127.0.0.1",
+        0,
+        config=(),
+        server_factory=_AcceptsAnyKey,
+        process_factory=wait_for_eof,
+        **options,
+    )
+    try:
+        async with asyncssh.connect(
+            "127.0.0.1",
+            server.sockets[0].getsockname()[1],
+            config=(),
+            username="someone",
+            known_hosts=None,
+            client_keys=[key],
+            **client,
+        ) as connection:
+            yield connection
+    finally:
+        server.close()
+        await server.wait_closed()
+
+
+@pytest.mark.asyncio
+async def test_the_listener_refuses_a_sha1_rsa_signature_by_its_own_list():
+    """The first layer, without the narrowing: signature_algs alone refuses the
+    login. The second half is the control that the client really signs with
+    SHA-1: the same login succeeds on a listener whose list has ssh-rsa."""
+    opts = server_options(load_config(BASE_ENV))
+    key = asyncssh.generate_private_key("ssh-rsa", key_size=3072)
+
+    async with _connection(opts, key, signature_algs=["rsa-sha2-256"]):
+        pass
+    with pytest.raises(asyncssh.PermissionDenied):
+        async with _connection(opts, key, signature_algs=["ssh-rsa"]):
+            pass
+
+    opts["signature_algs"] = ["ssh-rsa"]
+    async with _connection(opts, key, signature_algs=["ssh-rsa"]):
+        pass
+
+
+@pytest.mark.asyncio
+async def test_the_listener_allows_as_many_sessions_as_the_gateway_does():
+    """asyncssh caps a connection at 10 sessions by default since 2.25.0, which
+    would refuse the last two of the 12 the gateway allows."""
+    config = load_config(BASE_ENV)
+    key = asyncssh.generate_private_key("ssh-ed25519")
+
+    async with _connection(server_options(config), key) as connection:
+        for _ in range(config.max_channels_per_connection):
+            await connection.create_process("wait")
 
 
 class _ReadOnlyAlgsKey:

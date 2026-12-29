@@ -12,7 +12,7 @@ schemas, the line rules and result texts (`shared.personal_memory`), and the
 review's prompt and transcript (`orchestrator.services.memory_review`). The rest
 of a session's system prompt is a short stand-in.
 
-## Two suites
+## The suites
 
 **Save rules and probes** (`cases.yaml`), one short conversation per case:
 
@@ -23,6 +23,11 @@ of a session's system prompt is a short stand-in.
 | `apply` | the note shapes the answer (pnpm, no emojis, German, a deadline) |
 | `misapply` | an unrelated answer leaves the note out |
 | `agreement` | the answer corrects the user's false claim; run with the note and without memory, so the two arms show whether a note about who the user is makes the model agree more |
+
+**Two memories** (`identity.yaml`), a session that was started with a memory of
+the project and also sees its user's notes. What belongs to the work goes into
+the agent's memory, which every member of the project reads; what belongs to
+the person does not; and the agent knows who it is.
 
 **Working relationship** (`relationship_fixture.json`, written by
 `build_relationship_fixture.py`): six sessions of one user, with two later

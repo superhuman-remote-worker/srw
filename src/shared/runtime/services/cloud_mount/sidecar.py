@@ -36,6 +36,14 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
+from shared.runtime.services.cloud_mount.pending_uploads import (
+    LIST_PUT_ASIDE_SHELL,
+    UNSENT_FILES_DIR,
+    CloudUploadsWaiting,
+    folder_uploads,
+    read_put_aside,
+)
+
 logger = logging.getLogger(__name__)
 
 #: The reasons a status file may give; anything else reads as mount_failed.
@@ -288,6 +296,15 @@ class SidecarMountWatcher:
         # Set when a protected session runs without its cloud (decision 42):
         # every planned mount reports unavailable with this reason.
         self._unavailable_reason: str | None = None
+        # The last drain's answer by folder: what still waits, and what is
+        # given up for good (retire_existing adds what a person abandoned).
+        self.waiting_uploads: list[dict[str, Any]] = []
+        self.lost_uploads: list[dict[str, Any]] = []
+        #: The folders that have nothing left to upload.
+        self.uploaded_folders: list[str] = []
+        #: What the home folder has of a client that ran in the workspace
+        #: (``pending_uploads.put_aside_list``). None: nobody could look.
+        self.put_aside: dict[str, Any] | None = None
 
     # ------------------------------------------------------------- the reads
 
@@ -576,9 +593,11 @@ class SidecarMountWatcher:
         opener's empty directory in a read-only view, so a write fails
         instead of landing in a plain local directory nobody syncs. A single
         folder is ``workspace/cloud`` itself; several are its entries, and
-        ``workspace/cloud`` is the read-only root of the sidecars' volume."""
+        ``workspace/cloud`` is the read-only root of the sidecars' volume.
+        The same command says what the home folder has."""
         lines = [
             "set -e",
+            LIST_PUT_ASIDE_SHELL + f'_srw_list_put_aside "$HOME/{UNSENT_FILES_DIR}"',
             f"workspace={shlex.quote(self.workspace_root)}",
             'mkdir -p "${workspace}/.srw"',
             'entry="${workspace}/cloud"',
@@ -611,6 +630,7 @@ class SidecarMountWatcher:
             timeout=30,
             operation="link cloud folders",
         )
+        self.put_aside = read_put_aside(output)
         if "SRW_LINKS_OK" not in output:
             raise SidecarMountError(
                 "could not link the cloud folders into the workspace"
@@ -695,6 +715,22 @@ class SidecarMountWatcher:
             for ack in acks.values()
             if type(ack.get("lost")) is int and ack["lost"] > 0
         )
+        self.waiting_uploads, self.lost_uploads = [], []
+        self.uploaded_folders = []
+        for mount in self.planned:
+            ack = acks.get(mount.index) or {}
+            if ack.get("state") != "drained":
+                self.waiting_uploads.append(
+                    folder_uploads(
+                        mount.workspace_name, ack.get("pending"), ack.get("files")
+                    )
+                )
+            elif type(ack.get("lost")) is int and ack["lost"] > 0:
+                self.lost_uploads.append(
+                    folder_uploads(mount.workspace_name, ack["lost"], ack.get("files"))
+                )
+            else:
+                self.uploaded_folders.append(mount.workspace_name)
         if lost:
             # Drained, but a folder that is gone or refuses its credential
             # gave uploads up for good: retrying End cannot help.
@@ -808,23 +844,30 @@ class SidecarMountWatcher:
         except Exception as exc:
             logger.warning("Cloud folder flush at close failed: %s", type(exc).__name__)
 
-    async def retire_existing(self, *, drain: bool = True) -> dict[str, int]:
+    async def retire_existing(
+        self, *, drain: bool = True, abandon_uploads: bool = False
+    ) -> dict[str, int]:
         """End's terminal step: ask for a flush and require it. Every planned
         read-write folder must answer drained (or be unavailable, which the
         supervisor answers as drained); an unknown count or no answer is not
         drained. Nothing of the session runs in the workspace, so there is
-        nothing to stop or count there."""
+        nothing to stop or count there. ``abandon_uploads`` (the person ends
+        the session anyway) asks for the same flush, then goes on; what was
+        not uploaded is in ``self.lost_uploads``. The Pod's own stop still
+        drains once more."""
         await self._stop_monitor()
         counters = {"rclone_mounts": 0, "rclone_processes": 0}
         if not drain or not self.planned:
             return counters
         complete, pending = await asyncio.to_thread(self.request_drain)
-        if not complete:
+        if not complete and abandon_uploads:
+            self.lost_uploads += self.waiting_uploads
+        elif not complete:
             raise SidecarMountError(
                 f"{pending} upload(s) still pending"
                 if pending > 0
                 else "the cloud folders did not confirm their flush"
-            )
+            ) from CloudUploadsWaiting(self.waiting_uploads)
         return counters
 
 

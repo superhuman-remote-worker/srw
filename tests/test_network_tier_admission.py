@@ -660,6 +660,7 @@ async def test_the_creation_inputs_reach_create_job_only_when_chosen():
         spawn_scholar=AsyncMock(return_value=None),
         trigger_dispatch=lambda: None,
         name_job=None,
+        planned=None,
     )
 
     def inputs(**extra):

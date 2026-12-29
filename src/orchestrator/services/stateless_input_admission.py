@@ -294,33 +294,12 @@ async def admit_stateless_input(
                     raise RuntimeError(
                         "stateless suspended-input wake lost thread authority"
                     )
-            turn_number = int(locked_thread["total_turns"] or 0) + 1
-            fair_key = (
-                str(locked_thread["user_id"])
-                if locked_thread["user_id"] is not None
-                else None
-            )
-            seq = await conn.fetchval(
-                """
-                INSERT INTO thread_messages (id, thread_id, role, content, turn_number)
-                VALUES ($1, $2, 'human', $3, $4)
-                RETURNING seq
-                """,
-                row_id,
-                thread_id,
-                content,
-                turn_number,
-            )
-            # Same activity bump the agent's save_thread_message performs.
-            await conn.execute(
-                """
-                UPDATE threads
-                SET last_activity = CURRENT_TIMESTAMP,
-                    total_turns   = GREATEST(total_turns, COALESCE($2, 0))
-                WHERE id = $1
-                """,
-                thread_id,
-                turn_number,
+            from shared.session_submission_guard import pending_humans
+
+            if await pending_humans(conn, thread_id):
+                raise HTTPException(409, detail={"code": "follow_ups_pending"})
+            turn_number, seq, fair_key = await _reserve_human(
+                conn, locked_thread, thread_id, row_id, content
             )
             if keep_behind_release:
                 if not await dependencies.store.set_stateless_thread_idle_release_wake(
@@ -381,6 +360,9 @@ async def admit_stateless_input(
             "state": state,
             "queue_depth": queue_depth,
             "message_id": raw_msg_id,
+            # The legacy id is minted before UUID coercion. New clients
+            # correlate their optimistic prompt with the journal row by id.
+            "input_id": str(row_id),
             "input_seq": int(seq),
             "park_reason": lifecycle["park_reason"],
             "parked_at": lifecycle["parked_at"],
@@ -393,3 +375,53 @@ async def admit_stateless_input(
 
 
 __all__ = ["StatelessInputDependencies", "admit_stateless_input"]
+
+
+async def _reserve_human(conn, locked_thread, thread_id, row_id, content):
+    """Allocate the next immutable prompt with the parent row already locked."""
+    turn_number = int(locked_thread["total_turns"] or 0) + 1
+    fair_key = (
+        str(locked_thread["user_id"]) if locked_thread["user_id"] is not None else None
+    )
+    seq = await conn.fetchval(
+        """
+        INSERT INTO thread_messages (id, thread_id, role, content, turn_number)
+        VALUES ($1, $2, 'human', $3, $4)
+        RETURNING seq
+        """,
+        row_id,
+        thread_id,
+        content,
+        turn_number,
+    )
+    # Same activity bump the agent's save_thread_message performs.
+    await conn.execute(
+        """
+        UPDATE threads
+        SET last_activity = CURRENT_TIMESTAMP,
+            total_turns   = GREATEST(total_turns, COALESCE($2, 0))
+        WHERE id = $1
+        """,
+        thread_id,
+        turn_number,
+    )
+    return turn_number, seq, fair_key
+
+
+async def admit_stateless_head(conn, thread, row_id, content) -> bool:
+    """Handoff of a staged head. Caller owns the thread and idle queue locks."""
+    from shared.run_queue import UNIT_KIND_SESSION_TURN, record_input_seq
+    from shared.session_retirement import stateless_stop_markers
+
+    backend = require_stateless_workspace(thread)
+    if thread["agent_id"] is not None or stateless_stop_markers(thread["metadata"]):
+        raise RuntimeError("session is retiring")
+    _, seq, fair_key = await _reserve_human(conn, thread, thread["id"], row_id, content)
+    await record_input_seq(
+        conn,
+        unit_id=thread["id"],
+        unit_kind=UNIT_KIND_SESSION_TURN,
+        input_seq=int(seq),
+        fair_key=fair_key,
+    )
+    return backend == "sandbox"

@@ -12,6 +12,8 @@ copy keep the raw content.
 
 from __future__ import annotations
 
+import re
+
 # Tag suffix -> who wrote the content, as the frame names it.
 _ORIGINS = {
     "email": "Third-party email content",
@@ -30,7 +32,10 @@ def fence_untrusted(text: str, *, origin: str, strip_braces: bool = True) -> str
     Pass ``False`` for page text whose braces carry meaning (code, JSON).
     """
     label = _ORIGINS[origin]
-    safe = text or ""
+    # Treat a forged frame delimiter as literal text, even in a nested frame.
+    safe = re.sub(
+        r"<(?=\s*/?\s*untrusted_\w+_content\b)", "&lt;", text or "", flags=re.I
+    )
     if strip_braces:
         safe = safe.replace("{", "").replace("}", "")
     return (

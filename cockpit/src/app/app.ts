@@ -15,6 +15,7 @@ import {ActionCenterService} from './core/services/action-center.service';
 import {EmptyCatalogBannerComponent} from './shell/empty-catalog-banner/empty-catalog-banner.component';
 import {ReadinessGateBannerComponent} from './shell/readiness-gate-banner/readiness-gate-banner.component';
 import {ViewModeBannerComponent} from './shell/view-mode-banner/view-mode-banner.component';
+import {LiveTalkBarComponent} from './shell/live-talk-bar/live-talk-bar.component';
 import {AppPwaBannerComponent} from './shell/pwa-banner/pwa-banner.component';
 import {AppIconComponent} from './ui/icon';
 
@@ -28,6 +29,7 @@ import {AppIconComponent} from './ui/icon';
     EmptyCatalogBannerComponent,
     ReadinessGateBannerComponent,
     ViewModeBannerComponent,
+    LiveTalkBarComponent,
     AppPwaBannerComponent,
     AppIconComponent,
     TranslocoPipe,
@@ -75,6 +77,7 @@ import {AppIconComponent} from './ui/icon';
             <app-readiness-gate-banner />
             <app-empty-catalog-banner />
             <app-view-mode-banner />
+            <app-live-talk-bar />
           }
           <div class="route-content">
             <router-outlet />
@@ -105,7 +108,8 @@ import {AppIconComponent} from './ui/icon';
       app-pwa-banner,
       app-readiness-gate-banner,
       app-empty-catalog-banner,
-      app-view-mode-banner {
+      app-view-mode-banner,
+      app-live-talk-bar {
         flex-shrink: 0;
       }
 

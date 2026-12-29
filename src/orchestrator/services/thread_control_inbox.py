@@ -430,6 +430,7 @@ async def admit_thread_control(
                         dict(thread),
                         upgrade_config=workspace_upgrade["upgrade_config"],
                         upgrade_sources=workspace_upgrade.get("upgrade_sources"),
+                        files=workspace_upgrade.get("files"),
                     )
                 except StatelessUpgradeRefused as exc:
                     raise ControlAdmissionError(str(exc)) from exc

@@ -241,6 +241,9 @@ class AudioHelper:
             self.pin_error = "no speech-to-text model is configured for this run"
             self.api_key = ""
         if not self.api_key and not self.pin_error:
+            # The SDK refuses to build a client without a key, so this has to be
+            # an answer of the helper and not an exception of its constructor.
+            self.pin_error = "no WHISPER_API_KEY or OPENAI_API_KEY is configured"
             logger.warning(
                 "No WHISPER_API_KEY or OPENAI_API_KEY configured - transcription will fail"
             )

@@ -371,6 +371,19 @@ def session_attach_payload_dependencies(
     )
 
 
+async def _session_memory_grant(
+    resources: ApplicationResources, thread: dict, project_ids: list[str]
+) -> dict[str, bool]:
+    """The same grant for a Pod that attaches itself: who the session acts for
+    is read from the thread, as for the credential it got when it registered."""
+    from orchestrator.services.runtime_actor import thread_caller_kind
+
+    kind, _ = await thread_caller_kind(
+        resources.postgres_db, thread, project_ids[0] if project_ids else None
+    )
+    return await _personal_memory_grant(resources, thread, kind, project_ids)
+
+
 async def _personal_memory_grant(
     resources: ApplicationResources,
     thread: dict,
@@ -684,6 +697,7 @@ def thread_workspace_delivery_dependencies(
         session_subagent_fanout=lambda lane: (
             resources.settings.session_subagent_fanout(lane)
         ),
+        session_memory_grant=functools.partial(_session_memory_grant, resources),
         prepare_cloud_folder_grants=bound(
             agent_cloud_mounts.prepare_thread_folder_grants,
             workspace_composition.agent_cloud_mount_dependencies,
@@ -697,6 +711,24 @@ def thread_workspace_delivery_dependencies(
         beside_protected_exclusions=bound(
             agent_cloud_mounts.beside_protected_exclusions,
             workspace_composition.agent_cloud_mount_dependencies,
+            resources,
+        ),
+    )
+
+
+def runtime_connectors(
+    resources: ApplicationResources,
+) -> runtime_actor.RuntimeConnectors:
+    return runtime_actor.RuntimeConnectors(
+        store=resources.postgres_db,
+        job_connectors=bound(
+            job_datasource_selection.resolve_authorized_job_datasources,
+            job_datasource_selection_dependencies,
+            resources,
+        ),
+        thread_connectors=bound(
+            thread_datasource_authorization_service.resolve_authorized_thread_datasources,
+            sessions_composition.thread_datasource_authorization_dependencies,
             resources,
         ),
     )

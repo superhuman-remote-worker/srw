@@ -262,8 +262,13 @@ class TestBuiltinMatrix:
             ("mailbox", "secret_string", True, []),
             ("smtp", "secret_string", False, ["send"]),
         ]
-        password = email["credential_slots"][0]["schema"]["properties"]["password"]
-        assert password == {"type": "string", "writeOnly": True}
+        variants = email["credential_slots"][0]["schema"]["oneOf"]
+        assert len(variants) == 4
+        for index, key in [(0, "password"), (2, "client_secret"), (3, "private_key")]:
+            assert variants[index]["properties"][key] == {
+                "type": "string",
+                "writeOnly": True,
+            }
 
     @pytest.mark.parametrize("spec", DATASOURCE_SPECS, ids=lambda s: s.name)
     def test_each_slot_names_its_key_names_field(self, matrix, spec):

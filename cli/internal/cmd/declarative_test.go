@@ -178,6 +178,32 @@ func TestAnOlderServerTakesOneFilePerCall(t *testing.T) {
 	}
 }
 
+// Validate, preview and export are POSTs that change nothing: a proxy's 502 is
+// an API that is away, never an unknown outcome. An apply stays one.
+func TestALostAnswerToAManifestCheckIsNotAnUnknownOutcome(t *testing.T) {
+	h := newHarness(t)
+	h.login()
+	badGateway := func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusBadGateway)
+		w.Write([]byte("<html>Bad Gateway</html>"))
+	}
+	for _, path := range []string{"validate", "preview", "export"} {
+		h.handle("POST /api/manifests/"+path, badGateway)
+	}
+	h.record("GET /api/resources/"+storedUID, 200, storedView(storedUID, "Expert", "reviewer", false, map[string]any{}))
+	file := manifestFileIn(t, "a.yaml", expertYAML)
+	for _, args := range [][]string{{"validate", "-f", file}, {"preview", "-f", file}, {"export", storedUID}} {
+		if _, errOut, code := h.run("", args...); code != exit.Unreachable || strings.Contains(errOut, "may or may not have happened") {
+			t.Errorf("%s: %d %s", args[0], code, errOut)
+		}
+	}
+	h.record("POST /api/manifests/preview", 200, previewAnswer(3))
+	h.handle("POST /api/manifests/apply", badGateway)
+	if _, errOut, code := h.run("", "apply", "-f", file); code != exit.Unknown {
+		t.Errorf("apply: %d %s", code, errOut)
+	}
+}
+
 const (
 	expertKey = "Expert/Account/11111111-1111-1111-1111-111111111111/reviewer"
 	revision  = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
@@ -373,6 +399,51 @@ func listsOf(h *harness) {
 		map[string]any{"id": "bbbbbbbb-0000-4000-8000-000000000002", "name": "twin", "status": "active", "manifest_uid": "x1"},
 		map[string]any{"id": "bbbbbbbb-0000-4000-8000-000000000003", "name": "twin", "status": "archived", "manifest_uid": "x2"},
 	})
+}
+
+// A voice is on a list of its own (?driver=live). It is shown and found by its
+// name like any expert, and never taken for the expert of a job.
+func TestAVoiceIsAnExpertOfItsOwnType(t *testing.T) {
+	h := newHarness(t)
+	h.login()
+	const voiceUID, voiceID = "dddddddd-0000-4000-8000-000000000009", "eeeeeeee-0000-4000-8000-000000000009"
+	expert := map[string]any{"id": "aaaaaaaa-0000-4000-8000-000000000001", "name": "hall", "expert_type": "worker", "source": "user", "manifest_uid": storedUID}
+	voice := map[string]any{"id": voiceID, "name": "evening-" + strings.ReplaceAll(voiceUID, "-", ""),
+		"expert_type": "worker", "driver": "live", "source": "user", "manifest_uid": voiceUID}
+	namesake := map[string]any{"id": otherUID, "name": "hall", "expert_type": "worker", "driver": "live", "source": "global", "manifest_uid": otherUID}
+	older := false
+	h.handle("GET /api/experts", func(w http.ResponseWriter, r *http.Request) {
+		rows := []any{expert}
+		if r.URL.Query().Get("driver") == "live" && !older {
+			rows = []any{voice, namesake}
+		}
+		json.NewEncoder(w).Encode(rows)
+	})
+	h.record("GET /api/resources/"+voiceUID, 200, map[string]any{"uid": voiceUID, "resourceVersion": 1,
+		"resource": map[string]any{"apiVersion": "srw/v1alpha1", "kind": "Expert", "metadata": map[string]any{"name": "evening"}}})
+
+	out, errOut, code := h.run("", "get", "experts", "--no-headers")
+	if code != 0 {
+		t.Fatal(errOut)
+	}
+	want(t, strings.Join(strings.Fields(out), " "), "hall worker user", "evening voice user "+voiceID)
+	exported := h.record("POST /api/manifests/export", 200, map[string]any{"source": "kind: Expert\n"})
+	if _, errOut, code = h.run("", "export", "expert", "evening"); code != 0 || len(*exported) != 1 {
+		t.Fatal(errOut)
+	}
+
+	jobs := h.record("POST /api/jobs", 200, map[string]any{"id": "cccccccc-0000-4000-8000-000000000001", "status": "created"})
+	if _, errOut, code = h.run("", "run", "Tidy up", "--expert", "hall"); code != 0 {
+		t.Fatal(errOut)
+	}
+	if sent := (*jobs)[0]; sent["expert"] != "aaaaaaaa-0000-4000-8000-000000000001" {
+		t.Errorf("--expert took %v", sent["expert"])
+	}
+
+	older = true // it answers the experts again
+	if out, _, _ = h.run("", "get", "experts", "--no-headers"); strings.Count(out, "\n") != 1 {
+		t.Errorf("an older server:\n%s", out)
+	}
 }
 
 func TestGetListsWhatTheUserSeesAsATable(t *testing.T) {

@@ -36,7 +36,9 @@ from orchestrator.schemas.tokens import (
     McpTokenCreateInternal,
     McpTokenVerifyRequest,
     VALID_PAT_SCOPES,
+    knowledge_limit,
 )
+from orchestrator.security.knowledge_access import visible_knowledge_bases
 
 logger = logging.getLogger(__name__)
 
@@ -108,6 +110,7 @@ class AccessTokenStore(Protocol):
         token_hash: str,
         token_prefix: str,
         last_four: str,
+        allow_admin_scope: bool,
     ) -> dict[str, Any] | None: ...
 
 
@@ -406,6 +409,45 @@ def _parse_iso(value: str | None) -> datetime | None:
 # =============================================================================
 
 
+async def _checked_limits(
+    limits: set[str], others: set[str], *, user: dict[str, Any], store: Any
+) -> set[str]:
+    """The limits of a token to chosen knowledge bases, in one spelling.
+
+    A limit on a knowledge base that its owner cannot use as a member would
+    give a token that opens nothing: a token has no admin reach.
+    """
+    general = others & {"admin", "knowledge:read", "knowledge:write"}
+    if general:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"{', '.join(sorted(general))} already opens every knowledge base. "
+                "Leave it out to limit the token to the chosen ones"
+            ),
+        )
+    reached = {
+        kb.id: kb
+        for kb in await visible_knowledge_bases({**user, "is_admin": False}, store)
+    }
+    checked = set()
+    for scope in limits:
+        level, kb_id = knowledge_limit(scope) or ("", None)
+        kb = reached.get(kb_id)
+        if kb is None:
+            raise HTTPException(
+                status_code=400,
+                detail=f"You are no member of the knowledge base {kb_id}",
+            )
+        if not kb.may(level):
+            raise HTTPException(
+                status_code=400,
+                detail=f"You may only read the knowledge base '{kb.name}'",
+            )
+        checked.add(f"knowledge:{level}:{kb_id}")
+    return checked
+
+
 async def create_api_key(
     *,
     user: dict[str, Any],
@@ -417,7 +459,13 @@ async def create_api_key(
     requested = set(body.scopes)
     if not requested:
         raise HTTPException(status_code=400, detail="At least one scope required")
-    bad = requested - VALID_PAT_SCOPES
+    limits = {scope for scope in requested if knowledge_limit(scope)}
+    if limits:
+        requested = (requested - limits) | await _checked_limits(
+            limits, requested - limits, user=user, store=dependencies.store
+        )
+        limits = {scope for scope in requested if knowledge_limit(scope)}
+    bad = requested - VALID_PAT_SCOPES - limits
     if bad:
         raise HTTPException(
             status_code=400,
@@ -478,20 +526,27 @@ async def rotate_api_key(
 
     Same name + scopes + expiry as the source token. The old row stays
     valid for 24h (cleanup loop revokes it) so an automation can roll
-    over without an outage.
+    over without an outage. An owner who is no longer an admin cannot renew
+    the ``admin`` scope this way.
     """
     token = "ak_" + secrets.token_urlsafe(32)
     token_hash = hashlib.sha256(token.encode("ascii")).hexdigest()
     token_prefix = token[:12]
     last_four = token[-4:]
 
-    row = await dependencies.store.rotate_api_key(
-        old_id=token_id,
-        user_id=str(user["id"]),
-        token_hash=token_hash,
-        token_prefix=token_prefix,
-        last_four=last_four,
-    )
+    try:
+        row = await dependencies.store.rotate_api_key(
+            old_id=token_id,
+            user_id=str(user["id"]),
+            token_hash=token_hash,
+            token_prefix=token_prefix,
+            last_four=last_four,
+            allow_admin_scope=bool(user.get("real_is_admin", False)),
+        )
+    except PermissionError as exc:
+        raise HTTPException(
+            status_code=403, detail="Only admins can issue admin-scoped tokens"
+        ) from exc
     if not row:
         raise HTTPException(
             status_code=404,

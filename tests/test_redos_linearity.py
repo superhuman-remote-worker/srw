@@ -38,11 +38,13 @@ def assert_fast(fn, arg, budget: float = BUDGET):
     """Run `fn(arg)` and fail if it took longer than `budget` seconds.
 
     The argument is built by the caller, so construction cost stays out of the
-    measurement and the number is the scan itself.
+    measurement and the number is the scan itself. It is CPU time, not time on
+    the clock: a shared CI runner can stand still for a second in the middle of
+    a scan of 13 ms.
     """
-    start = time.perf_counter()
+    start = time.process_time()
     result = fn(arg)
-    elapsed = time.perf_counter() - start
+    elapsed = time.process_time() - start
     assert elapsed < budget, f"{fn} took {elapsed:.3f}s on {len(arg)} chars"
     return result
 
@@ -198,10 +200,9 @@ class TestKnowledgeNoteParsing:
             ("A > B", "## B\n\nmore"),
         ]
 
-    def test_wikilink_targets_drop_aliases_anchors_and_embeds(self) -> None:
+    def test_wikilink_targets_drop_aliases_and_anchors(self) -> None:
         body = "see [[alpha|A]] and ![[embed]] and [[b#s]] and [x](n.md)"
-        assert gardener._WIKILINK_RE.findall(body) == ["alpha|A", "b#s"]
-        assert gardener._internal_link_targets(body) == ["n", "alpha", "b"]
+        assert gardener._internal_link_targets(body) == ["n", "alpha", "embed", "b"]
 
     def test_h1_trailing_whitespace_run_is_linear(self) -> None:
         # "^#\s+(.+?)\s*$" under MULTILINE: the trailing "\s*" re-split the run.
@@ -210,9 +211,24 @@ class TestKnowledgeNoteParsing:
     def test_heading_whitespace_run_is_linear(self) -> None:
         assert_fast(chunker._split_sections, "#" + " \t" * (HOSTILE // 2) + "x")
 
+    @pytest.mark.parametrize(
+        "body",
+        [
+            "`" * HOSTILE,
+            "` " * (HOSTILE // 2),
+            "`a``b" * (HOSTILE // 5),
+            "~" * HOSTILE + "`",
+            "```\n" * (HOSTILE // 4),
+            " \t" * (HOSTILE // 2) + "x",
+            "1" * HOSTILE,
+        ],
+    )
+    def test_code_in_a_note_is_skipped_in_linear_time(self, body: str) -> None:
+        assert_fast(gardener.body_links, body)
+
     def test_unclosed_wikilink_openers_are_linear(self) -> None:
         # Each "[[" rescanned the tail for a closing "]]".
-        assert_fast(gardener._WIKILINK_RE.search, "[[" * (HOSTILE // 2))
+        assert_fast(gardener.body_links, "[[" * (HOSTILE // 2))
 
 
 class TestRepositoryUrls:

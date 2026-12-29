@@ -1,9 +1,9 @@
 """A user's own cloud root on a real PostgreSQL (main cloud slice 4).
 
-* the row SRW creates is the one the policy reads: eligible and selected by
-  default for its owner in their personal project only, for nobody else (a
-  member of the personal project, an administrator), and an explicit empty
-  list attaches nothing;
+* the row SRW creates is the one the policy reads: eligible for its owner in
+  their personal project only, for nobody else (a member of the personal
+  project, an administrator), selected by default there once it is connected,
+  and an explicit empty list attaches nothing;
 * a connected root's credential is stored encrypted, decrypted only on the
   read the mount makes, and is in no config, connector resource document or
   security event;
@@ -12,11 +12,14 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 from uuid import UUID
 
 import pytest
 
 from orchestrator.services import cloud_user_root
+from orchestrator.services import datasources as datasources_service
+from orchestrator.services.connector_drivers.registry import builtin_connector_drivers
 from orchestrator.services.datasource_policy import (
     classify_datasource_selection,
     default_datasource_selection,
@@ -80,8 +83,39 @@ async def test_the_root_is_its_owners_alone_and_a_default_only_at_home(database)
             )
         }
 
-    mine = await eligible(owner, personal)
-    assert mine[root]["default_selected"] is True
+    async def picker_preselects() -> bool:
+        """What the session form's connector list says of the root."""
+
+        async def member_of_anything(_project_id):
+            return None
+
+        rows = await datasources_service.list_eligible_datasources(
+            user=owner,
+            project_id=[personal],
+            require_project_member=member_of_anything,
+            dependencies=SimpleNamespace(
+                store=database,
+                connector_drivers=builtin_connector_drivers(),
+                is_protected_cloud_mode_enabled=lambda: True,
+            ),
+            execution="session",
+        )
+        return {str(row["id"]): row for row in rows}[root]["default_selected"]
+
+    # Nobody connected it yet: offered, never attached on its own.
+    assert root in await eligible(owner, personal)
+    assert await picker_preselects() is False
+    ids, _ = await _session_selection(database, owner, personal)
+    assert root not in ids
+
+    user = await database.get_user(owner["id"])
+    assert (
+        await cloud_user_root.complete_connect(
+            database, cloud, user, cloud.issue(TOKEN, "uid-ann")
+        )
+        == "connected"
+    )
+    assert await picker_preselects() is True
     assert root not in await eligible(owner, elsewhere)
     assert root not in await eligible(member, personal)
     assert root not in await eligible(admin, personal, is_admin=True)

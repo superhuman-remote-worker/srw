@@ -11,6 +11,7 @@ const CATALOG: Record<string, string> = {
   'errors.http.409': 'This action conflicts with the current state.',
   'errors.http.5xx': 'Something went wrong on our end.',
   'errors.code.job.not_found': 'That job no longer exists.',
+  'errors.http.network': "Can't reach the server.",
   'errors.unknown': 'Unknown error.',
   'errors.jobs.createFailed': 'The job could not be created.',
 };
@@ -35,6 +36,12 @@ describe('ErrorMessageService', () => {
   // won and the server's explanation underneath was unreachable. On a form the
   // user is meant to correct, that is the difference between an actionable
   // message and a shrug.
+  it('says what the caller says when no request failed', () => {
+    const svc = makeService();
+    expect(svc.translate(null, 'errors.jobs.createFailed')).toBe('The job could not be created.');
+    expect(svc.translate(httpError(0, null), 'errors.jobs.createFailed')).toBe("Can't reach the server.");
+  });
+
   it('prefers a 4xx detail over the generic per-status message', () => {
     const svc = makeService();
     const detail =

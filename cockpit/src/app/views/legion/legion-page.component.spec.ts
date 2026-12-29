@@ -160,7 +160,7 @@ describe('LegionPageComponent (/legion)', () => {
       expect(stub().frameExtra).not.toBeNull();
       expect(text(page.querySelector('h1'))).toBe('Legion');
       expect(text(page.querySelector('.legion-totals'))).toBe(
-        '6 projects · 39 units · 8 waiting for you · 7 working · 20 standing by · 4 paused · 3 officers',
+        '6 projects · 40 units · 8 waiting for you · 7 working · 21 standing by · 4 paused · 3 officers',
       );
     });
 

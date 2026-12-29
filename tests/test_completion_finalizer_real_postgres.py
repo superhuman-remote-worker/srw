@@ -409,6 +409,14 @@ async def test_s27_reviewing_cas_and_effect_marker_commit_together(
     accepted, target_id, critic_id = await _critic_verdict_fixture(
         pg, target_lane=target_lane
     )
+    async with pg.acquire() as conn:
+        await conn.execute(
+            "UPDATE jobs SET context=context||$2::jsonb, "
+            "error_message='Delivery unproven: no commit', "
+            "error_details='{}'::jsonb WHERE id=$1",
+            target_id,
+            json.dumps({"approved_phase_boundary": {"phase_number": 1}}),
+        )
     db = _pool_db(pg)
     monkeypatch.setattr(orchestrator.main.app.state.resources, "postgres_db", db)
     runner = await _claimed_runner(db, accepted.command_id)
@@ -425,7 +433,8 @@ async def test_s27_reviewing_cas_and_effect_marker_commit_together(
     assert plan["outcome"] == "returned"
     async with pg.acquire() as conn:
         target = await conn.fetchrow(
-            "SELECT status::text, context, freeze_data FROM jobs WHERE id=$1",
+            "SELECT status::text, context, freeze_data, error_message, "
+            "error_details FROM jobs WHERE id=$1",
             target_id,
         )
         effect = await conn.fetchrow(
@@ -440,8 +449,12 @@ async def test_s27_reviewing_cas_and_effect_marker_commit_together(
         )
     assert target["status"] == "paused"
     assert target["freeze_data"] is None
+    # What was said of the last round is not why it waits now.
+    assert (target["error_message"], target["error_details"]) == (None, None)
     target_context = json.loads(target["context"])
     assert "F1" in target_context["queued_feedback"]
+    # Feedback takes an older approval of a phase back.
+    assert "approved_phase_boundary" not in target_context
     assert effect["state"] == "done"
     assert effect["detail_bytes"] < 8 * 1024
     assert json.loads(effect["detail"])["output"]["world_cas_won"] is True

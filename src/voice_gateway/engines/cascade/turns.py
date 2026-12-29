@@ -9,6 +9,8 @@
   silent any speech starts a turn; while it talks, only speech that lasts
   ``min_speech_secs`` or a transcript that survived the filter does, and
   that turn start is the interruption that flushes the port.
+- ``LostTurn`` ends the caller's turn when its speech could not be
+  transcribed; no transcript would come to end it.
 - ``HeardAssistant`` adds the part of a cut sentence the caller heard to the
   context, so the LLM's memory matches what was said on the line, and
   delivers a back-office answer as news when the voice has spoken since its
@@ -36,6 +38,7 @@ from pipecat.processors.aggregators.llm_response_universal import LLMAssistantAg
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 from pipecat.turns.types import ProcessFrameResult
 from pipecat.turns.user_start import BaseUserTurnStartStrategy
+from pipecat.turns.user_stop import BaseUserTurnStopStrategy
 from pipecat.utils.string import TextPartForConcatenation
 
 from voice_gateway.engines.cascade.settings import BargeInSettings, TurnSettings
@@ -135,17 +138,22 @@ class BargeInStart(BaseUserTurnStartStrategy):
         *,
         barge_in: BargeInSettings,
         voice_audible: Callable[[], bool],
+        closing: Callable[[], bool],
         **kwargs,
     ):
         super().__init__(**kwargs)
         self._min_speech = barge_in.min_speech_secs
         self._voice_audible = voice_audible
+        #: Once the talk is ending, nothing cuts its last sentence off.
+        self._closing = closing
         self._speech_since: float | None = None
 
     async def handle_user_turn_started(self):
         self._speech_since = None
 
     async def process_frame(self, frame: Frame) -> ProcessFrameResult:
+        if self._closing():
+            return ProcessFrameResult.CONTINUE
         if isinstance(frame, VADUserStartedSpeakingFrame):
             if not self._voice_audible():
                 await self.trigger_user_turn_started()
@@ -168,12 +176,32 @@ class BargeInStart(BaseUserTurnStartStrategy):
         return ProcessFrameResult.CONTINUE
 
 
-class HeardAssistant(LLMAssistantAggregator):
-    """The assistant aggregator, plus the heard part of a cut sentence."""
+class LostTurn(BaseUserTurnStopStrategy):
+    """Ends the caller's turn on the engine's word."""
 
-    def __init__(self, *args, heard_tail: Callable[[], str | None], **kwargs):
+    async def process_frame(self, frame: Frame) -> ProcessFrameResult:
+        return ProcessFrameResult.CONTINUE
+
+    async def end(self) -> None:
+        """Nothing happens without an open turn, or while the caller goes on
+        speaking (the next stretch then ends it)."""
+        await self.trigger_user_turn_stopped()
+
+
+class HeardAssistant(LLMAssistantAggregator):
+    """The assistant aggregator, plus the heard part of a cut sentence.
+    ``on_cut`` hears that an interruption is written down."""
+
+    def __init__(
+        self,
+        *args,
+        heard_tail: Callable[[], str | None],
+        on_cut: Callable[[], None],
+        **kwargs,
+    ):
         super().__init__(*args, **kwargs)
         self._heard_tail = heard_tail
+        self._on_cut = on_cut
 
     def _is_deferred(self, in_progress_frame) -> bool:
         """Pipecat settles an async call's result in place of its
@@ -211,3 +239,12 @@ class HeardAssistant(LLMAssistantAggregator):
                 TextPartForConcatenation(tail + " …", includes_inter_part_spaces=False)
             )
         await super()._handle_interruptions(frame)
+        self._on_cut()
+
+    def write_heard(self, tail: str | None) -> None:
+        """The same when no frame gets here any more."""
+        parts = (self.aggregation_string(), tail and tail + " …")
+        text = " ".join(part for part in parts if part)
+        self._aggregation = []
+        if text.strip():
+            self._context.add_message({"role": "assistant", "content": text})

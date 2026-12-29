@@ -283,6 +283,7 @@ async def test_non_authoritative_register_never_writes_readiness():
         "daemon_pid": 77,
         "reported_ip": "10.42.0.9",
         "registered_at": updates["registered_at"],
+        "rootdisk_found": None,
     }
     assert "status" not in updates
     assert "ssh_host" not in updates

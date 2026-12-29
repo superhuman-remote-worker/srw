@@ -134,7 +134,12 @@ async def test_public_documentation_annotation_keeps_internal_parsing_and_raw_in
                 "parent_job_id": "parent",
                 "creation_order": 3,
                 "ticket": "ticket",
-                "context": {"evidence_manifest": {"forged": True}, "safe": 1},
+                "context": {
+                    "evidence_manifest": {"forged": True},
+                    "last_freeze_data": {"evidence": [{"source": "private/key"}]},
+                    "verification_rounds": [{"round": 1, "verdict": "approved"}],
+                    "safe": 1,
+                },
                 "config_override": {
                     "extra": [{"repository_auth": "synthetic", "safe": True}]
                 },

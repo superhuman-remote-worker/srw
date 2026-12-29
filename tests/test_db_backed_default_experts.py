@@ -1,15 +1,21 @@
 """Managed seed and authoritative root-expert selection contracts."""
 
+import hashlib
+import json
 from copy import deepcopy
 from pathlib import Path
 from unittest.mock import AsyncMock
 
 import pytest
 
+from orchestrator.database.postgres import PostgresDB
 from orchestrator.services.default_experts import (
+    MANAGED_SEEDS,
+    ExpertSelectionError,
     load_seed_bundle,
     resolve_root_expert,
     seed_managed_default_experts,
+    validate_explicit_expert,
 )
 from shared.runtime.core.loader import canonical_config_name, resolve_config_path
 from orchestrator.application import preparation as preparation_composition
@@ -192,6 +198,60 @@ class SeedDB:
         return {"expert_type": expert_type, "expert_id": self.defaults[expert_type]}
 
 
+def _seed_digests(config_dir: Path) -> dict:
+    """The texts of each managed seed, as a seeded row stores them."""
+    digests = {}
+    for spec in MANAGED_SEEDS:
+        bundle = load_seed_bundle(
+            config_dir, directory=spec["directory"], expert_type=spec["expert_type"]
+        )
+        texts = {"description": bundle["description"], **bundle["prompts"]}
+        digests[spec["managed_key"]] = {
+            "seed_version": spec["seed_version"],
+            **{
+                name: hashlib.sha256(text.strip().encode()).hexdigest()
+                for name, text in texts.items()
+            },
+        }
+    return digests
+
+
+def _assert_seed_texts_are_recorded(digests: dict) -> None:
+    recorded = json.loads((FIXTURES / "managed_seed_digests.json").read_text())
+    for key, current in digests.items():
+        assert current == recorded.get(key), (
+            f"The bundled texts of {key} are not the ones recorded for seed "
+            f"{recorded.get(key, {}).get('seed_version')}. An installed row only "
+            "gets a new text through a higher seed: bump seed_version in "
+            "MANAGED_SEEDS, add the old text to the ones upgrade_managed_seed "
+            "replaces, then record this in tests/fixtures/managed_seed_digests.json: "
+            f"{json.dumps(current)}"
+        )
+    assert set(recorded) == set(digests)
+
+
+def test_a_managed_text_changes_only_with_its_seed_version():
+    _assert_seed_texts_are_recorded(_seed_digests(ROOT / "config"))
+
+
+@pytest.mark.parametrize("changed", ["persona.txt", "config.yaml"])
+def test_a_changed_managed_text_under_the_same_seed_is_refused(tmp_path, changed):
+    for spec in MANAGED_SEEDS:
+        source = ROOT / "config" / "experts" / spec["directory"]
+        target = tmp_path / "experts" / spec["directory"]
+        target.mkdir(parents=True)
+        for name in ("config.yaml", "persona.txt"):
+            text = (source / name).read_text(encoding="utf-8")
+            if name == changed and spec["directory"] == "general-worker":
+                old = "General-purpose worker" if name == "config.yaml" else "<role>"
+                assert old in text
+                text = text.replace(old, old + " (edited)")
+            (target / name).write_text(text, encoding="utf-8")
+
+    with pytest.raises(AssertionError, match="bump seed_version in MANAGED_SEEDS"):
+        _assert_seed_texts_are_recorded(_seed_digests(tmp_path))
+
+
 @pytest.mark.asyncio
 async def test_managed_seed_is_idempotent_and_insert_only():
     db = SeedDB()
@@ -224,7 +284,7 @@ async def test_seed_upgrade_adds_only_the_keys_the_row_lacks():
     await seed_managed_default_experts(db, ROOT / "config")
 
     upgraded = db.rows["application-default-session-seed"]
-    assert upgraded["seed_version"] == 4
+    assert upgraded["seed_version"] == 5
     assert upgraded["config"]["subagents"]["default"] == "explorer"
     assert set(upgraded["config"]["subagents"]["roster"]) == {
         "explorer",
@@ -246,7 +306,7 @@ async def test_seed_upgrade_never_replaces_an_operators_roster():
 
     await seed_managed_default_experts(db, ROOT / "config")
 
-    assert row["seed_version"] == 4
+    assert row["seed_version"] == 5
     assert row["config"]["subagents"] == theirs
 
 
@@ -329,7 +389,7 @@ async def test_v3_assistant_gains_the_shell_an_unpinned_roster_and_the_descripti
 
     await seed_managed_default_experts(db, ROOT / "config")
 
-    assert row["seed_version"] == 4
+    assert row["seed_version"] == 5
     assert row["config"]["tools"] == {
         "shell": ["run_command", "cancel_command", "shell_read"]
     }
@@ -352,11 +412,45 @@ async def test_v3_assistant_keeps_an_operators_tools_roster_and_description():
 
     await seed_managed_default_experts(db, ROOT / "config")
 
-    assert row["seed_version"] == 4
+    assert row["seed_version"] == 5
     assert row["config"]["tools"] == {"shell": []}
     assert row["config"]["subagents"] == theirs
     assert row["description"] == "Our house assistant."
     assert row["config"]["description"] == "Our house assistant."
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("edited", [False, True])
+async def test_v4_assistant_gains_only_the_new_description(edited):
+    """Seed 5: its sessions start on a Container, so the text that said they
+    start on the lite workspace goes; an operator's own text stays."""
+    from orchestrator.services.default_experts import _ASSISTANT_V4_DESCRIPTION
+
+    # Exactly what seed 4 shipped.
+    assert (
+        hashlib.sha256(_ASSISTANT_V4_DESCRIPTION.encode()).hexdigest()
+        == "2f9aa76f2193ac2126ce61c2f9e9e00c6a341c490bfad906142104615ad95a04"
+    )
+    db = SeedDB()
+    await seed_managed_default_experts(db, ROOT / "config")
+    bundle = load_seed_bundle(
+        ROOT / "config", directory="assistant", expert_type="session"
+    )
+    row = db.rows["application-default-session-seed"]
+    text = "Our house assistant." if edited else _ASSISTANT_V4_DESCRIPTION
+    row["seed_version"] = 4
+    row["description"] = text
+    row["config"]["description"] = text + "\n"
+    before = deepcopy(row["config"])
+
+    await seed_managed_default_experts(db, ROOT / "config")
+
+    expected = text if edited else bundle["description"]
+    assert row["seed_version"] == 5
+    assert row["description"] == expected
+    assert row["config"].pop("description").strip() == expected
+    before.pop("description")
+    assert row["config"] == before
 
 
 def _v1_general_worker(db):
@@ -671,3 +765,17 @@ def test_seed_bundle_leaves_expert_local_phase_skills_out_of_prompts(tmp_path):
         ROOT / "config", directory="general-worker", expert_type="worker"
     )
     assert "strategic" not in seed["prompts"] and "tactical" not in seed["prompts"]
+
+
+@pytest.mark.asyncio
+async def test_an_expert_id_that_is_no_uuid_names_no_expert():
+    """`expert_id: "scholar"` on POST /api/jobs was a 500; it is the caller's 422."""
+    db = PostgresDB.__new__(PostgresDB)
+    db.fetchrow = AsyncMock(side_effect=AssertionError("must not reach the database"))
+    user = "00000000-0000-4000-8000-000000000001"
+
+    assert await db.get_expert_visible_by_id("scholar", user_id=user) is None
+    with pytest.raises(ExpertSelectionError, match="Expert is unavailable"):
+        await validate_explicit_expert(
+            db, expert_id="scholar", expert_type="worker", user_id=user
+        )

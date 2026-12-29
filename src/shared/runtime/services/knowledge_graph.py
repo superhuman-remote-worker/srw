@@ -26,7 +26,6 @@ Usage:
     )
 
     note = kg.read_note("proj-456", "chose-jwt-over-oauth")
-    related = kg.get_related("proj-456", "chose-jwt-over-oauth", max_hops=2)
     ```
 """
 
@@ -518,12 +517,17 @@ class KnowledgeGraphDB:
         add_tags: Optional[List[str]] = None,
         add_links: Optional[List[Dict[str, str]]] = None,
         remove_tags: Optional[List[str]] = None,
+        *,
+        title: Optional[str] = None,
+        note_type: Optional[str] = None,
     ) -> bool:
         """Update an existing note.
 
         Args:
             project_id: Project UUID
             note_id: Note slug
+            title: New title, keeping the note ID
+            note_type: New note type
             content: Replace content entirely
             append: Append to existing content
             status: New status
@@ -552,6 +556,15 @@ class KnowledgeGraphDB:
         now = datetime.now(timezone.utc).isoformat()
         set_clauses = ["n.modified = datetime($now)"]
         params: Dict[str, Any] = {"pid": project_id, "nid": note_id, "now": now}
+
+        if title is not None:
+            set_clauses.append("n.title = $title")
+            params["title"] = title
+        if note_type is not None:
+            if note_type not in NOTE_TYPES:
+                raise ValueError(f"Invalid note type: {note_type}")
+            set_clauses.append("n.type = $type")
+            params["type"] = note_type
 
         if content is not None:
             set_clauses.append("n.content = $content")
@@ -615,45 +628,16 @@ class KnowledgeGraphDB:
         logger.debug(f"Updated knowledge note: {note_id}")
         return True
 
+    def delete_note(self, project_id: str, note_id: str) -> None:
+        """Leave shared tags and other projects' notes intact."""
+        self._db.execute_write(
+            "MATCH (n:Note {project_id: $pid, id: $nid}) DETACH DELETE n",
+            {"pid": project_id, "nid": note_id},
+        )
+
     # =========================================================================
     # Graph Queries
     # =========================================================================
-
-    def get_related(
-        self,
-        project_id: str,
-        note_id: str,
-        max_hops: int = 2,
-        limit: int = 20,
-    ) -> List[Dict[str, Any]]:
-        """Get notes within N hops of a given note.
-
-        Args:
-            project_id: Project UUID
-            note_id: Starting note slug
-            max_hops: Maximum relationship hops (1-3)
-            limit: Max results
-
-        Returns:
-            List of related notes with relationship paths
-        """
-        max_hops = min(max_hops, 3)  # Cap at 3 to avoid expensive traversals
-
-        results = self._db.execute_query(
-            f"""
-            MATCH (start:Note {{project_id: $pid, id: $nid}})
-            MATCH path = (start)-[*1..{max_hops}]-(related:Note {{project_id: $pid}})
-            WHERE related.id <> $nid
-            WITH DISTINCT related, length(path) AS distance,
-                 [r IN relationships(path) | type(r)] AS rel_types
-            RETURN related.id AS id, related.title AS title, related.type AS type,
-                   related.status AS status, distance, rel_types
-            ORDER BY distance, related.modified DESC
-            LIMIT $limit
-            """,
-            {"pid": project_id, "nid": note_id, "limit": limit},
-        )
-        return results
 
     def get_contradictions(self, project_id: str) -> List[Dict[str, Any]]:
         """Get all pairs of notes connected by CONTRADICTS.

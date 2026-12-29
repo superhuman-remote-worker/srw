@@ -10,6 +10,7 @@ from fastapi import APIRouter, Depends, Request
 
 from orchestrator.schemas.provider_catalog import (
     AdminDefaultModelSet,
+    EmbeddingChoice,
     ApiKeySet,
     LlmEndpointCreate,
     LlmEndpointTlsPinSet,
@@ -285,6 +286,49 @@ async def admin_import_provider_endpoint_models(
     )
 
 
+@router.get("/api/admin/providers/embedding")
+async def admin_embedding_choice(
+    request: Request,
+    text: str | None = None,
+    pictures: str | None = None,
+    *,
+    dependencies: ProviderCatalogDependencies = Depends(
+        get_provider_catalog_dependencies
+    ),
+) -> dict[str, Any]:
+    """The two pins, or a preview for the proposed text and picture models."""
+    await dependencies.require_admin(request)
+    return await dependencies.service.embedding_choice(text, pictures)
+
+
+@router.put("/api/admin/providers/embedding")
+async def admin_set_embedding_choice(
+    request: Request,
+    body: EmbeddingChoice,
+    *,
+    dependencies: ProviderCatalogDependencies = Depends(
+        get_provider_catalog_dependencies
+    ),
+) -> dict[str, Any]:
+    """Test the models and set both pins together."""
+    admin = await dependencies.require_admin(request)
+    return await dependencies.service.set_embedding_choice(body, admin=admin)
+
+
+@router.get("/api/admin/providers/embedding/impact")
+async def admin_embedding_impact(
+    request: Request,
+    model_id: str,
+    *,
+    dependencies: ProviderCatalogDependencies = Depends(
+        get_provider_catalog_dependencies
+    ),
+) -> dict[str, int]:
+    """How many notes would need new vectors with this model?"""
+    await dependencies.require_admin(request)
+    return await dependencies.service.embedding_impact(model_id)
+
+
 @router.get("/api/admin/providers/defaults")
 async def admin_list_provider_defaults(
     request: Request,
@@ -298,6 +342,24 @@ async def admin_list_provider_defaults(
     return await dependencies.service.list_provider_defaults()
 
 
+@router.get("/api/admin/providers/defaults/live-voices")
+async def admin_default_live_voices(
+    request: Request,
+    *,
+    dependencies: ProviderCatalogDependencies = Depends(
+        get_provider_catalog_dependencies
+    ),
+) -> dict[str, Any]:
+    """The primary voice (``live_voice``) and the backup voice
+    (``live_voice_fallback``): null, or ``model`` or ``expert`` (which of the two
+    was chosen), ``name``, and ``problem`` when it cannot speak now.
+    The backup also has ``lines``: for every line ``helps`` (``always``, only at
+    the ``start`` of a talk, ``never``) and in ``problem`` why not.
+    ``backup_helped_7_days``: in how many talks the backup had to go on."""
+    await dependencies.require_admin(request)
+    return await dependencies.service.default_voices()
+
+
 @router.put("/api/admin/providers/defaults/{kind}")
 async def admin_set_provider_default(
     request: Request,
@@ -308,7 +370,10 @@ async def admin_set_provider_default(
         get_provider_catalog_dependencies
     ),
 ) -> dict[str, str | None]:
-    """Set or clear (empty string) the default model for a workload kind."""
+    """Set or clear (empty string) the default model for a workload kind.
+
+    ``live_voice`` and ``live_voice_fallback`` (the backup voice) take a stored
+    voice too: ``{"expert": "<id>"}`` instead of ``model``."""
     admin = await dependencies.require_admin(request)
     return await dependencies.service.set_provider_default(
         kind=kind, body=body, admin=admin

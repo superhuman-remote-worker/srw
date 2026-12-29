@@ -18,11 +18,10 @@ import pytest
 from fastapi import HTTPException
 from PIL import Image
 
+from orchestrator.services import job_evidence
 from orchestrator.services.job_evidence import (
-    DIFF_LINE_LIMIT,
-    MAX_IMAGES_PER_JOB,
+    MAX_WORKER_ENTRIES,
     READ_PAGE_CHARS,
-    TEXT_LIMIT_BYTES,
     build_evidence_manifest,
     find_entry,
     parse_manifest,
@@ -235,94 +234,164 @@ class TestManifestBuild:
         assert forged["availability"] == "rejected_kind"
 
     @pytest.mark.asyncio
-    async def test_oversize_text_and_diff_line_bounds(self):
-        big = b"x" * (TEXT_LIMIT_BYTES + 1)
-        long_diff = b"\n".join(b"+line" for _ in range(DIFF_LINE_LIMIT + 1))
+    async def test_size_bounds_differ_for_images_and_other_files(self, monkeypatch):
+        """8 MB for an image, 25 MB for anything else (scaled down here)."""
+        picture = _png_bytes()
+        monkeypatch.setattr(job_evidence, "IMAGE_LIMIT_BYTES", len(picture) - 1)
+        monkeypatch.setattr(job_evidence, "FILE_LIMIT_BYTES", 1000)
         manifest = await build_evidence_manifest(
             _job(),
             _result(
                 evidence=[
-                    {
-                        "kind": "test_report",
-                        "label": "huge",
-                        "media_type": "text/plain",
-                        "source": "output/huge.txt",
-                    },
-                    {
-                        "kind": "change_summary",
-                        "label": "long diff",
-                        "media_type": "text/x-diff",
-                        "source": "output/change.diff",
-                    },
+                    {"source": "shot.png"},
+                    {"source": "fits.txt"},
+                    {"source": "huge.txt"},
                 ]
             ),
             db=_db(),
             gitea=_gitea(
                 files={
-                    ("output/huge.txt", HEAD_SHA): big,
-                    ("output/change.diff", HEAD_SHA): long_diff,
+                    ("shot.png", HEAD_SHA): picture,
+                    ("fits.txt", HEAD_SHA): b"x" * 1000,
+                    ("huge.txt", HEAD_SHA): b"x" * 1001,
                 }
             ),
         )
-        huge, diff = manifest["entries"][-2:]
-        assert huge["availability"] == "oversize"
-        assert diff["availability"] == "oversize"
-        assert str(DIFF_LINE_LIMIT) in diff["availability_reason"]
+        assert [entry["availability"] for entry in manifest["entries"][-3:]] == [
+            "oversize",
+            "available",
+            "oversize",
+        ]
+
+    def test_the_bounds_are_the_documented_ones(self):
+        assert job_evidence.IMAGE_LIMIT_BYTES == 8 * 1024 * 1024
+        assert job_evidence.FILE_LIMIT_BYTES == 25 * 1024 * 1024
+        assert job_evidence.JOB_BUDGET_BYTES == 100 * 1024 * 1024
+        assert MAX_WORKER_ENTRIES == 40
 
     @pytest.mark.asyncio
-    async def test_image_cap_is_five_per_job(self):
+    async def test_item_cap_counts_what_it_leaves_out(self):
+        total = MAX_WORKER_ENTRIES + 3
         files = {
             (f"shots/{i}.png", HEAD_SHA): _png_bytes((i, 120, 255))
-            for i in range(MAX_IMAGES_PER_JOB + 1)
+            for i in range(total)
         }
         manifest = await build_evidence_manifest(
             _job(),
-            _result(
-                evidence=[
-                    {
-                        "kind": "screenshot",
-                        "label": f"shot {i}",
-                        "media_type": "image/png",
-                        "source": f"shots/{i}.png",
-                    }
-                    for i in range(MAX_IMAGES_PER_JOB + 1)
-                ]
-            ),
+            _result(evidence=[{"source": f"shots/{i}.png"} for i in range(total)]),
             db=_db(),
             gitea=_gitea(files=files),
         )
-        screenshots = [e for e in manifest["entries"] if e["kind"] == "screenshot"]
-        assert len(screenshots) == MAX_IMAGES_PER_JOB + 1
-        assert [e["availability"] for e in screenshots].count("available") == (
-            MAX_IMAGES_PER_JOB
+        shots = [e for e in manifest["entries"] if e["producer"] == "worker"]
+        assert len(shots) == MAX_WORKER_ENTRIES
+        assert {e["availability"] for e in shots} == {"available"}
+        assert manifest["omitted_count"] == 3
+        assert public_manifest(manifest)["omitted_count"] == 3
+
+    @pytest.mark.asyncio
+    async def test_job_budget_keeps_later_files_out_but_recorded(self, monkeypatch):
+        monkeypatch.setattr(job_evidence, "JOB_BUDGET_BYTES", 250)
+        manifest = await build_evidence_manifest(
+            _job(),
+            _result(evidence=[{"source": f"{name}.txt"} for name in "abcd"]),
+            db=_db(),
+            gitea=_gitea(
+                files={
+                    ("a.txt", HEAD_SHA): b"a" * 100,
+                    ("b.txt", HEAD_SHA): b"b" * 100,
+                    ("c.txt", HEAD_SHA): b"c" * 100,
+                    ("d.txt", HEAD_SHA): b"d" * 50,
+                }
+            ),
         )
-        assert screenshots[-1]["availability"] == "rejected_image_cap"
+        assert [entry["availability"] for entry in manifest["entries"][-4:]] == [
+            "available",
+            "available",
+            "over_budget",
+            "available",
+        ]
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        ("content", "declared_media"),
+        ("name", "content", "declared", "kind", "media"),
         [
-            (b"not-an-image", "image/png"),
-            (_png_bytes(), "image/jpeg"),
+            # A wrong declaration is corrected from the bytes, not refused.
+            (
+                "x.png",
+                b"not-an-image",
+                ("screenshot", "image/png"),
+                "file",
+                "text/plain",
+            ),
+            (
+                "x.png",
+                _png_bytes(),
+                ("screenshot", "image/jpeg"),
+                "screenshot",
+                "image/png",
+            ),
+            (
+                "x.png",
+                _png_bytes(),
+                ("test_report", "text/plain"),
+                "screenshot",
+                "image/png",
+            ),
+            (
+                "x.pdf",
+                b"%PDF-1.7\n",
+                ("screenshot", "image/png"),
+                "document",
+                "application/pdf",
+            ),
+            ("x.png", _png_bytes(), ("video", ""), "screenshot", "image/png"),
+            # Nothing declared at all.
+            ("x.png", _png_bytes(), ("", ""), "screenshot", "image/png"),
+            ("x.md", b"# Notes\n", ("", ""), "document", "text/markdown"),
+            ("x.patch", b"--- a\n+++ b\n", ("", ""), "change_summary", "text/x-diff"),
+            (
+                "x.webm",
+                b"\x1a\x45\xdf\xa3....webm",
+                ("", ""),
+                "recording",
+                "video/webm",
+            ),
+            ("x.zip", b"PK\x03\x04....", ("", ""), "file", "application/zip"),
+            # A declared kind the file can be is kept.
+            (
+                "x.xml",
+                b"<testsuite/>",
+                ("test_report", ""),
+                "test_report",
+                "application/xml",
+            ),
+            ("x.png", _png_bytes(), ("file", ""), "file", "image/png"),
         ],
     )
-    async def test_bad_or_mismatched_image_media_fails_closed(
-        self, content, declared_media
+    async def test_kind_and_type_come_from_the_bytes(
+        self, name, content, declared, kind, media
     ):
         manifest = await build_evidence_manifest(
             _job(),
             _result(
                 evidence=[
-                    {
-                        "kind": "screenshot",
-                        "label": "untrusted",
-                        "media_type": declared_media,
-                        "source": "shots/x.png",
-                    }
+                    {"kind": declared[0], "media_type": declared[1], "source": name}
                 ]
             ),
             db=_db(),
-            gitea=_gitea(files={("shots/x.png", HEAD_SHA): content}),
+            gitea=_gitea(files={(name, HEAD_SHA): content}),
+        )
+        entry = manifest["entries"][-1]
+        assert entry["availability"] == "available"
+        assert (entry["kind"], entry["media_type"]) == (kind, media)
+
+    @pytest.mark.asyncio
+    async def test_a_damaged_image_is_not_readable(self):
+        manifest = await build_evidence_manifest(
+            _job(),
+            _result(evidence=[{"kind": "screenshot", "source": "shots/x.png"}]),
+            db=_db(),
+            gitea=_gitea(files={("shots/x.png", HEAD_SHA): _png_bytes()[:20]}),
         )
         assert manifest["entries"][-1]["availability"] == "bad_media"
 
@@ -350,7 +419,7 @@ class TestManifestBuild:
     @pytest.mark.asyncio
     async def test_decompression_bomb_error_is_a_safe_manifest_rejection(self):
         with patch(
-            "orchestrator.services.job_evidence.Image.open",
+            "orchestrator.services.media_detection.Image.open",
             side_effect=Image.DecompressionBombError("private/path.png"),
         ):
             manifest = await build_evidence_manifest(
@@ -741,7 +810,7 @@ class TestEvidenceRead:
         content = _png_bytes()
         entry = _available_entry(content, kind="screenshot", media="image/png")
         with patch(
-            "orchestrator.services.job_evidence.Image.open",
+            "orchestrator.services.media_detection.Image.open",
             side_effect=Image.DecompressionBombError("private/path.png"),
         ):
             result = await read_evidence_entry(

@@ -122,3 +122,45 @@ async def test_tts_returns_none_when_no_pin_and_no_catalog_rows():
     contract as the other catalog capabilities."""
     db = _db(pin=None, alphabetical=[])
     assert await db.resolve_default_for_capability("tts") is None
+
+
+# -- Pins of the kinds without a capability of their own ----------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "kind, capability",
+    [("citation", "chat"), ("browser", "chat"), ("search_fallback", "search")],
+)
+@pytest.mark.parametrize(
+    "row, resolved",
+    [
+        ({"enabled": True}, "pinned"),
+        ({"enabled": True, "access": "everyone"}, "pinned"),
+        ({"enabled": True, "access": "restricted"}, None),
+        ({"enabled": False}, None),
+        (None, None),
+    ],
+    ids=["usable", "open", "restricted", "disabled", "missing"],
+)
+async def test_a_pin_is_checked_against_the_capability_its_kind_uses(
+    kind, capability, row, resolved
+):
+    """An unusable pin counts as unset. No other model takes its place: these
+    slots are the admin's explicit choice."""
+    db = _db(
+        pin="pinned",
+        catalog_resolves_to=row,
+        alphabetical=[{"model_id": "alpha-model", "display_label": "Alpha"}],
+    )
+    assert await db.resolve_default_for_capability(kind) == resolved
+    db.resolve_catalog_model.assert_awaited_once_with("pinned", capability=capability)
+    db.list_models_by_capability_alphabetical.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_these_kinds_stay_empty_without_a_pin():
+    db = _db(pin=None, alphabetical=[{"model_id": "alpha-model"}])
+    for kind in ("citation", "browser", "search_fallback"):
+        assert await db.resolve_default_for_capability(kind) is None
+    db.list_models_by_capability_alphabetical.assert_not_awaited()

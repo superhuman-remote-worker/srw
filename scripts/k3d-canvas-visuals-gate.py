@@ -1011,7 +1011,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--user", default="test")
     parser.add_argument("--password", default="srw-k3d-dev-test")
     parser.add_argument("--container-model", default="DeepSeek-V4.1-Flash")
-    parser.add_argument("--virtual-model", default="gpt-5-mini")
+    parser.add_argument("--virtual-model", default="DeepSeek-V4.1-Flash")
     parser.add_argument("--pod-timeout", type=int, default=420)
     parser.add_argument("--turn-timeout", type=int, default=600)
     parser.add_argument("--no-browser", action="store_true")

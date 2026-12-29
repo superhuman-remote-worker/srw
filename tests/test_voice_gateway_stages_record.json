@@ -1,0 +1,1184 @@
+{
+ "german": {
+  "stt": [
+   {
+    "request": "POST /v1/audio/transcriptions",
+    "headers": [
+     [
+      "Accept",
+      "*/*"
+     ],
+     [
+      "Accept-Encoding",
+      "*"
+     ],
+     [
+      "User-Agent",
+      "Python/* aiohttp/*"
+     ],
+     [
+      "Content-Type",
+      "multipart/form-data; boundary=*"
+     ]
+    ],
+    "body": "--*\r\nContent-Type: audio/wav\r\nContent-Disposition: form-data; name=\"file\"; filename=\"speech.wav\"\r\n\r\n<wav 16000/1/2>\r\n--*\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nstt-model\r\n--*\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Disposition: form-data; name=\"language\"\r\n\r\nde\r\n--*\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Disposition: form-data; name=\"response_format\"\r\n\r\njson\r\n--*\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Disposition: form-data; name=\"temperature\"\r\n\r\n0\r\n--*--\r\n"
+   },
+   {
+    "request": "POST /v1/audio/transcriptions",
+    "headers": [
+     [
+      "Accept",
+      "*/*"
+     ],
+     [
+      "Accept-Encoding",
+      "*"
+     ],
+     [
+      "User-Agent",
+      "Python/* aiohttp/*"
+     ],
+     [
+      "Content-Type",
+      "multipart/form-data; boundary=*"
+     ]
+    ],
+    "body": "--*\r\nContent-Type: audio/wav\r\nContent-Disposition: form-data; name=\"file\"; filename=\"speech.wav\"\r\n\r\n<wav 16000/1/2>\r\n--*\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nstt-model\r\n--*\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Disposition: form-data; name=\"language\"\r\n\r\nde\r\n--*\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Disposition: form-data; name=\"response_format\"\r\n\r\njson\r\n--*\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Disposition: form-data; name=\"temperature\"\r\n\r\n0\r\n--*--\r\n"
+   }
+  ],
+  "llm": [
+   {
+    "request": "POST /v1/chat/completions",
+    "headers": [
+     [
+      "Accept-Encoding",
+      "*"
+     ],
+     [
+      "Connection",
+      "keep-alive"
+     ],
+     [
+      "authorization",
+      "Bearer none"
+     ],
+     [
+      "accept",
+      "application/json"
+     ],
+     [
+      "content-type",
+      "application/json"
+     ],
+     [
+      "user-agent",
+      "AsyncOpenAI/Python *"
+     ],
+     [
+      "x-stainless-lang",
+      "python"
+     ],
+     [
+      "x-stainless-package-version",
+      "*"
+     ],
+     [
+      "x-stainless-os",
+      "*"
+     ],
+     [
+      "x-stainless-arch",
+      "*"
+     ],
+     [
+      "x-stainless-runtime",
+      "CPython"
+     ],
+     [
+      "x-stainless-runtime-version",
+      "*"
+     ],
+     [
+      "x-stainless-async",
+      "async:asyncio"
+     ],
+     [
+      "x-stainless-retry-count",
+      "0"
+     ],
+     [
+      "x-stainless-read-timeout",
+      "600"
+     ]
+    ],
+    "body": "{\"model\":\"llm-model\",\"stream\":false,\"messages\":[{\"role\":\"system\",\"content\":\"<system prompt>\\n\\nASYNC TOOLS:\\nSome of your tools keep running after you have replied. Their results arrive later as messages in the conversation, on whatever turn happens to be in progress by then.\\n\\nA result that has arrived is owed to the user, whatever the conversation has moved on to. Answer what the user just said first, then add the result at the end of that same reply — never before your answer, and never as a reply of its own. State a short result outright; for a long one, say what came back and offer the details. Say it once, and do not repeat it in later replies.\"}],\"max_tokens\":1,\"temperature\":0.3,\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"delegate\",\"description\":\"<delegate>\",\"parameters\":{\"type\":\"object\",\"properties\":{\"request\":{\"type\":\"string\",\"description\":\"<request>\"}},\"required\":[\"request\"]}}}]}"
+   },
+   {
+    "request": "POST /v1/chat/completions",
+    "headers": [
+     [
+      "Accept-Encoding",
+      "*"
+     ],
+     [
+      "Connection",
+      "keep-alive"
+     ],
+     [
+      "authorization",
+      "Bearer none"
+     ],
+     [
+      "accept",
+      "application/json"
+     ],
+     [
+      "content-type",
+      "application/json"
+     ],
+     [
+      "user-agent",
+      "AsyncOpenAI/Python *"
+     ],
+     [
+      "x-stainless-lang",
+      "python"
+     ],
+     [
+      "x-stainless-package-version",
+      "*"
+     ],
+     [
+      "x-stainless-os",
+      "*"
+     ],
+     [
+      "x-stainless-arch",
+      "*"
+     ],
+     [
+      "x-stainless-runtime",
+      "CPython"
+     ],
+     [
+      "x-stainless-runtime-version",
+      "*"
+     ],
+     [
+      "x-stainless-async",
+      "async:asyncio"
+     ],
+     [
+      "x-stainless-retry-count",
+      "0"
+     ],
+     [
+      "x-stainless-read-timeout",
+      "600"
+     ]
+    ],
+    "body": "{\"model\":\"llm-model\",\"stream\":true,\"messages\":[{\"role\":\"system\",\"content\":\"<system prompt>\\n\\nASYNC TOOLS:\\nSome of your tools keep running after you have replied. Their results arrive later as messages in the conversation, on whatever turn happens to be in progress by then.\\n\\nA result that has arrived is owed to the user, whatever the conversation has moved on to. Answer what the user just said first, then add the result at the end of that same reply — never before your answer, and never as a reply of its own. State a short result outright; for a long one, say what came back and offer the details. Say it once, and do not repeat it in later replies.\"},{\"role\":\"assistant\",\"content\":\"Guten Tag, hier ist das Hotel.\"},{\"role\":\"assistant\",\"content\":\"Was kann ich für Sie tun?\"},{\"role\":\"user\",\"content\":\"Ab wann kann ich einchecken?\"}],\"max_tokens\":300,\"stream_options\":{\"include_usage\":true},\"temperature\":0.3,\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"delegate\",\"description\":\"<delegate>\",\"parameters\":{\"type\":\"object\",\"properties\":{\"request\":{\"type\":\"string\",\"description\":\"<request>\"}},\"required\":[\"request\"]}}}]}"
+   },
+   {
+    "request": "POST /v1/chat/completions",
+    "headers": [
+     [
+      "Accept-Encoding",
+      "*"
+     ],
+     [
+      "Connection",
+      "keep-alive"
+     ],
+     [
+      "authorization",
+      "Bearer none"
+     ],
+     [
+      "accept",
+      "application/json"
+     ],
+     [
+      "content-type",
+      "application/json"
+     ],
+     [
+      "user-agent",
+      "AsyncOpenAI/Python *"
+     ],
+     [
+      "x-stainless-lang",
+      "python"
+     ],
+     [
+      "x-stainless-package-version",
+      "*"
+     ],
+     [
+      "x-stainless-os",
+      "*"
+     ],
+     [
+      "x-stainless-arch",
+      "*"
+     ],
+     [
+      "x-stainless-runtime",
+      "CPython"
+     ],
+     [
+      "x-stainless-runtime-version",
+      "*"
+     ],
+     [
+      "x-stainless-async",
+      "async:asyncio"
+     ],
+     [
+      "x-stainless-retry-count",
+      "0"
+     ],
+     [
+      "x-stainless-read-timeout",
+      "600"
+     ]
+    ],
+    "body": "{\"model\":\"llm-model\",\"stream\":true,\"messages\":[{\"role\":\"system\",\"content\":\"<system prompt>\\n\\nASYNC TOOLS:\\nSome of your tools keep running after you have replied. Their results arrive later as messages in the conversation, on whatever turn happens to be in progress by then.\\n\\nA result that has arrived is owed to the user, whatever the conversation has moved on to. Answer what the user just said first, then add the result at the end of that same reply — never before your answer, and never as a reply of its own. State a short result outright; for a long one, say what came back and offer the details. Say it once, and do not repeat it in later replies.\"},{\"role\":\"assistant\",\"content\":\"Guten Tag, hier ist das Hotel.\"},{\"role\":\"assistant\",\"content\":\"Was kann ich für Sie tun?\"},{\"role\":\"user\",\"content\":\"Ab wann kann ich einchecken?\"},{\"role\":\"assistant\",\"content\":\"Ab fünfzehn Uhr. Gern auch später.\"},{\"role\":\"user\",\"content\":\"Ist am Freitag „eins“ frei?\"}],\"max_tokens\":300,\"stream_options\":{\"include_usage\":true},\"temperature\":0.3,\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"delegate\",\"description\":\"<delegate>\",\"parameters\":{\"type\":\"object\",\"properties\":{\"request\":{\"type\":\"string\",\"description\":\"<request>\"}},\"required\":[\"request\"]}}}]}"
+   },
+   {
+    "request": "POST /v1/chat/completions",
+    "headers": [
+     [
+      "Accept-Encoding",
+      "*"
+     ],
+     [
+      "Connection",
+      "keep-alive"
+     ],
+     [
+      "authorization",
+      "Bearer none"
+     ],
+     [
+      "accept",
+      "application/json"
+     ],
+     [
+      "content-type",
+      "application/json"
+     ],
+     [
+      "user-agent",
+      "AsyncOpenAI/Python *"
+     ],
+     [
+      "x-stainless-lang",
+      "python"
+     ],
+     [
+      "x-stainless-package-version",
+      "*"
+     ],
+     [
+      "x-stainless-os",
+      "*"
+     ],
+     [
+      "x-stainless-arch",
+      "*"
+     ],
+     [
+      "x-stainless-runtime",
+      "CPython"
+     ],
+     [
+      "x-stainless-runtime-version",
+      "*"
+     ],
+     [
+      "x-stainless-async",
+      "async:asyncio"
+     ],
+     [
+      "x-stainless-retry-count",
+      "0"
+     ],
+     [
+      "x-stainless-read-timeout",
+      "600"
+     ]
+    ],
+    "body": "{\"model\":\"llm-model\",\"stream\":true,\"messages\":[{\"role\":\"system\",\"content\":\"<system prompt>\\n\\nASYNC TOOLS:\\nSome of your tools keep running after you have replied. Their results arrive later as messages in the conversation, on whatever turn happens to be in progress by then.\\n\\nA result that has arrived is owed to the user, whatever the conversation has moved on to. Answer what the user just said first, then add the result at the end of that same reply — never before your answer, and never as a reply of its own. State a short result outright; for a long one, say what came back and offer the details. Say it once, and do not repeat it in later replies.\"},{\"role\":\"assistant\",\"content\":\"Guten Tag, hier ist das Hotel.\"},{\"role\":\"assistant\",\"content\":\"Was kann ich für Sie tun?\"},{\"role\":\"user\",\"content\":\"Ab wann kann ich einchecken?\"},{\"role\":\"assistant\",\"content\":\"Ab fünfzehn Uhr. Gern auch später.\"},{\"role\":\"user\",\"content\":\"Ist am Freitag „eins“ frei?\"},{\"role\":\"assistant\",\"content\":\"Einen Moment, ich schaue nach.\"},{\"role\":\"assistant\",\"tool_calls\":[{\"id\":\"call_2\",\"function\":{\"name\":\"delegate\",\"arguments\":\"{\\\"request\\\": \\\"Doppelzimmer am Freitag?\\\"}\"},\"type\":\"function\"}]},{\"role\":\"tool\",\"content\":\"\\\"Freitag frei, 129 Euro.\\\"\",\"tool_call_id\":\"call_2\"}],\"max_tokens\":300,\"stream_options\":{\"include_usage\":true},\"temperature\":0.3,\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"delegate\",\"description\":\"<delegate>\",\"parameters\":{\"type\":\"object\",\"properties\":{\"request\":{\"type\":\"string\",\"description\":\"<request>\"}},\"required\":[\"request\"]}}}]}"
+   },
+   {
+    "request": "POST /v1/chat/completions",
+    "headers": [
+     [
+      "Accept-Encoding",
+      "*"
+     ],
+     [
+      "Connection",
+      "keep-alive"
+     ],
+     [
+      "authorization",
+      "Bearer none"
+     ],
+     [
+      "accept",
+      "application/json"
+     ],
+     [
+      "content-type",
+      "application/json"
+     ],
+     [
+      "user-agent",
+      "AsyncOpenAI/Python *"
+     ],
+     [
+      "x-stainless-lang",
+      "python"
+     ],
+     [
+      "x-stainless-package-version",
+      "*"
+     ],
+     [
+      "x-stainless-os",
+      "*"
+     ],
+     [
+      "x-stainless-arch",
+      "*"
+     ],
+     [
+      "x-stainless-runtime",
+      "CPython"
+     ],
+     [
+      "x-stainless-runtime-version",
+      "*"
+     ],
+     [
+      "x-stainless-async",
+      "async:asyncio"
+     ],
+     [
+      "x-stainless-retry-count",
+      "0"
+     ],
+     [
+      "x-stainless-read-timeout",
+      "600"
+     ]
+    ],
+    "body": "{\"model\":\"llm-model\",\"stream\":true,\"messages\":[{\"role\":\"system\",\"content\":\"<system prompt>\\n\\nASYNC TOOLS:\\nSome of your tools keep running after you have replied. Their results arrive later as messages in the conversation, on whatever turn happens to be in progress by then.\\n\\nA result that has arrived is owed to the user, whatever the conversation has moved on to. Answer what the user just said first, then add the result at the end of that same reply — never before your answer, and never as a reply of its own. State a short result outright; for a long one, say what came back and offer the details. Say it once, and do not repeat it in later replies.\"},{\"role\":\"assistant\",\"content\":\"Guten Tag, hier ist das Hotel.\"},{\"role\":\"assistant\",\"content\":\"Was kann ich für Sie tun?\"},{\"role\":\"user\",\"content\":\"Ab wann kann ich einchecken?\"},{\"role\":\"assistant\",\"content\":\"Ab fünfzehn Uhr. Gern auch später.\"},{\"role\":\"user\",\"content\":\"Ist am Freitag „eins“ frei?\"},{\"role\":\"assistant\",\"content\":\"Einen Moment, ich schaue nach.\"},{\"role\":\"assistant\",\"tool_calls\":[{\"id\":\"call_2\",\"function\":{\"name\":\"delegate\",\"arguments\":\"{\\\"request\\\": \\\"Doppelzimmer am Freitag?\\\"}\"},\"type\":\"function\"}]},{\"role\":\"tool\",\"content\":\"\\\"Freitag frei, 129 Euro.\\\"\",\"tool_call_id\":\"call_2\"},{\"role\":\"assistant\",\"content\":\"Ja, für 129 Euro.\"},{\"role\":\"system\",\"content\":\"Back office note for later replies (do not answer it now): Der Anrufer ist Stammgast.\"},{\"role\":\"system\",\"content\":\"Back office: tell the caller this now, in your own words as your own answer, without naming the back office: Ein Kollege ruft zurück.\"}],\"max_tokens\":300,\"stream_options\":{\"include_usage\":true},\"temperature\":0.3,\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"delegate\",\"description\":\"<delegate>\",\"parameters\":{\"type\":\"object\",\"properties\":{\"request\":{\"type\":\"string\",\"description\":\"<request>\"}},\"required\":[\"request\"]}}}]}"
+   }
+  ],
+  "tts": [
+   {
+    "request": "POST /v1/audio/speech",
+    "headers": [
+     [
+      "Accept",
+      "*/*"
+     ],
+     [
+      "Accept-Encoding",
+      "*"
+     ],
+     [
+      "User-Agent",
+      "Python/* aiohttp/*"
+     ],
+     [
+      "Content-Type",
+      "application/json"
+     ]
+    ],
+    "body": "{\"model\": \"tts-model\", \"input\": \"Guten Tag, hier ist das Hotel.\", \"voice\": \"speaker-1\", \"response_format\": \"pcm\"}"
+   },
+   {
+    "request": "POST /v1/audio/speech",
+    "headers": [
+     [
+      "Accept",
+      "*/*"
+     ],
+     [
+      "Accept-Encoding",
+      "*"
+     ],
+     [
+      "User-Agent",
+      "Python/* aiohttp/*"
+     ],
+     [
+      "Content-Type",
+      "application/json"
+     ]
+    ],
+    "body": "{\"model\": \"tts-model\", \"input\": \"Was kann ich f\\u00fcr Sie tun?\", \"voice\": \"speaker-1\", \"response_format\": \"pcm\"}"
+   },
+   {
+    "request": "POST /v1/audio/speech",
+    "headers": [
+     [
+      "Accept",
+      "*/*"
+     ],
+     [
+      "Accept-Encoding",
+      "*"
+     ],
+     [
+      "User-Agent",
+      "Python/* aiohttp/*"
+     ],
+     [
+      "Content-Type",
+      "application/json"
+     ]
+    ],
+    "body": "{\"model\": \"tts-model\", \"input\": \"Einen Moment, ich schaue nach.\", \"voice\": \"speaker-1\", \"response_format\": \"pcm\"}"
+   },
+   {
+    "request": "POST /v1/audio/speech",
+    "headers": [
+     [
+      "Accept",
+      "*/*"
+     ],
+     [
+      "Accept-Encoding",
+      "*"
+     ],
+     [
+      "User-Agent",
+      "Python/* aiohttp/*"
+     ],
+     [
+      "Content-Type",
+      "application/json"
+     ]
+    ],
+    "body": "{\"model\": \"tts-model\", \"input\": \"Einen Moment, ich frage nach.\", \"voice\": \"speaker-1\", \"response_format\": \"pcm\"}"
+   },
+   {
+    "request": "POST /v1/audio/speech",
+    "headers": [
+     [
+      "Accept",
+      "*/*"
+     ],
+     [
+      "Accept-Encoding",
+      "*"
+     ],
+     [
+      "User-Agent",
+      "Python/* aiohttp/*"
+     ],
+     [
+      "Content-Type",
+      "application/json"
+     ]
+    ],
+    "body": "{\"model\": \"tts-model\", \"input\": \"Ab f\\u00fcnfzehn Uhr.\", \"voice\": \"speaker-1\", \"response_format\": \"pcm\"}"
+   },
+   {
+    "request": "POST /v1/audio/speech",
+    "headers": [
+     [
+      "Accept",
+      "*/*"
+     ],
+     [
+      "Accept-Encoding",
+      "*"
+     ],
+     [
+      "User-Agent",
+      "Python/* aiohttp/*"
+     ],
+     [
+      "Content-Type",
+      "application/json"
+     ]
+    ],
+    "body": "{\"model\": \"tts-model\", \"input\": \"Gern auch sp\\u00e4ter.\", \"voice\": \"speaker-1\", \"response_format\": \"pcm\"}"
+   },
+   {
+    "request": "POST /v1/audio/speech",
+    "headers": [
+     [
+      "Accept",
+      "*/*"
+     ],
+     [
+      "Accept-Encoding",
+      "*"
+     ],
+     [
+      "User-Agent",
+      "Python/* aiohttp/*"
+     ],
+     [
+      "Content-Type",
+      "application/json"
+     ]
+    ],
+    "body": "{\"model\": \"tts-model\", \"input\": \"Ja, f\\u00fcr 129 Euro.\", \"voice\": \"speaker-1\", \"response_format\": \"pcm\"}"
+   },
+   {
+    "request": "POST /v1/audio/speech",
+    "headers": [
+     [
+      "Accept",
+      "*/*"
+     ],
+     [
+      "Accept-Encoding",
+      "*"
+     ],
+     [
+      "User-Agent",
+      "Python/* aiohttp/*"
+     ],
+     [
+      "Content-Type",
+      "application/json"
+     ]
+    ],
+    "body": "{\"model\": \"tts-model\", \"input\": \"Ein Kollege ruft Sie zur\\u00fcck.\", \"voice\": \"speaker-1\", \"response_format\": \"pcm\"}"
+   }
+  ]
+ },
+ "english": {
+  "stt": [
+   {
+    "request": "POST /v1/audio/transcriptions",
+    "headers": [
+     [
+      "Authorization",
+      "Bearer stt-key"
+     ],
+     [
+      "Accept",
+      "*/*"
+     ],
+     [
+      "Accept-Encoding",
+      "*"
+     ],
+     [
+      "User-Agent",
+      "Python/* aiohttp/*"
+     ],
+     [
+      "Content-Type",
+      "multipart/form-data; boundary=*"
+     ]
+    ],
+    "body": "--*\r\nContent-Type: audio/wav\r\nContent-Disposition: form-data; name=\"file\"; filename=\"speech.wav\"\r\n\r\n<wav 16000/1/2>\r\n--*\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nstt-model\r\n--*\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Disposition: form-data; name=\"language\"\r\n\r\nen\r\n--*\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Disposition: form-data; name=\"response_format\"\r\n\r\njson\r\n--*\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Disposition: form-data; name=\"temperature\"\r\n\r\n0\r\n--*\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\nBottom bracket, derailleur\r\n--*\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Disposition: form-data; name=\"vad_filter\"\r\n\r\nTrue\r\n--*\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Disposition: form-data; name=\"beam_size\"\r\n\r\n5\r\n--*\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Disposition: form-data; name=\"hotwords\"\r\n\r\nbike\r\n--*--\r\n"
+   },
+   {
+    "request": "POST /v1/audio/transcriptions",
+    "headers": [
+     [
+      "Authorization",
+      "Bearer stt-key"
+     ],
+     [
+      "Accept",
+      "*/*"
+     ],
+     [
+      "Accept-Encoding",
+      "*"
+     ],
+     [
+      "User-Agent",
+      "Python/* aiohttp/*"
+     ],
+     [
+      "Content-Type",
+      "multipart/form-data; boundary=*"
+     ]
+    ],
+    "body": "--*\r\nContent-Type: audio/wav\r\nContent-Disposition: form-data; name=\"file\"; filename=\"speech.wav\"\r\n\r\n<wav 16000/1/2>\r\n--*\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nstt-model\r\n--*\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Disposition: form-data; name=\"language\"\r\n\r\nen\r\n--*\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Disposition: form-data; name=\"response_format\"\r\n\r\njson\r\n--*\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Disposition: form-data; name=\"temperature\"\r\n\r\n0\r\n--*\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\nBottom bracket, derailleur\r\n--*\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Disposition: form-data; name=\"vad_filter\"\r\n\r\nTrue\r\n--*\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Disposition: form-data; name=\"beam_size\"\r\n\r\n5\r\n--*\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Disposition: form-data; name=\"hotwords\"\r\n\r\nbike\r\n--*--\r\n"
+   }
+  ],
+  "llm": [
+   {
+    "request": "POST /v1/chat/completions",
+    "headers": [
+     [
+      "Accept-Encoding",
+      "*"
+     ],
+     [
+      "Connection",
+      "keep-alive"
+     ],
+     [
+      "authorization",
+      "Bearer llm-key"
+     ],
+     [
+      "accept",
+      "application/json"
+     ],
+     [
+      "content-type",
+      "application/json"
+     ],
+     [
+      "user-agent",
+      "AsyncOpenAI/Python *"
+     ],
+     [
+      "x-stainless-lang",
+      "python"
+     ],
+     [
+      "x-stainless-package-version",
+      "*"
+     ],
+     [
+      "x-stainless-os",
+      "*"
+     ],
+     [
+      "x-stainless-arch",
+      "*"
+     ],
+     [
+      "x-stainless-runtime",
+      "CPython"
+     ],
+     [
+      "x-stainless-runtime-version",
+      "*"
+     ],
+     [
+      "x-stainless-async",
+      "async:asyncio"
+     ],
+     [
+      "x-stainless-retry-count",
+      "0"
+     ],
+     [
+      "x-stainless-read-timeout",
+      "600"
+     ]
+    ],
+    "body": "{\"model\":\"llm-model\",\"stream\":false,\"messages\":[{\"role\":\"system\",\"content\":\"<system prompt>\\n\\nASYNC TOOLS:\\nSome of your tools keep running after you have replied. Their results arrive later as messages in the conversation, on whatever turn happens to be in progress by then.\\n\\nA result that has arrived is owed to the user, whatever the conversation has moved on to. Answer what the user just said first, then add the result at the end of that same reply — never before your answer, and never as a reply of its own. State a short result outright; for a long one, say what came back and offer the details. Say it once, and do not repeat it in later replies.\"}],\"max_tokens\":1,\"temperature\":0.75,\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"delegate\",\"description\":\"<delegate>\",\"parameters\":{\"type\":\"object\",\"properties\":{\"request\":{\"type\":\"string\",\"description\":\"<request>\"}},\"required\":[\"request\"]}}}],\"cache_prompt\":true,\"chat_template_kwargs\":{\"enable_thinking\":false}}"
+   },
+   {
+    "request": "POST /v1/chat/completions",
+    "headers": [
+     [
+      "Accept-Encoding",
+      "*"
+     ],
+     [
+      "Connection",
+      "keep-alive"
+     ],
+     [
+      "authorization",
+      "Bearer llm-key"
+     ],
+     [
+      "accept",
+      "application/json"
+     ],
+     [
+      "content-type",
+      "application/json"
+     ],
+     [
+      "user-agent",
+      "AsyncOpenAI/Python *"
+     ],
+     [
+      "x-stainless-lang",
+      "python"
+     ],
+     [
+      "x-stainless-package-version",
+      "*"
+     ],
+     [
+      "x-stainless-os",
+      "*"
+     ],
+     [
+      "x-stainless-arch",
+      "*"
+     ],
+     [
+      "x-stainless-runtime",
+      "CPython"
+     ],
+     [
+      "x-stainless-runtime-version",
+      "*"
+     ],
+     [
+      "x-stainless-async",
+      "async:asyncio"
+     ],
+     [
+      "x-stainless-retry-count",
+      "0"
+     ],
+     [
+      "x-stainless-read-timeout",
+      "600"
+     ]
+    ],
+    "body": "{\"model\":\"llm-model\",\"stream\":true,\"messages\":[{\"role\":\"system\",\"content\":\"<system prompt>\\n\\nASYNC TOOLS:\\nSome of your tools keep running after you have replied. Their results arrive later as messages in the conversation, on whatever turn happens to be in progress by then.\\n\\nA result that has arrived is owed to the user, whatever the conversation has moved on to. Answer what the user just said first, then add the result at the end of that same reply — never before your answer, and never as a reply of its own. State a short result outright; for a long one, say what came back and offer the details. Say it once, and do not repeat it in later replies.\"},{\"role\":\"assistant\",\"content\":\"Hello, this is the workshop.\"},{\"role\":\"assistant\",\"content\":\"How can I help?\"},{\"role\":\"user\",\"content\":\"When do you open?\"}],\"max_tokens\":120,\"stream_options\":{\"include_usage\":true},\"temperature\":0.75,\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"delegate\",\"description\":\"<delegate>\",\"parameters\":{\"type\":\"object\",\"properties\":{\"request\":{\"type\":\"string\",\"description\":\"<request>\"}},\"required\":[\"request\"]}}}],\"cache_prompt\":true,\"chat_template_kwargs\":{\"enable_thinking\":false}}"
+   },
+   {
+    "request": "POST /v1/chat/completions",
+    "headers": [
+     [
+      "Accept-Encoding",
+      "*"
+     ],
+     [
+      "Connection",
+      "keep-alive"
+     ],
+     [
+      "authorization",
+      "Bearer llm-key"
+     ],
+     [
+      "accept",
+      "application/json"
+     ],
+     [
+      "content-type",
+      "application/json"
+     ],
+     [
+      "user-agent",
+      "AsyncOpenAI/Python *"
+     ],
+     [
+      "x-stainless-lang",
+      "python"
+     ],
+     [
+      "x-stainless-package-version",
+      "*"
+     ],
+     [
+      "x-stainless-os",
+      "*"
+     ],
+     [
+      "x-stainless-arch",
+      "*"
+     ],
+     [
+      "x-stainless-runtime",
+      "CPython"
+     ],
+     [
+      "x-stainless-runtime-version",
+      "*"
+     ],
+     [
+      "x-stainless-async",
+      "async:asyncio"
+     ],
+     [
+      "x-stainless-retry-count",
+      "0"
+     ],
+     [
+      "x-stainless-read-timeout",
+      "600"
+     ]
+    ],
+    "body": "{\"model\":\"llm-model\",\"stream\":true,\"messages\":[{\"role\":\"system\",\"content\":\"<system prompt>\\n\\nASYNC TOOLS:\\nSome of your tools keep running after you have replied. Their results arrive later as messages in the conversation, on whatever turn happens to be in progress by then.\\n\\nA result that has arrived is owed to the user, whatever the conversation has moved on to. Answer what the user just said first, then add the result at the end of that same reply — never before your answer, and never as a reply of its own. State a short result outright; for a long one, say what came back and offer the details. Say it once, and do not repeat it in later replies.\"},{\"role\":\"assistant\",\"content\":\"Hello, this is the workshop.\"},{\"role\":\"assistant\",\"content\":\"How can I help?\"},{\"role\":\"user\",\"content\":\"When do you open?\"},{\"role\":\"assistant\",\"content\":\"We open at eight.\"},{\"role\":\"user\",\"content\":\"Is my bike ready?\"}],\"max_tokens\":120,\"stream_options\":{\"include_usage\":true},\"temperature\":0.75,\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"delegate\",\"description\":\"<delegate>\",\"parameters\":{\"type\":\"object\",\"properties\":{\"request\":{\"type\":\"string\",\"description\":\"<request>\"}},\"required\":[\"request\"]}}}],\"cache_prompt\":true,\"chat_template_kwargs\":{\"enable_thinking\":false}}"
+   },
+   {
+    "request": "POST /v1/chat/completions",
+    "headers": [
+     [
+      "Accept-Encoding",
+      "*"
+     ],
+     [
+      "Connection",
+      "keep-alive"
+     ],
+     [
+      "authorization",
+      "Bearer llm-key"
+     ],
+     [
+      "accept",
+      "application/json"
+     ],
+     [
+      "content-type",
+      "application/json"
+     ],
+     [
+      "user-agent",
+      "AsyncOpenAI/Python *"
+     ],
+     [
+      "x-stainless-lang",
+      "python"
+     ],
+     [
+      "x-stainless-package-version",
+      "*"
+     ],
+     [
+      "x-stainless-os",
+      "*"
+     ],
+     [
+      "x-stainless-arch",
+      "*"
+     ],
+     [
+      "x-stainless-runtime",
+      "CPython"
+     ],
+     [
+      "x-stainless-runtime-version",
+      "*"
+     ],
+     [
+      "x-stainless-async",
+      "async:asyncio"
+     ],
+     [
+      "x-stainless-retry-count",
+      "0"
+     ],
+     [
+      "x-stainless-read-timeout",
+      "600"
+     ]
+    ],
+    "body": "{\"model\":\"llm-model\",\"stream\":true,\"messages\":[{\"role\":\"system\",\"content\":\"<system prompt>\\n\\nASYNC TOOLS:\\nSome of your tools keep running after you have replied. Their results arrive later as messages in the conversation, on whatever turn happens to be in progress by then.\\n\\nA result that has arrived is owed to the user, whatever the conversation has moved on to. Answer what the user just said first, then add the result at the end of that same reply — never before your answer, and never as a reply of its own. State a short result outright; for a long one, say what came back and offer the details. Say it once, and do not repeat it in later replies.\"},{\"role\":\"assistant\",\"content\":\"Hello, this is the workshop.\"},{\"role\":\"assistant\",\"content\":\"How can I help?\"},{\"role\":\"user\",\"content\":\"When do you open?\"},{\"role\":\"assistant\",\"content\":\"We open at eight.\"},{\"role\":\"user\",\"content\":\"Is my bike ready?\"},{\"role\":\"assistant\",\"content\":\"Let me check.\"},{\"role\":\"assistant\",\"tool_calls\":[{\"id\":\"call_2\",\"function\":{\"name\":\"delegate\",\"arguments\":\"{\\\"request\\\": \\\"Bike ready?\\\"}\"},\"type\":\"function\"}]},{\"role\":\"tool\",\"content\":\"\\\"Ready since noon.\\\"\",\"tool_call_id\":\"call_2\"}],\"max_tokens\":120,\"stream_options\":{\"include_usage\":true},\"temperature\":0.75,\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"delegate\",\"description\":\"<delegate>\",\"parameters\":{\"type\":\"object\",\"properties\":{\"request\":{\"type\":\"string\",\"description\":\"<request>\"}},\"required\":[\"request\"]}}}],\"cache_prompt\":true,\"chat_template_kwargs\":{\"enable_thinking\":false}}"
+   },
+   {
+    "request": "POST /v1/chat/completions",
+    "headers": [
+     [
+      "Accept-Encoding",
+      "*"
+     ],
+     [
+      "Connection",
+      "keep-alive"
+     ],
+     [
+      "authorization",
+      "Bearer llm-key"
+     ],
+     [
+      "accept",
+      "application/json"
+     ],
+     [
+      "content-type",
+      "application/json"
+     ],
+     [
+      "user-agent",
+      "AsyncOpenAI/Python *"
+     ],
+     [
+      "x-stainless-lang",
+      "python"
+     ],
+     [
+      "x-stainless-package-version",
+      "*"
+     ],
+     [
+      "x-stainless-os",
+      "*"
+     ],
+     [
+      "x-stainless-arch",
+      "*"
+     ],
+     [
+      "x-stainless-runtime",
+      "CPython"
+     ],
+     [
+      "x-stainless-runtime-version",
+      "*"
+     ],
+     [
+      "x-stainless-async",
+      "async:asyncio"
+     ],
+     [
+      "x-stainless-retry-count",
+      "0"
+     ],
+     [
+      "x-stainless-read-timeout",
+      "600"
+     ]
+    ],
+    "body": "{\"model\":\"llm-model\",\"stream\":true,\"messages\":[{\"role\":\"system\",\"content\":\"<system prompt>\\n\\nASYNC TOOLS:\\nSome of your tools keep running after you have replied. Their results arrive later as messages in the conversation, on whatever turn happens to be in progress by then.\\n\\nA result that has arrived is owed to the user, whatever the conversation has moved on to. Answer what the user just said first, then add the result at the end of that same reply — never before your answer, and never as a reply of its own. State a short result outright; for a long one, say what came back and offer the details. Say it once, and do not repeat it in later replies.\"},{\"role\":\"assistant\",\"content\":\"Hello, this is the workshop.\"},{\"role\":\"assistant\",\"content\":\"How can I help?\"},{\"role\":\"user\",\"content\":\"When do you open?\"},{\"role\":\"assistant\",\"content\":\"We open at eight.\"},{\"role\":\"user\",\"content\":\"Is my bike ready?\"},{\"role\":\"assistant\",\"content\":\"Let me check.\"},{\"role\":\"assistant\",\"tool_calls\":[{\"id\":\"call_2\",\"function\":{\"name\":\"delegate\",\"arguments\":\"{\\\"request\\\": \\\"Bike ready?\\\"}\"},\"type\":\"function\"}]},{\"role\":\"tool\",\"content\":\"\\\"Ready since noon.\\\"\",\"tool_call_id\":\"call_2\"},{\"role\":\"assistant\",\"content\":\"Yes, it is ready.\"},{\"role\":\"user\",\"content\":\"Back office note for later replies (do not answer it now): A regular customer.\\n\\nBack office: tell the caller this now, in your own words as your own answer, without naming the back office: A colleague will call back.\"}],\"max_tokens\":120,\"stream_options\":{\"include_usage\":true},\"temperature\":0.75,\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"delegate\",\"description\":\"<delegate>\",\"parameters\":{\"type\":\"object\",\"properties\":{\"request\":{\"type\":\"string\",\"description\":\"<request>\"}},\"required\":[\"request\"]}}}],\"cache_prompt\":true,\"chat_template_kwargs\":{\"enable_thinking\":false}}"
+   }
+  ],
+  "tts": [
+   {
+    "request": "POST /v1/audio/speech",
+    "headers": [
+     [
+      "Authorization",
+      "Bearer tts-key"
+     ],
+     [
+      "Accept",
+      "*/*"
+     ],
+     [
+      "Accept-Encoding",
+      "*"
+     ],
+     [
+      "User-Agent",
+      "Python/* aiohttp/*"
+     ],
+     [
+      "Content-Type",
+      "application/json"
+     ]
+    ],
+    "body": "{\"model\": \"tts-model\", \"input\": \"Hello, this is the workshop.\", \"voice\": \"speaker-2\", \"response_format\": \"wav\", \"instructions\": \"warm\", \"stream\": true, \"speed\": 1.1}"
+   },
+   {
+    "request": "POST /v1/audio/speech",
+    "headers": [
+     [
+      "Authorization",
+      "Bearer tts-key"
+     ],
+     [
+      "Accept",
+      "*/*"
+     ],
+     [
+      "Accept-Encoding",
+      "*"
+     ],
+     [
+      "User-Agent",
+      "Python/* aiohttp/*"
+     ],
+     [
+      "Content-Type",
+      "application/json"
+     ]
+    ],
+    "body": "{\"model\": \"tts-model\", \"input\": \"How can I help?\", \"voice\": \"speaker-2\", \"response_format\": \"wav\", \"instructions\": \"warm\", \"stream\": true, \"speed\": 1.1}"
+   },
+   {
+    "request": "POST /v1/audio/speech",
+    "headers": [
+     [
+      "Authorization",
+      "Bearer tts-key"
+     ],
+     [
+      "Accept",
+      "*/*"
+     ],
+     [
+      "Accept-Encoding",
+      "*"
+     ],
+     [
+      "User-Agent",
+      "Python/* aiohttp/*"
+     ],
+     [
+      "Content-Type",
+      "application/json"
+     ]
+    ],
+    "body": "{\"model\": \"tts-model\", \"input\": \"One moment.\", \"voice\": \"speaker-2\", \"response_format\": \"wav\", \"instructions\": \"warm\", \"stream\": true, \"speed\": 1.1}"
+   },
+   {
+    "request": "POST /v1/audio/speech",
+    "headers": [
+     [
+      "Authorization",
+      "Bearer tts-key"
+     ],
+     [
+      "Accept",
+      "*/*"
+     ],
+     [
+      "Accept-Encoding",
+      "*"
+     ],
+     [
+      "User-Agent",
+      "Python/* aiohttp/*"
+     ],
+     [
+      "Content-Type",
+      "application/json"
+     ]
+    ],
+    "body": "{\"model\": \"tts-model\", \"input\": \"One moment, I'll check.\", \"voice\": \"speaker-2\", \"response_format\": \"wav\", \"instructions\": \"warm\", \"stream\": true, \"speed\": 1.1}"
+   },
+   {
+    "request": "POST /v1/audio/speech",
+    "headers": [
+     [
+      "Authorization",
+      "Bearer tts-key"
+     ],
+     [
+      "Accept",
+      "*/*"
+     ],
+     [
+      "Accept-Encoding",
+      "*"
+     ],
+     [
+      "User-Agent",
+      "Python/* aiohttp/*"
+     ],
+     [
+      "Content-Type",
+      "application/json"
+     ]
+    ],
+    "body": "{\"model\": \"tts-model\", \"input\": \"One moment, I'll ask.\", \"voice\": \"speaker-2\", \"response_format\": \"wav\", \"instructions\": \"warm\", \"stream\": true, \"speed\": 1.1}"
+   },
+   {
+    "request": "POST /v1/audio/speech",
+    "headers": [
+     [
+      "Authorization",
+      "Bearer tts-key"
+     ],
+     [
+      "Accept",
+      "*/*"
+     ],
+     [
+      "Accept-Encoding",
+      "*"
+     ],
+     [
+      "User-Agent",
+      "Python/* aiohttp/*"
+     ],
+     [
+      "Content-Type",
+      "application/json"
+     ]
+    ],
+    "body": "{\"model\": \"tts-model\", \"input\": \"We open at eight.\", \"voice\": \"speaker-2\", \"response_format\": \"wav\", \"instructions\": \"warm\", \"stream\": true, \"speed\": 1.1}"
+   },
+   {
+    "request": "POST /v1/audio/speech",
+    "headers": [
+     [
+      "Authorization",
+      "Bearer tts-key"
+     ],
+     [
+      "Accept",
+      "*/*"
+     ],
+     [
+      "Accept-Encoding",
+      "*"
+     ],
+     [
+      "User-Agent",
+      "Python/* aiohttp/*"
+     ],
+     [
+      "Content-Type",
+      "application/json"
+     ]
+    ],
+    "body": "{\"model\": \"tts-model\", \"input\": \"Let me check.\", \"voice\": \"speaker-2\", \"response_format\": \"wav\", \"instructions\": \"warm\", \"stream\": true, \"speed\": 1.1}"
+   },
+   {
+    "request": "POST /v1/audio/speech",
+    "headers": [
+     [
+      "Authorization",
+      "Bearer tts-key"
+     ],
+     [
+      "Accept",
+      "*/*"
+     ],
+     [
+      "Accept-Encoding",
+      "*"
+     ],
+     [
+      "User-Agent",
+      "Python/* aiohttp/*"
+     ],
+     [
+      "Content-Type",
+      "application/json"
+     ]
+    ],
+    "body": "{\"model\": \"tts-model\", \"input\": \"Yes, it is ready.\", \"voice\": \"speaker-2\", \"response_format\": \"wav\", \"instructions\": \"warm\", \"stream\": true, \"speed\": 1.1}"
+   },
+   {
+    "request": "POST /v1/audio/speech",
+    "headers": [
+     [
+      "Authorization",
+      "Bearer tts-key"
+     ],
+     [
+      "Accept",
+      "*/*"
+     ],
+     [
+      "Accept-Encoding",
+      "*"
+     ],
+     [
+      "User-Agent",
+      "Python/* aiohttp/*"
+     ],
+     [
+      "Content-Type",
+      "application/json"
+     ]
+    ],
+    "body": "{\"model\": \"tts-model\", \"input\": \"A colleague will call you back.\", \"voice\": \"speaker-2\", \"response_format\": \"wav\", \"instructions\": \"warm\", \"stream\": true, \"speed\": 1.1}"
+   }
+  ]
+ }
+}

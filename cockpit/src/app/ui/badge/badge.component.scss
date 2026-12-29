@@ -44,7 +44,8 @@
   }
 
   // --- Tones × appearance ---
-  // Subtle = tinted background + tone-colored text.
+  // Subtle = tinted background + tone-colored text, mixed toward the text
+  // color: the plain tone is below 4.5:1 there (tone-contrast.spec.ts).
   // Solid  = filled background + dark contrast text.
 
   &[data-tone='neutral'] {
@@ -62,7 +63,7 @@
   &[data-tone='accent'] {
     &[data-appearance='subtle'] {
       background: var(--hover);
-      color: var(--accent-color);
+      color: color-mix(in srgb, var(--accent-color) 60%, var(--text-primary));
     }
 
     &[data-appearance='solid'] {
@@ -74,7 +75,7 @@
   &[data-tone='success'] {
     &[data-appearance='subtle'] {
       background: var(--success-tint);
-      color: var(--success);
+      color: color-mix(in srgb, var(--success) 60%, var(--text-primary));
     }
 
     &[data-appearance='solid'] {
@@ -86,7 +87,7 @@
   &[data-tone='warning'] {
     &[data-appearance='subtle'] {
       background: var(--warning-tint);
-      color: var(--warning);
+      color: color-mix(in srgb, var(--warning) 60%, var(--text-primary));
     }
 
     &[data-appearance='solid'] {
@@ -98,7 +99,7 @@
   &[data-tone='alert'] {
     &[data-appearance='subtle'] {
       background: var(--alert-tint);
-      color: var(--alert);
+      color: color-mix(in srgb, var(--alert) 60%, var(--text-primary));
     }
 
     &[data-appearance='solid'] {
@@ -110,7 +111,7 @@
   &[data-tone='info'] {
     &[data-appearance='subtle'] {
       background: var(--info-tint);
-      color: var(--info);
+      color: color-mix(in srgb, var(--info) 60%, var(--text-primary));
     }
 
     &[data-appearance='solid'] {
@@ -122,7 +123,7 @@
   &[data-tone='danger'] {
     &[data-appearance='subtle'] {
       background: var(--danger-tint);
-      color: var(--danger);
+      color: color-mix(in srgb, var(--danger) 60%, var(--text-primary));
     }
 
     &[data-appearance='solid'] {

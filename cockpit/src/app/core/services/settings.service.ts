@@ -11,6 +11,7 @@ import {
 } from '../models/api.model';
 import { environment } from '../environment';
 import type { MainCloudPage } from '../models/main-cloud.model';
+import { browserTimezone } from '../util/zoned-time';
 import { AdminProvidersService } from './admin-providers.service';
 import { ReadinessService } from './readiness.service';
 import {
@@ -30,6 +31,9 @@ export class SettingsService {
   /** Current user's preference settings (user overrides only). */
   readonly preferences = signal<UserSettings>({});
 
+  /** The person's time zone; the browser's until they have one. */
+  readonly timezone = computed(() => this.preferences().timezone || browserTimezone());
+
   /** How the latest `loadPreferences()` ended: `'pending'` until the first
    * answer or failure, then `'answered'` or `'failed'` (each reload sets it
    * again). Until an answer `preferences` is `{}` and says nothing about the
@@ -48,7 +52,8 @@ export class SettingsService {
 
   // ── User Preferences ──────────────────────────────────────────────
 
-  loadPreferences(): void {
+  /** `fillTimezone` (at start-up): an account without a time zone gets this browser's. */
+  loadPreferences({ fillTimezone = false } = {}): void {
     this.http
       .get<UserSettings>(`${this.baseUrl}/settings/preferences`)
       .pipe(catchError(() => of(null)))
@@ -65,6 +70,17 @@ export class SettingsService {
         this.unavailablePreferences.set(unavailable);
         this.preferences.set(prefs);
         this.preferencesLoad.set(answer ? 'answered' : 'failed');
+        if (answer && fillTimezone && !prefs.timezone) this.saveBrowserTimezone();
+      });
+  }
+
+  private saveBrowserTimezone(): void {
+    const timezone = browserTimezone();
+    this.http
+      .patch(`${this.baseUrl}/settings/preferences`, { timezone })
+      .pipe(catchError(() => of(null)))
+      .subscribe((saved) => {
+        if (saved) this.preferences.update((prefs) => ({ timezone, ...prefs }));
       });
   }
 

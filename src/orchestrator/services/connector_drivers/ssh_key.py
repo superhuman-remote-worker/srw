@@ -37,6 +37,8 @@ from shared.connectors.envelope import unsupported_check
 
 
 class SshKeyDriver(WorkspaceSshDriver):
+    never_sent = frozenset({"files"})
+
     def __init__(self) -> None:
         super().__init__(SSH_KEY_SPEC)
 

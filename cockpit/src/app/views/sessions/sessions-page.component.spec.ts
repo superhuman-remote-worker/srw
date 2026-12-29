@@ -19,7 +19,6 @@ import en from '../../../assets/i18n/en.json';
 import {SessionListService} from '../../core/services/session-list.service';
 import {TranslocoService} from '@jsverse/transloco';
 import {PersistentChatService} from '../../core/services/persistent-chat.service';
-import {ModelService} from '../../core/services/model.service';
 import {SettingsService} from '../../core/services/settings.service';
 import {AppToastService} from '../../ui/toast';
 import {ErrorMessageService} from '../../core/services/error-message.service';
@@ -70,19 +69,6 @@ function createMocks() {
         updatePreferences: vi.fn().mockReturnValue(of({status: 'ok'})),
     };
 
-    const mockModelService: any = {
-        models: signal([]),
-        presets: signal([]),
-        auxiliaryModels: signal([]),
-        visionModels: signal([]),
-        whisperModels: signal([]),
-        embeddingModels: signal([]),
-        providers: signal([]),
-        loaded: signal(false),
-        loading: signal(false),
-        load: vi.fn(),
-    };
-
     const providers = [
         {provide: HttpClient, useValue: mockHttp},
         {provide: Router, useValue: mockRouter},
@@ -91,7 +77,6 @@ function createMocks() {
         {provide: ErrorMessageService, useValue: {translate: (_e: unknown, fallback: string) => fallback}},
         {provide: UserService, useValue: mockUserService},
         {provide: SettingsService, useValue: mockSettings},
-        {provide: ModelService, useValue: mockModelService},
         {provide: TranslocoService, useValue: {translate: (key: string) => key, getActiveLang: () => 'en'}},
         // Real service, not a hand-rolled mock: it has no logic of its own
         // worth stubbing, and wiring it for real here means it resolves
@@ -211,19 +196,8 @@ describe('SessionsPageComponent', () => {
             expect(component.loading()).toBe(true);
         });
 
-        it('should start with creating false', () => {
-            expect(component.creating()).toBe(false);
-        });
-
         it('should start with null status filter', () => {
             expect(component.statusFilter()).toBeNull();
-        });
-
-        it('should have default form values', () => {
-            expect(component.newConfig).toBe('session_base');
-            expect(component.newPermission).toBe('read_only');
-            expect(component.newModel).toBe('');
-            expect(component.newTitle).toBe('');
         });
     });
 
@@ -445,117 +419,6 @@ describe('SessionsPageComponent', () => {
     });
 
     // =========================================================================
-    // 9.2.4: createSession()
-    // =========================================================================
-
-    describe('createSession()', () => {
-        // The dialog creates the thread itself and only then navigates. It used
-        // to hand the body to a `_creating` route and dismiss, so a rejected
-        // config cleared the fields and bounced back with nothing to correct.
-        const postedBody = () => mockHttp.post.mock.calls[0][1];
-
-        it('should POST the create body before navigating', async () => {
-            await component.createSession();
-
-            expect(mockHttp.post).toHaveBeenCalledWith(
-                expect.stringContaining('/persistent/threads'),
-                expect.any(Object),
-            );
-            expect(mockRouter.navigate).toHaveBeenCalledWith(
-                ['/sessions', 'new-thread-123'],
-            );
-        });
-
-        it('should include title, config, and permission in body', async () => {
-            component.newTitle = 'My Session';
-            component.newConfig = 'developer';
-            component.newPermission = 'autonomous';
-
-            await component.createSession();
-
-            expect(postedBody().title).toBe('My Session');
-            expect(postedBody().config_name).toBe('developer');
-            expect(postedBody().permission_mode).toBe('autonomous');
-        });
-
-        it('should use "Untitled Session" when title is empty', async () => {
-            component.newTitle = '';
-
-            await component.createSession();
-
-            expect(postedBody().title).toBe('Untitled Session');
-        });
-
-        it('should include model when specified', async () => {
-            component.newModel = 'gpt-5.4';
-
-            await component.createSession();
-
-            expect(postedBody().model).toBe('gpt-5.4');
-        });
-
-        it('should NOT include model when empty', async () => {
-            component.newModel = '';
-
-            await component.createSession();
-
-            expect(postedBody().model).toBeUndefined();
-        });
-
-        it('should include project_ids when selected', async () => {
-            component.selectedProjectIds.set(['proj-1', 'proj-2']);
-
-            await component.createSession();
-
-            expect(postedBody().project_ids).toEqual(['proj-1', 'proj-2']);
-        });
-
-        it('should reset form state after creation', async () => {
-            component.newTitle = 'Title';
-            component.newModel = 'gpt-5.4';
-            component.selectedProjectIds.set(['proj-1']);
-            component.showCreate = true;
-
-            await component.createSession();
-
-            expect(component.newTitle).toBe('');
-            expect(component.newModel).toBe('gpt-5.4');
-            expect(component.selectedProjectIds()).toEqual([]);
-            expect(component.showCreate).toBe(false);
-        });
-
-        it('should set creating signal during creation', async () => {
-            await component.createSession();
-
-            // After completion, creating should be false
-            expect(component.creating()).toBe(false);
-        });
-
-        it('keeps the dialog and its selections when the server rejects the config', async () => {
-            mockHttp.post.mockReturnValueOnce(
-                throwError(() => new HttpErrorResponse({
-                    status: 400,
-                    error: {detail: 'Lite session backends cannot attach repository connectors'},
-                })),
-            );
-            component.newTitle = 'Keep me';
-            component.selectedProjectIds.set(['proj-1']);
-            component.showCreate = true;
-
-            await component.createSession();
-
-            expect(component.showCreate).toBe(true);
-            expect(component.newTitle).toBe('Keep me');
-            expect(component.selectedProjectIds()).toEqual(['proj-1']);
-            expect(component.creating()).toBe(false);
-            expect(mockRouter.navigate).not.toHaveBeenCalled();
-            // Surfaced in-dialog (this harness stubs ErrorMessageService to echo
-            // the fallback key; detail extraction is covered in its own spec).
-            expect(component.createError()).toBeTruthy();
-        });
-    });
-
-    // =========================================================================
     // 9.2.5: resumeSession()
     // =========================================================================
 
@@ -749,6 +612,103 @@ describe('SessionsPageComponent', () => {
             expect(mockHttp.delete.mock.calls[1][0]).toContain(
                 '/persistent/threads/t-busy?permanent=true&force=true',
             );
+        });
+
+        // No turn runs there: the question must not say that one does.
+        it('asks about the lost storage when only a message waits for it', async () => {
+            const refusal = () => throwError(() => new HttpErrorResponse({
+                status: 409,
+                error: {detail: {code: 'stateless_end_busy', queue_state: 'queued', pending_input: true}},
+            }));
+            const lifecycle = {state: 'waking', since: null, reason_code: 'volume_missing'};
+            component.deleteSession(makeThread({id: 't-gone', execution_lane: 'stateless', container_lifecycle: lifecycle}));
+            mockHttp.delete.mockReturnValueOnce(refusal());
+
+            await component.confirmDelete();
+
+            expect(component.confirmForceOpen()).toBe(true);
+            expect(component.forceMessageKey()).toBe('sessions.confirmStorageGone');
+
+            // The next one, of a session that works, has the usual question.
+            component.deleteSession(makeThread({id: 't-busy', execution_lane: 'stateless'}));
+            mockHttp.delete.mockReturnValueOnce(refusal());
+            await component.confirmDelete();
+            expect(component.forceMessageKey()).toBe('sessions.confirmForceDelete');
+        });
+
+        it('names the files a Delete waits for, and deletes anyway only on confirm', async () => {
+            const folders = [{folder: 'docs', count: 1, files: ['a.txt']}];
+            component.deleteSession(makeThread({id: 't-up', execution_lane: 'stateless'}));
+            mockHttp.delete.mockReturnValueOnce(throwError(() => new HttpErrorResponse({
+                status: 409,
+                error: {detail: {code: 'cloud_uploads_pending', folders}},
+            })));
+            await component.confirmDelete();
+            expect(component.confirmForceOpen()).toBe(true);
+            expect(component.pendingUploads()).toBe('docs/a.txt');
+            expect(mockToast.danger).not.toHaveBeenCalled();
+
+            // An earlier End had put them aside, in the home folder that is gone now.
+            const lost_uploads = [{...folders[0], kept_in: '~/unsent-cloud-files/docs-1'}];
+            mockHttp.delete.mockReturnValueOnce(of({status: 'deleted', lost_uploads}));
+            await component.confirmForceDelete();
+            expect(mockHttp.delete.mock.calls[1][0]).toContain('/persistent/threads/t-up?permanent=true&force=true');
+            expect(mockToast.warning).toHaveBeenCalledWith('sessions.uploads.lost', {duration: 0});
+        });
+
+        it("asks before a Delete that leaves an Officer's jobs running", async () => {
+            component.deleteSession(makeThread({id: 't-officer', execution_lane: 'pinned'}));
+            mockHttp.delete.mockReturnValueOnce(of({status: 'in_flight', in_flight_jobs: [{job_id: 'j-1'}]}));
+            await component.confirmDelete();
+            expect(component.confirmForceOpen()).toBe(true);
+            expect(component.forceMessageKey()).toBeNull();
+            expect(component.pendingFiles()).toEqual([
+                'officerCard.decommission.inFlightWarning',
+                'sessions.confirmDeleteAnyway',
+            ]);
+
+            await component.confirmForceDelete();
+            expect(mockHttp.delete.mock.calls[1][0]).toContain('/persistent/threads/t-officer?permanent=true&force=true');
+        });
+
+        it('asks for files that were put aside apart from the ones that upload', async () => {
+            const folders = [
+                {folder: 'old', count: 1, files: ['b.txt'], kept_in: '~/unsent-cloud-files/old-1'},
+                {folder: 'docs', count: 1, files: ['a.txt']},
+                {folder: 'team', count: 1, files: ['c.txt'], waits: true},
+            ];
+            const putAside = ['sessions.confirmDeletePutAside', 'sessions.confirmDeleteKeep'];
+            const refusal = (named: unknown[]) => throwError(() => new HttpErrorResponse({
+                status: 409,
+                error: {detail: {code: 'cloud_uploads_pending', folders: named}},
+            }));
+            component.deleteSession(makeThread({id: 't-up', execution_lane: 'stateless'}));
+            mockHttp.delete.mockReturnValueOnce(refusal(folders));
+            await component.confirmDelete();
+            expect(component.forceMessageKey()).toBe('sessions.confirmDeleteUploads');
+            expect(component.pendingUploads()).toBe('docs/a.txt');
+            expect(component.pendingFiles()).toEqual(['sessions.uploads.later', ...putAside]);
+
+            // The upload is through, and the others are still there.
+            component.confirmForceOpen.set(false);
+            mockHttp.delete.mockReturnValueOnce(refusal([folders[0]]));
+            await component.confirmDelete();
+            expect(component.confirmForceOpen()).toBe(true);
+            expect(component.forceMessageKey()).toBeNull();
+            expect(component.pendingFiles()).toEqual([...putAside, 'sessions.confirmDeleteAnyway']);
+
+            // The force that stops a turn removes them, too: this question names them.
+            const busy = (detail: object) => throwError(() => new HttpErrorResponse({
+                status: 409,
+                error: {detail: {code: 'turn_in_flight', ...detail}},
+            }));
+            for (const [detail, files] of [[{folders: [folders[0]]}, putAside], [{}, []]] as const) {
+                component.deleteSession(makeThread({id: 't-busy', execution_lane: 'stateless'}));
+                mockHttp.delete.mockReturnValueOnce(busy(detail));
+                await component.confirmDelete();
+                expect(component.forceMessageKey()).toBe('sessions.confirmForceDelete');
+                expect(component.pendingFiles()).toEqual(files);
+            }
         });
 
         // Guard (holds before and after): a Delete refused because the
@@ -1039,31 +999,6 @@ describe('SessionsPageComponent', () => {
     });
 
     // =========================================================================
-    // 9.2.6: toggleProject() / isProjectSelected()
-    // =========================================================================
-
-    describe('project selection', () => {
-        it('should add project to selection', () => {
-            component.toggleProject('proj-1');
-            expect(component.selectedProjectIds()).toContain('proj-1');
-            expect(component.isProjectSelected('proj-1')).toBe(true);
-        });
-
-        it('should remove project from selection on second toggle', () => {
-            component.toggleProject('proj-1');
-            component.toggleProject('proj-1');
-            expect(component.selectedProjectIds()).not.toContain('proj-1');
-            expect(component.isProjectSelected('proj-1')).toBe(false);
-        });
-
-        it('should handle multiple project selections', () => {
-            component.toggleProject('proj-1');
-            component.toggleProject('proj-2');
-            expect(component.selectedProjectIds()).toEqual(['proj-1', 'proj-2']);
-        });
-    });
-
-    // =========================================================================
     // 9.2.8: returnToActive()
     // =========================================================================
 
@@ -1189,6 +1124,21 @@ describe('SessionsPageComponent (rendered): a fenced permanent delete', () => {
             reason_code: null, next_retry_at: null, ...overrides};
     }
 
+    it('says on an ended card that the files of its VM were not saved', async () => {
+        serveThreadLists(mocks.mockHttp, [
+            makeThread({id: 't-lost', status: 'ended', vm_files_not_saved: 'no_snapshot_store'}),
+            makeThread({id: 't-ended', status: 'ended'}),
+        ]);
+        const fixture = TestBed.createComponent(SessionsPageComponent);
+        fixture.detectChanges();
+        await settle(fixture);
+        const host = fixture.nativeElement as HTMLElement;
+
+        const line = card(host, 't-lost').querySelector('[data-testid="session-vm-files-not-saved"]');
+        expect(line!.textContent!.trim()).toBe('sessions.vmFilesNotSaved');
+        expect(card(host, 't-ended').querySelector('[data-testid="session-vm-files-not-saved"]')).toBeNull();
+    });
+
     it('says an asleep session is asleep with a tag', async () => {
         serveThreadLists(mocks.mockHttp, [
             makeThread({id: 't-asleep', status: 'suspended', container_lifecycle: containerView({state: 'suspended'})}),
@@ -1219,6 +1169,8 @@ describe('SessionsPageComponent (rendered): a fenced permanent delete', () => {
                 container_lifecycle: containerView({state: 'waking', reason_code: 'cluster_refused'})}),
             makeThread({id: 't-held', status: 'suspended',
                 container_lifecycle: containerView({state: 'release_held', reason_code: 'release_failed'})}),
+            makeThread({id: 't-gone', status: 'created',
+                container_lifecycle: containerView({state: 'waking', reason_code: 'volume_missing'})}),
             makeThread({id: 't-waking-creating', status: 'created',
                 container_lifecycle: containerView({state: 'waking', reason_code: null}),
                 workspace_creation: {stage: 'scheduling', state: 'waiting_capacity',
@@ -1240,6 +1192,11 @@ describe('SessionsPageComponent (rendered): a fenced permanent delete', () => {
         expect(held.textContent).toContain('jobs.lifecycle.state.release_held');
         expect(held.textContent).toContain('jobs.lifecycle.reason.releaseFailed');
         expect(held.classList.contains('attention')).toBe(true);
+
+        // Nothing starts without its storage: the reason alone.
+        const gone = card(host, 't-gone').querySelector('[data-testid="session-container-lifecycle"]')!;
+        expect(gone.textContent!.trim()).toBe('jobs.lifecycle.reason.volumeMissing');
+        expect(gone.classList.contains('attention')).toBe(true);
 
         // The creation line wins: one line, and it is the creation's.
         const creating = card(host, 't-waking-creating');
@@ -1311,6 +1268,28 @@ describe('SessionsPageComponent (rendered): a fenced permanent delete', () => {
         expect(card(host, 't-del').classList.contains('ending')).toBe(true);
         expect(deleteButton(host, 't-del').disabled).toBe(true);
         expect(deleteButton(host, 't-del').tooltip).toBe('sessions.tooltip.delete');
+    });
+
+    it('says why a Delete has not begun, and leaves the card as it is', async () => {
+        const message = 'The session was not deleted: it could not be checked whether its VM and its disk are gone.';
+        const ended = makeThread({id: 't-vm', status: 'ended'});
+        serveThreadLists(mocks.mockHttp, [ended], [ended]);
+        mocks.mockHttp.delete.mockReturnValueOnce(throwError(() => new HttpErrorResponse({
+            status: 503,
+            error: {detail: {code: 'vm_check_failed', message}},
+        })));
+        const fixture = TestBed.createComponent(SessionsPageComponent);
+        const host = fixture.nativeElement as HTMLElement;
+        fixture.detectChanges();
+        await settle(fixture);
+
+        deleteButton(host, 't-vm').dispatchEvent(new CustomEvent('clicked'));
+        await fixture.componentInstance.confirmDelete();
+        await settle(fixture);
+
+        expect(mocks.mockToast.warning).toHaveBeenCalledExactlyOnceWith(message);
+        expect(deleteButton(host, 't-vm').disabled).toBe(false);
+        expect(deleteButton(host, 't-vm').tooltip).toBe('sessions.tooltip.delete');
     });
 
     it('polls a settled permanent Delete after one 503 until the server removes the card', async () => {

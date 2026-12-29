@@ -10,6 +10,16 @@ from orchestrator.services import notification_catalog as cat
 
 
 class TestCategories:
+    def test_officer_start_text_stays_inbox_only_and_broken_checks_reach_channels(self):
+        started = cat.category_spec("officer_woken")
+        for severity in cat.SEVERITIES:
+            assert cat.steps_for(started, severity) == ()
+        broken = cat.category_spec("officer_wake_failing")
+        assert broken.severity == "high"
+        assert all(step.immediate for step in cat.steps_for(broken, broken.severity))
+        assert broken.actions == (cat.ACTION_OPEN_AUTOMATIONS,)
+        assert not cat.bypasses_quiet_hours(broken, broken.severity)
+
     def test_every_category_is_well_formed(self):
         for name, spec in cat.CATEGORIES.items():
             assert spec.name == name

@@ -14,17 +14,21 @@ intent the terminal-status trigger admitted. :func:`job_end_snapshot_hold_sql`
 is TRUE for such an unsettled ``job``/``workspace_container`` intent when
 
 * the request's lease lies in the future (``eligible_after > now()``), or
-* the workspace was ``ready`` at the status change, nothing has written the
-  hold since (``eligible_after <= next_attempt_at``: the trigger's INSERT
-  sets both to the same ``now()``, its UPDATE moves only ``next_attempt_at``
-  to ``now()``) and the admission is younger than
+* the workspace was ``ready`` at the status change (at a second end of the
+  same Pod, the clean-up that left it at the first one wrote
+  ``retiring_process_zero`` over that), nothing has written the hold since
+  (``eligible_after <= next_attempt_at``: the trigger's INSERT sets both to
+  the same ``now()``, its UPDATE moves only ``next_attempt_at`` to ``now()``)
+  and the admission is younger than
   :data:`JOB_END_SNAPSHOT_ADMISSION_HOLD_SECONDS`.
 
 The request writes a lease right before its read, renews it while it reads,
 and puts it back (to a time past ``next_attempt_at`` and not in the future)
 when its teardown returns. The clean-up's list leaves a held intent out, and
-its guarded reconcile reads the predicate again under the mutation guard. The
-predicate is never TRUE for a Session's intent, an IDE intent or an intent the
+its guarded reconcile reads the predicate again under the mutation guard. A
+workspace whose files could not be saved stays held for days
+(:mod:`orchestrator.database.unsaved_workspace`); no request puts that hold
+back. The predicate is never TRUE for a Session's intent, an IDE intent or an intent the
 trigger did not admit.
 
 The bounds, each with its minimum and why:
@@ -108,7 +112,8 @@ def job_end_snapshot_hold_sql(alias: str) -> str:
         f"AND {alias}.lifecycle_fingerprint ->> 'admitted_by' = "
         "'terminal_owner_transition' "
         f"AND ({alias}.eligible_after > now() "
-        f"OR ({alias}.lifecycle_fingerprint ->> 'runtime_status' = 'ready' "
+        f"OR ({alias}.lifecycle_fingerprint ->> 'runtime_status' "
+        "IN ('ready', 'retiring_process_zero') "
         f"AND {alias}.eligible_after <= {alias}.next_attempt_at "
         f"AND {alias}.next_attempt_at > now() - "
         f"make_interval(secs => {admission_hold})))), FALSE)"

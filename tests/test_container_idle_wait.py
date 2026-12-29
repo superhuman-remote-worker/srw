@@ -10,6 +10,7 @@ from orchestrator.services.vm_idle_phase_approval import (
     review_source_snapshot,
 )
 from shared.container_idle_wait import (
+    automatic_cleanup_refuses,
     container_job_runtime_identity,
     container_job_wait_kind,
 )
@@ -149,3 +150,41 @@ def test_only_a_vm_episode_enters_the_approval_protocols(
 
     assert snapshot(job("vm")) is not None
     assert snapshot(job("kubernetes")) is None
+
+
+ENDED = ("completed", "failed", "cancelled")
+
+
+@pytest.mark.parametrize(
+    ("status", "agent", "freeze", "context", "refused"),
+    [
+        ("processing", None, None, {}, True),
+        ("created", None, None, {}, True),
+        ("pending_review", None, None, {}, False),
+        ("waiting_for_reply", None, None, {}, False),
+        ("reviewing", None, None, {}, False),
+        ("pending_review", "agent", None, {}, True),
+        # A paused job is picked up again, unless a person or a freeze holds it.
+        ("paused", None, None, {}, True),
+        ("paused", None, {"freeze_type": "phase_boundary"}, {}, False),
+        ("paused", None, None, {"_operator_pause_hold": PUBLIC_PAUSE}, False),
+        ("paused", None, None, {"_operator_pause_hold": {}}, True),
+        (
+            "paused",
+            None,
+            None,
+            {"_operator_pause_hold": PUBLIC_PAUSE, "_worker_execution_hold": {}},
+            True,
+        ),
+        ("paused", "agent", None, {"_operator_pause_hold": PUBLIC_PAUSE}, True),
+        *((status, "agent", None, {}, False) for status in ENDED),
+        *((status, None, None, {}, False) for status in ENDED),
+    ],
+)
+def test_whom_the_automatic_cleanup_refuses(status, agent, freeze, context, refused):
+    assert (
+        automatic_cleanup_refuses(
+            status=status, assigned_agent_id=agent, freeze_data=freeze, context=context
+        )
+        is refused
+    )

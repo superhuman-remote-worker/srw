@@ -31,8 +31,12 @@ from shared.runtime.services.knowledge_store import KnowledgeRecord, KnowledgeSt
 def _make_store():
     """Create a KnowledgeStore with mocked db and embedding_service."""
     mock_db = AsyncMock()
+    mock_db.acquire = MagicMock()
+    mock_db.acquire.return_value.__aenter__.return_value = mock_db
+    mock_db.transaction = MagicMock()
     mock_embed = AsyncMock()
     mock_embed.embed = AsyncMock(return_value=[0.1, 0.2, 0.3])
+    mock_embed.embed_query = AsyncMock(return_value=[0.1, 0.2, 0.3])
     store = KnowledgeStore(db=mock_db, embedding_service=mock_embed)
     return store, mock_db, mock_embed
 
@@ -89,27 +93,34 @@ class TestKnowledgeRecord:
             "note_type": "decision",
             "status": "active",
             "content": "body text",
+            "priority": 0,
         }
         r = KnowledgeRecord.from_row(row)
         assert r.note_id == "my-note"
         assert r.title == "My Note"
+        assert r.priority == 0
 
     def test_from_row_handles_missing_keys(self):
-        r = KnowledgeRecord.from_row({})
+        r = KnowledgeRecord.from_row({"priority": 1})
         assert r.note_id == ""
         assert r.status == "active"
         assert r.tags == []
 
+    def test_from_row_refuses_a_row_without_its_priority(self):
+        # A default here would report every ticket as "normal".
+        with pytest.raises(KeyError, match="priority"):
+            KnowledgeRecord.from_row({"note_id": "n1"})
+
     def test_from_row_none_tags_become_empty_list(self):
-        r = KnowledgeRecord.from_row({"tags": None})
+        r = KnowledgeRecord.from_row({"priority": 1, "tags": None})
         assert r.tags == []
 
     def test_from_row_none_keywords_become_empty_list(self):
-        r = KnowledgeRecord.from_row({"keywords": None})
+        r = KnowledgeRecord.from_row({"priority": 1, "keywords": None})
         assert r.keywords == []
 
     def test_from_row_none_retrieval_messages_become_empty_list(self):
-        r = KnowledgeRecord.from_row({"retrieval_messages": None})
+        r = KnowledgeRecord.from_row({"priority": 1, "retrieval_messages": None})
         assert r.retrieval_messages == []
 
 
@@ -396,15 +407,15 @@ class TestUpsertNotePriorityCoalesceSentinel:
             priority=None,
         )
         insert_call = mock_db.fetchval.call_args_list[1]
-        assert "COALESCE($19, 1)" in insert_call[0][0]
-        # $19 is still bound as None -- the VALUES-list COALESCE (not Python)
+        assert "COALESCE($18, 1)" in insert_call[0][0]
+        # $18 is still bound as None -- the VALUES-list COALESCE (not Python)
         # is what turns it into 1 for the genuinely-new row.
-        assert insert_call[0][-1] is None
+        assert insert_call[0][18] is None
 
     @pytest.mark.asyncio
     async def test_insert_branch_on_conflict_preserves_existing_not_excluded(self):
         """The ON CONFLICT branch must reference the raw bound parameter
-        ($19), never EXCLUDED.priority -- EXCLUDED.priority is already the
+        ($18), never EXCLUDED.priority -- EXCLUDED.priority is already the
         VALUES-list COALESCE(_, 1) result and would never be NULL, so
         referencing it here would silently reintroduce the clobber bug on
         every conflicting upsert with priority=None."""
@@ -420,7 +431,7 @@ class TestUpsertNotePriorityCoalesceSentinel:
         )
         query = mock_db.fetchval.call_args_list[1][0][0]
         conflict_clause = query.split("ON CONFLICT")[1]
-        assert "priority = COALESCE($19, knowledge_index.priority)" in conflict_clause
+        assert "priority = COALESCE($18, knowledge_index.priority)" in conflict_clause
         assert "EXCLUDED.priority" not in conflict_clause
 
     @pytest.mark.asyncio
@@ -582,26 +593,6 @@ class TestHybridSearch:
         mock_db.fetch.assert_not_called()
 
     @pytest.mark.asyncio
-    async def test_single_project_uses_single_function(self):
-        store, mock_db, _ = _make_store()
-        mock_db.fetch.return_value = []
-
-        await store.hybrid_search(project_id=uuid.uuid4(), query="test")
-        query = mock_db.fetch.call_args[0][0]
-        assert "knowledge_hybrid_search" in query
-
-    @pytest.mark.asyncio
-    async def test_multi_project_uses_multi_function(self):
-        store, mock_db, _ = _make_store()
-        mock_db.fetch.return_value = []
-
-        await store.hybrid_search(
-            project_ids=[uuid.uuid4(), uuid.uuid4()], query="test"
-        )
-        query = mock_db.fetch.call_args[0][0]
-        assert "knowledge_multi_project_hybrid_search" in query
-
-    @pytest.mark.asyncio
     async def test_project_ids_takes_priority(self):
         store, mock_db, _ = _make_store()
         mock_db.fetch.return_value = []
@@ -609,8 +600,7 @@ class TestHybridSearch:
         pid = uuid.uuid4()
         pids = [uuid.uuid4(), uuid.uuid4()]
         await store.hybrid_search(project_id=pid, project_ids=pids, query="test")
-        query = mock_db.fetch.call_args[0][0]
-        assert "multi_project" in query
+        assert mock_db.fetch.call_args.args[3] == pids
 
     @pytest.mark.asyncio
     async def test_calls_embed_for_query(self):
@@ -618,7 +608,7 @@ class TestHybridSearch:
         mock_db.fetch.return_value = []
 
         await store.hybrid_search(project_id=uuid.uuid4(), query="search term")
-        mock_embed.embed.assert_called_once_with("search term")
+        mock_embed.embed_query.assert_awaited_once_with("search term")
 
     @pytest.mark.asyncio
     async def test_returns_knowledge_records(self):
@@ -629,6 +619,7 @@ class TestHybridSearch:
         mock_row_dict = {
             "note_id": "n1",
             "title": "A",
+            "priority": 1,
             "note_type": "decision",
             "status": "active",
             "content": "body",
@@ -665,7 +656,13 @@ class TestFindSimilarMany:
     async def test_returns_records_with_similarity(self):
         store, mock_db, _ = _make_store()
         mock_db.fetch.return_value = [
-            {"note_id": "n1", "title": "A", "content": "body", "similarity": 0.91},
+            {
+                "note_id": "n1",
+                "title": "A",
+                "content": "body",
+                "priority": 1,
+                "similarity": 0.91,
+            },
         ]
 
         result = await store.find_similar_many(
@@ -1056,6 +1053,7 @@ class TestGetNoteBySlug:
             "note_type": "decision",
             "status": "superseded",
             "content": "body",
+            "priority": 0,
             "confidence": "high",
             "tags": ["a"],
             "keywords": ["k"],
@@ -1068,6 +1066,7 @@ class TestGetNoteBySlug:
         assert out["id"] == "n1"
         assert out["type"] == "decision"
         assert out["status"] == "superseded"
+        assert out["priority"] == 0
         assert out["tags"] == ["a"]
 
     @pytest.mark.asyncio
@@ -1075,6 +1074,19 @@ class TestGetNoteBySlug:
         store, mock_db, _ = _make_store()
         mock_db.fetchrow.return_value = None
         assert await store.get_note_by_slug(uuid.uuid4(), "nope") is None
+
+    @pytest.mark.asyncio
+    async def test_returns_the_note_that_replaced_it(self):
+        store, mock_db, _ = _make_store()
+        mock_db.fetchrow.return_value = {
+            "note_id": "n1",
+            "status": "superseded",
+            "priority": 1,
+            "superseded_by": "n2",
+        }
+        out = await store.get_note_by_slug(uuid.uuid4(), "n1")
+        assert "superseded_by" in mock_db.fetchrow.call_args[0][0]
+        assert out["superseded_by"] == "n2"
 
     @pytest.mark.asyncio
     async def test_returns_the_files_description(self):
@@ -1087,6 +1099,7 @@ class TestGetNoteBySlug:
             "note_type": "decision",
             "status": "active",
             "content": "body",
+            "priority": 1,
             "description": "Why we chose JWT.",
         }
         out = await store.get_note_by_slug(uuid.uuid4(), "n1")
@@ -1104,6 +1117,7 @@ class TestGetNoteBySlug:
             "note_type": "state",
             "status": "active",
             "content": "body",
+            "priority": 1,
             "blob_sha": "a" * 40,
         }
         out = await store.get_note_by_slug(uuid.uuid4(), "n1")
@@ -1364,9 +1378,11 @@ class TestListNotes:
             {
                 "note_id": "n1",
                 "title": "N1",
-                "note_type": "decision",
+                "note_type": "learning",
+                "derived_type": "decision",
                 "status": "active",
                 "confidence": "high",
+                "priority": 0,
             }
         ]
         out = await store.list_notes(uuid.uuid4())
@@ -1374,10 +1390,11 @@ class TestListNotes:
             {
                 "id": "n1",
                 "title": "N1",
-                "type": "decision",
+                "type": "learning",
+                "derived_type": "decision",
                 "status": "active",
                 "confidence": "high",
-                "priority": 1,
+                "priority": 0,
             }
         ]
 
@@ -1516,111 +1533,3 @@ class TestReconcileOrphans:
         assert "note_type <> ALL($4::text[])" in mock_db.fetch.call_args[0][0]
         assert list(GENERATED_PATHLESS_NOTE_TYPES) in mock_db.fetch.call_args[0]
         assert "datasource" in GENERATED_PATHLESS_NOTE_TYPES
-
-
-# =============================================================================
-# search_chunks() — the slice-3 PR4 retrieval cutover (RRF over knowledge_chunks)
-# =============================================================================
-
-
-class TestSearchChunks:
-    """Tests for search_chunks() — hybrid retrieval over the chunk index.
-
-    The chunk-granular successor to hybrid_search: after the PR3 reindexer the
-    dense vector lives on ``knowledge_chunks`` (the note row's ``embedding`` is
-    NULL for reindexed notes), so retrieval must fuse over chunk rows and
-    collapse the best chunk back to its note. Returns note-level
-    ``KnowledgeRecord``s so the ``kb_search`` tool signature is unchanged.
-    """
-
-    @pytest.mark.asyncio
-    async def test_returns_empty_when_no_kb_ids(self):
-        store, mock_db, _ = _make_store()
-        result = await store.search_chunks(kb_ids=[], query="test")
-        assert result == []
-        mock_db.fetch.assert_not_called()
-
-    @pytest.mark.asyncio
-    async def test_calls_embed_for_query(self):
-        store, mock_db, mock_embed = _make_store()
-        mock_db.fetch.return_value = []
-        await store.search_chunks(kb_ids=[uuid.uuid4()], query="search term")
-        mock_embed.embed.assert_called_once_with("search term")
-
-    @pytest.mark.asyncio
-    async def test_uses_chunk_hybrid_search_function(self):
-        store, mock_db, _ = _make_store()
-        mock_db.fetch.return_value = []
-        await store.search_chunks(kb_ids=[uuid.uuid4()], query="q")
-        sql = mock_db.fetch.call_args[0][0]
-        assert "knowledge_chunk_hybrid_search" in sql
-
-    @pytest.mark.asyncio
-    async def test_passes_kb_ids_as_array_and_version_filter(self):
-        store, mock_db, _ = _make_store()
-        mock_db.fetch.return_value = []
-        kb_ids = [uuid.uuid4(), uuid.uuid4()]
-        await store.search_chunks(
-            kb_ids=kb_ids, query="q", embedding_version="m:4096:c1"
-        )
-        args = mock_db.fetch.call_args[0]
-        # kb_ids threaded as a single array param (ANY(...) in the function);
-        # embedding_version threaded so mixed-model vectors can't drift.
-        assert kb_ids in args
-        assert "m:4096:c1" in args
-
-    @pytest.mark.asyncio
-    async def test_default_weights_and_rrf_k(self):
-        store, mock_db, _ = _make_store()
-        mock_db.fetch.return_value = []
-        await store.search_chunks(kb_ids=[uuid.uuid4()], query="q")
-        args = mock_db.fetch.call_args[0]
-        # RRF weights match §5.1 (0.6/0.3/0.1); rrf_k defaults to 60.
-        assert 0.6 in args
-        assert 0.3 in args
-        assert 0.1 in args
-        assert 60 in args
-
-    @pytest.mark.asyncio
-    async def test_over_fetches_then_truncates_to_match_count(self):
-        store, mock_db, _ = _make_store()
-        # The function over-fetches ~over_fetch fused candidates; the method
-        # reranks (no-op v1) then truncates to match_count.
-        mock_db.fetch.return_value = [
-            {"note_id": f"n{i}", "title": "T", "content": "b"} for i in range(50)
-        ]
-        result = await store.search_chunks(
-            kb_ids=[uuid.uuid4()], query="q", match_count=15
-        )
-        assert len(result) == 15
-        # The SQL LIMIT is the over-fetch, strictly larger than match_count.
-        args = mock_db.fetch.call_args[0]
-        assert any(isinstance(a, int) and a >= 50 for a in args)
-
-    @pytest.mark.asyncio
-    async def test_returns_knowledge_records(self):
-        store, mock_db, _ = _make_store()
-        mock_db.fetch.return_value = [
-            {
-                "note_id": "n1",
-                "title": "A",
-                "note_type": "decision",
-                "status": "active",
-                "content": "body",
-            }
-        ]
-        result = await store.search_chunks(kb_ids=[uuid.uuid4()], query="q")
-        assert len(result) == 1
-        assert isinstance(result[0], KnowledgeRecord)
-        assert result[0].note_id == "n1"
-
-    @pytest.mark.asyncio
-    async def test_reranker_slot_preserves_fusion_order_by_default(self):
-        store, mock_db, _ = _make_store()
-        mock_db.fetch.return_value = [
-            {"note_id": "first", "title": "A", "content": "b"},
-            {"note_id": "second", "title": "B", "content": "b"},
-        ]
-        result = await store.search_chunks(kb_ids=[uuid.uuid4()], query="q")
-        # The no-op reranker slot must not reorder the RRF ranking.
-        assert [r.note_id for r in result] == ["first", "second"]

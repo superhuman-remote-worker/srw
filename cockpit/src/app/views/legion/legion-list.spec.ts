@@ -94,10 +94,10 @@ describe('the counts', () => {
 
   it("totals every frame: projects, units, the states above zero, officers", () => {
     expect(legionTotals(READ, t, 'en')).toBe(
-      '6 projects · 39 units · 8 waiting for you · 7 working · 20 standing by · 4 paused · 3 officers',
+      '6 projects · 40 units · 8 waiting for you · 7 working · 21 standing by · 4 paused · 3 officers',
     );
     expect(legionTotals(READ, tDe, 'de-DE')).toBe(
-      '6 Projekte · 39 Einheiten · 8 warten auf Sie · 7 arbeiten · 20 in Bereitschaft · 4 pausiert · 3 Offiziere',
+      '6 Projekte · 40 Einheiten · 8 warten auf Sie · 7 arbeiten · 21 in Bereitschaft · 4 pausiert · 3 Offiziere',
     );
     const quiet: LegionRead = {
       ...READ,

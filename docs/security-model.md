@@ -98,7 +98,9 @@ The orchestrator API accepts these credentials:
 - a personal access token or MCP token, which acts for its user within its
   scopes. Neither can create, list, rotate or revoke access tokens or SSH
   keys: only a signed-in user manages them, so no credential outlives the
-  revocation of the token that made it; and
+  revocation of the token that made it. Each token a user creates, rotates or
+  revokes leaves a row in the security log (`GET /api/admin/security-events`)
+  with its kind, scopes and expiry, never the token; and
 - SRW's internal workload credential. SRW's own services and agent pods all
   share it, which is one reason the agent harness belongs to the trusted
   computing base. Workspaces don't receive it.
@@ -123,6 +125,81 @@ If your realm also serves other applications, keep `auth.oidc` to SRW's own
 clients. Listing a client lets everyone who holds its tokens act as their user
 in SRW. SRW never accepts `account` as an audience, because Keycloak puts it on
 nearly every token it issues.
+
+## Project officers
+
+Every project member can read an officer's jobs and its memory. An
+editor can send a one-off prompt to the worker, which can write memory.
+For a private mailbox use a single-member project. Prefer read-only access
+for a wake check. Check the permissions of each selected connector, including
+the tools offered by an MCP server.
+
+Wake checks have read access to the officer's file. The worker can update
+it. The model receives saved text as a labelled tool result with its
+source. Treat any copied mail or other external content as untrusted.
+Removing the officer keeps its memory unless you ask to delete it. A person
+with repository history access can still recover older commits.
+
+Job tools use the issuing job's project and the owner's permissions.
+An independent job created by a worker has its own connectors and workspace.
+The orchestrator records the creator and checks its current authority at
+admission. The independent job does not inherit the officer's memory.
+
+## Memories
+
+A memory belongs to a project, and every member of the project can read it.
+Do not write anything into it that a member must not see. The agent that
+starts with one is told so.
+
+- **Which memory a run has is stored with the run** when a person starts it.
+  No request of an agent names one, so an agent can neither read nor write
+  another memory, and it cannot start work with one.
+- **The person's role is asked at every read and every save.** Someone who
+  left the project loses the memory in the middle of a session. A viewer's
+  session reads and never writes.
+- **The text is data, not instruction.** Colleagues, mail and web pages can end
+  up in it, so the model receives it as a labelled tool result.
+- **A person's own notes** go into that person's own sessions only. A job never
+  gets them, because every member of a project can read a job's record. In a
+  session with a memory of the project they are read, never written.
+- **An administrator** can read the memories of shared projects. In somebody's
+  personal project the memory routes refuse them, and they cannot give such a
+  memory to an automation or an officer. They can still read every job's
+  record, and with it what a job got from its memory.
+- **A name is data too.** Whoever makes a memory chooses its name, so the model
+  gets it beside the text and not in SRW's own words.
+
+## Messages between agents
+
+An agent whose expert names `list_peers` sees the other running agents of its
+project that name it too. With `message_peer` it can write to them. Both are
+off unless an expert names them.
+
+- **The tool list is the switch.** An agent that talks with strangers, for
+  example on a phone line, should get `list_peers` alone or neither.
+- **Who is in reach.** The jobs of the project, and the sessions of the
+  person the agent works for. A session of another member is never shown,
+  and an administrator's agent sees nothing extra. The role in the project is
+  asked at every call. A viewer's agent sees the jobs and can write only to
+  work of its own person.
+- **Who wrote can be answered,** also out of reach: once for each message, and
+  only while its person is still a member of the project.
+- **A call runs as the owner of the line,** not as whoever is speaking. That
+  person can therefore have the agent say that the owner has a session open,
+  and write into it. They cannot read it, and a call is shown no titles.
+- **A message is no order and no approval.** It is labelled as coming from
+  another agent, and the recipient keeps its own tools and permission mode.
+  This is a label, not a wall: a job asks nobody before it acts, so it can do
+  what a message asks for.
+- **A session asks its person before it writes**, in every mode that asks
+  before an action outside the session. One answer to a message needs no click,
+  in the turn that read it: such a turn often runs while nobody is there. A
+  call that the person refused stays refused.
+- **Every member of the project can read a job's record,** and with it what
+  was written to that job.
+- **Two agents that answer each other without end** are stopped after 20
+  messages within an hour (`orchestrator.peerMessagesPerHour`, `0` turns this
+  off).
 
 ## Workspace boundaries
 
@@ -293,7 +370,7 @@ guarantees it.
   reaches only the mount sidecar. On a VM (Nextcloud `read_only` only) the
   reader's password is in the guest's rclone config: anyone in the guest
   can use that account as above, which reads that one folder. Where a
-  Session mounts inside its workspace (the plane off, an officer Session,
+  Session mounts inside its workspace (the plane off, a legacy officer Session,
   OpenCloud), every folder's credential is in the workspace; on Nextcloud
   that includes the outbox's `agent-service` password.
 - **Protected is a connector level.** At most one folder per Session is
@@ -482,7 +559,8 @@ that must stay offline sets `workspace.defaults.network: no-internet`.
   automation that an agent saves (with the `catalog_authoring` grant) starts
   jobs that don't inherit the agent's network, a session that continues
   another of its user's jobs with feedback steers that job on the job's own
-  network, and personal memory holds what other sessions learned.
+  network, an agent with `message_peer` can ask another one that is online, and
+  personal memory holds what other sessions learned.
 - **Enforcement is the cluster's.** NetworkPolicy works only when the
   cluster's CNI enforces it. The start-up check below detects a cluster that
   does not. It checks the start only: a policy that stops being enforced
@@ -635,6 +713,29 @@ reference describes every key, and the chart guide covers
   after every orchestrator and agent pod runs the new images: an older
   orchestrator labels a workspace from its project, and an older agent does
   not refuse its web tools.
+
+## MCP tool permissions
+
+An editor can [choose MCP tools](concepts.md#choosing-mcp-tools) for a whole
+connector. SRW matches the server's original, case-sensitive tool names
+before assigning agent names. It filters the definitions it sends to the
+model and checks again when the agent calls a tool. The managed server's
+front also checks the selection and the access level on each lease.
+Selecting a write tool cannot override a managed read-only restriction.
+
+Remote servers supply their own descriptions and hints about side effects.
+Check the server and limit its credential to the access you intend. If one
+tool accepts both `action=draft` and `action=send`, selecting its name
+allows either action subject to the existing permission checks. The selection
+leaves resource helpers, server questions and upstream credentials unchanged.
+
+A saved change invalidates pending approvals for that connector, even if a
+tool is subsequently restored. SRW applies a removal as soon as it learns of
+it. Even if a notification is lost, the previous selection expires within
+30 seconds. When SRW cannot confirm a current selection, it withholds that
+connector's server tools until it can, including in **All available tools**
+mode. Earlier messages may still mention a removed tool, and a call already
+sent may finish.
 
 ## Defense in depth
 

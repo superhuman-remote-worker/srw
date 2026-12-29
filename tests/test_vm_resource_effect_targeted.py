@@ -249,6 +249,17 @@ async def test_final_proof_refuses_actual_selected_change(change):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("device", ["kvm", "tun", "vhost-net"])
+async def test_final_proof_refuses_device_removed_after_admission(device):
+    case = proof_case()
+    del case.objects["node"]["status"]["allocatable"]["devices.kubevirt.io/" + device]
+    with pytest.raises(ResourceAdmissionError, match="resource_node_changed"):
+        await vm_resource_effect_node.targeted_resource_effect_node(
+            case.controller, case.row, case.grant
+        )
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("kind", ["kubevirt", "storage_class", "pvc", "pv", "node"])
 async def test_final_proof_incomplete_read_is_unavailable(kind):
     case = proof_case(retained=True)

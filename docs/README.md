@@ -19,6 +19,8 @@ the site; edit it on GitHub and the site follows.
 
 | If you want to… | Read… |
 |---|---|
+| Check CPU, RAM and disk space before installing | [Hardware requirements](getting-started.md#requirements) |
+| Try SRW on a Linux workstation with Docker | [One-container trial](trial.md) |
 | Install SRW and run a first session and job | [Get started](getting-started.md) |
 | Understand experts, workspaces, connectors, sessions and jobs | [Concepts](concepts.md) |
 | Connect model providers | [Models](models.md) |
@@ -27,6 +29,7 @@ the site; edit it on GitHub and the site follows.
 
 ## Guides
 
+- [Work with project notes](notes.md) — write, link and restore notes in the Cockpit.
 - [Models](models.md) — choosing and connecting the models SRW runs on.
 - [Local Kubernetes with k3d](local-kubernetes.md) — single-machine
   evaluation and development, smoke tests, lifecycle and troubleshooting.
@@ -37,8 +40,10 @@ the site; edit it on GitHub and the site follows.
   register and use a bind-time driver image.
 - [Cloud folders](cloud-folders.md) — the main cloud's project folders, My
   cloud, outboxes and job copies.
-- [Local phone lines](voice-gateway.md) — answer calls on your own phone
-  system with SRW's voice gateway and Asterisk addon.
+- [Talk to an agent](live-talks.md) — voice talks with a job from the Cockpit,
+  a page of your own or a phone, and voices made of any provider's models.
+- [Local phone lines](voice-gateway.md) — run SRW's voice gateway: calls on your
+  own phone system, talks from a page, and the models a voice is made of.
 - [Build your own workspace image](workspace-images.md) — add your tools and
   run jobs and sessions on them.
 - [Build a harness image](harness-images.md) — replace SRW's agent with your
@@ -63,6 +68,8 @@ the site; edit it on GitHub and the site follows.
 
 - [Versioning and upgrades](versioning.md) — release versions and how to
   upgrade an installation.
+- [Roadmap](roadmap.md) — what comes next, what comes later and what is only
+  an idea.
 - [Security model](security-model.md) — trust assumptions, isolation choices,
   workspace networks, limitations and deployment guidance.
 - [Troubleshooting](troubleshooting.md) — symptoms, causes and fixes.

@@ -1427,6 +1427,44 @@ async def test_bp07_repository_and_cloud_preflights_never_enter_breaker_history(
 
 
 @pytest.mark.asyncio
+async def test_breaker_history_says_which_failure_was_an_honest_no(db):
+    from orchestrator.services.officer_backlog import evaluate_breaker
+
+    seed = await _seed_post(db, count=2)
+    jobs = []
+    for index in (1, 2):
+        job = await admit_and_create_job(
+            db,
+            preparation=await _prepare(db, seed),
+            job_kwargs=_job_kwargs(f"Ticket {index}"),
+            ticket_note_id=f"ticket-{index}",
+            ticket_ready_at=READY_GENERATION + timedelta(seconds=index),
+            strict_provisioning=True,
+        )
+        jobs.append(str(job["id"]))
+
+    async def history(freeze: dict) -> list[dict]:
+        async with db.acquire() as conn:
+            await conn.execute(
+                "UPDATE jobs SET status = 'failed', freeze_data = $2::jsonb "
+                "WHERE id = ANY($1::uuid[])",
+                jobs,
+                json.dumps(freeze),
+            )
+        return await db.list_officer_distinct_terminal_outcomes(
+            [seed["thread_id"]], slot="line", limit=2
+        )
+
+    crashed = await history({"status": "job_completed"})
+    assert [row["task_status"] for row in crashed] == [None, None]
+    assert evaluate_breaker(crashed, {}, "line") is not None
+
+    honest = await history({"status": "failed", "task_status": "could_not_do"})
+    assert [row["task_status"] for row in honest] == ["could_not_do"] * 2
+    assert evaluate_breaker(honest, {}, "line") is None
+
+
+@pytest.mark.asyncio
 async def test_bp07_real_pg_faults_before_and_after_activation_are_recoverable(db):
     from orchestrator.services.officer_preflight import ensure_officer_job_activated
 
@@ -3386,6 +3424,7 @@ async def test_completion_merge_can_record_server_owned_evidence_manifest(db):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("claimed", [False, True], ids=["ordinary", "claimed"])
 async def test_delete_response_reports_only_an_actual_durable_claim(db, claimed):
+    from orchestrator.services.container_provisioner import container_provisioner
     from tests._b09_control_seams import delete_job
 
     seed = await _seed_post(db)
@@ -3429,6 +3468,8 @@ async def test_delete_response_reports_only_an_actual_durable_claim(db, claimed)
         patch("orchestrator.main.app.state.resources.gitea_client", gitea),
         patch("orchestrator.services.snapshot_service.snapshot_service", snapshots),
         patch("orchestrator.main.app.state.resources.vector_db", vector),
+        # Connected as in every orchestrator, here one without Kubernetes.
+        patch.object(container_provisioner, "_db", db),
     ):
         result = await delete_job(
             SimpleNamespace(headers={}, query_params={}), str(created["id"])
@@ -4124,6 +4165,10 @@ async def test_admission_wins_then_no_force_decommission_warns_and_keeps_post(db
     assert handoff["transitioned"] is False
     assert handoff["blocked_by_in_flight"] is True
     assert [item["job_id"] for item in handoff["in_flight_jobs"]] == [str(job["id"])]
+    # A Delete asks for them without the handoff.
+    jobs = await db.officer_jobs_in_flight(seed["project_id"], seed["thread_id"])
+    assert jobs == handoff["in_flight_jobs"]
+    assert await db.officer_jobs_in_flight(seed["project_id"], str(uuid4())) == []
     post = await db.get_project_officer(seed["project_id"])
     thread = await db.get_thread(seed["thread_id"])
     assert str(post["thread_id"]) == seed["thread_id"]

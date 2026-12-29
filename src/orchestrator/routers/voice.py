@@ -6,7 +6,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
 
-from fastapi import APIRouter, Body, Depends, File, Request, UploadFile
+from fastapi import APIRouter, Body, Depends, File, Query, Request, UploadFile
 from fastapi.responses import Response, StreamingResponse
 
 from orchestrator.security.auth import require_approved_user
@@ -20,6 +20,9 @@ router = APIRouter()
 class VoiceDependencies:
     store: Any
     operations: voice.VoiceDependencies
+    #: What the caller may use, with the projects of the request, as for
+    #: ``GET /api/models``.
+    resolve_picker_grants: Callable[..., Awaitable[Any]]
     require_approved_user: Callable[..., Awaitable[Any]] = require_approved_user
     require_thread_owner: Callable[..., Awaitable[Any]] = require_thread_owner
 
@@ -65,6 +68,8 @@ async def preview_tts_voice(
 @router.get("/api/settings/tts/voices")
 async def list_tts_voices(
     request: Request,
+    model: str | None = Query(default=None, max_length=200),
+    project_id: list[str] = Query(default_factory=list),
     *,
     dependencies: VoiceDependencies = Depends(get_voice_dependencies),
 ) -> dict[str, Any]:
@@ -77,11 +82,22 @@ async def list_tts_voices(
     configured → ``backend: null``. The key never reaches the browser — every
     ElevenLabs call is proxied here.
 
+    With ``model``, the voices of that speaking model of the catalog instead, for
+    a voice put together from three models. ``project_id`` is repeatable and means
+    what it does for ``GET /api/models``; a model the caller may not use has none.
+
     Shape: ``{"backend": <str|null>, "voices": [{id, name, labels,
-    preview_url}]}``. A listing failure degrades to an empty list (the picker
-    falls back to free-text), never a 5xx.
+    preview_url, cloned}]}``. ``cloned``: made from recordings of a person. A
+    listing failure degrades to an empty list (the picker falls back to
+    free-text), never a 5xx.
     """
     user = await dependencies.require_approved_user(request, dependencies.store)
+    if model:
+        return await voice.list_model_voices(
+            model,
+            grants=await dependencies.resolve_picker_grants(request, list(project_id)),
+            dependencies=dependencies.operations,
+        )
     return await voice.list_tts_voices(
         user_id=str(user["id"]), dependencies=dependencies.operations
     )

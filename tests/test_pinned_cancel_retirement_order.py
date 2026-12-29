@@ -140,7 +140,10 @@ async def test_root_cancel_publishes_terminal_authority_before_retirement(
     assert response.json() == {"status": "cancelled"}
     assert order == ["cancel", "retire", "prune"]
     store.linearize_pinned_cancel.assert_awaited_once_with(
-        JOB_ID, expected_status="pending_review", completion_commands_enabled=enabled
+        JOB_ID,
+        expected_status="pending_review",
+        completion_commands_enabled=enabled,
+        cancelled_by={"kind": "agent"},
     )
 
 
@@ -154,7 +157,7 @@ async def test_root_cancel_cas_loser_does_not_retire_or_prune(
         get_job=AsyncMock(side_effect=[_job(), _job(winner)]),
         linearize_pinned_cancel=AsyncMock(return_value=False),
         cancel_job=AsyncMock(return_value=False),
-        has_active_job_workspace_access=AsyncMock(return_value=False),
+        job_editor_is_open=AsyncMock(return_value=False),
         delete_checkpoint_thread=AsyncMock(),
     )
     main = _bind_runtime(monkeypatch, store, enabled)
@@ -182,7 +185,10 @@ async def test_root_cancel_cas_loser_does_not_retire_or_prune(
     store.cancel_job.assert_not_awaited()
     store.delete_checkpoint_thread.assert_not_awaited()
     store.linearize_pinned_cancel.assert_awaited_once_with(
-        JOB_ID, expected_status="pending_review", completion_commands_enabled=enabled
+        JOB_ID,
+        expected_status="pending_review",
+        completion_commands_enabled=enabled,
+        cancelled_by={"kind": "agent"},
     )
 
 
@@ -402,10 +408,11 @@ async def test_real_postgres_cancel_retry_keeps_checkpoint_until_retirement_succ
     )
     async with _cancel_client(main, monkeypatch, db) as client:
         response = await client.put(f"/api/jobs/{job_id}/cancel")
-        assert response.status_code == 503
-        assert response.json() == {
-            "detail": "Workspace authority retirement is incomplete"
-        }
+        # The cancel is recorded, so it is answered as one; only the release
+        # of the workspace is still to come.
+        assert response.status_code == 200, response.json()
+        assert response.json() == {"status": "cancelled", "cleanup_pending": True}
+        subjob_completion_module.handle_scholar_completion.assert_awaited_once()
         assert (await db.get_job(job_id))["status"] == "cancelled"
         assert len(attempts) == 1
         assert await _checkpoint_count(db, job_id) == 1
@@ -565,7 +572,10 @@ async def test_pinned_cancel_signals_original_assignment_after_cas(
             "cascade_cancel_to_children",
             AsyncMock(return_value=True),
         )
-        assert await control_seams.cancel_job(Mock(), JOB_ID) == {"status": "cancelled"}
+        request = SimpleNamespace(headers={})
+        assert await control_seams.cancel_job(request, JOB_ID) == {
+            "status": "cancelled"
+        }
     assert order == ["cancel", "signal"]
     # The composition function takes the application's resources first.
     target.assert_awaited_once_with(
@@ -576,7 +586,11 @@ async def test_pinned_cancel_signals_original_assignment_after_cas(
     )
     assert client.post.await_args.kwargs["json"]["recipient"] == recipient
     store.linearize_pinned_cancel.assert_awaited_once_with(
-        row["id"], expected_status="processing", completion_commands_enabled=enabled
+        row["id"],
+        expected_status="processing",
+        completion_commands_enabled=enabled,
+        # A child ends with its parent: nobody cancelled it by itself.
+        **({} if descendant else {"cancelled_by": {"kind": "agent"}}),
     )
 
 

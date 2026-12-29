@@ -205,6 +205,35 @@ async def test_waking_is_refused_with_its_text_and_exit_status(orchestrator):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    ("state", "text"),
+    [
+        (
+            "volume_missing",
+            "the storage of this workspace is gone, so it can't start",
+        ),
+        (
+            "volume_replaced",
+            "the storage of this workspace was replaced - ask an administrator "
+            "before you delete it",
+        ),
+    ],
+)
+async def test_a_missing_volume_is_refused_with_its_text_and_no_retry(
+    orchestrator, state, text
+):
+    route = orchestrator(admit=[(200, {"state": state})])
+    server = await _signed_in(_resolving(TargetUnavailable("suspended")))
+    process = FakeProcess()
+
+    await server._session_factory(process)
+
+    assert process.stderr_text == f"srw: {text}\n"
+    assert process.exit_code == 69
+    assert route.actions() == ["admit"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     "first",
     [(404, {"detail": "No such workspace"}), (503, {"detail": "unavailable"})],
     ids=["404", "5xx"],

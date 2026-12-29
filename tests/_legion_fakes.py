@@ -242,6 +242,16 @@ def asleep_workspace() -> dict[str, Any]:
     }
 
 
+def without_its_volume(**found: str) -> dict[str, Any]:
+    """A Session's workspace that a wake did not find the volume of."""
+    metadata = asleep_workspace()
+    metadata["workspace_container"].update(
+        _runtime_incarnation="pod-a",
+        restore_volume_missing={"replaces_uid": "pod-a", **found},
+    )
+    return metadata
+
+
 def waking_workspace() -> dict[str, Any]:
     return {
         "workspace_container": {
@@ -276,6 +286,7 @@ class FakeLegionStore:
     projects: list[LegionProject] = field(default_factory=list)
     models: list[LegionModel] = field(default_factory=list)
     calls: list[tuple[str, Any]] = field(default_factory=list)
+    session_since: datetime | None = None
 
     def legion_snapshot(self):
         @asynccontextmanager
@@ -365,6 +376,7 @@ class FakeLegionStore:
         self, conn: Any, viewer: LegionViewer, *, since: datetime | None = None
     ) -> list[LegionSession]:
         self.calls.append(("sessions", viewer))
+        self.session_since = since
         return list(self.sessions)
 
     async def get_legion_officers(
@@ -594,6 +606,13 @@ def fixture_store() -> FakeLegionStore:
             trigger_type="event",
             rest_model=None,
             last_status="Refused: the expert no longer exists",
+        ),
+        automation(
+            _id(4, 7),
+            project=P_OPS,
+            name="Release notes on request",
+            trigger_type="manual",
+            rest_model=OPUS,
         ),
         automation(
             _id(4, 5),

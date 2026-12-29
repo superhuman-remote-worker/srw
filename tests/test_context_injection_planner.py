@@ -26,6 +26,7 @@ from langchain_core.messages import (
 )
 
 from agent.core.context_injection import (
+    AgentMemory,
     ContextSources,
     Item,
     Planned,
@@ -37,6 +38,7 @@ from agent.core.context_injection import (
     plan_context_entries,
     scan_presence,
 )
+from agent.core.knowledge_index import KnowledgeIndex
 from agent.core.citation_feedback_injection import (
     format_citation_feedback_resolved,
     format_failed_citations,
@@ -757,6 +759,8 @@ def _all_sources(turn: int = 4) -> ContextSources:
     return ContextSources(
         charter=CHARTER,
         personal_memory="## About the user\n- Name: Alex (2026-11-01)\n",
+        agent_memory=AgentMemory(name="Anna", content="- Open item\n"),
+        knowledge_index=KnowledgeIndex("- n1: Note one", frozenset({"n1"})),
         memory_summary=SUMMARY,
         memory_records=[mem(1), mem(2)],
         knowledge_records=[note("n1", "kb body")],
@@ -887,7 +891,8 @@ class TestWholePlan:
 
         assert kinds(planned) == list(INJECTION_KINDS)
         folded = fold_context_entries(history + planned.entries)
-        assert folded[-1].content.startswith("out\n\n<srw_context")
+        carrier = next(m for m in folded if getattr(m, "tool_call_id", None) == "c1")
+        assert carrier.content.startswith("out\n\n<srw_context")
 
     def test_a_text_answer_is_still_a_carrier(self):
         """Only an open call blocks planning; after a text-only answer the

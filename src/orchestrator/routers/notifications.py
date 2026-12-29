@@ -32,6 +32,7 @@ from orchestrator.schemas.notifications import (
     NotificationActRequest,
     NotificationSeenRequest,
 )
+from orchestrator.security.access import require_personal_scope
 from orchestrator.security.auth import require_approved_user
 from orchestrator.services import notification_api
 
@@ -115,14 +116,14 @@ async def notification_sse_events(request: Request) -> StreamingResponse:
     Events: new_message, reply_delivered.
     """
     dependencies = get_notification_api_dependencies(request)
-    try:
-        user = await require_approved_user(request, dependencies.store)
-        user_id = str(user["id"])
-    except Exception:
-        # Allow unauthenticated connections for development
-        user_id = "anonymous"
-
-    return await notification_api.notification_sse_events(request, user_id=user_id)
+    user = await require_approved_user(request, dependencies.store)
+    # Every event of the user passes here, whatever project it is about.
+    await require_personal_scope(
+        request, dependencies.store, user, resource_type="notification"
+    )
+    return await notification_api.notification_sse_events(
+        request, user_id=str(user["id"])
+    )
 
 
 # Registered AFTER /api/notifications/events on purpose: FastAPI matches in

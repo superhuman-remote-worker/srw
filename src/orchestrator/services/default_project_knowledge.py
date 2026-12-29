@@ -124,14 +124,26 @@ async def ensure_default_project_knowledge(
     backfill, from both creating; across replicas the repository's durable
     creation intent refuses the second.
     """
-    log = dependencies.logger
     user_id = user.get("id")
     project_id = user.get("default_project_id")
     if not project_id:
         return "no_project"
     if not user.get("is_approved"):
         return "not_approved"
-    project_id = str(project_id)
+    return await ensure_project_knowledge(
+        str(project_id), user_id, dependencies=dependencies
+    )
+
+
+async def ensure_project_knowledge(
+    project_id: str,
+    user_id,
+    *,
+    dependencies: ProjectProvisioningDependencies,
+    reserved_connector: dict | None = None,
+) -> str:
+    """Provision once for an authorized project, sharing the default-project lock."""
+    log = dependencies.logger
     if not dependencies.forge.is_initialized:
         return "no_forge"
     lock = dependencies.repair.heal_locks.setdefault(
@@ -145,7 +157,7 @@ async def ensure_default_project_knowledge(
                 dependencies.knowledge_index.vector_db, project_id
             ):
                 log.warning(
-                    "Default project %s (user %s) has no knowledge vault, but its "
+                    "Project %s (user %s) has no knowledge vault, but its "
                     "index holds active notes with no file; not provisioning one "
                     "automatically, because the first reindex would archive "
                     "them. Attach or provision its vault deliberately.",
@@ -160,11 +172,16 @@ async def ensure_default_project_knowledge(
                 project,
                 str(user_id) if user_id else None,
                 dependencies=dependencies,
+                **(
+                    {"reserved_connector": reserved_connector}
+                    if reserved_connector
+                    else {}
+                ),
             )
             return "provisioned" if datasource else "failed"
     except Exception as exc:
         log.warning(
-            "Knowledge vault for default project %s (user %s) not ensured: %s",
+            "Knowledge vault for project %s (user %s) not ensured: %s",
             project_id,
             user_id,
             exc,

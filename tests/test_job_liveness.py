@@ -172,6 +172,17 @@ class TestSingleFixtureEverySurface:
         assert "Liveness: suspected_stuck" in progress_text
         assert EXPECTED_REASON in progress_text
         assert "%" not in progress_text  # no fabricated percentage, ever
+        assert "task list" not in progress_text
+
+        progress_payload["tasks"] = [
+            {"status": "completed", "description": "Read", "notes": "three of them"},
+            {"status": "pending", "description": "Write", "notes": ""},
+        ]
+        assert fmt.format_job_progress(JOB_ID, progress_payload).endswith(
+            "The agent's task list (1/2 completed):\n"
+            "  [completed] Read (three of them)\n"
+            "  [pending] Write"
+        )
 
 
 PARKED = {
@@ -286,6 +297,7 @@ class TestParkedCompletionOnEverySurface:
         db.get_job_progress = AsyncMock(
             return_value={"job_id": JOB_ID, "status": "processing"}
         )
+        db.list_job_tasks = AsyncMock(return_value=[])
         progress = await job_inspection.get_job_progress(
             job_id=JOB_ID,
             authorized_job=_stalled_job(),
@@ -646,6 +658,7 @@ class TestJobElapsed:
                     "failed_at": None,
                 }
             ),
+            list_job_tasks=AsyncMock(return_value=[]),
             get_agent=AsyncMock(return_value=None),
         )
         payload = await job_inspection.get_job_progress(

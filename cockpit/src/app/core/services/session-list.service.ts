@@ -1,7 +1,8 @@
 import {Injectable, computed, inject, signal} from '@angular/core';
-import {HttpClient} from '@angular/common/http';
-import {firstValueFrom} from 'rxjs';
+import {HttpClient, HttpContext} from '@angular/common/http';
+import {type Observable, catchError, firstValueFrom, map, of} from 'rxjs';
 import {environment} from '../environment';
+import {VIEW_AS_OVERRIDE} from '../interceptors/view-as.interceptor';
 import type {Thread} from '../models/api.model';
 import {UserService} from './user.service';
 
@@ -67,6 +68,21 @@ export class SessionListService {
   /** Drop a thread the owner just deleted, ahead of the re-read that confirms it. */
   removeLocal(id: string): void {
     this._threads.update((threads) => threads.filter((t) => t.id !== id));
+  }
+
+  /**
+   * The user's own sessions as the server has them now, for the project new
+   * work starts in (core/util/new-work-project.ts): `threads` can be as old
+   * as the last navigation. A failed read answers none, since the choice goes
+   * on without it. Leaves the shared list alone.
+   */
+  readOwn(): Observable<Thread[]> {
+    return this.http.get<{threads?: Thread[]}>(`${environment.apiUrl}/persistent/threads`, {
+      context: new HttpContext().set(VIEW_AS_OVERRIDE, 'mine'),
+    }).pipe(
+      map((answer) => (Array.isArray(answer?.threads) ? answer.threads : [])),
+      catchError(() => of([])),
+    );
   }
 
   refresh(): Promise<void> {

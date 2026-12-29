@@ -135,7 +135,7 @@ def parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--gate-id", default="")
     p.add_argument(
-        "--model", default="deepseek-flash", help="a cheap enabled chat model"
+        "--model", default="DeepSeek-V4.1-Flash", help="a cheap enabled chat model"
     )
     p.add_argument(
         "--turn-timeout", type=int, default=300, help="seconds one turn may take"
@@ -790,23 +790,35 @@ class MemoryGate(Gate):
         )
 
         project = self.people["a"]["project_id"]
-        self.api("a", "POST", f"/api/projects/{project}/knowledge/reindex")
-        time.sleep(5)
+        base = f"/api/knowledge/bases/{project}"
+        before = self.api("a", "GET", base)["body"]["index"]["checked_at"]
+        refresh = self.api("a", "POST", f"{base}/reindex")
+        self.check("reach: index refresh scheduled", refresh["status"] == 202)
+        deadline = time.monotonic() + 60
+        while True:
+            index = self.api("a", "GET", base)["body"]["index"]
+            fresh = index["state"] == "ready" and index["checked_at"] != before
+            if fresh or time.monotonic() >= deadline:
+                break
+            time.sleep(1)
+        self.check("reach: the index is up to date", fresh, index["state"])
         search = self.api(
             "a",
             "POST",
-            f"/api/projects/{project}/knowledge/search",
-            {"query": self.phrase},
+            "/api/knowledge/search",
+            {
+                "query": self.phrase,
+                "bases": [project],
+                "status": ["active", "resolved", "superseded", "archived"],
+            },
         )
         self.check(
             "reach: knowledge search in the personal project does not find the note",
             search["status"] == 200
-            and self.phrase not in json.dumps(search["body"].get("notes", [])),
+            and self.phrase not in json.dumps(search["body"]["hits"]),
             f"status {search['status']}",
         )
-        listing = self.api(
-            "a", "GET", f"/api/projects/{project}/knowledge", params={"limit": 200}
-        )
+        listing = self.api("a", "GET", f"{base}/notes", params={"limit": 200})
         self.check(
             "reach: the project's note list has nothing from memory/",
             listing["status"] == 200 and "memory/" not in json.dumps(listing["body"]),
@@ -1893,7 +1905,7 @@ class RetireGate(SessionGate):
         lit = sql_literal
         left = self.psql(
             f"SELECT (SELECT count(*) FROM users WHERE id = {lit(person['user_id'])}) || '/' || "
-            f"(SELECT count(*) FROM user_memories WHERE user_id = {lit(person['user_id'])}) || '/' || "
+            f"(SELECT count(*) FROM agent_memories WHERE user_id = {lit(person['user_id'])}) || '/' || "
             f"(SELECT count(*) FROM threads WHERE id = {lit(thread)}) || '/' || "
             f"(SELECT count(*) FROM projects WHERE id = {lit(person['project_id'])}) || '/' || "
             f"(SELECT step FROM user_retirements WHERE user_id = {lit(person['user_id'])});"

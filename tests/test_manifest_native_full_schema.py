@@ -306,6 +306,27 @@ async def test_session_partial_patch_freezes_delta_and_rejects_stale_runtime_and
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("resolver,lane", [(None, "pinned"), (True, "stateless")])
+async def test_a_vm_manifest_job_takes_the_lane_the_installation_resolves(
+    database, actor, resolver, lane
+):
+    if resolver:
+        database.default_job_lane = lambda _backend: "stateless"
+    document = assignment(adapter="srw/v1", mode="Reported")
+    document["spec"]["execution"]["workspace"] = {
+        "template": {
+            "inline": {
+                "backend": "vm",
+                "resources": {"cpu": 2, "memory": "4Gi", "storage": "20Gi"},
+                "environment": {"image": "registry.example/dev-vm@sha256:" + "a" * 64},
+            }
+        }
+    }
+    *_, work_id, _ = await admit(database, actor, document)
+    assert (await database.get_job(work_id))["execution_lane"] == lane
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("exit_code,terminal_status", [(0, "completed"), (1, "failed")])
 async def test_generic_admission_process_observation_and_reapply(
     database, actor, exit_code, terminal_status, monkeypatch

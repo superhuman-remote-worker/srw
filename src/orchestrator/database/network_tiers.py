@@ -15,6 +15,7 @@ from shared.network_tiers import (
     Creator,
     NetworkChoice,
     NetworkSettings,
+    ceiling_ok,
     decide_network_tier,
 )
 
@@ -57,26 +58,36 @@ async def admit_network_tier(
     settings: NetworkSettings,
     project_id: UUID | None,
     parent_job_id: UUID | None = None,
+    creator_job_id: UUID | None = None,
     created_by_thread_id: UUID | None = None,
     same_workspace_as_creator: bool = False,
     requested: str | None = None,
     caller_is_admin: bool = False,
     workspace_backend: str | None = None,
     manifest_hosted: bool = False,
+    planned_by: Creator | None = None,
 ) -> NetworkChoice:
     """Decide the network of work about to be inserted on ``conn``.
 
-    The creator is the parent job, else the creating session. Raises
+    The creator is the parent, the issuing job or the creating session. Raises
     ``NetworkTierRefused``; the caller's transaction then inserts nothing.
+    ``planned_by`` is the session or job that planned this work earlier, with
+    its network then. It still limits the work when its row is gone or its
+    network has become wider.
     """
     creator = None
-    lineage = parent_job_id is not None or created_by_thread_id is not None
-    if parent_job_id is not None:
-        tier = await _creator_tier(conn, "jobs", parent_job_id, settings)
+    issuing_job = parent_job_id or creator_job_id
+    lineage = issuing_job is not None or created_by_thread_id is not None
+    if issuing_job is not None:
+        tier = await _creator_tier(conn, "jobs", issuing_job, settings)
         creator = Creator("job", tier) if tier is not None else None
     elif created_by_thread_id is not None:
         tier = await _creator_tier(conn, "threads", created_by_thread_id, settings)
         creator = Creator("session", tier) if tier is not None else None
+    if planned_by is not None:
+        lineage = True
+        if creator is None or not ceiling_ok(creator.tier, planned_by.tier):
+            creator = planned_by
     return decide_network_tier(
         work=work,
         settings=settings,

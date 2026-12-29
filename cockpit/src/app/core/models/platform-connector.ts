@@ -19,6 +19,8 @@ export const PROJECT_KB = 'project-kb';
 export const PROJECT_CLOUD = 'project-cloud';
 /** A project's folder copied into a job's workspace. */
 export const PROJECT_CLOUD_CHECKOUT = 'project-cloud-checkout';
+/** A project's named memories, one of which work is started with. */
+export const PROJECT_MEMORY = 'project-memory';
 /** A user's personal root in the main cloud. */
 export const USER_CLOUD_ROOT = 'user-cloud-root';
 /** A user's session outbox in the main cloud. */
@@ -28,6 +30,7 @@ export type PlatformConnectorKind =
   | typeof PROJECT_KB
   | typeof PROJECT_CLOUD
   | typeof PROJECT_CLOUD_CHECKOUT
+  | typeof PROJECT_MEMORY
   | typeof USER_CLOUD_ROOT
   | typeof CLOUD_OUTBOX;
 
@@ -36,6 +39,7 @@ const PROJECT_KINDS: ReadonlySet<string> = new Set([
   PROJECT_KB,
   PROJECT_CLOUD,
   PROJECT_CLOUD_CHECKOUT,
+  PROJECT_MEMORY,
 ]);
 /** Kinds whose uuid is a user: that user's own connectors. */
 const USER_KINDS: ReadonlySet<string> = new Set([USER_CLOUD_ROOT, CLOUD_OUTBOX]);
@@ -91,6 +95,7 @@ const KIND_LABEL_KEYS: ReadonlyMap<string, string> = new Map<PlatformConnectorKi
   [PROJECT_KB, 'datasources.platform.kind.projectKb'],
   [PROJECT_CLOUD, 'datasources.platform.kind.projectCloud'],
   [PROJECT_CLOUD_CHECKOUT, 'datasources.platform.kind.projectCloudCheckout'],
+  [PROJECT_MEMORY, 'datasources.platform.kind.projectMemory'],
   [USER_CLOUD_ROOT, 'datasources.platform.kind.userCloudRoot'],
   [CLOUD_OUTBOX, 'datasources.platform.kind.cloudOutbox'],
 ]);
@@ -137,6 +142,9 @@ export function isCloudConnectorType(type: string | null | undefined): boolean {
 
 const ACCESS_LEVEL_LABEL_KEYS: ReadonlyMap<string, string> = new Map([
   ['read_only', 'datasources.accessLevel.read_only'],
+  ['read', 'datasources.form.emailAccessRead'],
+  ['draft', 'datasources.form.emailAccessDraft'],
+  ['send', 'datasources.form.emailAccessSend'],
   ['protected', 'datasources.accessLevel.protected'],
   ['read_write', 'datasources.accessLevel.read_write'],
   ['reviewed_write_back', 'datasources.accessLevel.reviewed_write_back'],

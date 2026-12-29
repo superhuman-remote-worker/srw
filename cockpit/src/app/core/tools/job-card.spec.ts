@@ -101,7 +101,7 @@ describe('buildToolCardView — job card', () => {
 
     it('uses the descriptor rather than the generic fallback', () => {
         const view = buildToolCardView(call());
-        expect(view.title).toBe('Schedule job');
+        expect(view.title).toBe('Start job');
         expect(view.subtitle).toBe('Explore a warm-neutral theme');
     });
 

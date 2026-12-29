@@ -63,7 +63,7 @@ that value is the platform's service-to-service key for ~50
 ``require_internal`` endpoints, and handing it to every SSH user's laptop
 would have been the seam design §6.3 warns about twice.
 
-Three asyncssh gotchas, all hit in testing and all still true on 2.24.0:
+Three asyncssh gotchas, all hit in testing and all still true on 2.25.0:
 ``run_server`` returns an ``_ACMWrapper``, not a coroutine, so it cannot be
 handed straight to ``create_task``; it does not return until authentication
 completes (``wait='auth'``), so awaiting it before the client connects

@@ -5,8 +5,10 @@ from unittest.mock import AsyncMock, Mock
 
 from fastapi import FastAPI, HTTPException
 from httpx import ASGITransport, AsyncClient
+from pydantic import BaseModel, ConfigDict
 import pytest
 
+from orchestrator.application import http as http_application
 from orchestrator.routers.manifests import ManifestDependencies, router
 from orchestrator.services.manifests import ManifestService
 from orchestrator.security import auth as auth_module
@@ -123,6 +125,56 @@ async def test_credential_validation_never_echoes_invalid_secret_values():
         assert resources.put_secret.await_args.kwargs["values"] == {
             "key": "private-sentinel"
         }
+
+
+class _Connector(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "path,request_body,loc",
+    [
+        # The natural mistake: the manifest itself instead of its JSON envelope.
+        (
+            "/api/manifests/validate",
+            {
+                "content": "apiKey: private-sentinel",
+                "headers": {"Content-Type": "application/yaml"},
+            },
+            ["body"],
+        ),
+        (
+            "/api/manifests/validate",
+            {"json": {"sourec": "private-sentinel"}},
+            ["body", "sourec"],
+        ),
+        ("/connector", {"json": {"token": "private-sentinel"}}, ["body", "token"]),
+        ("/connector", {"json": {"name": ["private-sentinel"]}}, ["body", "name"]),
+    ],
+)
+async def test_a_refused_body_is_not_echoed(path, request_body, loc):
+    """On every route: a wrongly shaped body can hold a credential, and the
+    answer ends up in terminals and CI logs."""
+    app = make_app()
+
+    @app.post("/connector")
+    async def create(body: _Connector):
+        return {}
+
+    http_application.install(app)
+    async with AsyncClient(
+        transport=ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        response = await client.post(path, **request_body)
+
+    assert response.status_code == 422
+    assert "private-sentinel" not in response.text
+    errors = response.json()["detail"]
+    assert loc in [error["loc"] for error in errors]
+    assert all(error["msg"] and error["type"] for error in errors)
 
 
 @pytest.mark.asyncio
@@ -380,7 +432,7 @@ class TestResourceReadRedaction:
             return_value={"id": self.PROJECT_ID, "status": "active"}
         )
         db.get_user_role_in_project = AsyncMock(return_value=role)
-        db.get_projects_for_user = AsyncMock(return_value=[{"id": self.PROJECT_ID}])
+        db.list_member_project_ids = AsyncMock(return_value=[self.PROJECT_ID])
         db.get_expert_visible_by_id = AsyncMock(return_value={"is_global": False})
         service = ManifestResourceService(db)
         rows = {str(project_row["id"]): project_row, str(child_row["id"]): child_row}
@@ -496,6 +548,32 @@ class TestResourceReadRedaction:
         echoed = json.dumps(result)
         for secret in RESOURCE_SECRETS:
             assert secret not in echoed
+
+    @pytest.mark.asyncio
+    async def test_a_header_value_is_hidden_below_owner_and_never_applied(self):
+        """A mark in an exported document is refused, not stored as the value."""
+        app, _project, child_row = self._app(self.VIEWER_ID, "viewer")
+        config = child_row["document"]["spec"]["runtime"]["config"]
+        config["layers"].append(
+            {"llm": {"extra_headers": {"Authorization": "Bearer mine"}}}
+        )
+        response = await self._get(app, f"/api/resources/{child_row['id']}")
+        assert "Bearer mine" not in response.text
+        assert response.json()["redacted"] is True
+        exported = response.json()["resource"]
+        assert exported["spec"]["runtime"]["config"]["layers"][-1] == {
+            "llm": {"extra_headers": {"Authorization": "***"}}
+        }
+
+        service = app.state.manifest_dependencies_factory().resources
+        with pytest.raises(HTTPException) as caught:
+            await service.preview(
+                json.dumps(exported),
+                {"id": self.VIEWER_ID, "is_admin": False},
+                format="json",
+            )
+        assert caught.value.status_code == 422
+        assert "extra_headers.Authorization" in caught.value.detail
 
     @pytest.mark.asyncio
     async def test_the_owner_keeps_full_fidelity_for_export(self):

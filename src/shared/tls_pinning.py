@@ -66,7 +66,7 @@ UNREADABLE_PIN = "unreadable"
 
 _UNREADABLE_MESSAGE = (
     "the pinned certificate for this endpoint can't be read; an admin must "
-    "trust it again or remove the pin in Admin \u2192 Models."
+    "trust it again or remove the pin in Settings \u2192 Models."
 )
 
 #: OpenSSL's ``X509_V_FLAG_NO_CHECK_TIME``; Python has no name for it.
@@ -232,7 +232,7 @@ class CertificateChangedError(httpx.ConnectError):
         super().__init__(
             f"TLS certificate changed for {host}:{port}: pinned SHA-256 "
             f"{pinned_sha256}, server presents {presented}. "
-            "An admin must re-trust it in Admin \u2192 Models.",
+            "An admin must re-trust it in Settings \u2192 Models.",
             request=request,
         )
 

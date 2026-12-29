@@ -29,6 +29,7 @@ import hashlib
 import json
 import logging
 import os
+import unicodedata
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -68,6 +69,21 @@ from shared.content_redaction import sanitize, sanitize_text
 logger = logging.getLogger(__name__)
 
 
+def officer_notice_text(text: str) -> str:
+    """Plain inbox text, with secrets removed and at most 500 characters."""
+    clean = sanitize_text(text)
+    clean = " ".join(
+        "".join(
+            " " if unicodedata.category(char).startswith("C") else char
+            for char in clean
+        ).split()
+    )
+    if len(clean) > 500:
+        clean = clean[:498].rsplit(" ", 1)[0] if " " in clean[:498] else ""
+        clean = clean.rstrip() + "…"
+    return clean
+
+
 class NotificationNotFound(LookupError):
     """No such row for this recipient (the endpoint answers 404)."""
 
@@ -93,6 +109,12 @@ class RecordResult:
         ``email`` / ``email_message_id``). The durable feed row is itself an
         accepted delivery; the email, when immediate, rides along."""
         return {**self.deliveries, "notification_id": self.notification_id}
+
+
+def _first_line(text: str, limit: int = 200) -> str:
+    """A task text as one line of a notice."""
+    line = next((ln.strip() for ln in text.splitlines() if ln.strip()), "")
+    return line if len(line) <= limit else f"{line[: limit - 1].rstrip()}…"
 
 
 class NotificationService:
@@ -289,17 +311,33 @@ class NotificationService:
 
         # Server-declared params win over anything the client sends; the
         # client contributes only the collected input (feedback, reason, …).
-        merged = dict(params or {})
+        # What the action is about is the row's to say: a row that declares
+        # no request or job must not take one from the body.
+        merged = {k: v for k, v in (params or {}).items() if not k.endswith("_id")}
         merged.update(declared.get("params") or {})
         context = ActionContext(notification=row, user=user, params=merged, db=self._db)
         result = await handler(context)
 
-        updated = await self._db.stamp_notification_interacted(row["id"])
+        # The action is done. An error from here on is only logged: answered as
+        # a failed action, it would have the person do it (a reply) again.
+        updated = row
+        try:
+            updated = await self._db.stamp_notification_interacted(row["id"]) or updated
+        except Exception:
+            logger.exception("notification %s: acted on, but not stamped", row["id"])
         if result.resolve:
-            updated = await self._db.resolve_notification(
-                row["id"], resolved_by=result.resolved_by or f"user:{user.get('id')}"
-            )
-        updated = updated or row
+            resolved_by = result.resolved_by or f"user:{user.get('id')}"
+            try:
+                updated = (
+                    await self._db.resolve_notification(
+                        row["id"], resolved_by=resolved_by
+                    )
+                    or updated
+                )
+            except Exception:
+                logger.exception(
+                    "notification %s: acted on, but not resolved", row["id"]
+                )
         self._broadcast_update(
             str(updated["recipient_id"]),
             {
@@ -322,10 +360,18 @@ class NotificationService:
         }
 
     async def mark_seen(
-        self, *, recipient_kind: str, recipient_id: str, ids: list[str]
+        self,
+        *,
+        recipient_kind: str,
+        recipient_id: str,
+        ids: list[str],
+        project_id: str | None = None,
     ) -> list[str]:
         stamped = await self._db.mark_notifications_seen(
-            recipient_kind=recipient_kind, recipient_id=recipient_id, ids=ids
+            recipient_kind=recipient_kind,
+            recipient_id=recipient_id,
+            ids=ids,
+            project_id=project_id,
         )
         for entry in stamped:
             seen_at = entry.get("seen_at")
@@ -389,11 +435,12 @@ class NotificationService:
                 raise RuntimeError("NotificationService not initialized")
             return []
         try:
-            rows = await self._db.resolve_notifications_by_source(
-                source_kind=source_kind,
-                source_id=str(source_id),
-                resolved_by=resolved_by,
-            )
+            async with self._db.transaction_scope():
+                rows = await self._db.resolve_notifications_by_source(
+                    source_kind=source_kind,
+                    source_id=str(source_id),
+                    resolved_by=resolved_by,
+                )
         except Exception as e:
             logger.warning(
                 "resolve_source(%s, %s) failed: %s", source_kind, source_id, e
@@ -424,6 +471,7 @@ class NotificationService:
         status: str = "all",
         source_kind: str | None = None,
         source_id: str | None = None,
+        project_id: str | None = None,
     ) -> dict[str, Any]:
         rows, next_before = await self._db.list_notifications_page(
             recipient_kind=recipient_kind,
@@ -434,9 +482,12 @@ class NotificationService:
             status=status,
             source_kind=source_kind,
             source_id=source_id,
+            project_id=project_id,
         )
         counts = await self._db.get_notification_counts(
-            recipient_kind=recipient_kind, recipient_id=recipient_id
+            recipient_kind=recipient_kind,
+            recipient_id=recipient_id,
+            project_id=project_id,
         )
         return {
             "items": [serialize_notification(r) for r in rows],
@@ -1162,6 +1213,107 @@ class NotificationService:
             },
         )
 
+    async def record_officer_woken(
+        self,
+        *,
+        user_id: str,
+        officer: str,
+        automation_id: str,
+        job_id: str,
+        body: str = "",
+    ) -> RecordResult:
+        """One inbox item per worker start, regardless of how it was triggered."""
+        return await self.record(
+            recipient_id=user_id,
+            category="officer_woken",
+            dedup_key=f"officer_woken:{job_id}",
+            subject=f"Officer {officer} started a job",
+            body=officer_notice_text(body),
+            source_kind="job",
+            source_id=job_id,
+            action_params={"job_id": job_id},
+            payload={
+                "officer": officer,
+                "automation_id": automation_id,
+                "job_id": job_id,
+            },
+        )
+
+    async def record_officer_wake_failing(
+        self,
+        *,
+        user_id: str,
+        officer: str,
+        automation_id: str,
+        problem: str,
+        streak: str,
+    ) -> RecordResult:
+        """One notice per wake problem and streak, with no raw error text."""
+        if problem == "checks":
+            body = (
+                "Three wake checks in a row ended without a valid answer. "
+                "The officer looks for itself when a check fails. "
+                "Open the wake automation and review its recent jobs, expert and model."
+            )
+        elif problem == "fires":
+            body = (
+                "Three scheduled wake checks could not start a job since the last good check. "
+                "The officer may no longer be looking. Open the wake automation. "
+                "Check its expert, model and connectors, and that its owner "
+                "is still an approved project member."
+            )
+        else:
+            raise ValueError("unknown wake problem")
+        return await self.record(
+            recipient_id=user_id,
+            category="officer_wake_failing",
+            dedup_key=f"officer_wake_failing:{automation_id}:{problem}:{streak}",
+            subject=f"Officer {officer}'s wake check needs attention",
+            body=body,
+            source_kind="officer_wake",
+            source_id=automation_id,
+            action_params={"automation_id": automation_id},
+            payload={
+                "officer": officer,
+                "automation_id": automation_id,
+                "problem": problem,
+            },
+        )
+
+    async def record_officer_still_running(
+        self, *, user_id: str, officer: str, automation_id: str, job_id: str, hours: int
+    ) -> RecordResult:
+        # The job resolution probe considers a processing job settled. Keep
+        # the automation as the source so the deferred channels can run.
+        unit = "hour" if hours == 1 else "hours"
+        return await self.record(
+            recipient_id=user_id,
+            category="officer_still_running",
+            dedup_key=f"officer_still_running:{job_id}",
+            subject=f"Officer {officer} still has an unfinished job after {hours} {unit}",
+            body="The next wake check will wait until this job ends.",
+            source_kind="automation",
+            source_id=automation_id,
+            action_params={"job_id": job_id},
+            payload={"officer": officer, "job_id": job_id, "hours": hours},
+        )
+
+    async def record_officer_failing(
+        self, *, user_id: str, officer: str, automation_id: str, job_id: str
+    ) -> RecordResult:
+        """The third failed job identifies the streak even after further failures."""
+        return await self.record(
+            recipient_id=user_id,
+            category="officer_failing",
+            dedup_key=f"officer_failing:{job_id}",
+            subject=f"Three jobs in a row failed for officer {officer}",
+            body="Open the third failed job to review the error.",
+            source_kind="automation",
+            source_id=automation_id,
+            action_params={"job_id": job_id},
+            payload={"officer": officer, "job_id": job_id},
+        )
+
     async def record_automation_disabled(
         self,
         *,
@@ -1195,6 +1347,63 @@ class NotificationService:
                 "automation_name": automation_name,
                 "reason": reason,
             },
+        )
+
+    async def _record_scheduled_job(
+        self,
+        kind: str,
+        *,
+        user_id: str,
+        scheduled_id: str,
+        project_id: str | None,
+        description: str,
+        attempt: int,
+        subject: str,
+        body: str,
+    ) -> RecordResult:
+        return await self.record(
+            recipient_id=user_id,
+            category="scheduled_job",
+            dedup_key=f"scheduled_job_{kind}:{scheduled_id}:{attempt}",
+            subject=subject,
+            body=f"{body}\n\n> {sanitize_text(_first_line(description))}",
+            source_kind="scheduled_job",
+            source_id=scheduled_id,
+            payload={
+                "scheduled_job_id": scheduled_id,
+                "project_id": project_id,
+                "kind": kind,
+            },
+        )
+
+    async def record_scheduled_job_failed(
+        self, *, planned_for: str, reason: str, **about: Any
+    ) -> RecordResult:
+        """A planned job was refused at its time and will not be tried again."""
+        return await self._record_scheduled_job(
+            "failed",
+            subject="A planned job did not start",
+            body=(
+                f"It was planned for {planned_for}.\n\n"
+                f"**Why:** {sanitize_text(reason)}\n\n"
+                "It will not be tried again. In Jobs you can give it a new time or "
+                "clear it away."
+            ),
+            **about,
+        )
+
+    async def record_scheduled_job_delayed(
+        self, *, planned_for: str, next_try: str, **about: Any
+    ) -> RecordResult:
+        """A planned job could not start because SRW itself has trouble."""
+        return await self._record_scheduled_job(
+            "delayed",
+            subject="A planned job is delayed",
+            body=(
+                f"It was planned for {planned_for}. SRW could not start it because of "
+                f"a problem of its own and keeps trying for a day, next on {next_try}."
+            ),
+            **about,
         )
 
     async def record_chat_executors_unavailable(
@@ -1231,7 +1440,7 @@ class NotificationService:
                     body=(
                         f"{runnable} chat message(s) have been waiting for "
                         f"{minutes} min and no chat executor is working on any "
-                        "of them. Open Admin › Capacity and check the "
+                        "of them. Open Settings › Capacity and check the "
                         "srw-agent-stateless pods."
                     ),
                     source_kind="chat_pool",
@@ -1320,7 +1529,7 @@ class NotificationService:
 
     async def _get_user_channels(self, user_id: str) -> dict[str, bool]:
         """Load user's channel preferences from settings JSONB."""
-        defaults = {"email": True, "cockpit": True}
+        defaults = {"email": True}
         if not self._db:
             return defaults
         try:

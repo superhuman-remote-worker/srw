@@ -56,7 +56,19 @@ def test_every_catalog_entry_declares_a_known_effect():
                 "propose_automation",
             ],
         ),
-        ("bookkeeping", ["task_add", "set_canvas", "browser_close", "stop_agent"]),
+        (
+            "bookkeeping",
+            [
+                "task_add",
+                "set_canvas",
+                "browser_close",
+                "stop_agent",
+                "memory_add",
+                "kb_write",
+                "kb_update",
+                "kb_delete",
+            ],
+        ),
         (
             "write",
             [
@@ -66,6 +78,7 @@ def test_every_catalog_entry_declares_a_known_effect():
                 "repo_commit",
                 "repo_pull",
                 "webdav_read",
+                "kb_export",
                 "browser_click",
                 "pause_job",
             ],

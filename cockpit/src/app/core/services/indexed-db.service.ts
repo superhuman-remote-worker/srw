@@ -1,6 +1,7 @@
 import { Injectable, signal, PLATFORM_ID, inject } from '@angular/core';
 import { isPlatformBrowser } from '@angular/common';
 import Dexie, { Table } from 'dexie';
+import type { SubmissionCheckpoint } from '../models/session-submission.model';
 import { AuditEntry } from '../models/audit.model';
 import { ChatEntry } from '../models/chat.model';
 import { GraphDelta } from '../../workbench/graph.model';
@@ -103,6 +104,7 @@ class ThreadHistoryDatabase extends Dexie {
   threadCursors!: Table<ThreadCursor>;
   threadMessages!: Table<CachedThreadMessage>;
   threadEpochs!: Table<ThreadCacheEpoch>;
+  submissions!: Table<SubmissionCheckpoint, string>;
 
   constructor() {
     super('srw-thread-history-v2');
@@ -114,6 +116,7 @@ class ThreadHistoryDatabase extends Dexie {
     this.version(2).stores({
       threadMessages: 'id, threadId, [threadId+created_at]',
     });
+    this.version(3).stores({ submissions: 'key' });
   }
 }
 
@@ -607,6 +610,28 @@ export class IndexedDbService {
     ]);
   }
 
+  async getSubmissions(key: string): Promise<SubmissionCheckpoint | undefined> {
+    return this.historyDb?.submissions.get(key);
+  }
+
+  /** A delayed tab must never rewind a newer checkpoint, including a rewind
+   * whose conversation revision supersedes all earlier cursors. */
+  async saveSubmissions(snapshot: SubmissionCheckpoint): Promise<void> {
+    const db = this.historyDb;
+    if (!db) return;
+    await db.transaction('rw', db.submissions, async () => {
+      const current = await db.submissions.get(snapshot.key);
+      if (current && (current.conversation_revision > snapshot.conversation_revision ||
+        (current.conversation_revision === snapshot.conversation_revision &&
+          current.cursor >= snapshot.cursor))) return;
+      await db.submissions.put(snapshot);
+    });
+  }
+
+  async clearSubmissions(key: string): Promise<void> {
+    await this.historyDb?.submissions.delete(key);
+  }
+
   // ===== Cache Management =====
 
   /**
@@ -637,6 +662,7 @@ export class IndexedDbService {
       this.historyDb?.threadCursors.clear(),
       this.historyDb?.threadMessages.clear(),
       this.historyDb?.threadEpochs.clear(),
+      this.historyDb?.submissions.clear(),
     ]);
   }
 

@@ -1,5 +1,7 @@
 import {ChangeDetectionStrategy, Component, OnInit, inject, signal} from '@angular/core';
-import {ActivatedRoute} from '@angular/router';
+import {TranslocoPipe} from '@jsverse/transloco';
+import {ActivatedRoute, RouterLink} from '@angular/router';
+import {ReadinessService} from '../../../core/services/readiness.service';
 import {SidebarToggleComponent} from '../../../shell/sidebar-toggle/sidebar-toggle.component';
 import {AppTabNavComponent, AppTabNavItemComponent} from '../../../ui/tab-nav';
 import {AdminProvidersComponent} from '../providers/admin-providers.component';
@@ -30,6 +32,8 @@ function resolveTab(raw: string | null): AdminModelsTab | null {
   standalone: true,
   changeDetection: ChangeDetectionStrategy.OnPush,
   imports: [
+    RouterLink,
+    TranslocoPipe,
     SidebarToggleComponent,
     AppTabNavComponent,
     AppTabNavItemComponent,
@@ -42,22 +46,28 @@ function resolveTab(raw: string | null): AdminModelsTab | null {
       <div class="admin-container">
         <div class="page-header">
           <app-sidebar-toggle />
-          <h1 class="page-title">Models</h1>
+          <h1 class="page-title">{{ 'admin.nav.models' | transloco }}</h1>
         </div>
         <p class="page-desc">
-          Provider keys, system endpoints, the model catalog, and default-model
-          assignments — managed in one place. Covers every model the system
-          calls, not just chat: vision, speech and embeddings live here too.
+          <a routerLink="/admin/subscriptions">{{ 'admin.providers.setup.connect' | transloco }}</a>
+          {{ 'admin.providers.setup.rest' | transloco }}
         </p>
+        @if (readiness().ready) {
+          @if (readiness().optional_capability_fallbacks['embedding'] === 'disabled') {
+            <p class="page-desc" role="status">{{ 'admin.providers.setup.noEmbedding' | transloco }}</p>
+          } @else if (readiness().optional_capability_fallbacks['rerank'] === 'disabled') {
+            <p class="page-desc" role="status">{{ 'admin.providers.setup.noRerank' | transloco }}</p>
+          }
+        }
 
         <app-tab-nav
           class="admin-models-tabs"
           [value]="tab()"
           (valueChange)="onTabChange($event)"
         >
-          <app-tab-nav-item value="providers">Providers</app-tab-nav-item>
-          <app-tab-nav-item value="catalog">Catalog</app-tab-nav-item>
-          <app-tab-nav-item value="defaults">Defaults</app-tab-nav-item>
+          <app-tab-nav-item value="providers">{{ 'admin.providers.title' | transloco }}</app-tab-nav-item>
+          <app-tab-nav-item value="catalog">{{ 'admin.catalog.tab' | transloco }}</app-tab-nav-item>
+          <app-tab-nav-item value="defaults">{{ 'settings.nav.defaults' | transloco }}</app-tab-nav-item>
         </app-tab-nav>
 
         <div class="tab-content">
@@ -67,9 +77,10 @@ function resolveTab(raw: string | null): AdminModelsTab | null {
           <div class="tab-panel" [class.tab-hidden]="tab() !== 'catalog'">
             <app-admin-catalog />
           </div>
-          <div class="tab-panel" [class.tab-hidden]="tab() !== 'defaults'">
+          <!-- Read the current auto-pins after catalog additions and imports. -->
+          @if (tab() === 'defaults') {
             <app-admin-defaults />
-          </div>
+          }
         </div>
       </div>
     </div>
@@ -109,6 +120,10 @@ function resolveTab(raw: string | null): AdminModelsTab | null {
       margin-bottom: 16px;
       border-bottom: 1px solid var(--border-color);
     }
+    @media (max-width: 576px) {
+      .admin-page { padding: 16px; }
+      .admin-models-tabs app-tab-nav-item { padding-inline: 12px; }
+    }
     .tab-panel {
       display: block;
     }
@@ -121,6 +136,7 @@ export class AdminModelsComponent implements OnInit {
   private readonly route = inject(ActivatedRoute);
 
   readonly tab = signal<AdminModelsTab>('providers');
+  readonly readiness = inject(ReadinessService).readiness;
 
   ngOnInit(): void {
     const initial = resolveTab(this.route.snapshot.queryParamMap.get('tab'));

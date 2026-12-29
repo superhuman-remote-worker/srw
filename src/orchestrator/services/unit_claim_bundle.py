@@ -35,10 +35,11 @@ import logging
 import os
 import time
 from dataclasses import dataclass
-from typing import Any, Awaitable, Callable
+from typing import Any, Awaitable, Callable, Mapping
 from uuid import UUID, NAMESPACE_URL, uuid5
 
 from fastapi import HTTPException
+from orchestrator.services import mcp_policy
 from orchestrator.schemas.agent_runtime import WorkspaceRecoveryReport
 from shared.workspace_recovery import (
     WorkspaceRecoveryCode,
@@ -66,6 +67,9 @@ from orchestrator.services.job_workspace_runtime import (
 )
 from orchestrator.services.job_workspace_restore_record import pending_notice_fields
 from orchestrator.services.job_workspace_wake import job_workspace_needs_wake
+from orchestrator.services.container_provisioner import (
+    WORKSPACE_RUNTIME_INCARNATION_KEY,
+)
 from orchestrator.services.model_availability import WHERE_SESSION, ModelUnavailable
 from orchestrator.services import stateless_claimant_attestation
 from orchestrator.services.session_class_policy import require_stateless_workspace
@@ -79,7 +83,9 @@ from orchestrator.services.stateless_workspace_upgrade import (
 )
 from orchestrator.services.vm_provisioner import vm_provisioner
 from orchestrator.services.workspace_tier_policy import LiteWorkspaceConfigError
+from shared.content_redaction import sanitize_text
 from shared.runtime.core.loader import canonical_config_name
+from shared.personal_memory import ENTRIES_CAPABILITY
 from shared.personal_memory import GRANT_KEY as PERSONAL_MEMORY_GRANT_KEY
 from shared.session_pending_memory import (
     SESSION_PENDING_MEMORY_KEY,
@@ -97,6 +103,7 @@ from shared.workspace_contract import (
     resolve_workspace_runtime,
     workspace_runtime_authority_digest,
 )
+from shared.worker_errors import WORKSPACE_UNAVAILABLE
 from shared.workspace_upgrade import (
     WORKSPACE_UPGRADE_SEED_CAPABILITY,
     WORKSPACE_UPGRADE_SEED_KEY,
@@ -494,6 +501,16 @@ async def _attest_recoverable_vm(owner: Any, *, dependencies: Any) -> Any:
         raise _WorkspaceRecoveryRefusal(exc.detail, exc.recovery_code) from exc
 
 
+def _require_memory_entries(
+    work: Mapping[str, Any], claimant_capabilities: frozenset[str]
+) -> None:
+    """Work with a memory waits for an executor that sends it as tool data
+    (``shared.personal_memory.ENTRIES_CAPABILITY``). 425 is "not yet": it
+    never spends the park budget, and a newer executor takes over."""
+    if work.get("memory_id") and ENTRIES_CAPABILITY not in claimant_capabilities:
+        raise HTTPException(425, "Claimant cannot carry an agent's memory")
+
+
 def parse_claimant_capabilities(raw: str | None) -> frozenset[str]:
     """The claimant's declared capabilities (comma-separated query value)."""
     return frozenset(item.strip() for item in (raw or "").split(",") if item.strip())
@@ -538,6 +555,16 @@ async def claim_bundle_for_unit(
             unit_id=unit_id, report=report, dependencies=dependencies
         )
         raise HTTPException(409, receipt.as_error_detail()) from None
+    except job_workspace_authority.StatelessWorkspaceUnavailable as exc:
+        # The code tells the worker that the workspace is the cause. When its
+        # last try ends with it, the Job is held for a Resume and nothing is
+        # deleted; without a cause the Job fails, and its container goes. Only
+        # a durable report can hold a stateless Job.
+        if not dependencies.completion_commands_enabled():
+            raise
+        raise HTTPException(
+            409, {"code": WORKSPACE_UNAVAILABLE, "message": exc.detail}
+        ) from None
 
 
 def _schedule_upgrade_container_ensure(
@@ -797,6 +824,11 @@ async def _assemble_claim_bundle(
         if initial_runtime_digest is None:
             if assigned_backend == "vm":
                 raise _WorkspaceRecoveryRefusal("Job workspace authority is not ready")
+            if get_container_context(job).get(WORKSPACE_RUNTIME_INCARNATION_KEY):
+                # Its Pod was over and was retired while the Job was queued.
+                raise job_workspace_authority.StatelessWorkspaceUnavailable(
+                    "Job workspace authority is not ready"
+                )
             raise HTTPException(
                 status_code=409,
                 detail="Job workspace authority is not ready",
@@ -828,6 +860,8 @@ async def _assemble_claim_bundle(
         # any stale copied/persisted host in this in-memory bundle only.
         workspace_owner = stateless_worker_workspace_owner(job)
         attested_job = dict(job)
+        # Only the claim handler supplies this fence, never the job context.
+        attested_job["_worker_job_lease"] = lease_token
         raw_context = job.get("context") or {}
         if isinstance(raw_context, str):
             try:
@@ -1013,10 +1047,7 @@ async def _assemble_claim_bundle(
                     "Stateless worker workspace authority unavailable",
                     WorkspaceRecoveryCode.REPLACEMENT_OBSERVED,
                 )
-            raise HTTPException(
-                status_code=409,
-                detail="Stateless worker workspace authority unavailable",
-            )
+            raise job_workspace_authority.StatelessWorkspaceUnavailable()
 
         # The Kubernetes objects are only half of the authority. Re-read the
         # job's assigned tier after slow credential/config assembly so a
@@ -1170,6 +1201,22 @@ async def _assemble_claim_bundle(
                     # Credential leases (connector drivers C2), in the claim
                     # transaction: only the claimant whose run_queue lease was
                     # just re-checked receives a lease token.
+                    _require_memory_entries(job, claimant_capabilities)
+                    if mcp_policy.needs_selection(job_start.datasources):
+                        if mcp_policy.CAPABILITY not in claimant_capabilities:
+                            # An executor of the version before, during a
+                            # roll-out. 425 is "not yet": it never spends the
+                            # park budget, and a newer executor takes over.
+                            raise HTTPException(
+                                425, "Claimant cannot follow an MCP tool selection"
+                            )
+                        mcp_policy.bind_selection(
+                            job_start.datasources,
+                            kind="job",
+                            execution=unit_id,
+                            agent=pod_name,
+                            claim=lease_token,
+                        )
                     await _deliver_claim_leases(
                         conn,
                         job_start.datasources,
@@ -1185,7 +1232,7 @@ async def _assemble_claim_bundle(
                 await _refuse_worker_start(
                     unit_id,
                     reason="connector_bind_refused",
-                    message=str(refused.cause)[:1000],
+                    message=sanitize_text(str(refused.cause), limit=1000),
                     lease_token=lease_token,
                     job=job,
                     attestation=initial_attestation,
@@ -1263,6 +1310,7 @@ async def _assemble_claim_bundle(
     # performs the same check before writing, but correctness cannot depend on
     # every producer having done so.
     require_stateless_workspace(thread)
+    _require_memory_entries(thread, claimant_capabilities)
     # C1: a row that still owes its upgrade copy answers 425 until it can be
     # served. 425 is a transient release (turn_executor.
     # _TRANSIENT_BUNDLE_STATUSES): it re-queues with a capped backoff and
@@ -1351,6 +1399,11 @@ async def _assemble_claim_bundle(
             raise HTTPException(
                 status_code=409, detail=unavailable.detail(where=WHERE_SESSION)
             ) from unavailable
+        except session_attach_payload.SessionAttachUnavailable as away:
+            # Not a refusal: a 409 would use up one of the session's tries.
+            raise HTTPException(
+                status_code=503, detail="Attach assembly unavailable"
+            ) from away
     if attach is None:
         # Generic by design — refusal reasons live in the server log only.
         raise HTTPException(status_code=409, detail="Attach assembly refused")
@@ -1474,6 +1527,21 @@ async def _assemble_claim_bundle(
                 if lease_still_current:
                     # Credential leases (C2), under the same thread row lock
                     # and claim stamp: the same token on every turn.
+                    if mcp_policy.needs_selection(attach.get("datasources")):
+                        if mcp_policy.CAPABILITY not in claimant_capabilities:
+                            # An executor of the version before, during a
+                            # roll-out. 425 is "not yet": it never spends the
+                            # park budget, and a newer executor takes over.
+                            raise HTTPException(
+                                425, "Claimant cannot follow an MCP tool selection"
+                            )
+                        mcp_policy.bind_selection(
+                            attach.get("datasources"),
+                            kind="thread",
+                            execution=unit_id,
+                            agent=pod_name,
+                            claim=lease_token,
+                        )
                     await _deliver_claim_leases(
                         conn,
                         attach.get("datasources"),

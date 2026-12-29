@@ -285,6 +285,27 @@ def test_does_not_mount_the_fleet_wide_key(gateway: dict) -> None:
     assert "ssh-privatekey" not in rendered
 
 
+@pytest.mark.parametrize("existing_vm_secret", ["", "custom-vm-key"])
+def test_vm_gateway_uses_the_same_fleet_secret_as_core(existing_vm_secret: str) -> None:
+    docs = _render(
+        *ENABLE,
+        "--set",
+        "vm.mode=same-cluster",
+        "--set",
+        "vm.lifecycleAuthSecretName=vm-lifecycle",
+        "--set",
+        f"secrets.existingVmSshKeySecret={existing_vm_secret}",
+    )
+    gateway = _one(docs, "Deployment", "-ssh-gateway")
+    core = _one(docs, "Deployment", "-orchestrator")
+    gateway_key = _volume(gateway, "vm-ssh-key")["secret"]
+    core_key = _volume(core, "vm-ssh-key")["secret"]
+    assert gateway_key["secretName"] == core_key["secretName"]
+    if existing_vm_secret:
+        assert gateway_key["secretName"] == existing_vm_secret
+    assert gateway_key["items"] == [{"key": "ssh-privatekey", "path": "ssh-privatekey"}]
+
+
 def test_secret_volumes_are_readable_by_the_non_root_user(gateway: dict) -> None:
     """Correction 1: 0400 on a root:root projected Secret is unreadable by
     uid 999 and crash-loops the pod. The repo answers this the same way in
@@ -467,7 +488,7 @@ def test_host_key_env_is_appended_after_the_existing_orchestrator_env(
     end leaves every pre-existing index where it was.
     """
     names = [entry["name"] for entry in _container(orchestrator, "orchestrator")["env"]]
-    assert names[-8:] == [
+    assert names[-11:] == [
         "SSH_GATEWAY_PUBLIC_HOST_KEYS",
         "SSH_GATEWAY_HOSTNAME",
         "WORKSPACE_BUILTIN_TEMPLATES",
@@ -476,6 +497,9 @@ def test_host_key_env_is_appended_after_the_existing_orchestrator_env(
         "WORKSPACE_NETWORK_TIERS",
         "WORKSPACE_NETWORK_DEFAULT",
         "WORKSPACE_STARTUP_GATE",
+        "UV_THREADPOOL_SIZE",
+        "STATELESS_CHAT_STALL_ALARM_S",
+        "STATELESS_SESSION_QUEUED_AGE_ALARM_S",
     ]
 
 
@@ -773,6 +797,32 @@ def test_cors_middleware_allows_the_service_worker_bypass_header(
     middleware = _one(default_docs, "Middleware", "cors")
     allow_headers = middleware["spec"]["headers"]["accessControlAllowHeaders"]
     assert "ngsw-bypass" in allow_headers
+
+
+def test_cors_middleware_allows_every_header_the_cockpit_sends(
+    default_docs: list[dict],
+) -> None:
+    """Traefik answers the preflight, so one header missing here and the browser
+    never sends the request: no start of a talk, no Canvas save, no new officer
+    where the API has a host of its own, which is the chart's default.
+    """
+    sources = Path(__file__).resolve().parents[1] / "cockpit" / "src" / "app"
+    name = r"(X-[A-Za-z-]+|If-[A-Za-z-]+|Idempotency-Key|ngsw-bypass)"
+    sent = {
+        found
+        for path in sources.rglob("*.ts")
+        if not path.name.endswith(".spec.ts")
+        for found in re.findall(
+            rf"""['"]{name}['"]\s*:|\.set\(\s*['"]{name}['"]|_HEADER = ['"]{name}['"]""",
+            path.read_text(encoding="utf-8"),
+        )
+        for found in found
+        if found
+    }
+    assert {"Idempotency-Key", "If-Match", "X-Admin-View-As", "X-CSRF"} <= sent
+    middleware = _one(default_docs, "Middleware", "cors")
+    allowed = middleware["spec"]["headers"]["accessControlAllowHeaders"]
+    assert sent - set(allowed) == set()
 
 
 def test_tcp_listener_is_off_by_default(docs: list[dict]) -> None:

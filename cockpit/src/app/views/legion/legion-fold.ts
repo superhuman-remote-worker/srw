@@ -10,7 +10,7 @@
  * 150 px for one, two or three dot rows; without, 72 / 96 / 120 px. Frames
  * stand 12 px apart. The component's stylesheet draws these same numbers.
  */
-import {centuryKey, type LegionCentury, type LegionUnit} from '../../core/models/legion.model';
+import {frameOfficers, centuryKey, type LegionCentury, type LegionUnit} from '../../core/models/legion.model';
 
 export const FRAME_WIDTH_PX = 148;
 /** The narrowest phone frame: five dot slots, 2 × 9 px padding, the border. */
@@ -122,10 +122,10 @@ export interface LegionFoldOptions {
 }
 
 /** The height of one frame with these rows. */
-export function frameHeight(officer: boolean, dotRows: number): number {
-  return (
-    FRAME_CHROME_PX + (officer ? OFFICER_ROW_PX : 0) + (dotRows > 0 ? DOTS_GAP_PX + dotRows * DOT_PITCH_PX : 0)
-  );
+export function frameHeight(officers: number, dotRows: number): number {
+  const officerRows = Math.ceil(officers / DOTS_PER_ROW);
+  const officerHeight = officerRows ? OFFICER_ROW_PX + (officerRows - 1) * DOT_PITCH_PX : 0;
+  return FRAME_CHROME_PX + officerHeight + (dotRows > 0 ? DOTS_GAP_PX + dotRows * DOT_PITCH_PX : 0);
 }
 
 /**
@@ -191,7 +191,7 @@ function arrange(
   const frames: LegionFrameView[] = placeCenturies(kept).map((century) => {
     const key = centuryKey(century);
     const dots = frameDots(century, dotRowCap);
-    const heightPx = frameHeight(century.officer !== null, dots.dotRows);
+    const heightPx = frameHeight(frameOfficers(century).length, dots.dotRows);
     const isWide = wide.has(key);
     return {key, century, ...dots, heightPx, column: place(heightPx, isWide), wide: isWide};
   });

@@ -10,7 +10,8 @@ work and records no resource dependency.
 The gates are the manifest path's: the installed-image and launch-envelope
 check, a ``$extends`` that contradicts ``config_name``, the authored-fragment
 write gates (credentials, runtime authority, tool vocabulary, roster shape)
-and the persona placeholder rule, plus the DB-expert prompt-key allowlist.
+and the persona placeholder rule, plus the DB-expert prompt-key allowlist and
+the check of a voice every saved Expert gets too.
 They run at admission so a bad definition is refused before any write; the
 snapshot re-runs the fragment gates inside the insert.
 """
@@ -62,10 +63,14 @@ def admit_inline_expert(
         validate_expert_prompt_source_or_422,
     )
     from orchestrator.services.config_overrides import validated_config_name
+    from orchestrator.services.live.voices import refuse_unusable_voice
     from orchestrator.services.manifest_execution_snapshot import (
         validate_srw_authored_fragment,
     )
-    from orchestrator.services.manifest_experts import refuse_contradicting_extends
+    from orchestrator.services.manifest_experts import (
+        refuse_contradicting_extends,
+        refuse_empty_todo_templates,
+    )
     from orchestrator.services.manifest_approved_images import approved_image_entry
     from orchestrator.services.manifest_runtime_ownership import (
         require_srw_launch_configuration,
@@ -105,6 +110,12 @@ def admit_inline_expert(
             raise HTTPException(
                 422, "SRW harness asset_name does not select installed assets."
             )
+    refuse_empty_todo_templates(
+        private.get("config"),
+        config_name=config_name,
+        asset_name=asset_name,
+        layers=private.get("layers", []),
+    )
     prompts = validate_expert_prompt_source_or_422(private.get("prompts") or {})
     row = srw_expert_row(
         {
@@ -119,6 +130,9 @@ def admit_inline_expert(
         expert_type=role,
     )
     row["harness_config_name"] = config_name
+    refuse_unusable_voice(
+        row["config"], row["prompts"], layers=row["harness_config_layers"]
+    )
     return row
 
 

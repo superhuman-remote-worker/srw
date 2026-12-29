@@ -513,7 +513,7 @@ async def codex_delete_credential(*, name: str) -> dict[str, str]:
             status_code=409,
             detail=(
                 "That account is not a Codex subscription. Disconnect it from "
-                "Settings → AI Subscriptions."
+                "Settings → Subscriptions."
             ),
         )
     try:

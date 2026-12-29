@@ -1,4 +1,7 @@
-"""Durable VM workspace recovery contracts against PostgreSQL 15."""
+"""Durable VM workspace recovery contracts against PostgreSQL.
+
+Runs on both majors the app database uses (``tests/_pg_majors.py``).
+"""
 
 from __future__ import annotations
 
@@ -17,6 +20,7 @@ from uuid import UUID, uuid4
 import asyncpg
 import pytest
 import pytest_asyncio
+from langgraph.checkpoint.postgres.base import BasePostgresSaver
 from testcontainers.community.postgres import PostgresContainer
 
 import shared.worker_queue as worker_queue
@@ -39,6 +43,7 @@ from shared.workspace_recovery import (
     WorkspaceRecoveryDisposition,
     workspace_recovery_enabled,
 )
+from tests._pg_majors import PG_IMAGES
 
 SCHEMA_FILE = (
     Path(__file__).resolve().parents[1]
@@ -94,8 +99,11 @@ def test_workspace_recovery_feature_flag_defaults_off(
     assert not workspace_recovery_enabled()
 
 
-@pytest.fixture(scope="module")
-def pg_dsn():
+@pytest.fixture(
+    scope="module",
+    params=("dsn",) if os.getenv("VM_RECOVERY_TEST_DSN") else PG_IMAGES,
+)
+def pg_dsn(request):
     dsn = os.getenv("VM_RECOVERY_TEST_DSN")
     if dsn:
         if "test" not in urlsplit(dsn).path.rsplit("/", 1)[-1].lower():
@@ -103,7 +111,7 @@ def pg_dsn():
         yield dsn
         return
     try:
-        with PostgresContainer("postgres:15") as postgres:
+        with PostgresContainer(request.param) as postgres:
             yield postgres.get_connection_url().replace(
                 "postgresql+psycopg2", "postgresql"
             )
@@ -222,59 +230,91 @@ async def insert_leased_job(
 
 
 async def insert_cleanup_owner_job(app_pg) -> UUID:
-    """A cleanup admission for a Job needs a live owner, even without a retry."""
+    """A cleanup admission for a Job needs an owner row that may be cleaned up."""
     job_id = uuid4()
     async with app_pg.acquire() as conn:
         await conn.execute(
             "INSERT INTO jobs (id, description, status, execution_lane) "
-            "VALUES ($1, 'cleanup owner', 'processing', 'stateless')",
+            "VALUES ($1, 'cleanup owner', 'completed', 'stateless')",
             job_id,
         )
     return job_id
 
 
-async def prepare_checkpoint_rows(
-    app_pg, job_id: UUID, *, checkpoint_count: int
-) -> None:
-    """Create the minimal LangGraph tables needed by checkpoint-prune races."""
+async def ensure_langgraph_checkpoint_schema(app_pg) -> None:
+    """Create LangGraph's own checkpoint tables, as the saver's ``setup()`` does.
 
+    Each migration runs as its own statement outside a transaction, because
+    the index migrations use ``CREATE INDEX CONCURRENTLY``. Every migration
+    re-runs on every call, on purpose (each is idempotent): that recreates a
+    table a test dropped, where ``setup()`` skips the versions
+    ``checkpoint_migrations`` already records.
+    """
+
+    migrations = BasePostgresSaver.MIGRATIONS
     async with app_pg.acquire() as conn:
-        await conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS checkpoints (
-                thread_id text NOT NULL,
-                checkpoint_ns text NOT NULL DEFAULT '',
-                checkpoint_id text NOT NULL,
-                PRIMARY KEY (thread_id, checkpoint_ns, checkpoint_id)
-            );
-            CREATE TABLE IF NOT EXISTS checkpoint_writes (
-                thread_id text NOT NULL,
-                checkpoint_ns text NOT NULL DEFAULT '',
-                checkpoint_id text NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS checkpoint_blobs (
-                thread_id text NOT NULL,
-                checkpoint_ns text NOT NULL DEFAULT '',
-                channel text NOT NULL,
-                version text NOT NULL
-            );
-            TRUNCATE checkpoint_writes, checkpoint_blobs, checkpoints;
-            """
+        for migration in migrations:
+            await conn.execute(migration)
+        await conn.executemany(
+            "INSERT INTO checkpoint_migrations (v) VALUES ($1) ON CONFLICT DO NOTHING",
+            [(version,) for version in range(len(migrations))],
+        )
+
+
+async def prepare_checkpoint_rows(
+    app_pg,
+    job_id: UUID,
+    *,
+    checkpoint_count: int,
+    blob_bytes: int = 16,
+    channels: tuple[str, ...] = ("state",),
+    truncate: bool = True,
+) -> None:
+    """Write checkpoint rows with LangGraph's columns into its own tables.
+
+    Checkpoint ``i`` gets one checkpoint row, one write row and one blob row
+    per channel, all at version ``f"{i:04d}"``. A saver cannot load these
+    rows: its ``aget_tuple`` needs the full checkpoint body.
+    """
+
+    await ensure_langgraph_checkpoint_schema(app_pg)
+    thread_id = str(job_id)
+    versions = [f"{index:04d}" for index in range(1, checkpoint_count + 1)]
+    async with app_pg.acquire() as conn:
+        if truncate:
+            await conn.execute(
+                "TRUNCATE checkpoint_writes, checkpoint_blobs, checkpoints"
+            )
+        await conn.executemany(
+            "INSERT INTO checkpoints "
+            "(thread_id, checkpoint_ns, checkpoint_id, type, checkpoint, metadata) "
+            "VALUES ($1, '', $2, 'json', $3::jsonb, '{}')",
+            [
+                (
+                    thread_id,
+                    version,
+                    json.dumps(
+                        {"channel_versions": {channel: version for channel in channels}}
+                    ),
+                )
+                for version in versions
+            ],
         )
         await conn.executemany(
-            "INSERT INTO checkpoints (thread_id,checkpoint_ns,checkpoint_id) "
-            "VALUES ($1,'',$2)",
-            [(str(job_id), f"{index:04d}") for index in range(1, checkpoint_count + 1)],
-        )
-        await conn.executemany(
-            "INSERT INTO checkpoint_writes (thread_id,checkpoint_ns,checkpoint_id) "
-            "VALUES ($1,'',$2)",
-            [(str(job_id), f"{index:04d}") for index in range(1, checkpoint_count + 1)],
+            "INSERT INTO checkpoint_writes "
+            "(thread_id, checkpoint_ns, checkpoint_id, task_id, idx, channel, type, "
+            "blob) VALUES ($1, '', $2, 't', 0, 'state', 'msgpack', $3)",
+            [(thread_id, version, b"\x00") for version in versions],
         )
         await conn.executemany(
             "INSERT INTO checkpoint_blobs "
-            "(thread_id,checkpoint_ns,channel,version) VALUES ($1,'','state',$2)",
-            [(str(job_id), f"{index:04d}") for index in range(1, checkpoint_count + 1)],
+            "(thread_id, checkpoint_ns, channel, version, type, blob) "
+            "VALUES ($1, '', $2, $3, 'msgpack', $4)",
+            [
+                (thread_id, channel, version, os.urandom(blob_bytes))
+                for version in versions
+                for channel in channels
+            ],
         )
 
 
@@ -2181,34 +2221,6 @@ async def test_terminal_checkpoint_prune_missing_table_uses_savepoint(
     admissions = await checkpoint_cleanup_admissions(app_pg, job_id)
     assert len(admissions) == 1
     assert admissions[0]["outcome"] == "completed"
-
-
-@pytest.mark.asyncio
-async def test_terminal_checkpoint_prune_batch_cap_rolls_back_and_retries(
-    app_pg, monkeypatch
-) -> None:
-    import orchestrator.database.postgres as postgres_module
-
-    monkeypatch.setenv("CHECKPOINTER_BACKEND", "postgres")
-    monkeypatch.setattr(postgres_module, "_CHECKPOINT_DELETE_BATCH", 2)
-    monkeypatch.setattr(postgres_module, "_CHECKPOINT_DELETE_MAX_BATCHES", 1)
-    job_id, _ = await insert_leased_job(app_pg)
-    await prepare_checkpoint_rows(app_pg, job_id, checkpoint_count=3)
-    db = postgres_db(app_pg)
-
-    assert await db.delete_checkpoint_thread(str(job_id)) == 0
-    assert await checkpoint_row_counts(app_pg, job_id) == (3, 3, 3)
-    admissions = await checkpoint_cleanup_admissions(app_pg, job_id)
-    assert len(admissions) == 1
-    assert admissions[0]["completed_at"] is None
-
-    monkeypatch.setattr(postgres_module, "_CHECKPOINT_DELETE_MAX_BATCHES", 2)
-    assert await db.delete_checkpoint_thread(str(job_id)) == 9
-    assert await checkpoint_row_counts(app_pg, job_id) == (0, 0, 0)
-    replayed = await checkpoint_cleanup_admissions(app_pg, job_id)
-    assert len(replayed) == 1
-    assert replayed[0]["id"] == admissions[0]["id"]
-    assert replayed[0]["outcome"] == "completed"
 
 
 def recovery_guest_network(challenge: str = "fresh-challenge") -> dict:

@@ -9,7 +9,6 @@ Covers section 10 of persistent_agent_tests.md:
   10.6  read_note()
   10.7  list_notes()
   10.8  update_note()
-  10.9  get_related()
   10.10 get_contradictions()
   10.11 get_provenance()
   10.12 get_unanswered()
@@ -644,6 +643,29 @@ class TestUpdateNote:
         mock_db.execute_query.return_value = []
         assert kg.update_note("proj-1", "nonexistent") is False
 
+    def test_retitle_and_retype_keep_the_same_node(self):
+        kg, db = _make_kg()
+        db.execute_query.return_value = [{"n.id": "soup"}]
+        assert kg.update_note(
+            "garden", "soup", title="Bowl", note_type="plan", content="Add water."
+        )
+        query, fields = db.execute_write.call_args.args
+        assert "n.title = $title" in query and "n.type = $type" in query
+        assert fields["nid"] == "soup"
+        assert (fields["title"], fields["type"], fields["content"]) == (
+            "Bowl",
+            "plan",
+            "Add water.",
+        )
+
+    def test_delete_is_scoped_to_one_note_in_one_project(self):
+        kg, db = _make_kg()
+        kg.delete_note("garden", "soup")
+        db.execute_write.assert_called_once_with(
+            "MATCH (n:Note {project_id: $pid, id: $nid}) DETACH DELETE n",
+            {"pid": "garden", "nid": "soup"},
+        )
+
     def test_always_updates_modified(self):
         kg, mock_db = _make_kg()
         mock_db.execute_query.return_value = [{"n.id": "n1"}]
@@ -728,50 +750,6 @@ class TestUpdateNote:
         kg, mock_db = _make_kg()
         mock_db.execute_query.return_value = [{"n.id": "n1"}]
         assert kg.update_note("proj-1", "n1", content="x") is True
-
-
-# =============================================================================
-# 10.9: get_related()
-# =============================================================================
-
-
-class TestGetRelated:
-    """Tests for get_related() method."""
-
-    def test_caps_max_hops_at_3(self):
-        kg, mock_db = _make_kg()
-        mock_db.execute_query.return_value = []
-        kg.get_related("proj-1", "n1", max_hops=10)
-        query = mock_db.execute_query.call_args[0][0]
-        assert "*1..3" in query
-
-    def test_excludes_starting_note(self):
-        kg, mock_db = _make_kg()
-        mock_db.execute_query.return_value = []
-        kg.get_related("proj-1", "n1")
-        query = mock_db.execute_query.call_args[0][0]
-        assert "related.id <> $nid" in query
-
-    def test_returns_results(self):
-        kg, mock_db = _make_kg()
-        mock_db.execute_query.return_value = [
-            {
-                "id": "n2",
-                "title": "Note 2",
-                "type": "learning",
-                "status": "active",
-                "distance": 1,
-                "rel_types": ["SUPPORTS"],
-            }
-        ]
-        result = kg.get_related("proj-1", "n1")
-        assert len(result) == 1
-        assert result[0]["id"] == "n2"
-
-    def test_returns_empty_when_no_related(self):
-        kg, mock_db = _make_kg()
-        mock_db.execute_query.return_value = []
-        assert kg.get_related("proj-1", "n1") == []
 
 
 # =============================================================================

@@ -22,7 +22,7 @@ import json
 import logging
 import uuid as _uuid
 from datetime import datetime, timezone
-from typing import Annotated, Any, Dict, List, Optional
+from typing import Annotated, Any, Dict, List, Literal, Optional, Sequence
 
 from langchain_core.tools import InjectedToolCallId, tool
 
@@ -30,8 +30,11 @@ from shared.runtime.core.workspace_backend import WorkspaceUnavailableError
 from agent.core.bound_tools import binds_todo_tool
 from agent.managers.todo import todo_headline
 from agent.tools.context import ToolContext
+from agent.tools.core.completion_items import Checks, Evidence, checks_line
 from agent.tools.core.todo import close_last_pending_todo
 
+from shared.declared_outcomes import OUTCOME_KEY, declared_outcomes
+from shared.task_status import TASK_COULD_NOT_DO, TASK_DONE, TASK_STATUS_KEY
 from shared.tool_catalog.definitions import (
     JOB_TOOLS_METADATA as JOB_TOOLS_METADATA,
 )
@@ -46,33 +49,68 @@ logger = logging.getLogger(__name__)
 # DB round-trip. Re-seeded on resume by agent-side hydration.
 _final_phase_data: Dict[str, Dict[str, Any]] = {}
 
+#: Where the tool built for declared outcomes names them (``BaseTool.metadata``).
+OUTCOMES_METADATA_KEY = "completion_outcomes"
+
 # Jobs that already received their one corrective refusal for a listed
-# deliverable that does not exist. Only jobs without ``todo_complete`` get
-# that refusal; their next call is accepted with the problem recorded.
-_missing_deliverable_refused: set = set()
+# deliverable that is missing or empty; their next call is accepted with the
+# problem recorded. Process memory on purpose: a restart in between costs at
+# most one more refusal per process, never a completion.
+_deliverable_problem_refused: set = set()
+
+# The arguments both descriptions of ``job_complete`` share.
+_JOB_COMPLETE_SHARED_ARGS = """\
+    task_status: "done" (default), or "could_not_do" when the task could not be
+        done. The summary then says what stopped you.
+    confidence: Your own estimate that the task is done (0.0-1.0, default 1.0).
+        0.5 or less means you are not sure it is done.
+        A high value has no effect.
+    notes: Optional notes about limitations, edge cases, or recommendations
+    evidence: Optional files that show the result, of any type (screenshots,
+        test output, a recording), as workspace paths with a short label.
+        Files left in `evidence/` are collected automatically, listed or not.
+        Evidence is for the reviewer and is not exported to the user's cloud
+        folder; `deliverables` are.
+    checks: Optional list of what you checked (up to 30), each passed, failed
+        or not_checked, with the evidence files that show it. Include what you
+        could not check, as not_checked."""
+
+# The description of ``job_complete`` for a job that plans in phases.
+JOB_COMPLETE_DESCRIPTION = f"""Signal that the job is complete and ready for human review.
+
+This tool marks the current strategic phase as "final". The job will
+complete after all remaining strategic todos are done. When the todo
+you are working on is the only one still pending, this call completes
+it and the job finishes; no `todo_complete` is needed.
+
+IMPORTANT: This tool can only be called during a strategic phase.
+If called from tactical phase, it will be rejected.
+
+Args:
+    summary: Brief description of what was accomplished across all phases (2-5 sentences)
+    deliverables: List of ALL output files created during the job, as workspace
+        paths. List only files that exist and are not empty; an empty list is
+        valid.
+{_JOB_COMPLETE_SHARED_ARGS}
+
+Returns:
+    Confirmation that phase is marked as final, or error if in tactical phase"""
 
 # The bound description of ``job_complete`` for a job whose tools do not
 # include ``todo_complete``: its one task is closed by this call, so the text
 # speaks of ending the job, not of phases or remaining to-dos. Set at bind
-# time (``apply_job_complete_description``); the docstring below stays the
-# description for every other job.
-JOB_COMPLETE_DESCRIPTION_WITHOUT_TODO_TOOL = """End the job and hand in its result.
+# time (``apply_job_complete_description``); every other job keeps
+# ``JOB_COMPLETE_DESCRIPTION``.
+JOB_COMPLETE_DESCRIPTION_WITHOUT_TODO_TOOL = f"""End the job and hand in its result.
 
 Call this when the task in the brief is done, or when it cannot be done (then
-say so in the summary). This call ends the job.
+set task_status and say why in the summary). This call ends the job.
 
 Args:
     summary: What was done, and anything that could not be done (2-5 sentences)
     deliverables: The files you created or changed, as workspace paths. List
-        only files that exist; an empty list is valid.
-    confidence: Your confidence that the task is done (0.0-1.0, default 1.0)
-    notes: Optional notes about limitations, edge cases, or recommendations
-    evidence: Optional declared evidence entries for supervision review.
-        Each entry: {"kind": "test_report"|"screenshot"|"change_summary",
-        "label": "<short label>", "media_type": "<MIME type>",
-        "source": "<workspace-relative committed file path>"}. The
-        orchestrator resolves each path at the completion commit and
-        publishes it in the job's bounded evidence manifest.
+        only files that exist and are not empty; an empty list is valid.
+{_JOB_COMPLETE_SHARED_ARGS}
 
 Returns:
     Confirmation that the job ends, or why the call was refused"""
@@ -161,45 +199,27 @@ def create_job_tools(context: ToolContext) -> List[Any]:
             logger.error(f"Failed to mark complete: {e}")
             return f"Error marking complete: {str(e)}"
 
-    @tool
-    async def job_complete(
+    async def _complete(
         summary: str,
         deliverables: List[str],
         confidence: float = 1.0,
         notes: Optional[str] = None,
-        evidence: Optional[List[Dict[str, str]]] = None,
-        tool_call_id: Annotated[Optional[str], InjectedToolCallId] = None,
+        evidence: Optional[List[Dict[str, Any]]] = None,
+        checks: Optional[List[Dict[str, Any]]] = None,
+        tool_call_id: Optional[str] = None,
+        outcome: Optional[str] = None,
+        task_status: str = TASK_DONE,
     ) -> str:
-        """Signal that the job is complete and ready for human review.
+        """What ``job_complete`` does, for every variant of the tool.
 
-        This tool marks the current strategic phase as "final". The job will
-        complete after all remaining strategic todos are done. When the todo
-        you are working on is the only one still pending, this call completes
-        it and the job finishes; no `todo_complete` is needed.
-
-        IMPORTANT: This tool can only be called during a strategic phase.
-        If called from tactical phase, it will be rejected.
-
-        Args:
-            summary: Brief description of what was accomplished across all phases (2-5 sentences)
-            deliverables: List of ALL output files created during the job
-            confidence: Overall confidence the job is truly complete (0.0-1.0, default 1.0)
-            notes: Optional notes about limitations, edge cases, or recommendations
-            evidence: Optional declared evidence entries for supervision review.
-                Each entry: {"kind": "test_report"|"screenshot"|"change_summary",
-                "label": "<short label>", "media_type": "<MIME type>",
-                "source": "<workspace-relative committed file path>"}. The
-                orchestrator resolves each path at the completion commit and
-                publishes it in the job's bounded evidence manifest.
-
-        Returns:
-            Confirmation that phase is marked as final, or error if in tactical phase
+        ``outcome`` is set only by the variant an expert with declared
+        outcomes gets (``shared.declared_outcomes``). ``task_status`` is kept
+        only when it says the task could not be done (``shared.task_status``).
         """
         try:
             # A job without todo_complete closes its one task with this call:
-            # its results never mention phases or todo_complete, and its
-            # deliverable check is relaxed (see below). Read from the loaded
-            # tool list, which is set before the model can call any tool.
+            # its results never mention phases or todo_complete. Read from the
+            # loaded tool list, which is set before the model can call any tool.
             todo_tool_bound = binds_todo_tool(
                 getattr(context, "_resolved_tool_names", None)
             )
@@ -252,6 +272,14 @@ def create_job_tools(context: ToolContext) -> List[Any]:
                 logger.info(
                     f"job_complete called again for job {context.job_id} - already marked as final"
                 )
+                # The same call, run again after a restart that lost its
+                # result: the journal gave back the decision without these two
+                # fields (it does not keep them), and this call still has them.
+                recorded = _final_phase_data[context.job_id]
+                if tool_call_id and recorded.get("tool_call_id") == tool_call_id:
+                    for key, value in (("evidence", evidence), ("checks", checks)):
+                        if value:
+                            recorded.setdefault(key, list(value))
                 # The decision is recorded, but the one todo that asked for it
                 # can still be pending: a restart between the decision's
                 # journal write and the next checkpoint restores exactly that
@@ -298,33 +326,35 @@ def create_job_tools(context: ToolContext) -> List[Any]:
             # knowledge-base/knowledge/issues/officer_blind_reads_and_worker_bureaucracy.md
             from agent.core.deliverables import (
                 KB_DELIVERABLE_PREFIX,
+                PR_DELIVERABLE_PREFIX,
                 resolve_workspace_deliverable,
             )
 
-            validation_warnings = []
+            validation_warnings: List[str] = []
+            # The warnings that refuse the call once: the file is not there,
+            # or nothing is in it.
+            refusable: List[str] = []
             found_paths: List[str] = []
-            missing_paths: List[str] = []
 
-            # Check that listed deliverables exist and are non-empty
+            # Check that listed deliverables exist and are not empty. How much
+            # a file must hold is the task's business: a one-line file can be
+            # the whole result.
             for deliverable in deliverables:
                 resolved, found = resolve_workspace_deliverable(workspace, deliverable)
-                if resolved and resolved.startswith(KB_DELIVERABLE_PREFIX):
-                    # Knowledge-note deliverable — verified server-side by the
-                    # orchestrator's gate, not against the workspace.
+                if resolved and resolved.startswith(
+                    (KB_DELIVERABLE_PREFIX, PR_DELIVERABLE_PREFIX)
+                ):
+                    # Knowledge note or pull request — verified server-side by
+                    # the orchestrator's gate, not against the workspace.
                     continue
                 if not found:
-                    missing_paths.append(deliverable)
-                    validation_warnings.append(
-                        f"Deliverable '{deliverable}' does not exist"
-                    )
+                    refusable.append(f"Deliverable '{deliverable}' does not exist")
+                    validation_warnings.append(refusable[-1])
                 else:
                     found_paths.append(resolved)
                     try:
                         content = workspace.read_file(resolved)
-                        if len(content.strip()) < 50:
-                            validation_warnings.append(
-                                f"Deliverable '{deliverable}' appears empty or trivial ({len(content)} bytes)"
-                            )
+                        size, empty = len(content), not content.strip()
                     except WorkspaceUnavailableError:
                         # Not a "bad deliverable" — the whole workspace is gone.
                         # Degrading it to a validation warning would report the
@@ -333,52 +363,48 @@ def create_job_tools(context: ToolContext) -> List[Any]:
                         raise
                     except Exception:
                         # A binary deliverable (a SQLite database, an image, a
-                        # PDF) is not text: read_file cannot decode it, which
-                        # used to refuse a correct seal as "could not be read"
-                        # and leave the model two bad exits — a sub-0.5
-                        # confidence or a blocking message to a human (bench
-                        # run srw-claude-eff-02, M3 output/shop.db, 2026-11-04).
-                        # Its byte size answers the same "exists and is not
-                        # trivial" question.
+                        # PDF) is not text: read_file cannot decode it. Its
+                        # byte size answers the same "exists and is not
+                        # empty" question (bench run srw-claude-eff-02, M3
+                        # output/shop.db, 2026-11-04).
                         try:
                             size = workspace.get_size(resolved)
                         except WorkspaceUnavailableError:
                             raise
                         except Exception:
                             size = None
-                        if size is None:
-                            validation_warnings.append(
-                                f"Deliverable '{deliverable}' could not be read"
-                            )
-                        elif size < 50:
-                            validation_warnings.append(
-                                f"Deliverable '{deliverable}' appears empty or trivial ({size} bytes)"
-                            )
+                        empty = size == 0
+                    if size is None:
+                        # Our check failed, not the file: recorded, not refused.
+                        validation_warnings.append(
+                            f"Deliverable '{deliverable}' could not be read"
+                        )
+                    elif empty:
+                        refusable.append(f"Deliverable '{deliverable}' is empty")
+                        validation_warnings.append(refusable[-1])
 
-            if todo_tool_bound:
-                # Reject high confidence with validation warnings
-                if validation_warnings and confidence > 0.5:
-                    warning_list = "\n".join(f"  - {w}" for w in validation_warnings)
-                    return (
-                        f"ERROR: Cannot accept confidence {confidence:.0%} with deliverable issues:\n"
-                        f"{warning_list}\n\n"
-                        "Either fix the deliverables, or lower confidence below 0.5 to acknowledge "
-                        "the issues. Re-call job_complete after addressing these problems."
-                    )
-            elif missing_paths and context.job_id not in _missing_deliverable_refused:
-                # A job without todo_complete is not refused over a short
-                # file; its result may live elsewhere than in a file. A path
-                # that does not exist is refused once per job, so the model
-                # can correct the list; the next call is accepted and the
-                # problem recorded with the decision.
-                _missing_deliverable_refused.add(context.job_id)
-                missing_list = "\n".join(f"  - {p}" for p in missing_paths)
+            if refusable and context.job_id not in _deliverable_problem_refused:
+                # Refused once per job, whatever the confidence: a number that
+                # buys a missing file through teaches agents to type it. The
+                # next call is accepted and the problem travels with the
+                # decision, so a completion is never lost over its file list.
+                _deliverable_problem_refused.add(context.job_id)
+                problems = "\n".join(f"  - {p}" for p in refusable)
                 return (
-                    "ERROR: These listed deliverables do not exist in the "
-                    f"workspace:\n{missing_list}\n\n"
-                    "List only files that exist; an empty list is valid. "
-                    "Re-call job_complete with the corrected list."
+                    "ERROR: The job is NOT marked as complete, because of these "
+                    f"listed deliverables:\n{problems}\n\n"
+                    "Write the file, or correct the list: list only files that "
+                    "exist and are not empty; an empty list is valid. If a file "
+                    "could not be produced, leave it out and say so in the "
+                    "summary; do not write one only to have something to list. "
+                    "Then call job_complete again."
                 )
+
+            if task_status == TASK_COULD_NOT_DO:
+                # The number means "how sure the task is done". A model that
+                # leaves the default must not hand in a task it could not do
+                # with 100% beside it.
+                confidence = 0.0
 
             # Delivery: Markdown deliverables get footnote definitions for the
             # citation handles they use, and the report states which citations
@@ -400,18 +426,22 @@ def create_job_tools(context: ToolContext) -> List[Any]:
             }
             if notes:
                 final_data["notes"] = notes
+            if outcome is not None:
+                final_data[OUTCOME_KEY] = outcome
+            if task_status == TASK_COULD_NOT_DO:
+                final_data[TASK_STATUS_KEY] = TASK_COULD_NOT_DO
             if citation_delivery and citation_delivery["citations"]["total"]:
                 final_data["citations"] = citation_delivery["citations"]
             # E4: declared evidence rides the freeze into the completion
             # contract; the ORCHESTRATOR resolves/pins/measures each entry —
             # nothing here is trusted beyond being a declaration.
+            # Both lists were shaped and bounded when the arguments were
+            # validated (completion_items).
             if evidence:
-                final_data["evidence"] = [
-                    dict(entry) for entry in evidence if isinstance(entry, dict)
-                ][:20]
-            # A job without todo_complete was not refused over these: they
-            # travel with the decision into the completion report instead.
-            if validation_warnings and not todo_tool_bound:
+                final_data["evidence"] = list(evidence)
+            if checks:
+                final_data["checks"] = list(checks)
+            if validation_warnings:
                 final_data["deliverable_warnings"] = list(validation_warnings)
 
             # Journal-before-observe: the decision must be durable BEFORE the
@@ -422,6 +452,12 @@ def create_job_tools(context: ToolContext) -> List[Any]:
             if client is not None:
                 from agent.api.orchestrator_client import CompletionDecisionError
 
+                # The outcome is sent only when the expert declares outcomes,
+                # the task status only when the task could not be done, so
+                # every other job's journal call is what it always was.
+                outcome_fields = {OUTCOME_KEY: outcome} if outcome is not None else {}
+                if TASK_STATUS_KEY in final_data:
+                    outcome_fields[TASK_STATUS_KEY] = final_data[TASK_STATUS_KEY]
                 try:
                     journal = await client.record_completion_decision(
                         job_id=context.job_id,
@@ -430,6 +466,7 @@ def create_job_tools(context: ToolContext) -> List[Any]:
                         deliverables=deliverables,
                         confidence=confidence,
                         notes=notes,
+                        **outcome_fields,
                     )
                     if journal.get("replay"):
                         logger.info(
@@ -474,20 +511,24 @@ def create_job_tools(context: ToolContext) -> List[Any]:
                 )
                 pending_count = len(context.todo_manager.list_pending())
 
-            citation_line = _citation_delivery_line(citation_delivery)
-            if not todo_tool_bound:
-                warning_line = ""
-                if validation_warnings:
-                    warning_line = (
-                        "\nDeliverable warnings (recorded in the completion "
-                        "report):\n"
-                        + "\n".join(f"  - {w}" for w in validation_warnings)
-                    )
-                details = (
-                    f"Summary: {summary}\n"
-                    f"Deliverables: {len(deliverables)} files\n"
-                    f"Confidence: {confidence:.0%}" + citation_line + warning_line
+            details = (
+                f"Summary: {summary}\n"
+                f"Deliverables: {len(deliverables)} files\n"
+                f"Confidence: {confidence:.0%}"
+            )
+            if checks:
+                details += f"\n{checks_line(checks)}"
+            details += _citation_delivery_line(citation_delivery)
+            if outcome is not None:
+                details += f"\nOutcome: {outcome}"
+            if task_status == TASK_COULD_NOT_DO:
+                details += "\nTask status: could not be done"
+            if validation_warnings:
+                details += (
+                    "\nDeliverable warnings (recorded in the completion report):\n"
+                    + "\n".join(f"  - {w}" for w in validation_warnings)
                 )
+            if not todo_tool_bound:
                 if pending_count == 0:
                     return f"Job marked as complete. It ends now.\n\n{details}"
                 return (
@@ -497,26 +538,19 @@ def create_job_tools(context: ToolContext) -> List[Any]:
             if pending_count == 0 and closed is not None:
                 return (
                     f"Phase marked as final. Completed the last todo "
-                    f"({todo_headline(closed.content)}) - job will complete now.\n\n"
-                    f"Summary: {summary}\n"
-                    f"Deliverables: {len(deliverables)} files\n"
-                    f"Confidence: {confidence:.0%}" + citation_line
+                    f"({todo_headline(closed.content)}) - job will complete now."
+                    f"\n\n{details}"
                 )
             if pending_count == 0:
                 return (
-                    "Phase marked as final. No remaining todos - job will complete now.\n\n"
-                    f"Summary: {summary}\n"
-                    f"Deliverables: {len(deliverables)} files\n"
-                    f"Confidence: {confidence:.0%}" + citation_line
+                    "Phase marked as final. No remaining todos - job will "
+                    f"complete now.\n\n{details}"
                 )
-            else:
-                return (
-                    f"Phase marked as final. Complete your {pending_count} remaining todo(s) to finish the job.\n\n"
-                    f"Summary: {summary}\n"
-                    f"Deliverables: {len(deliverables)} files\n"
-                    f"Confidence: {confidence:.0%}" + citation_line + "\n\n"
-                    "Once all todos are complete, the job will be frozen for human review."
-                )
+            return (
+                f"Phase marked as final. Complete your {pending_count} remaining "
+                f"todo(s) to finish the job.\n\n{details}\n\n"
+                "Once all todos are complete, the job will be frozen for human review."
+            )
 
         except WorkspaceUnavailableError:
             # A dead workspace is a LIFECYCLE signal, not a tool error. Swallowing
@@ -530,7 +564,102 @@ def create_job_tools(context: ToolContext) -> List[Any]:
             logger.error(f"Failed to mark job as final: {e}")
             return f"Error marking job as final: {str(e)}"
 
+    @tool("job_complete", description=JOB_COMPLETE_DESCRIPTION)
+    async def job_complete(
+        summary: str,
+        deliverables: List[str],
+        task_status: Literal["done", "could_not_do"] = "done",
+        confidence: float = 1.0,
+        notes: Optional[str] = None,
+        evidence: Evidence = None,
+        checks: Checks = None,
+        tool_call_id: Annotated[Optional[str], InjectedToolCallId] = None,
+    ) -> str:
+        return await _complete(
+            summary,
+            deliverables,
+            confidence,
+            notes,
+            evidence,
+            checks,
+            tool_call_id,
+            task_status=task_status,
+        )
+
+    outcomes = declared_outcomes(getattr(context, "config", None))
+    if outcomes:
+        job_complete = _job_complete_with_outcome(job_complete, _complete, outcomes)
+
     return [mark_complete, job_complete]
+
+
+def _outcome_argument_line(outcomes: Sequence[str]) -> str:
+    """The ``Args`` line that tells the model which outcomes exist."""
+    return (
+        "    outcome: The result of this job. Required. One of: "
+        + ", ".join(outcomes)
+        + "."
+    )
+
+
+def with_outcome_argument(description: str, outcomes: Sequence[str]) -> str:
+    """``description`` with the outcome's line added to its ``Args`` block.
+
+    The line goes before ``Returns:`` so it reads as one more argument; a
+    description without that heading gets it at the end.
+    """
+    line = _outcome_argument_line(outcomes)
+    marker = "\n\nReturns:"
+    if marker in description:
+        head, tail = description.split(marker, 1)
+        return f"{head}\n{line}{marker}{tail}"
+    return f"{description}\n\n{line.strip()}"
+
+
+def _job_complete_with_outcome(
+    plain: Any, complete: Any, outcomes: Sequence[str]
+) -> Any:
+    """``job_complete`` for a job whose expert declares outcomes.
+
+    The same tool with one more required argument, ``outcome``, whose values
+    are exactly the declared ones. Its description is the plain tool's with
+    the argument's line added, and it names the outcomes in its metadata so
+    the bind-time description for a job without ``todo_complete`` can add the
+    same line (``job_complete_description``).
+    """
+    outcome_type = Literal[tuple(outcomes)]  # type: ignore[valid-type]
+
+    @tool(
+        "job_complete", description=with_outcome_argument(plain.description, outcomes)
+    )
+    async def job_complete(
+        summary: str,
+        deliverables: List[str],
+        outcome: outcome_type,  # type: ignore[valid-type]
+        task_status: Literal["done", "could_not_do"] = "done",
+        confidence: float = 1.0,
+        notes: Optional[str] = None,
+        evidence: Evidence = None,
+        checks: Checks = None,
+        tool_call_id: Annotated[Optional[str], InjectedToolCallId] = None,
+    ) -> str:
+        return await complete(
+            summary,
+            deliverables,
+            confidence,
+            notes,
+            evidence,
+            checks,
+            tool_call_id,
+            outcome=outcome,
+            task_status=task_status,
+        )
+
+    job_complete.metadata = {
+        **(job_complete.metadata or {}),
+        OUTCOMES_METADATA_KEY: list(outcomes),
+    }
+    return job_complete
 
 
 async def _deliver_citations(
@@ -581,15 +710,23 @@ def _citation_delivery_line(delivery: Optional[Dict[str, Any]]) -> str:
     return line
 
 
-def job_complete_description(loaded_tool_names: Any) -> Optional[str]:
+def job_complete_description(
+    loaded_tool_names: Any, outcomes: Sequence[str] = ()
+) -> Optional[str]:
     """The bound description ``job_complete`` needs, or None to keep its own.
 
     A job whose loaded tools do not include ``todo_complete`` gets
     :data:`JOB_COMPLETE_DESCRIPTION_WITHOUT_TODO_TOOL`; every other job keeps
-    the docstring (None).
+    the description the tool was built with (None). ``outcomes`` are the
+    outcomes the bound tool was built with (its metadata): the replacement
+    text gets the same argument line the tool's own description has.
     """
     if binds_todo_tool(loaded_tool_names):
         return None
+    if outcomes:
+        return with_outcome_argument(
+            JOB_COMPLETE_DESCRIPTION_WITHOUT_TODO_TOOL, outcomes
+        )
     return JOB_COMPLETE_DESCRIPTION_WITHOUT_TODO_TOOL
 
 
@@ -620,7 +757,11 @@ def clear_final_phase_data(job_id: str) -> None:
         logger.debug(f"Cleared final phase data for job {job_id}")
 
 
-def seed_final_phase_data(job_id: str, decision: Dict[str, Any]) -> None:
+def seed_final_phase_data(
+    job_id: str,
+    decision: Dict[str, Any],
+    checkpointed: Optional[Dict[str, Any]] = None,
+) -> None:
     """Re-seed the process cache from the durable record (resume hydration).
 
     Called by the agent's resume path after fetching the journaled decision
@@ -628,11 +769,24 @@ def seed_final_phase_data(job_id: str, decision: Dict[str, Any]) -> None:
     decision instead of treating "I decided" as "no decision was made". Never
     called on feedback resumes — those demand new work and void the decision.
 
+    The journal keeps only some fields: the evidence, the checks, the citation
+    report and the deliverable warnings exist only in the graph's checkpoint.
+    The cache wins over the checkpoint at finalization, so what the journal
+    leaves out is filled in here from the checkpointed copy of the same call.
+
     Args:
         job_id: The job ID to seed
         decision: The journaled decision record
+        checkpointed: The checkpoint's ``completion_decision``, if any
     """
-    _final_phase_data[job_id] = dict(decision)
+    seeded = dict(decision)
+    if (
+        isinstance(checkpointed, dict)
+        and checkpointed.get("tool_call_id")
+        and checkpointed["tool_call_id"] == decision.get("tool_call_id")
+    ):
+        seeded = {**checkpointed, **seeded}
+    _final_phase_data[job_id] = seeded
     logger.info(
         f"Hydrated completion decision for job {job_id} from the durable "
         f"record (tool_call_id={decision.get('tool_call_id')}, "

@@ -107,8 +107,7 @@ def forwarding_decisions(
     A row whose driver does not let it reach an agent here is left out: its
     deployment gate is off, it is delivered by a mount or a copy instead of
     an entry, or it is a retired stdio MCP server. A driver that allows only
-    so many connectors per execution (email: one, because the agent keys
-    connections by type) keeps the first ones. A stored type no driver
+    so many connectors per execution keeps the first ones. A stored type no driver
     serves is forwarded as stored. The row is returned as given: the
     read-only copy is :func:`forwarded_datasources`'.
     """
@@ -219,11 +218,14 @@ def build_datasource_tool_override(
     # (they previously disagreed on read-write managed connectors). Email is
     # tier-keyed inside the shared map (EMAIL_TIER_TOOLS keyed by
     # config.access, clamped by project_read_only). The categories come from
-    # the rows the agent actually receives, so a second mailbox the payload
-    # leaves out cannot raise the email tier of the one it forwards, and a
+    # the rows the agent actually receives, and a
     # creator's read-only tag clamps them as it clamps the payload.
     forwarded = forwarded_datasources(datasources, dependencies=dependencies)
-    tools_override.update(datasource_tool_categories(forwarded))
+    from shared.datasource_policy import narrow_mail_tools
+
+    tools_override.update(
+        narrow_mail_tools(datasource_tool_categories(forwarded), tools_override)
+    )
     override["tools"] = tools_override
     return override
 

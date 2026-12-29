@@ -20,6 +20,7 @@ from orchestrator.services.connector_drivers.kb import KnowledgeBaseDriver
 from orchestrator.services.connector_drivers.mail import EmailDriver
 from orchestrator.services.connector_drivers.manifest import EnvDriver, FilesDriver
 from orchestrator.services.connector_drivers.mcp_client import McpDriver
+from orchestrator.services.connector_drivers.memory import MemoryDriver
 from orchestrator.services.connector_drivers.repository import RepositoryDriver
 from orchestrator.services.connector_drivers.ssh_key import SshKeyDriver
 from shared.connectors.builtin import BUILTIN_SPECS, MCP_REMOTE_SPEC
@@ -45,6 +46,7 @@ def drivers() -> tuple[DatasourceDriver | ManifestDeliveryDriver, ...]:
             CloudFolderDriver(),
             CloudOutboxDriver(),
             CloudFolderCheckoutDriver(),
+            MemoryDriver(),
         )
     }
     stored = [spec for spec in BUILTIN_SPECS if spec.legacy_type]

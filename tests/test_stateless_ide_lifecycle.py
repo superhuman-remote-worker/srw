@@ -662,6 +662,40 @@ async def test_thread_ide_status_of_a_woken_session_whose_restore_is_not_armed_i
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("shape", ["woken_not_armed", "woken_armed", "woken_cleared"])
+@pytest.mark.parametrize(
+    ("found", "code"),
+    [
+        ({}, "volume_missing"),
+        (
+            {"other_claim_uid": "66666666-6666-4666-8666-666666666666"},
+            "volume_replaced",
+        ),
+    ],
+)
+async def test_thread_ide_status_of_a_session_whose_storage_is_gone_says_so(
+    session_ide, shape, found, code
+):
+    released_pod = _session("ready")["metadata"]["workspace_container"][
+        "_runtime_incarnation"
+    ]
+    thread = _session(shape)
+    thread["metadata"]["workspace_container"]["restore_volume_missing"] = {
+        "replaces_uid": released_pod,
+        **found,
+    }
+
+    # Nothing is being restored: the wake waits until a person looks.
+    assert await _ide_status(session_ide, thread) == {
+        "status": "unavailable",
+        "code_server_url": None,
+        "code": code,
+        "gitea_url": None,
+    }
+    session_ide.read_pod.assert_not_called()
+
+
+@pytest.mark.asyncio
 async def test_thread_ide_status_of_a_first_creation_is_unchanged(session_ide):
     answer = await _ide_status(session_ide, _session("first_creation"))
 

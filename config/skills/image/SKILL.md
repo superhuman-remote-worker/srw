@@ -32,7 +32,7 @@ not looked at. References and helpers are in `skills/image/`.
 {% else %}
 2. **No image model is pinned here** (`generate_image` is missing). Use one
    of the ways below, or tell the user that an admin can pin one under
-   Admin → Models → Defaults → Image generation.
+   Settings → Models → Defaults → Image generation.
 {% endif %}
 3. **An API key the user attached** (a connector with `OPENAI_API_KEY`,
    `GEMINI_API_KEY`, …):

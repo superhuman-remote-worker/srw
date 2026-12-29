@@ -10,25 +10,43 @@ defaults and the system continues without workspace delivery.
 
 import asyncio
 import base64
-import binascii
 import logging
 import os
 import re
 import secrets
 import shlex
 import tempfile
-from pathlib import Path
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Optional
 from urllib.parse import quote, unquote, urlparse
 from uuid import UUID
 
 import httpx
 
+from shared.commit_turns import CommitTurns
 from shared.repo_path_safety import REPO_NAME_RE, check_repo_path_shape
+from shared.runtime.services.forge import (
+    BlobRead,
+    FileRead,
+    FilesCommit,
+    commit_page,
+    file_content,
+    stream_file_json,
+)
 
 logger = logging.getLogger(__name__)
+
+#: How long somebody who deletes a job waits for Git to say anything.
+_ANSWER_SECONDS = 5.0
+#: What :meth:`GiteaClient.cannot_delete_repo` says.
+GIT_IS_AWAY = "away"
+GIT_REFUSES = "refuses"
+
+#: For a copy that holds one file at a time and passes the bytes straight on,
+#: where a smaller bound would leave a deliverable behind.
+MAX_FILE_COPY_BYTES = 128 * 1024 * 1024
 
 
 class GiteaPathError(ValueError):
@@ -134,6 +152,12 @@ def repository_owner_name() -> str:
     return os.environ.get("GITEA_ADMIN_USER", "srw")
 
 
+#: The largest file read into the orchestrator's memory in one piece unless its
+#: caller asks for more, and the most file content one commit is built from. The
+#: process has 2 GiB for everything it does, and a read or a commit holds several
+#: copies. Above it the read fails, which every caller reports.
+MAX_FILE_READ_BYTES = 100 * 1024 * 1024
+
 _SCP_REMOTE_RE = re.compile(
     r"^[A-Za-z0-9_][A-Za-z0-9._-]*@(?P<host>[^:/]+):(?P<path>.+)$"
 )
@@ -225,23 +249,6 @@ def repo_web_url(repo_name: Optional[str]) -> Optional[str]:
 
 
 @dataclass(frozen=True)
-class FileRead:
-    """One file read from a repository, with what the forge said about it.
-
-    ``status`` is ``found``, ``missing`` (the forge answered 404),
-    ``unreadable`` (not a file, or not UTF-8 text) or ``unavailable`` (no
-    answer, a timeout, any other status). The existing read helpers return
-    None for all four; personal memory must tell them apart, because a
-    missing file with a non-empty mirror is "unavailable", never "empty".
-    """
-
-    status: str
-    text: str = ""
-    blob_sha: Optional[str] = None
-    last_commit_sha: Optional[str] = None
-
-
-@dataclass(frozen=True)
 class FileCommit:
     """The outcome of one commit of one file.
 
@@ -255,6 +262,10 @@ class FileCommit:
     commit_sha: Optional[str] = None
     blob_sha: Optional[str] = None
     detail: str = ""
+
+
+#: How long a commit waits for the others of this process on its branch.
+_TURN_PATIENCE = 5.0
 
 
 class GiteaClient:
@@ -298,6 +309,8 @@ class GiteaClient:
         self._password = os.environ.get("GITEA_ADMIN_PASSWORD", "")
         self._initialized = False
         self._client: Optional[httpx.AsyncClient] = None
+        # Commits to one branch go one after the other (shared.commit_turns).
+        self._turns = CommitTurns()
 
     @property
     def is_configured(self) -> bool:
@@ -634,6 +647,52 @@ class GiteaClient:
         except (TypeError, ValueError):
             pass
         return "conflict"
+
+    async def cannot_delete_repo(
+        self, name: str, *, intent_marker: str | None = None
+    ) -> str | None:
+        """What a delete of this repository would fail on now. It only asks.
+
+        None: nothing, also when there is no such repository. ``GIT_IS_AWAY``: nobody
+        answers in time, or Git has an error of its own. ``GIT_REFUSES``: that does not
+        pass by itself, an administrator has to do something. The log says what it is.
+
+        ``intent_marker``: the one that :meth:`delete_repo` would be called with.
+        """
+        if not self._url or not self._password:
+            logger.warning("Git is not set up, so repository %s stays", name)
+            return GIT_REFUSES
+        try:
+            async with asyncio.timeout(_ANSWER_SECONDS):
+                ready = self._initialized or await self.ensure_initialized()
+                url = self._repo_api_url(name)
+                status = (await self._get_client().get(url)).status_code
+                changed = (
+                    status == 200
+                    and intent_marker is not None
+                    and await self.repository_creation_intent_status(
+                        name, intent_marker=intent_marker
+                    )
+                    == "conflict"
+                )
+        except (TimeoutError, httpx.HTTPError) as exc:
+            logger.warning(
+                "Git did not answer for repository %s: %s", name, type(exc).__name__
+            )
+            return GIT_IS_AWAY
+        if changed:
+            logger.warning(
+                "Repository %s cannot be deleted: its description in Git is not the "
+                "one that SRW gave it",
+                name,
+            )
+            return GIT_REFUSES
+        if status in (200, 404) and ready:
+            return None
+        logger.warning("Git answered %s for repository %s", status, name)
+        # A redirect: the repository has another name or owner now.
+        refused = status in (401, 403) or 300 <= status < 400
+        return GIT_REFUSES if refused else GIT_IS_AWAY
 
     async def create_repo(self, name: str, *, intent_marker: str) -> Optional[str]:
         """Create or exactly re-adopt one durable creation intent.
@@ -1081,6 +1140,70 @@ class GiteaClient:
             logger.warning(f"Failed to write {file_path} to {repo_name}: {e}")
             return False
 
+    def _turn(self, repo_name: str, branch: str, patience: float = _TURN_PATIENCE):
+        """This process's place in the line for a branch. Without it the call
+        goes ahead all the same: the forge judges every commit anyway."""
+        return self._turns.take(f"{repo_name}@{branch}", patience=patience)
+
+    async def commit_files(
+        self,
+        repo_name: str,
+        branch: str,
+        files: list[dict],
+        message: str,
+    ) -> FilesCommit:
+        """Commit files together, each with the version it replaces.
+
+        Give raw bytes in content or a base64 string in content_b64.
+        Each file has a path, an optional sha and the
+        operation ``create``, ``update`` or ``delete``. All of them land in one
+        commit or none does. Unlike :meth:`change_files` the forge's answer is
+        kept. A path that would not stay in the repository raises
+        :class:`GiteaPathError`.
+        """
+        for file in files:
+            encode_repo_path(file["path"])
+        if not self._initialized:
+            return FilesCommit("unknown", detail="forge not initialised")
+        entries = [
+            {
+                "operation": file["operation"],
+                "path": file["path"],
+                **(
+                    {"content": file_content(file)}
+                    if file["operation"] != "delete"
+                    else {}
+                ),
+                **({"sha": file["sha"]} if file.get("sha") else {}),
+            }
+            for file in files
+        ]
+        try:
+            async with self._turn(repo_name, branch):
+                resp = await self._get_client().post(
+                    self._repo_api_url(repo_name, "contents"),
+                    headers={"Content-Type": "application/json"},
+                    content=stream_file_json(
+                        {"branch": branch, "message": message, "files": entries}
+                    ),
+                    timeout=30.0,
+                )
+        except httpx.HTTPError as e:
+            return FilesCommit("unanswered", detail=type(e).__name__)
+        if resp.status_code in (200, 201):
+            try:
+                commit = (resp.json() or {}).get("commit") or {}
+            except ValueError:
+                commit = {}
+            return FilesCommit("committed", commit_sha=commit.get("sha"))
+        # 422: a stale version, or a create over an existing file. 404 and 400
+        # "sha does not match" are the same for a delete.
+        refused = resp.status_code in (400, 404, 409, 422)
+        return FilesCommit(
+            "refused" if refused else "unknown",
+            detail=f"status {resp.status_code}: {resp.text[:200]}",
+        )
+
     async def change_files(
         self,
         repo_name: str,
@@ -1104,12 +1227,19 @@ class GiteaClient:
             message: Commit message.
 
         Returns:
-            True on success, False otherwise.
+            True on success, False otherwise: also when a path would not stay
+            in the repository (the same rules as for reading a file).
         """
         if not self._initialized:
             return False
         if not files:
             return True
+        try:
+            for f in files:
+                encode_repo_path(f["path"])
+        except GiteaPathError as e:
+            logger.warning(f"change_files refused for {repo_name}@{branch}: {e}")
+            return False
 
         client = self._get_client()
         payload = {
@@ -1132,7 +1262,8 @@ class GiteaClient:
         }
         url = self._repo_api_url(repo_name, "contents")
         try:
-            resp = await client.post(url, json=payload)
+            async with self._turn(repo_name, branch):
+                resp = await client.post(url, json=payload)
             if resp.status_code in (200, 201):
                 return True
             logger.warning(
@@ -1165,7 +1296,8 @@ class GiteaClient:
 
         * ``deleted`` — commit landed.
         * ``absent`` — no such path on the branch (already gone: success).
-        * ``conflict`` — the forge refused the SHA (409/422): re-read first.
+        * ``conflict`` — the forge refused the SHA (409/422, and 400 "sha does
+          not match" from Gitea 1.22): re-read first.
         * ``error`` — transport/auth/other failure: retryable.
         """
         if not self._initialized:
@@ -1187,16 +1319,19 @@ class GiteaClient:
                 sha = str(resp.json().get("sha") or "")
                 if not sha:
                     return "error"
-            resp = await client.request(
-                "DELETE",
-                url,
-                json={"sha": sha, "message": message, "branch": branch},
-            )
+            async with self._turn(repo_name, branch):
+                resp = await client.request(
+                    "DELETE",
+                    url,
+                    json={"sha": sha, "message": message, "branch": branch},
+                )
             if resp.status_code == 200:
                 return "deleted"
             if resp.status_code == 404:
                 return "absent"
-            if resp.status_code in (409, 422):
+            if resp.status_code in (409, 422) or (
+                resp.status_code == 400 and "sha does not match" in resp.text
+            ):
                 logger.info(
                     f"delete_path refused for {repo_name}@{branch}:{path} "
                     f"(status {resp.status_code}): {resp.text[:200]}"
@@ -1314,7 +1449,26 @@ class GiteaClient:
             logger.warning(f"Failed to list {path or '/'} in {repo_name}: {e}")
             return None
 
-    # -- One text file with a verdict (personal memory, §4.1) ----------------
+    # -- Single files with a verdict ------------------------------------------
+
+    async def read_blob(
+        self, repo_name: str, path: str, *, ref: str, version: str, max_bytes: int
+    ) -> BlobRead:
+        """Only the raw route serves files larger than Gitea's blob limit."""
+        if not self._initialized:
+            return BlobRead("unavailable")
+        url = self._repo_api_url(repo_name, "raw", encode_repo_path(path))
+        try:
+            async with self._get_client().stream(
+                "GET",
+                url,
+                params={"ref": ref},
+                headers={"Accept-Encoding": "identity"},
+                timeout=30.0,
+            ) as response:
+                return await BlobRead.from_response(response, version, max_bytes)
+        except httpx.HTTPError:
+            return BlobRead("unavailable")
 
     async def read_text_file(
         self,
@@ -1338,35 +1492,7 @@ class GiteaClient:
         except httpx.HTTPError as e:
             logger.warning(f"read_text_file failed for {repo_name}:{path}: {e}")
             return FileRead("unavailable")
-        if resp.status_code == 404:
-            return FileRead("missing")
-        if resp.status_code != 200:
-            logger.warning(
-                f"read_text_file for {repo_name}:{path} answered {resp.status_code}"
-            )
-            return FileRead("unavailable")
-        try:
-            body = resp.json()
-        except ValueError:
-            return FileRead("unavailable")
-        if not isinstance(body, dict) or body.get("type") != "file":
-            return FileRead("unreadable")
-        blob_sha = str(body.get("sha") or "") or None
-        last_commit = str(body.get("last_commit_sha") or "") or None
-        encoded = body.get("content")
-        if body.get("encoding") != "base64" or not isinstance(encoded, str):
-            return FileRead(
-                "unreadable", blob_sha=blob_sha, last_commit_sha=last_commit
-            )
-        try:
-            text = base64.b64decode(encoded).decode("utf-8")
-        except (binascii.Error, UnicodeDecodeError):
-            return FileRead(
-                "unreadable", blob_sha=blob_sha, last_commit_sha=last_commit
-            )
-        return FileRead(
-            "found", text=text, blob_sha=blob_sha, last_commit_sha=last_commit
-        )
+        return FileRead.from_response(resp)
 
     async def commit_text_file(
         self,
@@ -1378,16 +1504,25 @@ class GiteaClient:
         message: str,
         blob_sha: str | None = None,
         timeout: float = 10.0,
+        patience: float = _TURN_PATIENCE,
     ) -> FileCommit:
         """Commit one file with compare-and-swap on its blob id.
+
+        ``patience`` is how long it waits for the other commits of this
+        process on the branch. When many come in the same second, a caller
+        that gives up early goes ahead together with all the others that did,
+        and the forge takes one of them.
 
         ``blob_sha`` None creates the file (the forge refuses a create over an
         existing path with 422); a blob id updates it, or deletes it when
         ``text`` is None, and the forge refuses with 422 when the file has
         moved. The caller chooses create or update from its own read: an
         update of a missing path is answered 500, which is never read as
-        "missing". Unlike :meth:`change_files` the forge's answer is kept.
+        "missing". Unlike :meth:`change_files` the forge's answer is kept, and
+        a path that would not stay in the repository raises
+        :class:`GiteaPathError`, as in :meth:`read_text_file`.
         """
+        encode_repo_path(path)
         if not self._initialized:
             return FileCommit("unknown", detail="forge not initialised")
         if text is None and not blob_sha:
@@ -1405,11 +1540,12 @@ class GiteaClient:
         client = self._get_client()
         url = self._repo_api_url(repo_name, "contents")
         try:
-            resp = await client.post(
-                url,
-                json={"branch": branch, "message": message, "files": [entry]},
-                timeout=httpx.Timeout(timeout),
-            )
+            async with self._turn(repo_name, branch, patience):
+                resp = await client.post(
+                    url,
+                    json={"branch": branch, "message": message, "files": [entry]},
+                    timeout=httpx.Timeout(timeout),
+                )
         except httpx.HTTPError as e:
             return FileCommit("unknown", detail=type(e).__name__)
         if resp.status_code in (200, 201):
@@ -1452,6 +1588,58 @@ class GiteaClient:
             return False
         return None
 
+    async def _contents_body(
+        self,
+        repo_name: str,
+        file_path: str,
+        ref: str | None,
+        data: dict[str, Any],
+        *,
+        redact_coordinates: bool = False,
+        max_bytes: int | None = None,
+    ) -> bytes | None:
+        """The bytes of a file the contents route described in ``data``.
+
+        Above ``DEFAULT_MAX_BLOB_SIZE`` (10 MiB) Gitea answers that route with
+        200, the file's size and no content. Those files come from the raw
+        route, which has no such limit. Raises what the HTTP client raises.
+        """
+        encoded = data.get("content")
+        if encoded:
+            return base64.b64decode(encoded)
+        size = int(data.get("size") or 0)
+        if data.get("type") != "file" or size == 0:
+            return b""
+
+        name = (
+            "a private repository object"
+            if redact_coordinates
+            else f"{file_path} from {repo_name}"
+        )
+        limit = MAX_FILE_READ_BYTES if max_bytes is None else max_bytes
+        if size > limit:
+            logger.warning(
+                "Did not read %s: %d bytes, more than the limit of %d",
+                name,
+                size,
+                limit,
+            )
+            return None
+        resp = await self._get_client().get(
+            self._repo_api_url(repo_name, "raw", encode_repo_path(file_path)),
+            params={"ref": ref} if ref else {},
+        )
+        if resp.status_code != 200 or len(resp.content) != size:
+            logger.warning(
+                "Failed to read %s (status %s, %d of %d bytes)",
+                name,
+                resp.status_code,
+                len(resp.content),
+                size,
+            )
+            return None
+        return resp.content
+
     async def get_file_content(
         self, repo_name: str, file_path: str, ref: str | None = None
     ) -> str | None:
@@ -1470,8 +1658,6 @@ class GiteaClient:
         if not self._initialized:
             return None
 
-        import base64
-
         client = self._get_client()
         params = {"ref": ref} if ref else {}
         url = self._repo_api_url(repo_name, "contents", encode_repo_path(file_path))
@@ -1487,9 +1673,8 @@ class GiteaClient:
                 )
                 return None
 
-            data = resp.json()
-            content_b64 = data.get("content", "")
-            return base64.b64decode(content_b64).decode("utf-8")
+            body = await self._contents_body(repo_name, file_path, ref, resp.json())
+            return None if body is None else body.decode("utf-8")
 
         except Exception as e:
             logger.warning(f"Failed to read {file_path} from {repo_name}: {e}")
@@ -1502,21 +1687,21 @@ class GiteaClient:
         ref: str | None = None,
         *,
         redact_coordinates: bool = False,
+        max_bytes: int | None = None,
     ) -> bytes | None:
         """Read raw file content as bytes from a repository.
 
         Use when the caller needs the file's original bytes (e.g. for an
         image, PDF, or anything that ``get_file_content``'s UTF-8 decode
-        would corrupt). The Gitea contents API returns the file body
-        base64-encoded inside JSON; we decode that and return the result.
+        would corrupt).
 
         Returns:
-            File bytes, or ``None`` if not found / failed.
+            File bytes, or ``None`` if not found, failed, or larger than
+            ``max_bytes`` (``MAX_FILE_READ_BYTES`` unless the caller says more).
+            ``b""`` is an empty file, never a file that could not be read.
         """
         if not self._initialized:
             return None
-
-        import base64
 
         client = self._get_client()
         params = {"ref": ref} if ref else {}
@@ -1538,11 +1723,14 @@ class GiteaClient:
                         f"(status {resp.status_code})"
                     )
                 return None
-            data = resp.json()
-            content_b64 = data.get("content", "")
-            if not content_b64:
-                return b""
-            return base64.b64decode(content_b64)
+            return await self._contents_body(
+                repo_name,
+                file_path,
+                ref,
+                resp.json(),
+                redact_coordinates=redact_coordinates,
+                max_bytes=max_bytes,
+            )
         except Exception as e:
             if redact_coordinates:
                 logger.warning("Failed to read private repository object bytes")
@@ -1559,6 +1747,7 @@ class GiteaClient:
         page: int = 1,
         limit: int = 20,
         path: str | None = None,
+        files: bool = False,
     ) -> list[dict] | None:
         """List commits from a branch, tag, or SHA.
 
@@ -1566,11 +1755,12 @@ class GiteaClient:
             repo_name: Repository name
             sha: Branch, tag, or commit SHA to list from
             page: Page number (1-indexed)
-            limit: Max commits per page
-            path: Only the commits that changed this file
+            limit: Max commits per page without a path
+            path: Only the commits that changed this file, in pages of 50
+            files: Also list the files each commit changed
 
         Returns:
-            List of commit dicts with sha, message, author, date, or None on failure.
+            Commits with parent ids, [] for no matches, None on failure.
         """
         if not self._initialized:
             return None
@@ -1586,16 +1776,20 @@ class GiteaClient:
                 params={
                     "sha": sha,
                     "page": page,
-                    "limit": limit,
+                    "limit": 50 if path else limit,
                     # Skip per-commit diff stats / signature checks — callers
                     # only read sha, message, author, date.
                     "stat": "false",
                     "verification": "false",
-                    "files": "false",
+                    "files": "true" if files else "false",
                     **({"path": path} if path else {}),
                 },
             )
             if resp.status_code == 404:
+                # This endpoint also answers 404 for an inaccessible repository.
+                # The unfiltered log resolves branch names as well as commits.
+                if path and await self.get_commits(repo_name, sha=sha, limit=1):
+                    return []
                 return None
             if resp.status_code != 200:
                 logger.warning(
@@ -1604,16 +1798,8 @@ class GiteaClient:
                 )
                 return None
 
-            commits = resp.json()
-            return [
-                {
-                    "sha": c["sha"],
-                    "message": c.get("commit", {}).get("message", ""),
-                    "author": c.get("commit", {}).get("author", {}).get("name", ""),
-                    "date": c.get("commit", {}).get("author", {}).get("date", ""),
-                }
-                for c in commits
-            ]
+            # Gitea 1.22 skips 50 per page but sends up to page * 50.
+            return commit_page(resp.json(), path=path, files=files)
 
         except Exception as e:
             logger.warning(f"Failed to list commits for {repo_name}: {e}")
@@ -1970,11 +2156,12 @@ class GiteaClient:
                 logger.warning(f"Failed to read branch '{branch}' on {repo_name}: {e}")
             return None
 
-    async def list_tree(self, repo_name: str, ref: str) -> list[dict[str, str]] | None:
+    async def list_tree(self, repo_name: str, ref: str) -> list[dict[str, Any]] | None:
         """Recursive tree listing at a specific ref.
 
         Returns one entry per blob/tree under the ref's root, each as
-        ``{path, type, sha}``. Used by Mode A diff capture as a
+        ``{path, mode, type, size, sha}`` (``size`` in bytes, for blobs).
+        Used by Mode A diff capture as a
         replacement for Gitea 1.22's ``compare/{base}...{head}.diff``
         which returns 404 ``BaseNotExist`` for raw SHAs (only branches
         and tags work there, per gitea#19797 et al.). Tree comparison
@@ -1987,7 +2174,7 @@ class GiteaClient:
             ref: Commit SHA, branch, or tag
 
         Returns:
-            List of ``{path, type, sha}`` for every descendant, or
+            List of ``{path, mode, type, size, sha}`` for every descendant, or
             ``None`` on failure. Trees and blobs are both included;
             callers typically filter ``type == 'blob'``.
         """
@@ -1995,7 +2182,7 @@ class GiteaClient:
             return None
         client = self._get_client()
         url = self._repo_api_url(repo_name, "git", "trees", encode_repo_ref(ref))
-        out: list[dict[str, str]] = []
+        out: list[dict[str, Any]] = []
         page = 1
         per_page = 1000
         try:

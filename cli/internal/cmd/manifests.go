@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -97,12 +98,12 @@ func scopeQuery(scope map[string]string) url.Values {
 
 // manifestCall sends manifest files to one of the manifest routes.
 func (a *App) manifestCall(ctx context.Context, client *api.Client, route routes.Route, body map[string]any, files []manifestFile) (*api.Response, error) {
-	request := api.Request{Method: route.Method, Path: route.Path, Body: body, Known: true}
+	request := api.Request{Method: route.Method, Path: route.Path, Body: body, Known: true, Reads: route.Reads()}
 	response, err := client.Do(ctx, request)
 	if err != nil {
 		return nil, err
 	}
-	if len(files) > 1 && severalFilesRefused(response.Status, response.Body) {
+	if len(files) > 1 && fieldRefused(response.Status, response.Body, "sources") {
 		return nil, exit.New(exit.Failed, "this server takes one manifest file per call").
 			WithHint("it is older than this srw; run the command once per file")
 	}
@@ -504,7 +505,11 @@ func readJSONObject(path string) (map[string]any, error) {
 	if err != nil {
 		return nil, exit.Usagef("cannot read %s: %v", path, unwrapPath(err))
 	}
-	decoder := json.NewDecoder(strings.NewReader(string(data)))
+	return decodeJSONObject(path, data)
+}
+
+func decodeJSONObject(path string, data []byte) (map[string]any, error) {
+	decoder := json.NewDecoder(bytes.NewReader(data))
 	decoder.UseNumber()
 	opening, err := decoder.Token()
 	if delimiter, ok := opening.(json.Delim); err != nil || !ok || delimiter != '{' {
@@ -619,7 +624,7 @@ func (a *App) export(ctx context.Context, args []string, scope *scopeFlags, allo
 	var exported struct {
 		Source string `json:"source"`
 	}
-	request := api.Request{Method: routes.ManifestExport.Method, Path: routes.ManifestExport.Path, Body: body, Known: true}
+	request := api.Request{Method: routes.ManifestExport.Method, Path: routes.ManifestExport.Path, Body: body, Known: true, Reads: routes.ManifestExport.Reads()}
 	if err := client.JSON(ctx, request, &exported); err != nil {
 		return err
 	}

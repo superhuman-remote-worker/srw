@@ -148,7 +148,7 @@ CREDENTIAL_FILE = "/etc/srw-cloud/rclone.conf"
 HOME = "/home/agent-host"
 KEYCLOAK_TOKEN_URL = "http://srw-keycloak:8080/realms/srw/protocol/openid-connect/token"
 POD_ROOT = "/app"
-DEFAULT_MODEL = "muse-spark-1.3-contributor"
+DEFAULT_MODEL = "DeepSeek-V4.1-Flash"
 TURN_PROMPT = "Reply with the single word ready."
 #: rclone's default remote-control port: nothing may listen there.
 RCLONE_RC_PORT = 5572

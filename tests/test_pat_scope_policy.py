@@ -28,6 +28,7 @@ import json
 import re
 from pathlib import Path
 from types import SimpleNamespace
+from uuid import UUID, uuid4
 
 import pytest
 from fastapi import HTTPException
@@ -42,6 +43,7 @@ from orchestrator.security.token_scopes import (
     classify_route,
     enforce_route_scopes,
     holds_scopes,
+    knowledge_limits,
     require_scopes,
     tethers_session,
 )
@@ -104,7 +106,7 @@ class TestEveryMountedRouteIsClassified:
 
     def test_live_session_webhook_refuses_pats(self, endpoints):
         # A live connector's webhook is signed by the provider; no token.
-        live = [e for e in endpoints if e.path.startswith("/api/live/")]
+        live = [e for e in endpoints if e.path.startswith("/api/live/webhooks/")]
         assert live
         assert all(classify_route(e.method, e.path) == REFUSED for e in live)
 
@@ -300,6 +302,17 @@ class TestClassifyRoute:
             # chat:read, which the read checks.
             ("GET", "/api/me/legion", "jobs:read"),
             ("GET", "/api/me/legionnaires", UNMAPPED),
+            # A page's talk (browser_live_talk.md §4.8): one route, one scope
+            # of its own; its neighbours stay the job family's.
+            (
+                "POST",
+                "/api/automations/{automation_id}/live-sessions",
+                "live:start",
+            ),
+            ("POST", "/api/automations/{automation_id}/run-now", "jobs:write"),
+            ("PATCH", "/api/automations/{automation_id}", "jobs:write"),
+            ("GET", "/api/automations/{automation_id}", "jobs:read"),
+            ("GET", "/api/automations/{automation_id}/live-sessions", "jobs:read"),
             ("GET", "/api/jobsearch", UNMAPPED),
             ("GET", "/api/workspace-cache", "jobs:read"),
             ("GET", "/api/workspace/status", "admin"),
@@ -314,6 +327,15 @@ class TestClassifyRoute:
             ("GET", "/api/persistent/threads/{thread_id}/stream", "chat:read"),
             ("POST", "/api/api-keys", REFUSED),
             ("GET", "/api/auth/me", ANY),
+            # The caller's own reads; every other user record stays admin's.
+            ("GET", "/api/users/me/capabilities", ANY),
+            ("POST", "/api/users/me/capabilities", "admin"),
+            ("GET", "/api/users/me/product-capabilities", "admin"),
+            ("GET", "/api/users/{user_id}", "admin"),
+            ("GET", "/api/users", "admin"),
+            ("GET", "/api/settings/preferences", "jobs:read"),
+            ("PATCH", "/api/settings/preferences", "admin"),
+            ("GET", "/api/settings/tts/voices", "admin"),
             ("get", "/api/jobs", "jobs:read"),
             # Manifests: three POST-shaped reads, and the two writes a token
             # without `admin` may make.
@@ -527,3 +549,74 @@ def test_the_ssh_attach_exchange_needs_chat_write_and_the_helper_says_so():
     loader.exec_module(proxy)
     reason = proxy._refusal_reason(json.dumps({"detail": exc.value.detail}).encode())
     assert reason.startswith("PAT lacks the chat:write scope")
+
+
+class TestATokenForChosenKnowledgeBases:
+    """``knowledge:read:<id>`` opens the routes of that knowledge base, whoever
+    owns the token, and no other route of the application."""
+
+    HERE, THERE = str(uuid4()), str(uuid4())
+
+    def _enter(self, endpoint, scopes, kb_id) -> bool:
+        request = SimpleNamespace(
+            scope={
+                "type": "http",
+                "method": endpoint.method,
+                "route": SimpleNamespace(path=endpoint.path),
+            },
+            path_params={"kb_id": kb_id} if "{kb_id}" in endpoint.path else {},
+        )
+        user = {"auth_method": "pat", "scopes": scopes, "is_admin": False}
+        try:
+            enforce_route_scopes(request, user)
+        except HTTPException as exc:
+            assert exc.status_code == 403
+            return False
+        return True
+
+    @pytest.mark.parametrize("level", ["read", "write"])
+    def test_every_route_of_the_application(self, endpoints, level):
+        entered = {
+            _render(e)
+            for e in endpoints
+            if e.method != "WS"
+            and self._enter(e, [f"knowledge:{level}:{self.HERE}"], self.HERE)
+        }
+        mine = {
+            _render(e)
+            for e in endpoints
+            if e.path.startswith("/api/knowledge/")
+            and (
+                level == "write"
+                or classify_route(e.method, e.path) != "knowledge:write"
+            )
+        }
+        anybodys = {
+            _render(e) for e in endpoints if classify_route(e.method, e.path) == ANY
+        }
+        assert mine and anybodys
+        assert entered == mine | anybodys
+
+    def test_another_knowledge_base_and_a_broken_id(self, endpoints):
+        scopes = [f"knowledge:write:{self.HERE}", "knowledge:read:nonsense"]
+        one = [
+            e for e in endpoints if e.path.startswith("/api/knowledge/bases/{kb_id}")
+        ]
+        assert one
+        for endpoint in one:
+            assert self._enter(endpoint, scopes, self.HERE.upper())
+            assert not self._enter(endpoint, scopes, self.THERE)
+            assert not self._enter(endpoint, scopes, "nonsense")
+
+    def test_the_general_scope_is_no_limit(self):
+        def limits(*scopes, method="pat"):
+            return knowledge_limits({"auth_method": method, "scopes": list(scopes)})
+
+        here = f"knowledge:read:{self.HERE}"
+        assert limits("knowledge:read", here) is None
+        assert limits("admin", here) is None
+        assert limits("jobs:read") is None
+        assert limits(here, method="session") is None
+        assert limits(here, "jobs:read") == {UUID(self.HERE): "read"}
+        both = limits(here, f"knowledge:write:{self.HERE}")
+        assert both == {UUID(self.HERE): "write"}

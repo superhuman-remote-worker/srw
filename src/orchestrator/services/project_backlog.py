@@ -20,9 +20,8 @@ work because of it — it only sorts what the agent is shown.
 
 from __future__ import annotations
 
-import base64
+import json
 import logging
-import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import datetime
@@ -348,20 +347,15 @@ def render_backlog_block(
 
     remainder = total - len(rows)
     if remainder > 0:
-        lines.append(f"  … {remainder} more (use kb_list to see them)")
+        # kb_list is no window on the pool: it skips a ticket no file backs and
+        # sorts by change date, not by priority.
+        lines.append(
+            f'  … {remainder} more. kb_list with a type and status="active" shows '
+            "up to 50 of a type, last changed first; a ticket without a file yet "
+            "is only counted here."
+        )
 
     return "\n".join(lines)
-
-
-_STATUS_LINE = re.compile(r"^status:.*$", re.MULTILINE)
-
-# _rewrite_status outcomes. All three can hand back byte-identical markdown, so
-# the returned text alone cannot tell them apart — which is exactly how an
-# idempotent re-close came to be logged as malformed frontmatter
-# (knowledge-history/done/backlog_close_mislabels_idempotent_reclose.md).
-_REWRITTEN = "rewritten"  # the status line changed (or one was inserted)
-_ALREADY_SET = "already_set"  # the line was found and already holds the target
-_NOT_REWRITABLE = "not_rewritable"  # no frontmatter, or no closing `---`
 
 
 def _rowcount(command_status: Any) -> int:
@@ -372,38 +366,6 @@ def _rowcount(command_status: Any) -> int:
         return int(str(command_status).strip().rsplit(" ", 1)[-1])
     except ValueError:
         return -1
-
-
-def _rewrite_status(markdown: str, new_status: str) -> tuple[str, str]:
-    """Replace the frontmatter ``status:`` line, or insert one if absent.
-
-    Returns ``(markdown, outcome)``: ``_REWRITTEN`` (the text differs and wants
-    writing), ``_ALREADY_SET`` (a well-formed status line already holds
-    ``new_status`` — nothing to write, which is a *success*), or
-    ``_NOT_REWRITABLE`` (no frontmatter block at all, or one with no closing
-    ``---``). The outcome is reported by the branch that took it rather than
-    re-derived by the caller from the text, so there stays exactly one
-    frontmatter parser here and nothing to drift out of step with it.
-
-    Deliberately a line rewrite rather than a YAML round-trip: the note is a
-    human-editable document and reserializing it would reformat everything the
-    author wrote.
-    """
-    if not markdown.startswith("---"):
-        return markdown, _NOT_REWRITABLE
-    head, sep, tail = markdown[3:].partition("\n---")
-    if not sep:
-        return markdown, _NOT_REWRITABLE
-    if _STATUS_LINE.search(head):
-        rewritten = _STATUS_LINE.sub(f"status: {new_status}", head, count=1)
-        if rewritten == head:
-            # Byte-identical because the line already reads `status: <target>`
-            # — the frontmatter is present and well-formed, not missing.
-            return markdown, _ALREADY_SET
-        head = rewritten
-    else:
-        head = head.rstrip("\n") + f"\nstatus: {new_status}\n"
-    return "---" + head + sep + tail, _REWRITTEN
 
 
 async def _resolve_note_repo(project_id: str, postgres_db: Any) -> Any | None:
@@ -437,7 +399,10 @@ async def _read_note_file(
 ) -> tuple[str | None, str | None]:
     """Return note text and its blob SHA without adding a GitHub file GET."""
     if repo_ref.forge == "gitea":
-        return await repo_client.get_file_content(repo_ref.repo, file_path), None
+        text = await repo_client.get_file_content(
+            repo_ref.repo, file_path, ref=repo_ref.branch or "main"
+        )
+        return text, None
 
     source = GiteaKnowledgeGitSource(
         repo_client,
@@ -466,47 +431,6 @@ async def _read_note_file(
     return current, blob_sha
 
 
-async def _write_note_file(
-    repo_client: Any,
-    repo_ref: Any,
-    file_path: str,
-    content: str,
-    message: str,
-    blob_sha: str | None,
-) -> bool:
-    """Write one backlog note while preserving Gitea's established call."""
-    if repo_ref.forge == "gitea":
-        return bool(
-            await repo_client.create_or_update_file(
-                repo_ref.repo,
-                file_path,
-                content,
-                message,
-            )
-        )
-    if not blob_sha:
-        # The GitHub contents API requires this for an update. Refuse rather
-        # than add a second, hidden location/content lookup rule.
-        return False
-    return bool(
-        await repo_client.change_files(
-            repo_ref.repo,
-            repo_ref.branch,
-            [
-                {
-                    "path": file_path,
-                    "content_b64": base64.b64encode(content.encode("utf-8")).decode(
-                        "ascii"
-                    ),
-                    "operation": "update",
-                    "sha": blob_sha,
-                }
-            ],
-            message=message,
-        )
-    )
-
-
 async def close_backlog_ticket(
     vector_db: Any,
     gitea: Any,
@@ -515,6 +439,7 @@ async def close_backlog_ticket(
     new_status: str,
     *,
     postgres_db: Any = None,
+    job_id: str | None = None,
     authority_check: Callable[[], Awaitable[None]] | None = None,
 ) -> bool:
     """Mirror a ticket's closed status to the note file AND the index row.
@@ -541,12 +466,16 @@ async def close_backlog_ticket(
         materialize_knowledge_metadata_update,
     )
 
+    from orchestrator.services.knowledge_operations import indexed_note_path
+
     try:
         materialization = await materialize_knowledge_metadata_update(
             postgres_db=postgres_db,
             gitea_client=gitea,
             project_id=project_id,
             slug=note_id,
+            path_hint=await indexed_note_path(vector_db, project_id, note_id),
+            job_id=job_id,
             status=new_status,
         )
         await _permit()
@@ -581,13 +510,18 @@ async def close_backlog_ticket(
         )
         return False
 
+    properties = materialization.get("canonical_properties")
     try:
         await _permit()
         async with vector_db.acquire() as conn:
             result = await conn.execute(
                 """
                 UPDATE knowledge_index
-                   SET status = $3, modified_at = NOW()
+                   SET status = $3, modified_at = NOW(),
+                       -- Same blob move as a status change in the Cockpit.
+                       blob_sha = CASE WHEN blob_sha = $5::text
+                                       THEN $6::text ELSE blob_sha END,
+                       properties = $7::text::jsonb
                  WHERE project_id = $1::uuid
                    AND note_id = $2
                    AND note_type = ANY($4::text[])
@@ -596,6 +530,9 @@ async def close_backlog_ticket(
                 note_id,
                 str(canonical_status),
                 list(BACKLOG_NOTE_TYPES),
+                materialization.get("replaced_blob_sha"),
+                materialization.get("blob_sha"),
+                None if properties is None else json.dumps(properties),
             )
             await _permit()
             if _rowcount(result) == 0:

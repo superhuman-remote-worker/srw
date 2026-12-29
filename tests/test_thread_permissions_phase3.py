@@ -275,7 +275,7 @@ class TestResolvePendingPermission:
         assert call.args[4] == "thread-test"
 
     @pytest.mark.asyncio
-    async def test_resolves_most_recent_when_no_id(self):
+    async def test_resolves_the_only_pending_call_when_no_id(self):
         import agent.api.persistent_app as mod
 
         postgres = _make_postgres_conn(
@@ -286,13 +286,25 @@ class TestResolvePendingPermission:
                 "thread_id": "thread-test",
             }
         )
+        postgres._fake_conn.fetch = AsyncMock(return_value=[{"id": "abc-456"}])
         _install_session(postgres_conn=postgres)
         result = await mod._resolve_pending_permission("denied")
         assert result is not None
         assert result["id"] == "abc-456"
-        sql = postgres._fake_conn.fetchrow.await_args.args[0]
-        # The fallback selects the most-recent pending by thread.
-        assert "ORDER BY requested_at DESC LIMIT 1" in sql
+        assert postgres._fake_conn.fetchrow.await_args.args[1] == "abc-456"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("waiting", [[], [{"id": "a"}, {"id": "b"}]])
+    async def test_resolves_nothing_when_no_id_and_not_exactly_one_pending(
+        self, waiting
+    ):
+        import agent.api.persistent_app as mod
+
+        postgres = _make_postgres_conn()
+        postgres._fake_conn.fetch = AsyncMock(return_value=waiting)
+        _install_session(postgres_conn=postgres)
+        assert await mod._resolve_pending_permission("approved") is None
+        postgres._fake_conn.fetchrow.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_rejects_invalid_decision(self):

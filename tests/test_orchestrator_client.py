@@ -3,6 +3,7 @@
 import os
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
 import pytest
 
 from agent.api.orchestrator_client import (
@@ -1751,7 +1752,10 @@ class TestGetThreadWorkspace:
             # (D7), so the orchestrator never takes it for an older one.
             mock_http.get.assert_called_once_with(
                 "http://localhost:8085/api/agents/threads/tid-1/workspace",
-                headers={"X-SRW-Cloud-Mount-Delivery": "sidecar"},
+                headers={
+                    "X-SRW-Cloud-Mount-Delivery": "sidecar",
+                    "X-SRW-MCP-Selection": "1",
+                },
             )
 
     @pytest.mark.asyncio
@@ -1772,6 +1776,7 @@ class TestGetThreadWorkspace:
             "http://localhost:8085/api/agents/threads/tid-1/workspace",
             headers={
                 "X-SRW-Cloud-Mount-Delivery": "sidecar",
+                "X-SRW-MCP-Selection": "1",
                 "X-Agent-ID": client.agent_id,
                 "X-Session-Runtime-Generation": RUNTIME_GENERATION,
                 "X-Session-Runtime-Attach-Token": RUNTIME_ATTACH_TOKEN,
@@ -1859,6 +1864,38 @@ class TestGetThreadWorkspace:
         }
 
     @pytest.mark.asyncio
+    async def test_reports_the_files_that_the_home_folder_has(self, client):
+        folders = [{"folder": "docs", "count": 1, "files": ["a"], "kept_in": "~/x"}]
+        put_aside = {"listed_at": 7, "folders": folders}
+        answer = MagicMock(status_code=200)
+        with patch.object(client, "_client", AsyncMock()) as mock_http:
+            mock_http.post = AsyncMock(return_value=answer)
+
+            async def report():
+                return await client.report_cloud_files_put_aside(
+                    "tid-1", put_aside=put_aside, mounted=True
+                )
+
+            known = {"changed": True, "folders": folders}
+            answer.json.return_value = {"ok": True, **known}
+            assert await report() == known
+            answer.json.return_value = {"ok": True}
+            assert await report() is None
+            answer.status_code = 404
+            assert await report() is None
+            mock_http.post.side_effect = RuntimeError("down")
+            assert await report() is None
+        url, kwargs = mock_http.post.await_args_list[0]
+        assert url == (
+            "http://localhost:8085/api/agents/threads/tid-1/cloud-files-put-aside",
+        )
+        assert kwargs["json"] == {
+            "listed_at": 7,
+            "folders": folders,
+            "mounted": True,
+        }
+
+    @pytest.mark.asyncio
     async def test_returns_parsed_json_on_200(self, client):
         """Returns parsed JSON dict on 200."""
         workspace_data = {
@@ -1926,6 +1963,42 @@ class TestGetThreadWorkspace:
             mock_http.get = AsyncMock(side_effect=Exception("timeout"))
             result = await client.get_thread_workspace("tid-1")
             assert result is None
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "answer, reason",
+        [
+            (httpx.ConnectError("All connection attempts failed"), "ConnectError"),
+            (httpx.ReadTimeout("no answer"), "ReadTimeout"),
+            (MagicMock(status_code=503), "HTTP 503"),
+        ],
+    )
+    async def test_an_unreachable_orchestrator_raises_only_when_asked(
+        self, client, answer, reason
+    ):
+        """ "Could not ask" is not "no workspace"; the attach asks for the
+        difference, every other caller keeps getting None."""
+        from agent.api.orchestrator_client import WorkspaceReadUnavailable
+
+        with patch.object(client, "_client", AsyncMock()) as mock_http:
+            mock_http.get = AsyncMock(side_effect=[answer, answer])
+            assert await client.get_thread_workspace("tid-1") is None
+            with pytest.raises(WorkspaceReadUnavailable, match=reason):
+                await client.get_thread_workspace("tid-1", raise_on_unreachable=True)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("status_code", [401, 403, 404, 409])
+    async def test_a_refusal_is_not_an_unreachable_orchestrator(
+        self, client, status_code
+    ):
+        mock_response = MagicMock(status_code=status_code)
+        mock_response.json.return_value = {"detail": "refused"}
+        with patch.object(client, "_client", AsyncMock()) as mock_http:
+            mock_http.get = AsyncMock(return_value=mock_response)
+            assert (
+                await client.get_thread_workspace("tid-1", raise_on_unreachable=True)
+                is None
+            )
 
     @pytest.mark.asyncio
     async def test_auto_connects_if_client_none(self, client):

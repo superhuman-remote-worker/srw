@@ -133,6 +133,7 @@ class InstanceLifecycleReconciler:
                 "idle_exited": 0,
                 "idle_release_queued": 0,
                 "restores_continued": 0,
+                "starts_retried": 0,
             }
             try:
                 expected = await manager.expected_versions()
@@ -270,6 +271,25 @@ class InstanceLifecycleReconciler:
                 except Exception:
                     logger.exception("Idle release queueing failed for kind=%s", kind)
 
+            # Job workspaces that ran out of time starting get a new Pod by
+            # themselves, a bounded number of times. Before the sweep below,
+            # which finishes the retirement of the old Pod.
+            retry_starts = getattr(manager, "retry_timed_out_starts", None)
+            if retry_starts is not None:
+                try:
+                    stats["starts_retried"] = await retry_starts()
+                except Exception:
+                    logger.exception("Start retry failed for kind=%s", kind)
+
+            # Finished jobs whose files could not be saved keep their
+            # workspace; try the ones that are due again, in the background.
+            retry_unsaved = getattr(manager, "retry_unsaved_workspaces", None)
+            if retry_unsaved is not None:
+                try:
+                    await retry_unsaved()
+                except Exception:
+                    logger.exception("Unsaved workspace retry failed for kind=%s", kind)
+
             # Once-per-tick orphan sweep — optional manager capability for
             # detached resources that never surface as a live Instance (e.g. a
             # workspace PVC whose pod is already gone). Managers without the
@@ -298,6 +318,9 @@ class InstanceLifecycleReconciler:
         dirty+reachable  -> snapshot; delete if captured else record attempt
         dirty+unreach    -> give_up if exhausted, else record attempt
 
+        A manager may answer ``next_save_step``: "wait" leaves the instance to a
+        later tick, "give_up" goes to give_up also when the instance answers.
+
         Replaces the old keep-alive-on-snapshot-failure loop: an instance that
         can never be snapshotted (gone/unreachable pod) is force-deleted after
         a bounded number of attempts rather than retried forever.
@@ -325,31 +348,35 @@ class InstanceLifecycleReconciler:
                     # intent for its deterministic request ID.
                     return
             if not await manager.is_dirty(inst):
-                await manager.delete(inst, grace_s=0)
-                if permit.local:
+                deleted = await manager.delete(inst, grace_s=0)
+                if permit.local and deleted is not False:
                     stats["reaped"] += 1
                 return
-            if await manager.is_reachable(inst):
+            next_step = getattr(manager, "next_save_step", None)
+            step = "save" if next_step is None else await next_step(inst)
+            if step == "wait":
+                return
+            if step != "give_up" and await manager.is_reachable(inst):
                 ref = await manager.snapshot(inst)
                 if not permit.local:
                     return
                 if ref:
-                    await manager.delete(inst, grace_s=0)
-                    if permit.local:
+                    deleted = await manager.delete(inst, grace_s=0)
+                    if permit.local and deleted is not False:
                         stats["reaped"] += 1
                 else:
                     await manager.record_attempt(inst)
                     if permit.local:
                         stats["reap_attempts"] += 1
                 return
-            if await manager.attempts_exhausted(inst):
+            if step == "give_up" or await manager.attempts_exhausted(inst):
                 deleted = await manager.give_up(inst, grace_s=0)
                 if not permit.local:
                     return
                 if deleted is False:
                     logger.warning(
-                        "Lifecycle reaper gave up on dirty unreachable instance "
-                        "kind=%s id=%s bound=%s but deleted nothing; it stays "
+                        "Lifecycle reaper gave up on dirty instance "
+                        "kind=%s id=%s bound=%s but it is not proven gone; it stays "
                         "(snapshot attempts exhausted)",
                         manager.kind,
                         inst.id,
@@ -362,7 +389,7 @@ class InstanceLifecycleReconciler:
                 # log-based alerting can fire on it. Applies to any reapable kind
                 # (workspace, vm); kind-specific detail stays out of the message.
                 logger.warning(
-                    "Lifecycle reaper force-deleted dirty unreachable instance "
+                    "Lifecycle reaper force-deleted dirty instance "
                     "kind=%s id=%s bound=%s — state not captured "
                     "(snapshot attempts exhausted)",
                     manager.kind,

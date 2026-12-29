@@ -117,6 +117,7 @@ def store():
     store = MagicMock()
     store.get_system_llm_endpoint = AsyncMock(return_value=endpoint_row())
     store.list_models = AsyncMock(return_value=[model_row()])
+    store.set_embedding_dimensions = AsyncMock()
     return store
 
 
@@ -175,6 +176,31 @@ async def test_tei_embedding_endpoint_without_model_list_tests_ok(serve, store):
     store.list_models.assert_awaited_once_with(
         provider_kind="endpoint", provider_ref=ENDPOINT_ID
     )
+
+
+@pytest.mark.asyncio
+async def test_endpoint_without_model_list_uses_the_rows_messages_format(serve, store):
+    store.list_models.return_value = [
+        model_row(params_json={"embedding": {"api": "messages", "recipe": "qwen3-vl"}})
+    ]
+    server = serve({("POST", "/v1/embeddings"): EMBEDDINGS_OK})
+    assert (await post_test(store)).json()["ok"]
+    body = json.loads(server.requests[-1].content)
+    assert body["messages"] == [
+        {"role": "system", "content": "Represent the user's input."},
+        {"role": "user", "content": [{"type": "text", "text": "ping"}]},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_text_row_does_not_measure_a_merged_or_extra_reply(serve, store):
+    store.get_model = AsyncMock(
+        return_value=model_row(params_json={"embedding": {"api": "messages"}})
+    )
+    reply = httpx.Response(200, json={"data": EMBEDDINGS_OK.json()["data"] * 2})
+    serve({("POST", "/v1/embeddings"): reply})
+    assert not (await post_row_test(store)).json()["ok"]
+    store.set_embedding_dimensions.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -287,6 +313,130 @@ async def test_model_list_failure_other_than_404_is_not_masked(serve, store):
     assert server.calls() == [("GET", f"{BASE_URL}/models")]
 
 
+# --- Services that share the endpoint table but have no model list ---------
+
+
+def service_row(adapter, capabilities):
+    return model_row(
+        model_id=adapter, capabilities=capabilities, params_json={"provider": adapter}
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("adapter", "capabilities", "base_url", "health"),
+    [
+        ("searxng", ["search"], "http://searx.invalid:8080", "/healthz"),
+        ("searxng", ["search"], "http://searx.invalid:8080/search", "/healthz"),
+        ("crawl4ai", ["fetch"], "http://crawl.invalid:11235/", "/health"),
+    ],
+)
+async def test_a_bundled_service_is_tested_by_its_health_route(
+    serve, store, adapter, capabilities, base_url, health
+):
+    store.get_system_llm_endpoint.return_value = endpoint_row(base_url=base_url)
+    store.list_models.return_value = [service_row(adapter, capabilities)]
+    server = serve({("GET", health): httpx.Response(200, text="OK")})
+
+    body = (await post_test(store)).json()
+
+    probe_url = httpx.URL(base_url).copy_with(path=health)
+    assert body == {
+        "ok": True,
+        "status": 200,
+        "error": None,
+        "probe_url": str(probe_url),
+        "tls": None,
+    }
+    assert server.calls() == [("GET", str(probe_url))]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "answer",
+    [
+        httpx.Response(503, text="starting"),
+        # Something else behind the address: a web UI that answers any path.
+        httpx.Response(200, html="<html></html>"),
+    ],
+)
+async def test_an_unhealthy_service_fails_its_test(serve, store, answer):
+    store.list_models.return_value = [service_row("searxng", ["search"])]
+    serve({("GET", "/v1/healthz"): answer})
+
+    body = (await post_test(store)).json()
+
+    assert body["ok"] is False
+    assert body["status"] == answer.status_code
+    assert body["error"]
+
+
+@pytest.mark.asyncio
+async def test_a_service_without_a_health_route_says_test_is_for_model_servers(
+    serve, store
+):
+    store.list_models.return_value = [service_row("elevenlabs", ["tts"])]
+    server = serve({})
+
+    body = (await post_test(store)).json()
+
+    assert body["ok"] is False
+    assert body["status"] is None
+    assert "elevenlabs adapter" in body["error"]
+    assert "only checks model servers" in body["error"]
+    assert server.calls() == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "rows",
+    [
+        # An image provider is a model server: it lists its models.
+        [service_row("openai-images", ["image_generation"])],
+        [service_row("searxng", ["search"]), model_row(capabilities=["chat"])],
+    ],
+)
+async def test_a_model_server_keeps_the_model_list_test(serve, store, rows):
+    store.list_models.return_value = rows
+    server = serve({("GET", "/v1/models"): httpx.Response(200, json={"data": []})})
+
+    body = (await post_test(store)).json()
+
+    assert body["ok"] is True
+    assert server.calls() == [("GET", f"{BASE_URL}/models")]
+
+
+@pytest.mark.asyncio
+async def test_the_endpoint_list_names_the_adapter_of_a_service():
+    from orchestrator.services import discovery, subscription_discovery
+    from orchestrator.services.llm_endpoint_probe import probe_endpoint_models
+    from orchestrator.services.provider_catalog import ProviderCatalogService
+
+    ids = [f"{n}3333333-3333-4333-8333-333333333333" for n in range(4)]
+    store = MagicMock()
+    store.get_system_setting = AsyncMock(return_value=None)
+    store.list_system_llm_endpoints = AsyncMock(
+        return_value=[endpoint_row(id=UUID(i)) for i in ids]
+    )
+    search = service_row("searxng", ["search"])
+    store.list_models = AsyncMock(
+        return_value=[
+            {**search, "provider_ref": ids[0]},
+            {**search, "provider_ref": ids[1]},
+            model_row(provider_ref=ids[1]),
+            model_row(provider_ref=ids[2]),
+        ]
+    )
+    service = ProviderCatalogService(
+        store, discovery, probe_endpoint_models, subscription_discovery
+    )
+
+    listed = await service.list_provider_endpoints()
+
+    # Service, mixed, model server, no rows yet.
+    assert [e["service_adapter"] for e in listed] == ["searxng", None, None, None]
+
+
 # --- The model row's Test: the row's own capability decides the probe -------
 
 
@@ -336,16 +486,20 @@ async def test_tei_embedding_row_without_model_list_tests_ok(serve, store):
         "tls": None,
     }
     assert server.calls() == [
-        ("GET", f"{BASE_URL}/models"),
         ("POST", f"{BASE_URL}/embeddings"),
     ]
-    embed = server.requests[1]
+    store.set_embedding_dimensions.assert_awaited_once_with(
+        store.get_model.return_value,
+        2,
+        endpoint=store.get_system_llm_endpoint.return_value,
+    )
+    embed = server.requests[0]
     assert json.loads(embed.content) == {
         "model": "Qwen/Qwen3-Embedding-8B",
         "input": "ping",
     }
     assert embed.headers["authorization"] == f"Bearer {API_KEY}"
-    assert [kwargs.get("timeout") for kwargs in server.client_kwargs] == [10.0, 10.0]
+    assert [kwargs.get("timeout") for kwargs in server.client_kwargs] == [10.0]
 
 
 @pytest.mark.asyncio
@@ -501,3 +655,47 @@ async def test_tei_fallback_goes_through_the_pin(tls_certs, store):
         ("GET", "/v1/models", f"Bearer {API_KEY}"),
         ("POST", "/v1/embeddings", f"Bearer {API_KEY}"),
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("value", [[0.5] * 4097, [], ["not a number"], None])
+async def test_only_a_measurable_length_updates_the_row(serve, store, value):
+    store.get_model = AsyncMock(return_value=model_row())
+    server = serve(
+        {
+            ("POST", "/v1/embeddings"): httpx.Response(
+                200, json={"data": [{"embedding": value}]}
+            )
+        }
+    )
+    body = (await post_row_test(store)).json()
+    assert not body["ok"]
+    if value and len(value) == 4097:
+        assert "4097" in body["error"] and "4096" in body["error"]
+        store.set_embedding_dimensions.assert_awaited_once_with(
+            store.get_model.return_value,
+            4097,
+            endpoint=store.get_system_llm_endpoint.return_value,
+        )
+    else:
+        store.set_embedding_dimensions.assert_not_awaited()
+    assert len(server.requests) == 1
+
+
+@pytest.mark.asyncio
+async def test_system_key_row_measures_its_wire_model(serve, store):
+    store.get_model = AsyncMock(
+        return_value=model_row(
+            provider_kind="system",
+            provider_ref="openai",
+            model_id="openai/tiny",
+        )
+    )
+    store.get_system_api_key = AsyncMock(return_value="test-key")
+    server = serve({("POST", "/v1/embeddings"): EMBEDDINGS_OK})
+    assert (await post_row_test(store)).json()["ok"]
+    assert server.calls() == [("POST", "https://api.openai.com/v1/embeddings")]
+    assert json.loads(server.requests[0].content)["model"] == "tiny"
+    store.set_embedding_dimensions.assert_awaited_once_with(
+        store.get_model.return_value, 2, endpoint=None
+    )

@@ -23,12 +23,15 @@ from datetime import datetime
 import yaml
 from langchain_core.messages import HumanMessage
 
+from shared.declared_outcomes import OUTCOME_KEY
+from shared.task_status import TASK_STATUS_KEY, could_not_do
 from shared.deliverable_contract import (
     KB_DELIVERABLE_PREFIX,
     PR_DELIVERABLE_PREFIX,
     normalize_deliverable,
     parse_required_deliverables,
 )
+from shared.runtime.live.contract import IDLE_END, CloseReason
 
 if TYPE_CHECKING:
     from shared.runtime.core.loader import AgentConfig
@@ -74,7 +77,8 @@ def get_initial_strategic_todos(
     plan creation, and first phase todo generation.
 
     Loads from strategic_todos_initial.yaml template with deployment override support.
-    Falls back to hardcoded defaults if template not found.
+    Falls back to built-in todos when there is no template or it lists none;
+    the loader's log line says which.
 
     Args:
         config: Agent configuration for deployment directory. If None, uses
@@ -99,8 +103,8 @@ def get_initial_strategic_todos(
             for t in todo_list
         ]
 
-    # Fallback to hardcoded defaults (for backward compatibility)
-    logger.warning("Using hardcoded initial strategic todos (template not found)")
+    # No template, or one without a to-do: the built-in ones
+    logger.warning("Using the built-in initial strategic todos")
     return [
         PredefinedTodo(
             id=1,
@@ -144,7 +148,8 @@ def get_transition_strategic_todos(
     phase, updating memory, and planning the next phase.
 
     Loads from strategic_todos_transition.yaml template with deployment override support.
-    Falls back to hardcoded defaults if template not found.
+    Falls back to built-in todos when there is no template or it lists none;
+    the loader's log line says which.
 
     Args:
         config: Agent configuration for deployment directory. If None, uses
@@ -171,8 +176,8 @@ def get_transition_strategic_todos(
             for t in todo_list
         ]
 
-    # Fallback to hardcoded defaults (for backward compatibility)
-    logger.warning("Using hardcoded transition strategic todos (template not found)")
+    # No template, or one without a to-do: the built-in ones
+    logger.warning("Using the built-in transition strategic todos")
     return [
         PredefinedTodo(
             id=1,
@@ -215,7 +220,8 @@ def get_resume_strategic_todos(
     evaluating outputs, adapting the plan, and creating corrective todos.
 
     Loads from strategic_todos_resume.yaml template with deployment override support.
-    Falls back to hardcoded defaults if template not found.
+    Falls back to built-in todos when there is no template or it lists none;
+    the loader's log line says which.
 
     Args:
         config: Agent configuration for deployment directory. If None, uses
@@ -240,8 +246,8 @@ def get_resume_strategic_todos(
             for t in todo_list
         ]
 
-    # Fallback to hardcoded defaults (for backward compatibility)
-    logger.warning("Using hardcoded resume strategic todos (template not found)")
+    # No template, or one without a to-do: the built-in ones
+    logger.warning("Using the built-in resume strategic todos")
     return [
         PredefinedTodo(
             id=1,
@@ -312,7 +318,7 @@ def get_live_tactical_todos(
     todo_list = get_live_tactical_todos_from_config(config, tool_names=tool_names)
     if todo_list:
         return _predefined(todo_list)
-    logger.warning("Using the hardcoded live tactical todo (template not found)")
+    logger.warning("Using the built-in live tactical todo")
     return [PredefinedTodo(id=1, content=LIVE_TACTICAL_TODO)]
 
 
@@ -331,13 +337,50 @@ def get_live_post_session_todos(
     todo_list = get_live_post_session_todos_from_config(config, tool_names=tool_names)
     if todo_list:
         return _predefined(todo_list)
-    logger.warning("Using the hardcoded live post-session todo (template not found)")
+    logger.warning("Using the built-in live post-session todo")
     return [PredefinedTodo(id=1, content=LIVE_POST_SESSION_TODO)]
 
 
 def live_session_replan_reason(reason: str) -> str:
     """The replan a live-session end requests (``ToolContext.end_live_session``)."""
     return f"live session ended: {reason}"
+
+
+#: ``error.type`` of a job that ended because its live session failed.
+LIVE_SESSION_FAILED = "live_session_failed"
+
+
+def live_failure_stop(ended: Any, config: Any) -> Dict[str, Any]:
+    """The stop of a job whose live session failed instead of ending, else ``{}``.
+
+    ``ended`` is the ``live_session_ended`` flag. The shape of the graph's
+    breakers: a non-recoverable ``error`` plus ``should_stop``, which the
+    orchestrator settles as ``failed`` (browser_live_talk.md §4.11). It stops
+    a job once: one resumed after it failed may have lost its checkpoint and
+    read the same failure from the session's journal again. It goes on to its
+    after-talk step (``live_session.resumed_after_failure``, set at dispatch).
+    """
+    failure = ended.get("failure") if isinstance(ended, dict) else None
+    if not failure or live_job_resumed_after_failure(config):
+        return {}
+    return {
+        "error": {
+            "type": LIVE_SESSION_FAILED,
+            "message": (
+                f"{failure} Resume the job to let it do the follow-up; anything "
+                "that was said is kept."
+            ),
+            "recoverable": False,
+        },
+        "should_stop": True,
+    }
+
+
+def live_job_resumed_after_failure(config: Any) -> bool:
+    """Whether dispatch says this live job had already ended as ``failed``."""
+    extra = getattr(config, "extra", None)
+    block = extra.get("live_session") if isinstance(extra, dict) else None
+    return isinstance(block, dict) and block.get("resumed_after_failure") is True
 
 
 def live_session_end_for_boundary(
@@ -649,15 +692,14 @@ def freeze_for_review(
         except Exception as e:
             logger.warning(f"[{job_id}] Git push failed at freeze: {e}")
 
-    # Export todo state BEFORE archiving so staged todos survive in checkpoint.
-    # archive() clears _todos but preserves _staged_todos — we need both in the
-    # checkpoint so that on resume the agent can apply staged tactical todos
-    # instead of falling into the recovery/re-planning path.
-    todo_state = todo_manager.export_state() if todo_manager else {}
-
-    # Archive todos if any remain
+    # Archive todos if any remain: after a feedback round at this boundary
+    # archive_phase skipped the phase it had archived before. The checkpoint
+    # must hold the staged todos only (archive() keeps them): a resume applies
+    # them, or finishes an approved tactical phase, only when no todos of the
+    # finished phase are left.
     if todo_manager:
         todo_manager.archive(f"phase_{phase_number}_{phase_type}")
+    todo_state = todo_manager.export_state() if todo_manager else {}
 
     # Create freeze message
     freeze_msg = HumanMessage(
@@ -1357,7 +1399,9 @@ def finalize_job(
     """Finalize the job after job_complete is called.
 
     Behavior depends on autonomy level:
-    - full: Write job_completion.json directly, auto-complete (no freeze)
+    - full: Write job_completion.json directly, auto-complete (no freeze).
+      A decision that says the task could not be done reports ``failed``
+      instead (shared.task_status)
     - All others: Write job_frozen.json with freeze_type="job_complete"
 
     Actions:
@@ -1497,9 +1541,12 @@ def finalize_job(
             pass
 
     if autonomy == "full":
-        # Full autonomy: auto-complete without freezing
+        # Full autonomy: end without freezing. No person looks at this job
+        # before it ends, so a task the agent says it could not do must not
+        # be reported as a finished one.
+        task_not_done = could_not_do(final_data)
         completion_data = {
-            "status": "job_completed",
+            "status": "failed" if task_not_done else "job_completed",
             "timestamp": datetime.now().isoformat(),
             "summary": final_data.get("summary", "Job completed"),
             "deliverables": final_data.get("deliverables", []),
@@ -1509,15 +1556,24 @@ def finalize_job(
         }
         if "notes" in final_data:
             completion_data["notes"] = final_data["notes"]
+        if OUTCOME_KEY in final_data:
+            # The outcome a job with declared outcomes ended with
+            # (shared.declared_outcomes); the orchestrator reads it from here.
+            completion_data[OUTCOME_KEY] = final_data[OUTCOME_KEY]
+        if task_not_done:
+            completion_data[TASK_STATUS_KEY] = final_data[TASK_STATUS_KEY]
         if "citations" in final_data:
             completion_data["citations"] = final_data["citations"]
         if "evidence" in final_data:
             # E4: declared evidence entries ride the completion contract to
             # the orchestrator, which resolves and pins them server-side.
             completion_data["evidence"] = final_data["evidence"]
+        if "checks" in final_data:
+            # What the agent says it checked; shown as its own account.
+            completion_data["checks"] = final_data["checks"]
         if "deliverable_warnings" in final_data:
-            # Listed deliverables job_complete accepted with a problem (a job
-            # without todo_complete is not refused over them).
+            # Listed deliverables job_complete accepted with a problem, after
+            # refusing the call once over a missing or empty one.
             completion_data["deliverable_warnings"] = final_data["deliverable_warnings"]
 
         output_path = "output/job_completion.json"
@@ -1526,7 +1582,9 @@ def finalize_job(
         )
 
         logger.info(
-            f"[{job_id}] JOB AUTO-COMPLETED (autonomy=full): {completion_data['summary']}"
+            f"[{job_id}] JOB "
+            f"{'COULD NOT DO ITS TASK' if task_not_done else 'AUTO-COMPLETED'} "
+            f"(autonomy=full): {completion_data['summary']}"
         )
         logger.info(f"[{job_id}] Deliverables: {completion_data['deliverables']}")
 
@@ -1568,9 +1626,14 @@ def finalize_job(
         if todo_manager:
             todo_manager.archive("final")
 
+        ended = (
+            "[JOB_FAILED] Job ended: its task could not be done (autonomy=full)."
+            if task_not_done
+            else "[JOB_COMPLETED] Job auto-completed (autonomy=full)."
+        )
         completion_msg = HumanMessage(
             content=(
-                f"[JOB_COMPLETED] Job auto-completed (autonomy=full).\n"
+                f"{ended}\n"
                 f"Wrote: {output_path}\n"
                 f"Summary: {completion_data['summary']}\n"
                 f"Deliverables: {len(completion_data['deliverables'])} files\n"
@@ -1582,7 +1645,7 @@ def finalize_job(
             success=True,
             state_updates={
                 "messages": [completion_msg],
-                "goal_achieved": True,
+                "goal_achieved": not task_not_done,
                 "should_stop": True,
                 "is_final_phase": False,
             },
@@ -1603,12 +1666,19 @@ def finalize_job(
 
     if "notes" in final_data:
         freeze_data["notes"] = final_data["notes"]
+    if OUTCOME_KEY in final_data:
+        freeze_data[OUTCOME_KEY] = final_data[OUTCOME_KEY]
+    if could_not_do(final_data):
+        # The job waits for a person as any other; the review shows this.
+        freeze_data[TASK_STATUS_KEY] = final_data[TASK_STATUS_KEY]
     if "citations" in final_data:
         freeze_data["citations"] = final_data["citations"]
     if "evidence" in final_data:
         # E4: declared evidence entries ride the freeze to the orchestrator,
         # which resolves and pins them server-side at completion.
         freeze_data["evidence"] = final_data["evidence"]
+    if "checks" in final_data:
+        freeze_data["checks"] = final_data["checks"]
     if "deliverable_warnings" in final_data:
         freeze_data["deliverable_warnings"] = final_data["deliverable_warnings"]
 
@@ -1717,14 +1787,29 @@ def _complete_phase_with_git(
             f"[Phase {phase_number} {phase_type.title()}] Complete - "
             f"archived {todos_archived} todos"
         )
-        git_mgr.commit(commit_msg, allow_empty=True)
-        logger.debug(f"Committed phase completion: {commit_msg}")
+        head_before = git_mgr.get_current_commit()
+        committed = git_mgr.commit(commit_msg, allow_empty=True)
+        head = git_mgr.get_current_commit()
+        if head and head == head_before:
+            committed = False
 
         # Tag the completion commit (namespaced by job short ID, create-once)
         short_id = job_id[:8]
         tag_name = f"{short_id}-phase-{phase_number}-{phase_type}-complete"
-        tag_ok = git_mgr.tag(tag_name, f"Phase {phase_number} {phase_type} complete")
-        logger.debug(f"Tagged phase completion: {tag_name} (ok={tag_ok})")
+        tag_ok = False
+        if committed:
+            logger.debug(f"Committed phase completion: {commit_msg}")
+            tag_ok = git_mgr.tag(
+                tag_name, f"Phase {phase_number} {phase_type} complete"
+            )
+            logger.debug(f"Tagged phase completion: {tag_name} (ok={tag_ok})")
+        else:
+            # The tag would mark a commit without this phase's work.
+            logger.warning(
+                f"[{job_id}] Phase {phase_number} {phase_type}: the completion "
+                f"commit did not land (HEAD is {head or 'unreadable'}); the phase "
+                f"gets no tag and its changes stay uncommitted in the workspace"
+            )
 
         # Push to remote for workspace delivery, then deliver the tag as an
         # exact ref; on a tag invariant violation the ref stays local
@@ -1994,21 +2079,37 @@ def on_tactical_phase_complete(
 
     logger.info(f"[{job_id}] Tactical phase complete, transitioning to strategic")
 
+    # An approved boundary was committed, tagged and reviewed before the job
+    # stopped at it.
+    approved = state.get("approved_tactical_phase") == phase_number
+
     # Use archived count from todo_manager (set during archive_phase, before todos were cleared)
     completed_todos = todo_manager._last_archived_completed
 
     # Git operations: tag completed phase, commit
-    _complete_phase_with_git(
-        workspace=workspace,
-        phase_number=phase_number,
-        phase_type="tactical",
-        todos_archived=completed_todos,
-        job_id=job_id,
-    )
+    if not approved:
+        _complete_phase_with_git(
+            workspace=workspace,
+            phase_number=phase_number,
+            phase_type="tactical",
+            todos_archived=completed_todos,
+            job_id=job_id,
+        )
 
-    # Check autonomy level for phase boundary freeze (before loading new todos)
-    if config and should_freeze_at_boundary(
-        config, is_strategic=False, phase_number=phase_number
+    live_end = live_session_end_for_boundary(state)
+    live_flag = state.get("live_session_ended") if live_end is not None else None
+    live_stop = live_failure_stop(live_flag, config)
+
+    # Check autonomy level for phase boundary freeze (before loading new todos).
+    # A failed live session stops the job by itself, behind the transition: its
+    # resume finds the after-talk step loaded.
+    if (
+        config
+        and not approved
+        and not live_stop
+        and should_freeze_at_boundary(
+            config, is_strategic=False, phase_number=phase_number
+        )
     ):
         logger.info(
             f"[{job_id}] Autonomy freeze at tactical phase {phase_number} boundary"
@@ -2019,7 +2120,6 @@ def on_tactical_phase_complete(
 
     # Load predefined strategic todos (from config template or defaults). A
     # live session that ended this phase gets the post-session review instead.
-    live_end = live_session_end_for_boundary(state)
     if live_end is not None:
         strategic_todos = get_live_post_session_todos(config, tool_names=tool_names)
     else:
@@ -2037,8 +2137,12 @@ def on_tactical_phase_complete(
     )
 
     if live_end is not None:
+        failure = live_flag.get("failure")
+        if not failure and live_end == CloseReason.IDLE:
+            failure = IDLE_END
+        why = f"{failure} " if failure else ""
         banner = (
-            f"[LIVE SESSION ENDED: {live_end}] The live session is over and "
+            f"[LIVE SESSION ENDED: {live_end}] {why}The live session is over and "
             f"this job enters strategic phase {phase_number + 1}. The voice "
             "subagent's final report (transcript, questions, follow-ups) "
             "reaches you as subagent evidence. Review the session, act on "
@@ -2070,9 +2174,11 @@ def on_tactical_phase_complete(
             "is_strategic_phase": True,
             "phase_number": phase_number + 1,
             "phase_complete": False,
+            "approved_tactical_phase": None,
             "todos": todo_state["todos"],
             "staged_todos": todo_state["staged_todos"],
             "todo_next_id": todo_state["next_id"],
+            **live_stop,
         },
     )
 

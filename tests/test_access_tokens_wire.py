@@ -27,7 +27,7 @@ this file was committed.
 
 import hashlib
 from datetime import datetime, timezone
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import httpx
 import pytest
@@ -699,6 +699,61 @@ async def test_every_non_admin_scope_is_accepted(harness, scope):
 
 
 @pytest.mark.asyncio
+async def test_a_pat_for_chosen_knowledge_bases(harness):
+    """The owner must be a member: an admin's reach does not go into a token, so
+    the limit would open nothing."""
+    harness.user = {"id": USER_ID, "is_admin": True, "real_is_admin": True}
+    mine, seen, strange = uuid4(), uuid4(), uuid4()
+
+    async def _roles(user_id, *, every):
+        assert every is False
+        return [
+            {"id": mine, "name": "Mine", "status": "active", "role": "owner"},
+            {"id": seen, "name": "Seen", "status": "active", "role": "viewer"},
+        ]
+
+    async def _members(user_id):
+        return [mine, seen]
+
+    async def _none(**kwargs):
+        return []
+
+    async def _create(**kwargs):
+        return _pat_row(scopes=kwargs["scopes"])
+
+    harness.store.set("list_projects_with_role", _roles)
+    harness.store.set("list_member_project_ids", _members)
+    harness.store.set("list_datasources", _none)
+    harness.store.set("create_api_key", _create)
+
+    async def mint(*scopes):
+        return await access_token_routes.create_api_key(
+            request=object(),
+            body=ApiKeyCreate(name="k", scopes=list(scopes)),
+            dependencies=harness.dependencies,
+        )
+
+    made = await mint(
+        f"knowledge:write:{str(mine).upper()}", f"knowledge:read:{seen}", "jobs:read"
+    )
+    assert made["scopes"] == sorted(
+        ["jobs:read", f"knowledge:write:{mine}", f"knowledge:read:{seen}"]
+    )
+    for scopes, reason in (
+        ([f"knowledge:read:{strange}"], "no member"),
+        ([f"knowledge:write:{seen}"], "only read"),
+        ([f"knowledge:read:{mine}", "knowledge:read"], "already opens every"),
+        ([f"knowledge:read:{mine}", "admin"], "already opens every"),
+        (["knowledge:read:mine"], "Unknown scopes"),
+        ([f"jobs:read:{mine}"], "Unknown scopes"),
+    ):
+        with pytest.raises(HTTPException) as excinfo:
+            await mint(*scopes)
+        assert excinfo.value.status_code == 400
+        assert reason in excinfo.value.detail
+
+
+@pytest.mark.asyncio
 async def test_the_admin_scope_needs_the_real_admin_flag(harness):
     harness.user = {"id": USER_ID, "is_admin": True, "real_is_admin": False}
     with pytest.raises(HTTPException) as excinfo:
@@ -848,6 +903,163 @@ async def test_rotating_an_unknown_or_foreign_token_is_a_404(harness):
         )
     assert excinfo.value.status_code == 404
     assert excinfo.value.detail == "Token not found, already revoked, or not yours"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_admin", [False, True])
+async def test_rotation_tells_the_store_whether_the_owner_may_hold_admin(
+    harness, is_admin
+):
+    """``is_admin`` is the shadowed flag; the real one decides, as on a mint."""
+    harness.user = {"id": USER_ID, "is_admin": False, "real_is_admin": is_admin}
+    recorded = {}
+
+    async def _rotate(**kwargs):
+        recorded.update(kwargs)
+        return _pat_row()
+
+    harness.store.set("rotate_api_key", _rotate)
+    await access_token_routes.rotate_api_key(
+        request=object(), token_id="t1", dependencies=harness.dependencies
+    )
+    assert recorded["allow_admin_scope"] is is_admin
+
+
+@pytest.mark.asyncio
+async def test_a_former_admin_cannot_rotate_an_admin_scoped_token(harness):
+    """An owner who lost the admin role must not renew the ``admin`` scope."""
+    events = []
+
+    async def _rotate(**kwargs):
+        assert kwargs["allow_admin_scope"] is False
+        raise PermissionError("source token holds admin")
+
+    async def _audit(**kwargs):
+        events.append(kwargs)
+
+    harness.store.set("rotate_api_key", _rotate)
+    harness.store.set("record_security_event", _audit)
+    with pytest.raises(HTTPException) as excinfo:
+        await access_token_routes.rotate_api_key(
+            request=object(), token_id="t1", dependencies=harness.dependencies
+        )
+    assert excinfo.value.status_code == 403
+    assert excinfo.value.detail == "Only admins can issue admin-scoped tokens"
+    assert events == []
+
+
+# =============================================================================
+# The audit row of a mint, a rotation and a revocation
+# =============================================================================
+
+
+@pytest.fixture
+def audited(harness):
+    """A session of an admin viewing as a user, and what it wrote to the log."""
+    events = []
+
+    async def _audit(**kwargs):
+        events.append(kwargs)
+
+    harness.user = {"id": USER_ID, "is_admin": False, "real_is_admin": True}
+    harness.store.set("record_security_event", _audit)
+    return events
+
+
+MCP_ID = "00000000-0000-0000-0000-0000000000c1"
+PAT_ID = "00000000-0000-0000-0000-0000000000e1"
+EXPIRES = datetime(2027, 1, 1, tzinfo=timezone.utc)
+
+AUDITED_CALLS = {
+    "create_mcp_token": (
+        "token_created",
+        "mcp_token",
+        MCP_ID,
+        "kind=mcp scope=user expires_at=never",
+    ),
+    "create_api_key": (
+        "token_created",
+        "api_key",
+        PAT_ID,
+        "kind=api scopes=jobs:read expires_at=2027-01-01 00:00:00+00:00",
+    ),
+    "rotate_api_key": (
+        "token_rotated",
+        "api_key",
+        PAT_ID,
+        "kind=api scopes=jobs:read expires_at=2027-01-01 00:00:00+00:00"
+        " rotated_from=t1",
+    ),
+    "revoke_mcp_token": ("token_revoked", "mcp_token", "t1", "kind=mcp"),
+    "revoke_api_key": ("token_revoked", "api_key", "t1", "kind=api"),
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", sorted(AUDITED_CALLS))
+async def test_a_mint_a_rotation_and_a_revocation_leave_one_audit_row(
+    harness, audited, route
+):
+    stored = {}
+
+    async def _mcp(**kwargs):
+        stored.update(kwargs)
+        return _mcp_row(token_prefix=kwargs["token_prefix"])
+
+    async def _pat(**kwargs):
+        stored.update(kwargs)
+        return _pat_row(token_prefix=kwargs["token_prefix"], expires_at=EXPIRES)
+
+    async def _revoke(token_id, user_id):
+        return True
+
+    harness.store.set("create_mcp_token", _mcp)
+    harness.store.set("create_api_key", _pat)
+    harness.store.set("rotate_api_key", _pat)
+    harness.store.set("revoke_mcp_token", _revoke)
+    harness.store.set("revoke_api_key", _revoke)
+
+    result = await _call_credential_route(route, harness)
+
+    event_type, resource_type, resource_id, detail = AUDITED_CALLS[route]
+    assert len(audited) == 1
+    event = audited[0]
+    assert event["event_type"] == event_type
+    assert event["resource_type"] == resource_type
+    assert event["resource_id"] == resource_id
+    assert event["detail"] == detail
+    assert event["user_id"] == str(USER_ID)
+    assert event["real_is_admin"] is True
+    assert event["view_as"] is True
+    # Neither the secret nor its digest reaches the log.
+    for secret in (result.get("token"), stored.get("token_hash")):
+        assert secret is None or secret not in str(event)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["revoke_mcp_token", "revoke_api_key"])
+async def test_a_revocation_that_revoked_nothing_leaves_no_row(harness, audited, route):
+    async def _revoke(token_id, user_id):
+        return False
+
+    harness.store.set(route, _revoke)
+    with pytest.raises(HTTPException):
+        await _call_credential_route(route, harness)
+    assert audited == []
+
+
+@pytest.mark.asyncio
+async def test_a_failed_audit_write_does_not_lose_the_minted_token(harness):
+    async def _create(**kwargs):
+        return _pat_row()
+
+    async def _audit(**kwargs):
+        raise RuntimeError("database gone")
+
+    harness.store.set("create_api_key", _create)
+    harness.store.set("record_security_event", _audit)
+    result = await _call_credential_route("create_api_key", harness)
+    assert result["token"].startswith("ak_")
 
 
 # =============================================================================

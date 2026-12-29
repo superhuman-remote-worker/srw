@@ -211,7 +211,10 @@ The rules SRW applies when you register:
 - **`credential_slots`** name the parts of the connector's credentials. Each
   slot's `schema` lists the keys it owns (the same schema rules apply); mark
   secrets `writeOnly`. A connector may only store keys some slot owns, and
-  must store a `required` slot.
+  must store a `required` slot. An edit that leaves them out keeps the stored
+  ones, unless it changes a host or port your `egress` takes from the config,
+  or the host of a URL in the config: then they must be sent again, or the
+  save is refused with `400` and the code `connector_secret_required`.
 - **`access_levels`** say what `ReadOnly` and `ReadWrite` mean for your
   driver, and `enforced_by` says what makes each true. Mark a level `advisory`
   when nothing enforces it. A binding gets one level: your lowest-ranked when
@@ -574,6 +577,11 @@ NetworkPolicy and `/etc/hosts`. The pod has no DNS unless you set
 `needs_dns` to a reason, which also lifts the name restriction.
 
 ## MCP servers
+
+For remote HTTP or SSE servers and installed managed HTTP or stdio drivers,
+owners [choose the tools](concepts.md#choosing-mcp-tools) on each connector.
+The [selection](api.md#mcp-connector-tools) is stored separately from driver
+config. A managed driver's access rules still apply to the selected names.
 
 A packaged MCP server from the MCP Registry registers from its `server.json`:
 

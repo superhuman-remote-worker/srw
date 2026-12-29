@@ -45,12 +45,12 @@ def job_end_teardown_due(job: Mapping[str, Any]) -> bool:
     """Whether a job that has just ended has a live Kubernetes workspace whose
     last snapshot the background teardown should take.
 
-    Not on the stateless lane (ruling W2) and not for a job on the VM tier.
+    The same on both execution lanes; not for a job on the VM tier.
     An inherited subjob is not excluded here: its teardown changes nothing
     (ruling X7).
     """
 
-    if job.get("execution_lane") == "stateless" or job_needs_vm(dict(job)):
+    if job_needs_vm(dict(job)):
         return False
     workspace = _context(job).get("workspace_container")
     if not isinstance(workspace, Mapping) or workspace.get("provisioner") != "k8s":
@@ -69,7 +69,8 @@ def start_job_end_teardown(
     """Start ``teardown(job_id)`` in the background when the job is due.
 
     ``source`` names the request that ended the job (``"approve"``,
-    ``"diff_accept"`` or ``"diff_reject"``) in the log. Never awaits the task
+    ``"diff_accept"`` or ``"diff_reject"``), or a control that takes up an end
+    nobody finished (``job_end_cleanup``), in the log. Never awaits the task
     and never raises: the job's end is already committed, so a start that
     fails is a WARNING and None.
     """

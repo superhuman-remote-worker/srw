@@ -14,13 +14,13 @@ metadata:
 
       planning, and light coding — rather than running an autonomous batch job.
 
-      It runs commands once its workspace has a shell; on the lite workspace a
+      It runs commands, so its sessions start on a Container where you may use
 
-      session starts with, it asks you to upgrade first. Everything else (files,
+      one; on a Virtual workspace it asks you to upgrade first. Everything else
 
-      research, browser, citations, knowledge) comes from session_base, and its
+      (files, research, browser, citations, knowledge) comes from session_base,
 
-      persona is a conversational generalist (persona.txt).'
+      and its persona is a conversational generalist (persona.txt).'
     srw.io/icon: smart_toy
     srw.io/color: '#89b4fa'
     srw.io/expert-type: session
@@ -47,10 +47,10 @@ spec:
           General-purpose interactive assistant and the default for new sessions.
           Collaborates with the user turn by turn on research, writing, analysis,
           planning, and light coding — rather than running an autonomous batch job.
-          It runs commands once its workspace has a shell; on the lite workspace a
-          session starts with, it asks you to upgrade first. Everything else (files,
-          research, browser, citations, knowledge) comes from session_base, and its
-          persona is a conversational generalist (persona.txt).
+          It runs commands, so its sessions start on a Container where you may use
+          one; on a Virtual workspace it asks you to upgrade first. Everything else
+          (files, research, browser, citations, knowledge) comes from session_base,
+          and its persona is a conversational generalist (persona.txt).
         icon: smart_toy
         color: "#89b4fa"
         tags:
@@ -66,11 +66,13 @@ spec:
         # stays role-neutral for the other session experts that extend it.
         #
         # The one tool addition: the shell group (2026-11-11, with `shell_tools`
-        # granted by default). A session still starts on the workspace its
-        # installation defaults to, usually the lite `virtual` tier, where the
-        # backend filter strips the shell and the session is offered
-        # `request_workspace_upgrade` instead; after the user approves the
-        # upgrade the tool list is rebuilt and these tools bind. With a shell
+        # granted by default). Because of it, a session the installation would
+        # start on `virtual` starts on a Container instead, when the user may
+        # use one. On `virtual` all the same (chosen, set by the project, or no
+        # Container to have), the backend filter strips the shell and the
+        # session is offered `request_workspace_upgrade` instead; after the
+        # user approves the upgrade the tool list is rebuilt and these tools
+        # bind. With a shell
         # present ToolsConfig suppresses the git_* group: the shell runs git
         # against any repository in the workspace.
         tools:

@@ -47,12 +47,10 @@ metadata:
     "helm.sh/hook-delete-policy": before-hook-creation,hook-succeeded
 spec:
   backoffLimit: 2
-  # Hard ceiling on the hook, end to end. The bounded wait below caps one pod
-  # at 300s, but backoffLimit retries it twice more, so the init container
-  # alone would still let a failing apply hang for ~15 minutes. Seeding itself
-  # is a handful of INSERTs (seconds), so 600s can only ever be hit by
-  # something stuck — and Helm is released either way.
-  activeDeadlineSeconds: 600
+  # Both seed hooks wait on the same orchestrator during cold starts.
+  {{- $waitSeconds := int (default 300 .Values.llm.seed.researchProviderWaitSeconds) }}
+  {{- $waitAttempts := div $waitSeconds 3 }}
+  activeDeadlineSeconds: {{ add $waitSeconds 300 }}
   ttlSecondsAfterFinished: 600
   template:
     metadata:
@@ -74,7 +72,7 @@ spec:
           # The orchestrator runs ensure_schema() on startup — delay the seed
           # until its health endpoint is responsive so the tables exist.
           #
-          # Bounded at 100 tries × 3s. This loop had no ceiling until
+          # Bounded at one attempt every 3s. This loop had no ceiling until
           # 2026-08-23, and an orchestrator that never answers is not a
           # hypothetical: a rollout can fail, an image can be unpullable, and a
           # cutover deliberately scales it to zero. Helm waits on the hook, so
@@ -95,10 +93,10 @@ spec:
             - -c
             - |
               i=0
-              until wget -q -O- http://{{ include "srw.fullname" . }}-orchestrator:8085/api/health >/dev/null; do
+              until wget -T 3 -q -O- http://{{ include "srw.fullname" . }}-orchestrator:8085/api/health >/dev/null; do
                 i=$((i+1))
-                [ "$i" -ge 100 ] && { echo "orchestrator not ready after 300s; failing the seed hook"; exit 1; }
-                echo "waiting for orchestrator ($i/100)"; sleep 3
+                [ "$i" -ge {{ $waitAttempts }} ] && { echo "orchestrator not ready after {{ $waitSeconds }}s; failing the seed hook"; exit 1; }
+                echo "waiting for orchestrator ($i/{{ $waitAttempts }})"; sleep 3
               done
       containers:
         - name: seed
@@ -156,11 +154,9 @@ spec:
                   name: {{ required "systemApiKeys entry missing secretName" $ref.secretName | quote }}
                   key: {{ required "systemApiKeys entry missing key" $ref.key | quote }}
                   {{- end }}
-                  # A provider listed here whose key is absent from the Secret is
-                  # tolerated: the env var stays unset and the seeder skips that
-                  # provider (src/orchestrator/seed/llm_config.py _resolve_secret_value).
-                  # Lets operators list providers without pre-creating empty keys.
-                  optional: true
+                  # Operator inventories can list providers before their keys
+                  # exist. A required key must arrive before seeding can run.
+                  optional: {{ not ($ref.required | default false) }}
             {{- end }}
             {{- range $i, $ep := (ternary .Values.llm.seed.systemEndpoints list $seed) }}
             {{- if or $ep.apiKeyRef (hasKey $ep "apiKey") }}
@@ -186,6 +182,17 @@ spec:
                 secretKeyRef:
                   name: {{ include "srw.voiceSecretName" . | quote }}
                   key: api-key
+            {{- if .Values.voiceGateway.catalog.stages }}
+            {{- range (include "srw.voiceStageServers" . | fromYaml).servers }}
+            {{- if .secret }}
+            - name: {{ .apiKeyEnv | quote }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .secret.name | quote }}
+                  key: {{ .secret.key | quote }}
+            {{- end }}
+            {{- end }}
+            {{- end }}
             {{- end }}
           volumeMounts:
             - name: seed-payload

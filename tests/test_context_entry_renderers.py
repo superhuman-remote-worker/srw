@@ -129,6 +129,10 @@ class TestKnowledgeRenderers:
             "Use helm upgrade, never kubectl patch."
         )
 
+    def test_format_note_marks_a_type_the_file_does_not_name(self):
+        note = _note(note_type="learning", derived_type="issue", confidence=None)
+        assert KnowledgeStore.format_note(note, 1).startswith("[1] (issue, derived) ")
+
     def test_format_note_updated_marker(self):
         rendered = KnowledgeStore.format_note(_note(), 1, updated=True)
         assert rendered.splitlines()[0] == (

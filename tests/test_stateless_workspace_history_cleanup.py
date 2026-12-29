@@ -508,14 +508,35 @@ async def test_history_never_authorizes_another_runtime_or_intent_generation(
 
 
 @pytest.mark.asyncio
+async def test_a_claim_that_is_not_the_sessions_does_not_hold_its_history(
+    database, actor
+):
+    """After a restore from a backup another claim can have the name: the
+    deletion leaves it and is finished."""
+    thread_id, *_ = await ended_resumed_thread(database, actor)
+    provisioner = absent_kubernetes(database)
+
+    async def capture(_owner):
+        return WorkspaceTeardownIdentity(
+            pod_uid=None, pvc_uid=str(uuid4()), service_uid=None
+        )
+
+    provisioner.capture_workspace_teardown_identity = capture
+    assert await reclaim_stateless_workspace_history(database, provisioner, thread_id)
+    await database.delete_thread(thread_id)
+    assert await database.get_thread(thread_id) is None
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "resource", ("pod_uid", "seed_configmap_uid", "pvc_uid", "service_uid")
 )
 async def test_any_surviving_workspace_resource_refuses_history_settlement(
     database, actor, resource
 ):
-    thread_id, *_ = await ended_resumed_thread(database, actor)
+    thread_id, *_, terminal, _ = await ended_resumed_thread(database, actor)
     provisioner = absent_kubernetes(database)
+    own_claim = str(terminal["pvc_uid"])
 
     async def capture(_owner):
         return WorkspaceTeardownIdentity(
@@ -523,7 +544,7 @@ async def test_any_surviving_workspace_resource_refuses_history_settlement(
                 "pod_uid": None,
                 "pvc_uid": None,
                 "service_uid": None,
-                resource: str(uuid4()),
+                resource: own_claim if resource == "pvc_uid" else str(uuid4()),
             }
         )
 

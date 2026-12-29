@@ -1,0 +1,24 @@
+# A voice for live jobs: an Expert that only speaks (docs/api.md § Choose the
+# voice of a live job).
+#
+#   srw apply -f examples/manifests/voice.yaml
+#   srw get experts            # listed with the type "voice"
+#
+# It says what speaks and how. Who the assistant is and what it knows (persona,
+# facts, greeting) belong to the Expert of the live Job, so that they stay when
+# another voice is chosen; written here they are refused. `engine.model` is a
+# model with the capability live_voice in this installation's catalog.
+apiVersion: srw/v1alpha1
+kind: Expert
+metadata:
+  name: calm-evening
+  scope: {kind: Account, name: personal}
+spec:
+  runtime:
+    adapter: srw/v1
+    config:
+      config:
+        driver: live
+        live:
+          engine: {model: gpt-live-1.2, voice: marin}
+          prompt: Speak slowly and warmly. One short sentence at a time.

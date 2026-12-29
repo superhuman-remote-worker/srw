@@ -11,7 +11,7 @@ import aiohttp
 import pytest
 import pytest_asyncio
 
-from voice_gateway.asterisk.media import MediaPort, MediaServer
+from voice_gateway.asterisk.media import AsteriskPort, MediaServer
 from voice_gateway.interfaces import FRAME_BYTES
 
 
@@ -36,7 +36,7 @@ def tone(ms: int, value: int = 1) -> bytes:
 
 @pytest.mark.asyncio
 async def test_caller_audio_is_cut_into_frames():
-    port = MediaPort("m")
+    port = AsteriskPort("m")
     port.feed(b"\1" * 1000)
     port.feed(b"\2" * 600)
     port.feed(b"\3" * 300)  # 1900 bytes: two frames and 620 left over
@@ -48,7 +48,7 @@ async def test_caller_audio_is_cut_into_frames():
 
 @pytest.mark.asyncio
 async def test_an_engine_that_never_reads_keeps_only_recent_audio():
-    port = MediaPort("m", inbound_frames=5)
+    port = AsteriskPort("m", inbound_frames=5)
     for value in range(10):
         port.feed(bytes([value]) * FRAME_BYTES)
     await port.close()
@@ -58,7 +58,7 @@ async def test_an_engine_that_never_reads_keeps_only_recent_audio():
 
 @pytest.mark.asyncio
 async def test_frames_wait_for_audio_and_end_with_the_call():
-    port = MediaPort("m")
+    port = AsteriskPort("m")
     seen = []
 
     async def read():
@@ -86,7 +86,7 @@ async def until(predicate, timeout=3.0):
 
 @pytest.mark.asyncio
 async def test_playback_is_paced_a_few_frames_ahead():
-    port = MediaPort("m", lead_frames=3)
+    port = AsteriskPort("m", lead_frames=3)
     ws = FakeSocket()
     port.attach(ws)
     started = time.monotonic()
@@ -105,7 +105,7 @@ async def test_playback_is_paced_a_few_frames_ahead():
 
 @pytest.mark.asyncio
 async def test_flush_drops_unheard_audio_and_counts_only_what_played():
-    port = MediaPort("m", lead_frames=3)
+    port = AsteriskPort("m", lead_frames=3)
     ws = FakeSocket()
     port.attach(ws)
     started = time.monotonic()
@@ -130,7 +130,7 @@ async def test_flush_drops_unheard_audio_and_counts_only_what_played():
 
 @pytest.mark.asyncio
 async def test_a_short_tail_is_padded_and_counted_by_its_real_length():
-    port = MediaPort("m")
+    port = AsteriskPort("m")
     ws = FakeSocket()
     port.attach(ws)
     await port.play(b"\7" * (FRAME_BYTES + 96))
@@ -144,7 +144,7 @@ async def test_a_short_tail_is_padded_and_counted_by_its_real_length():
 
 @pytest.mark.asyncio
 async def test_audio_before_the_socket_waits_for_it():
-    port = MediaPort("m")
+    port = AsteriskPort("m")
     await port.play(tone(40))
     ws = FakeSocket()
     port.attach(ws)
@@ -154,7 +154,7 @@ async def test_audio_before_the_socket_waits_for_it():
 
 @pytest.mark.asyncio
 async def test_xoff_pauses_playback_until_xon():
-    port = MediaPort("m")
+    port = AsteriskPort("m")
     ws = FakeSocket()
     port.attach(ws)
     port.control({"event": "MEDIA_XOFF"})
@@ -201,7 +201,7 @@ async def server():
 @pytest.mark.asyncio
 async def test_listener_ties_a_connection_to_its_call(server):
     media, http, url = server
-    port = MediaPort("chan-1")
+    port = AsteriskPort("chan-1")
     media.expect(port)
     async with http.ws_connect(url, headers=auth(), protocols=("media",)) as ws:
         assert ws.protocol == "media"
@@ -243,7 +243,7 @@ async def test_listener_requires_the_shared_password(server):
 @pytest.mark.asyncio
 async def test_listener_closes_anything_but_an_expected_slin16_start(server, first):
     media, http, url = server
-    port = MediaPort("chan-1")
+    port = AsteriskPort("chan-1")
     media.expect(port)
     async with http.ws_connect(url, headers=auth()) as ws:
         await ws.send_str(first)

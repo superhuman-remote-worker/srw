@@ -50,6 +50,8 @@ spec:
         # The session subagent fan-out switch is read once at startup and is
         # the rollback lever (parallel_subagents.md §12): clearing it must
         # replace every replica even when the optional Reloader is disabled.
+        checksum/knowledge-file-limit: {{ .Values.orchestrator.knowledgeFileMaxMb | default 25 | toString | sha256sum | quote }}
+        checksum/session-composer: {{ .Values.orchestrator.sessionComposer | default "off" | sha256sum | quote }}
         checksum/session-subagent-fanout-lanes: {{ dict "sessionSubagentFanoutLanes" (.Values.orchestrator.sessionSubagentFanoutLanes | default "") | toJson | sha256sum | quote }}
         # Completion/control policy is read once at process startup. Hash the
         # exact ConfigMap inputs so mode and finalizer changes replace every
@@ -58,6 +60,9 @@ spec:
         # Container idle release settings are read per call but a change should
         # still replace the orchestrator Pod.
         checksum/container-idle-release: {{ toJson (.Values.orchestrator.containerIdleRelease | default dict) | sha256sum | quote }}
+        # What happens to a Job's workspace that did not start, or whose files
+        # could not be saved: the same.
+        checksum/job-workspace-settings: {{ dict "startRetries" .Values.workspace.startRetries "unsavedKeepDays" .Values.workspace.unsavedKeepDays | toJson | sha256sum | quote }}
         # Stateless session/worker admission is also read once at startup.
         # Keep the authority that admits work synchronized with executor
         # topology after any source-controlled pool-mode change.
@@ -110,7 +115,10 @@ spec:
         {{- if and .Values.databases.audit.enabled .Values.databases.audit.internal }}
         - name: wait-for-auditdb
           image: busybox:1.36
-          command: ["sh", "-c", "until nc -z -w 2 {{ include "srw.auditPostgresHost" . }} 5432; do sleep 2; done"]
+          # The audit store is optional: without it the orchestrator starts and
+          # says so in its log. So this gate gives up after five minutes. The
+          # other gates guard what the orchestrator needs, and wait.
+          command: ["sh", "-c", "end=$(($(date +%s) + 300)); until nc -z -w 2 {{ include "srw.auditPostgresHost" . }} 5432; do if [ $(date +%s) -ge $end ]; then echo 'The audit database has not answered for 5 minutes. Starting without the audit store.'; exit 0; fi; sleep 2; done"]
         {{- end }}
         {{- if and .Values.gitea.enabled .Values.gitea.internal }}
         - name: wait-for-gitea
@@ -538,6 +546,31 @@ spec:
                 configMapKeyRef:
                   name: {{ include "srw.configMapName" . }}
                   key: CHECKPOINTER_BACKEND
+            - name: CHECKPOINT_RETENTION_KEEP
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ include "srw.configMapName" . }}
+                  key: CHECKPOINT_RETENTION_KEEP
+            - name: CHECKPOINT_RETENTION_INTERVAL_S
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ include "srw.configMapName" . }}
+                  key: CHECKPOINT_RETENTION_INTERVAL_S
+            - name: CHECKPOINT_RETENTION_PASS_BUDGET_S
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ include "srw.configMapName" . }}
+                  key: CHECKPOINT_RETENTION_PASS_BUDGET_S
+            - name: CHECKPOINT_PRUNE_BATCH_BYTES
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ include "srw.configMapName" . }}
+                  key: CHECKPOINT_PRUNE_BATCH_BYTES
+            - name: CHECKPOINT_PRUNE_WAL_RATE_BYTES_S
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ include "srw.configMapName" . }}
+                  key: CHECKPOINT_PRUNE_WAL_RATE_BYTES_S
             # Session admission reads the exact gate that renders the generic
             # executor Deployment, so an admitted session always has a pool.
             # Worker-job admission remains independent. All values come from
@@ -718,6 +751,9 @@ spec:
                 configMapKeyRef:
                   name: {{ include "srw.configMapName" . }}
                   key: SNAPSHOT_TMPDIR
+            # Read once at startup; a change here replaces the Pod.
+            - name: JOB_FINAL_SAVE_ENABLED
+              value: {{ dig "enabled" true (.Values.orchestrator.jobFinalSave | default dict) | quote }}
             # Gitea
             - name: GITEA_URL
               valueFrom:
@@ -995,16 +1031,7 @@ spec:
             # request time (system_settings['llm.default_builder_model']
             # + the joined transport's provider_kind/provider_ref).
             {{- if .Values.databases.neo4j.enabled }}
-            # Neo4j knowledge graph (optional, databases.neo4j.enabled). This
-            # Deployment does not envFrom the shared ConfigMap, so without these
-            # the agents' NEO4J_URL never reached the orchestrator and its graph
-            # leg (the update and delete projection, the knowledge export) never
-            # ran. KnowledgeGraphHandle and init.get_neo4j_config read exactly
-            # these three names. The URL is
-            # the agents' one (srw.neo4jUrl: the bundled Service, or
-            # databases.neo4j.externalUrl when internal=false); the credentials
-            # are the Secret keys the bundled server and the agents use, optional
-            # like the agents' envFrom so a Secret without them still starts.
+            # Agents and the orchestrator share one optional graph.
             - name: NEO4J_URL
               valueFrom:
                 configMapKeyRef:
@@ -1414,6 +1441,12 @@ spec:
                 configMapKeyRef:
                   name: {{ include "srw.configMapName" . }}
                   key: SMTP_FROM
+            - name: SMTP_TIMEOUT_SECONDS
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ include "srw.configMapName" . }}
+                  key: SMTP_TIMEOUT_SECONDS
+                  optional: true
             # Notification — IMAP (inbound email replies)
             - name: IMAP_HOST
               valueFrom:
@@ -1603,6 +1636,18 @@ spec:
                   name: {{ include "srw.configMapName" . }}
                   key: WORKSPACE_IMAGE_PULL_TIMEOUT_SECONDS
                   optional: true
+            - name: WORKSPACE_START_RETRIES
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ include "srw.configMapName" . }}
+                  key: WORKSPACE_START_RETRIES
+                  optional: true
+            - name: WORKSPACE_UNSAVED_KEEP_DAYS
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ include "srw.configMapName" . }}
+                  key: WORKSPACE_UNSAVED_KEEP_DAYS
+                  optional: true
             - name: WORKSPACE_MEMORY_GROW_MAX
               valueFrom:
                 configMapKeyRef:
@@ -1708,6 +1753,11 @@ spec:
                 configMapKeyRef:
                   name: {{ include "srw.configMapName" . }}
                   key: OFFICER_AUTO_PULL_RELEASE_ENABLED
+            - name: SESSION_COMPOSER
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ include "srw.configMapName" . }}
+                  key: SESSION_COMPOSER
             - name: SESSION_SUBAGENT_FANOUT_LANES
               valueFrom:
                 configMapKeyRef:
@@ -1771,6 +1821,16 @@ spec:
                 configMapKeyRef:
                   name: {{ include "srw.configMapName" . }}
                   key: AUTO_ASSIGN_ENABLED
+            - name: KNOWLEDGE_FILE_MAX_MB
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ include "srw.configMapName" . }}
+                  key: KNOWLEDGE_FILE_MAX_MB
+            - name: PEER_MESSAGES_PER_HOUR
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ include "srw.configMapName" . }}
+                  key: PEER_MESSAGES_PER_HOUR
             # The dispatcher's stall safeguards (orchestrator.dispatcher). A
             # values file from before these keys existed gets the defaults;
             # an explicit 0 turns the one it is set on off.
@@ -2204,6 +2264,12 @@ spec:
             - name: CONNECTOR_MCP_FRONT_IMAGE
               value: {{ include "srw.imageRef" (dict "image" .Values.connectors.drivers.mcpFront.image) | quote }}
             {{- end }}
+            {{- if include "srw.voiceAudioSocket" . }}
+            # Pages may start a talk: the voice gateway serves its audio socket
+            # (voiceGateway.audioSocket).
+            - name: LIVE_AUDIO_SOCKET_ENABLED
+              value: "true"
+            {{- end }}
             # The phone-line driver (srw.gpt-live-sip/v1, live-session jobs).
             {{- with .Values.connectors.drivers.gptLiveSip }}
             {{- if .enabled }}
@@ -2275,7 +2341,14 @@ spec:
               value: {{ .Values.orchestrator.kbExternalReindexConcurrency | quote }}
             - name: KB_REINDEX_SWEEP_SECONDS
               value: {{ .Values.orchestrator.kbReindexSweepSeconds | quote }}
+            - name: UPLOAD_RETENTION_DAYS
+              value: {{ .Values.orchestrator.uploadRetentionDays | quote }}
             # Agent pool sizing (AgentProvisioner)
+            {{- $agentRequests := (default dict .Values.agent.resources).requests | default dict }}
+            - name: AGENT_CPU_REQUEST
+              value: {{ $agentRequests.cpu | default "" | quote }}
+            - name: AGENT_MEMORY_REQUEST
+              value: {{ $agentRequests.memory | default "" | quote }}
             - name: MAX_AGENTS
               valueFrom:
                 configMapKeyRef:
@@ -2388,6 +2461,21 @@ spec:
                   name: {{ include "srw.configMapName" . }}
                   key: WORKSPACE_STARTUP_GATE
                   optional: true
+            # Appended at the end on purpose; see the note above. uvloop looks
+            # names up on libuv's thread pool, which has four threads by
+            # default. With a dead upstream DNS every lookup of an outside
+            # name holds one for up to 12 s; four of them made the lookup of
+            # the database host wait past its 5 s connect limit, and workspace
+            # creation failed.
+            - name: UV_THREADPOOL_SIZE
+              value: "32"
+            # Appended at the end on purpose; see the note above. When waiting
+            # chat messages raise the two alarms; a values file from before
+            # these keys existed gets the defaults.
+            - name: STATELESS_CHAT_STALL_ALARM_S
+              value: {{ dig "chatStallAlarmSeconds" 300 .Values.agent.stateless | quote }}
+            - name: STATELESS_SESSION_QUEUED_AGE_ALARM_S
+              value: {{ dig "sessionQueuedAgeAlarmSeconds" 60 .Values.agent.stateless | quote }}
           volumeMounts:
             - name: workspace
               mountPath: /workspace
@@ -2445,6 +2533,11 @@ spec:
         - name: vm-ssh-key
           secret:
             secretName: {{ include "srw.vmSshKeySecretName" . }}
+            {{- if and .Values.secrets.generateMissing (not .Values.secrets.existingVmSshKeySecret) }}
+            # Wait for the keygen Job to populate the Secret before subPath mounts.
+            items:
+              - {key: ssh-privatekey, path: ssh-privatekey}
+            {{- end }}
             # 0444 (world-readable) so the non-root `srw` user the orchestrator
             # runs as in prod (USER srw, docker/Dockerfile.orchestrator) can read
             # this root:root-owned key. The pod is single-purpose, so world-

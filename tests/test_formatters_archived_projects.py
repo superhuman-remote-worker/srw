@@ -87,7 +87,7 @@ class TestDetail:
         assert out.startswith("[ARCHIVED]")
         # The reader of this output is deciding whether to ACT on the project.
         assert "Do not dispatch work" in out
-        assert "commission an officer" in out
+        assert "set up an officer" in out
 
     def test_active_detail_carries_no_warning(self):
         out = format_project_detail(LIVE)

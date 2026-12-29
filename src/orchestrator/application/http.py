@@ -3,8 +3,8 @@
 ``install(app)`` registers everything in the order ``orchestrator.main`` used
 at import, which is load-bearing for middleware: Starlette runs the
 most recently added middleware outermost. The resulting stack, outermost
-first, is CorrelationId → trusted-parent anti-framing → request logging →
-CORS → CSRF → the application.
+first, is CorrelationId → trusted-parent anti-framing → file transfers →
+request logging → CORS → CSRF → batch uploads → the application.
 """
 
 from __future__ import annotations
@@ -21,12 +21,15 @@ from uuid import UUID
 
 import asyncpg
 from fastapi import FastAPI, Request
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 from orchestrator.logging_config import CorrelationIdMiddleware
 from orchestrator.security.csrf import CSRFMiddleware
 from orchestrator.services.gitea import GiteaPathError
+from orchestrator.services.kb_files import BatchUploads, FileTransfers
 from orchestrator.services.project_status import PROJECT_DELETING_DETAIL
 from shared.anti_framing import TrustedParentAntiFramingMiddleware
 from shared.network_tiers import InvalidNetworkSettings, NetworkTierRefused
@@ -86,12 +89,29 @@ async def unknown_model_handler(
             "detail": str(exc),
             "model_id": exc.model_id,
             "hint": (
-                "Register this model under Admin → Models (anchored to a "
-                "system provider key or a system endpoint from Admin → "
+                "Register this model under Settings → Models (anchored to a "
+                "system provider key or a system endpoint from Settings → Models → "
                 "Providers), or pick an ID from /api/models."
             ),
         },
     )
+
+
+async def request_validation_handler(
+    request: Request, exc: RequestValidationError
+) -> JSONResponse:
+    """FastAPI's own 422 without each error's ``input``, the refused value.
+
+    A body in the wrong shape comes back whole there, and it can hold a
+    credential; the answer ends up in terminals and CI logs. Pydantic's
+    ``hide_input_in_errors`` covers only the exception's text, not
+    ``errors()``.
+    """
+    errors = [
+        {key: value for key, value in error.items() if key != "input"}
+        for error in exc.errors()
+    ]
+    return JSONResponse(status_code=422, content={"detail": jsonable_encoder(errors)})
 
 
 async def gitea_path_error_handler(
@@ -283,6 +303,8 @@ def isolated_ide_frame_authorities() -> dict[str, tuple[str, ...]]:
 def install(app: FastAPI) -> None:
     """Register middleware and exception handlers in their fixed order."""
 
+    app.add_middleware(BatchUploads)
+
     # CSRF defense for the cookie BFF. Middleware order matters: Starlette
     # runs the OUTERMOST `add_middleware` last, so we add CSRF first and CORS
     # second. Result: incoming request → CORS preflight/origin handling →
@@ -305,13 +327,16 @@ def install(app: FastAPI) -> None:
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
-        # Canvas uses strong state/content ETags as mutation preconditions. The
-        # local Cockpit dev server (4200) calls the orchestrator (8085)
-        # cross-origin, so both non-secret response headers must be readable by
-        # HttpClient there. Production remains same-origin behind the BFF.
-        expose_headers=["ETag", "X-Canvas-Content-ETag", "X-Canvas-Mutation-Changed"],
+        expose_headers=[
+            "ETag",
+            "Retry-After",
+            "Content-Disposition",
+            "X-Canvas-Content-ETag",
+            "X-Canvas-Mutation-Changed",
+        ],
     )
 
+    app.add_exception_handler(RequestValidationError, request_validation_handler)
     app.add_exception_handler(UnknownModelError, unknown_model_handler)
     app.add_exception_handler(GiteaPathError, gitea_path_error_handler)
     app.add_exception_handler(NetworkTierRefused, network_tier_error_handler)
@@ -322,6 +347,7 @@ def install(app: FastAPI) -> None:
     app.add_exception_handler(Exception, unhandled_exception_handler)
 
     app.middleware("http")(request_logging_middleware)
+    app.add_middleware(FileTransfers)
 
     app.add_middleware(
         TrustedParentAntiFramingMiddleware,

@@ -33,7 +33,10 @@ from typing import Any
 from fastapi import HTTPException
 
 from orchestrator.schemas.workspace_access import JobWorkspaceUpgradeRequest
-from orchestrator.services.workspace_lifecycle import WorkspaceOwner
+from orchestrator.services.workspace_lifecycle import (
+    WorkspaceOwner,
+    WorkspaceVolumeInUse,
+)
 from shared.workspace_contract import (
     WorkspaceContractError,
     resolve_workspace_contract,
@@ -398,7 +401,7 @@ async def provision_job_workspace(
             },
         )
     asyncio.create_task(
-        dependencies.container_provisioner.create_workspace(WorkspaceOwner.job(job_id))
+        _create_upgraded_workspace(dependencies.container_provisioner, job_id)
     )
 
     return {
@@ -406,6 +409,23 @@ async def provision_job_workspace(
         "job_id": job_id,
         "target_tier": "sandbox",
     }
+
+
+async def _create_upgraded_workspace(provisioner: Any, job_id: str) -> None:
+    """Nobody awaits it, and the agent reads the status for five minutes. The
+    provisioner waits one for a Pod that still saves the job's volume."""
+    try:
+        for tries_left in (4, 3, 2, 1, 0):
+            try:
+                await provisioner.create_workspace(WorkspaceOwner.job(job_id))
+                return
+            except WorkspaceVolumeInUse:
+                if not tries_left:
+                    raise
+    except Exception:
+        logger.exception(
+            "The workspace that job %s asked for could not be made", job_id
+        )
 
 
 async def get_job_workspace_status(

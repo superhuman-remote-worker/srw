@@ -1442,6 +1442,83 @@ async def test_resume_schedules_reengage_when_no_active_row():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("owner_id", ["user-1", None])
+async def test_admin_resume_reengages_as_the_session_owner(owner_id):
+    """An admin may resume someone else's session. The protected folder
+    belongs to the session's owner: engaged as the admin, it is refused
+    because the admin is not in the folder's project."""
+    from tests._b09_control_seams import resume_thread
+
+    thread = _resume_thread_row(user_id=owner_id)
+    user = {"id": "admin-1", "is_admin": True}
+    db = AsyncMock()
+    resumed = {
+        **thread,
+        "status": "created",
+        "runtime_generation": _RESUMED_RUNTIME_GENERATION,
+    }
+    db.resume_thread = AsyncMock(return_value=True)
+    db.get_thread = AsyncMock(return_value=resumed)
+    db.list_thread_mounts = AsyncMock(return_value=[])
+    db.list_protected_selection_rows = db.list_thread_mounts
+    db.get_ro_mount_by_thread = AsyncMock(return_value=None)
+    spawned, create_task = _capture_background_tasks()
+
+    with (
+        patch(
+            "orchestrator.security.access.require_thread_owner",
+            AsyncMock(return_value=(user, thread)),
+        ),
+        patch("orchestrator.main.app.state.resources.postgres_db", db),
+        patch(
+            "orchestrator.services.thread_mount_rows.thread_project_ids",
+            AsyncMock(return_value=[]),
+        ),
+        patch(
+            "orchestrator.services.thread_project_authorization.revalidate_thread_project_ids",
+            AsyncMock(return_value=[]),
+        ),
+        patch(
+            "orchestrator.services.thread_resume.thread_config_drift",
+            AsyncMock(return_value=[]),
+        ),
+        patch(
+            "orchestrator.services.session_config_resolution.require_supported_protected_session_class",
+            AsyncMock(),
+        ),
+        patch(
+            "orchestrator.services.deployment_gates.is_protected_cloud_mode_enabled",
+            return_value=True,
+        ),
+        patch(
+            "orchestrator.services.protected_cloud_engage._schedule_protected_engage"
+        ) as schedule,
+        patch(
+            "orchestrator.services.agent_provisioner.agent_provisioner",
+            MagicMock(is_available=False),
+        ),
+        patch(
+            "orchestrator.services.persistent_provisioner.persistent_provisioner",
+            MagicMock(is_available=False),
+        ),
+        patch(
+            "orchestrator.services.session_provisioner.ensure_session_workspace",
+            new=AsyncMock(),
+        ),
+        patch("asyncio.create_task", side_effect=create_task),
+    ):
+        result = await resume_thread(_RESUME_THREAD_ID, object())
+        await asyncio.gather(*spawned)
+
+    assert all(task.done() and task.exception() is None for task in spawned)
+
+    assert result == {"status": "created", "thread_id": _RESUME_THREAD_ID}
+    assert [call.kwargs["user_id"] for call in schedule.call_args_list] == (
+        [owner_id] if owner_id else []
+    )
+
+
+@pytest.mark.asyncio
 async def test_resume_skips_reengage_when_active_row_present():
     """No re-engage when a live grant already covers this thread — resume
     must not spam a fresh reader/grant on every reconnect."""

@@ -18,9 +18,7 @@ from orchestrator.schemas.job_controls import (
     SudoRuleCreateRequest,
     WorkspaceRecoveryRetryRequest,
 )
-from orchestrator.schemas.workspaces import VMCreateRequest
 from orchestrator.services.job_controls import JobControlOperations
-from shared.workspace_contract import WorkspaceContractError
 
 
 router = APIRouter()
@@ -46,36 +44,6 @@ def get_job_control_dependencies(request: Request) -> JobControlRouteDependencie
     """Resolve collaborators from the application handling this request."""
 
     return request.app.state.job_control_dependencies_factory()
-
-
-@router.post("/api/vms")
-async def create_vm(
-    request: Request,
-    body: VMCreateRequest,
-    *,
-    dependencies: JobControlRouteDependencies = Depends(get_job_control_dependencies),
-) -> dict[str, Any]:
-    """Create a VM for a job.
-
-    **P4f** — gated by `require_job_control` on ``body.job_id``. VM
-    provisioning is job-scoped and changes the job's workspace, so the
-    caller must be the job's owner, an admin, or a project editor.
-
-    Uses NATS (cross-cluster) or direct Kubernetes API (same-cluster).
-    Returns 503 if no VM provisioning backend is available.
-    """
-    _caller, job = await dependencies.require_job_control(
-        request,
-        dependencies.store,
-        body.job_id,
-    )
-    try:
-        return await dependencies.operations.create_vm(job, body)
-    except WorkspaceContractError as exc:
-        raise HTTPException(
-            status_code=409,
-            detail={"code": exc.code, "message": exc.detail},
-        ) from exc
 
 
 @router.get("/api/vms")
@@ -563,7 +531,6 @@ __all__ = [
     "approve_sudo_request",
     "approve_sudo_vm_upgrade",
     "create_sudo_rule",
-    "create_vm",
     "delete_sudo_rule",
     "delete_vm",
     "deny_sudo_request",

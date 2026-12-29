@@ -410,6 +410,7 @@ class TestHeartbeatRecipientAuthority:
             status="ready",
             metrics={
                 "dispatch_process_generation": "forged-generation",
+                "reported_job_id": "forged-job",
                 "memory_mb": 128,
             },
         )
@@ -421,7 +422,7 @@ class TestHeartbeatRecipientAuthority:
             if isinstance(value, str) and value.startswith("{")
         ]
         assert metadata_payloads
-        assert metadata_payloads[-1] == {"memory_mb": 128}
+        assert metadata_payloads[-1] == {"memory_mb": 128, "reported_job_id": None}
 
 
 class TestHeartbeatReturnsBoundThread:

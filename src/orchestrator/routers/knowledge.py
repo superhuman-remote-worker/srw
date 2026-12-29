@@ -1,24 +1,4 @@
-"""HTTP adapters for the project knowledge base.
-
-The application owns stores and lifecycle; each request resolves its factory
-from the app handling it, so importing this router never imports application
-startup.
-
-Route order is load-bearing: ``/knowledge/summary`` is declared before
-``/knowledge/{note_id}``, or the note-id route swallows it.
-
-Gate tiers: reads are ``require_project_member`` at viewer; reindex, export,
-PATCH and DELETE need editor (a viewer used to be able to purge notes and arm
-``ready``, G1/G1b); adding or removing an officer-only tag (``ready``,
-``parallel-safe``) or changing a charter note needs the project owner or an
-admin (D9). ``materialize``, its projection report and the purge lane are
-``require_internal_service``: the bare ``X-Internal-Key`` of an agent/operator
-caller, refused when the MCP server forwards a delegated user (G2). A PATCH
-additionally refuses an archived project because editing a note is a content
-mutation while deleting one is teardown.
-
-Design: knowledge-base/knowledge/features/knowledge_base_mcp_for_chat_uis.md §4.1.
-"""
+"""Project knowledge routes. Declare summary before the note id route."""
 
 from __future__ import annotations
 
@@ -38,7 +18,7 @@ from orchestrator.security.access import (
     require_internal_service,
     require_project_member,
 )
-from orchestrator.services import knowledge_operations
+from orchestrator.services import knowledge_operations, project_knowledge_writes
 
 router = APIRouter()
 
@@ -58,7 +38,7 @@ def get_knowledge_dependencies(request: Request) -> KnowledgeDependencies:
     return request.app.state.knowledge_dependencies_factory()
 
 
-@router.get("/api/projects/{project_id}/knowledge/summary")
+@router.get("/api/projects/{project_id}/knowledge/summary", deprecated=True)
 async def get_knowledge_summary(
     request: Request,
     project_id: str,
@@ -73,7 +53,7 @@ async def get_knowledge_summary(
     )
 
 
-@router.get("/api/projects/{project_id}/knowledge")
+@router.get("/api/projects/{project_id}/knowledge", deprecated=True)
 async def list_knowledge_notes(
     request: Request,
     project_id: str,
@@ -101,7 +81,7 @@ async def list_knowledge_notes(
     )
 
 
-@router.get("/api/projects/{project_id}/knowledge/{note_id}")
+@router.get("/api/projects/{project_id}/knowledge/{note_id}", deprecated=True)
 async def get_knowledge_note(
     request: Request,
     project_id: str,
@@ -116,7 +96,7 @@ async def get_knowledge_note(
     )
 
 
-@router.post("/api/projects/{project_id}/knowledge/reindex")
+@router.post("/api/projects/{project_id}/knowledge/reindex", deprecated=True)
 async def reindex_knowledge(
     request: Request,
     project_id: str,
@@ -185,7 +165,7 @@ async def record_knowledge_projection(
     )
 
 
-@router.post("/api/projects/{project_id}/knowledge/search")
+@router.post("/api/projects/{project_id}/knowledge/search", deprecated=True)
 async def search_knowledge(
     request: Request,
     project_id: str,
@@ -201,7 +181,7 @@ async def search_knowledge(
     )
 
 
-@router.patch("/api/projects/{project_id}/knowledge/{note_id}")
+@router.patch("/api/projects/{project_id}/knowledge/{note_id}", deprecated=True)
 async def update_knowledge_note(
     request: Request,
     project_id: str,
@@ -210,37 +190,30 @@ async def update_knowledge_note(
     *,
     dependencies: KnowledgeDependencies = Depends(get_knowledge_dependencies),
 ) -> dict[str, Any]:
-    """Update a knowledge note's status or tags. Editor or higher.
+    """Change tags or status. Only owners and admins may arm a ticket.
 
-    Officer-only tags (``ready`` arms backlog dispatch, ``parallel-safe``
-    exempts a ticket from the singleton rule) and charter notes additionally
-    need the project owner or an admin (D9); the check runs only when the
-    request touches one of them.
+    A 503 includes Retry-After. There is no background retry. If the change
+    may have been written, read the note before trying again.
     """
-    # An archived project is read-only, and a note edit is a content mutation
-    # rather than teardown — deleting a note stays allowed, editing one does not.
-    user, _project = await dependencies.require_project_member(
-        request, dependencies.store, project_id, min_role="editor", allow_archived=False
+    user, project = await dependencies.require_project_member(
+        request,
+        dependencies.store,
+        project_id,
+        min_role="editor",
+        include_role=True,
+        allow_archived=False,
     )
 
-    async def owner_authority() -> bool:
-        if user.get("is_admin"):
-            return True
-        role = await dependencies.store.get_user_role_in_project(
-            project_id, str(user["id"])
-        )
-        return role == "owner"
-
-    return await knowledge_operations.update_knowledge_note(
-        project_id,
+    return await project_knowledge_writes.write(
+        project,
         note_id,
         body,
         dependencies=dependencies.operations,
-        owner_authority=owner_authority,
+        user=user,
     )
 
 
-@router.delete("/api/projects/{project_id}/knowledge/{note_id}")
+@router.delete("/api/projects/{project_id}/knowledge/{note_id}", deprecated=True)
 async def delete_knowledge_note(
     request: Request,
     project_id: str,
@@ -248,18 +221,21 @@ async def delete_knowledge_note(
     *,
     dependencies: KnowledgeDependencies = Depends(get_knowledge_dependencies),
 ) -> dict[str, Any]:
-    """Purge a knowledge note: file-removal commit, then both index stores.
+    """Delete the indexed version or the first version read from Git.
 
-    Editor or higher. A human's delete is immediate and unconditional (no
-    compare-and-swap token) — that authority is the point of the cockpit
-    button. Before kb_gardening G2 this removed only the index row, and the
-    next sweep resurrected the note from the file it never touched.
+    Charters and dispatch tags need the owner or an admin.
+    A changed file returns 409. A 503 includes Retry-After. There is no
+    background retry. Check the note before sending the delete again.
     """
-    await dependencies.require_project_member(
-        request, dependencies.store, project_id, min_role="editor"
+    user, project = await dependencies.require_project_member(
+        request, dependencies.store, project_id, min_role="editor", include_role=True
     )
-    return await knowledge_operations.delete_knowledge_note(
-        project_id, note_id, dependencies=dependencies.operations
+    return await project_knowledge_writes.write(
+        project,
+        note_id,
+        None,
+        user=user,
+        dependencies=dependencies.operations,
     )
 
 
@@ -280,26 +256,4 @@ async def delete_knowledge_note_internal(
     await dependencies.require_internal_service(request)
     return await knowledge_operations.delete_knowledge_note_internal(
         project_id, body, dependencies=dependencies.operations
-    )
-
-
-@router.post("/api/projects/{project_id}/knowledge/export")
-async def export_knowledge(
-    request: Request,
-    project_id: str,
-    *,
-    dependencies: KnowledgeDependencies = Depends(get_knowledge_dependencies),
-) -> dict[str, Any]:
-    """Export project knowledge base as Obsidian-compatible markdown files.
-
-    Editor or higher, as the MCP capability contract declares: the export
-    reads nothing a viewer cannot read note by note, but it writes a copy of
-    the whole vault to the orchestrator's disk, which is not a viewer's call.
-    """
-    _, project = await dependencies.require_project_member(
-        request, dependencies.store, project_id, min_role="editor"
-    )
-
-    return await knowledge_operations.export_knowledge(
-        project_id, project, dependencies=dependencies.operations
     )

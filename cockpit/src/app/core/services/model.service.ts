@@ -76,6 +76,7 @@ interface ModelsResponse {
   /** Image generation rows (`image_generation` capability). Optional for older backends. */
   image_generation_models?: HelperModel[];
   configured_providers: string[];
+  follow_up_by_model?: Record<string, 'steer' | 'queue'>;
   reasoning_by_model?: Record<string, ReasoningCapability>;
   /** True when the server left out catalog models the caller may not use. */
   filtered?: boolean;
@@ -126,7 +127,9 @@ export class ModelService {
   readonly liveVoiceModels = signal<HelperModel[]>([]);
   readonly imageGenerationModels = signal<HelperModel[]>([]);
   readonly providers = signal<string[]>([]);
-  /** model_id → reasoning capability (family-derived); drives the reasoning UI. */
+  /** Each model's family recommendation when Enter follows the model default. */
+  readonly followUpByModel = signal<Record<string, 'steer' | 'queue'>>({});
+  /** The family's reasoning capability drives the reasoning UI. */
   readonly reasoningByModel = signal<Record<string, ReasoningCapability>>({});
   /** The server left out models this user may not use. */
   readonly filtered = signal(false);
@@ -204,6 +207,7 @@ export class ModelService {
     this.liveVoiceModels.set(resp?.live_voice_models ?? []);
     this.imageGenerationModels.set(resp?.image_generation_models ?? []);
     this.providers.set(resp?.configured_providers ?? []);
+    this.followUpByModel.set(resp?.follow_up_by_model ?? {});
     this.reasoningByModel.set(resp?.reasoning_by_model ?? {});
     this.filtered.set(resp?.filtered === true);
   }

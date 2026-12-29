@@ -169,6 +169,57 @@ class TestUnpricedIsNotFree:
         assert shared["total_cost_usd"] == 0.0
 
     @pytest.mark.asyncio
+    async def test_query_usage_for_one_reference_says_what_it_does_not_know(
+        self, db, ledger
+    ):
+        """The cost of a Session: unknown is null, and a partly priced one says so."""
+
+        async def cost():
+            result = await ledger.query_usage(
+                from_ts=WIDE[0], to_ts=WIDE[1], ref_id=str(JOB)
+            )
+            return result["cost"]
+
+        assert await cost() == {
+            "usd": None,
+            "complete": True,
+            "priced_events": 0,
+            "events": 0,
+        }
+        await _insert(db, ref_kind="thread", cost_usd=None)
+        assert await cost() == {
+            "usd": None,
+            "complete": False,
+            "priced_events": 0,
+            "events": 1,
+        }
+        await _insert(db, ref_kind="thread", cost_usd=0.25)
+        assert await cost() == {
+            "usd": pytest.approx(0.25),
+            "complete": False,
+            "priced_events": 1,
+            "events": 2,
+        }
+        priced = await ledger.query_usage(
+            from_ts=WIDE[0], to_ts=WIDE[1], ref_id=str(JOB)
+        )
+        assert [
+            (r["category"], r["priced_events"], r["events"])
+            for r in priced["by_category"]
+        ] == [("llm", 1, 2)]
+        # A free model is a price: this zero is one the ledger recorded.
+        await _insert(db, ref_kind="thread", ref_id=OTHER, cost_usd=0.0)
+        other = await ledger.query_usage(
+            from_ts=WIDE[0], to_ts=WIDE[1], ref_id=str(OTHER)
+        )
+        assert other["cost"]["usd"] == 0.0
+        assert other["cost"]["complete"] is True
+        # Only a read for one reference answers it; a window's days come from
+        # the daily rollup, which does not know which events carried a price.
+        window = await ledger.query_usage(from_ts=WIDE[0], to_ts=WIDE[1])
+        assert "cost" not in window
+
+    @pytest.mark.asyncio
     async def test_partial_pricing_sums_what_it_knows_and_counts_the_rest(
         self, db, ledger
     ):

@@ -18,6 +18,7 @@ from orchestrator.services.model_availability import (
     stale_account_model_reason,
 )
 from shared.runtime.core.model_access import model_allowed
+from shared.start_time import check_timezone
 from orchestrator.services.preference_defaults import resolve_preference_defaults
 
 router = APIRouter(prefix="/api/settings/preferences")
@@ -33,10 +34,19 @@ _MODEL_PREFERENCES = (
     (("default_vision_model",), "vision", "vision"),
     (("default_whisper_model",), "whisper", "whisper"),
     (("default_tts_model",), "tts", "tts"),
-    (("default_search_model",), "search", "search"),
-    (("default_fetch_model",), "fetch", "fetch"),
-    (("default_search_fallback_model",), "search fallback", "search"),
     (("default_image_generation_model",), "image generation", "image_generation"),
+)
+
+#: Settings an account may still have stored and nothing reads: the
+#: installation's defaults apply for them. Hidden on read, so an answer never
+#: shows a value without effect; a PATCH drops them (see UserSettingsUpdate).
+_RETIRED_PREFERENCES = (
+    "embedding_provider",
+    "default_search_model",
+    "default_fetch_model",
+    "default_search_fallback_model",
+    "default_citation_model",
+    "default_rerank_model",
 )
 
 #: The refusal code for a model the user may not use (restricted, or off
@@ -91,9 +101,6 @@ class UserSettingsUpdate(BaseModel):
     default_vision_model: str | None = None
     default_whisper_model: str | None = None
     default_tts_model: str | None = None
-    default_search_model: str | None = None
-    default_fetch_model: str | None = None
-    default_search_fallback_model: str | None = None
     # The account's image model (``image_generation`` capability). Applies to
     # jobs; Session dispatch does not read user helper pins yet.
     default_image_generation_model: str | None = None
@@ -104,11 +111,15 @@ class UserSettingsUpdate(BaseModel):
     # ``default_chat_model`` and ``default_session_model`` were removed for a
     # duller reason: nothing ever read them. The account-level chat model is
     # ``default_model``, and a session's is ``persistent_agent.model``.
+    # The search, fetch and search-fallback models had no control in the
+    # Cockpit, so an old value outranked the admin's default unseen; the
+    # embedding provider made the agent ignore the endpoint of the selected
+    # embedding model. Both are the installation's now (_RETIRED_PREFERENCES).
     # Old clients PATCHing any of them are ignored (BaseModel drops unknown
     # fields) — but a PATCH carrying ONLY a dropped key now 400s as "No
     # settings provided", which is the honest answer.
     default_embedding_model: str | None = None
-    embedding_provider: str | None = None
+    session_enter_action: Literal["model_default", "steer", "queue"] | None = None
     # Admin "View as" preference: 'all' = fleet-wide visibility (default),
     # 'me' = shadow regular-user visibility. Read by the cockpit's
     # ViewModeService; the live request narrowing rides the X-Admin-View-As
@@ -150,6 +161,15 @@ class UserSettingsUpdate(BaseModel):
     # already normalises unknown tags to its default on read. Undeclared until
     # 2026-08-23, so language choice never persisted for anyone.
     language: str | None = None
+    # The person's time zone, an IANA name. The Cockpit fills it from the
+    # browser. Read by services/person_timezone.py: the start time of a planned
+    # job and the date line in an agent's prompt.
+    timezone: str | None = None
+
+    @field_validator("timezone")
+    @classmethod
+    def _validate_timezone(cls, v: str | None) -> str | None:
+        return check_timezone(v) if v is not None else None
 
     @field_validator("persistent_agent")
     @classmethod
@@ -291,6 +311,11 @@ async def get_user_preferences(
     """
     user = await dependencies.require_approved_user(request, dependencies.db)
     prefs = await dependencies.db.get_user_settings(str(user["id"]))
+    # The user's VS Code files share this row (services/ide_settings.py). They
+    # are no preference and often hold extensions' API keys.
+    prefs.pop("ide", None)
+    for key in _RETIRED_PREFERENCES:
+        prefs.pop(key, None)
     # persistent_agent.workspace_backend is a retired preference (Slice A2b):
     # hide it on read even though a stored row may still carry it. The startup
     # backfill copies it into the personal project and leaves it in place; the

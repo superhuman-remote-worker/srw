@@ -17,7 +17,7 @@ from tests.test_pinned_cancel_retirement_order import (
 )
 
 
-def rejection_store(lane, refreshed, *, active_access=False):
+def rejection_store(lane, refreshed, *, editor_open=False):
     initial = _job("paused", lane=lane)
     if lane == "stateless":
         initial["context"] = {
@@ -36,7 +36,7 @@ def rejection_store(lane, refreshed, *, active_access=False):
         cancel_stateless_job=AsyncMock(return_value=(False, False)),
         linearize_pinned_cancel=AsyncMock(return_value=False),
         cancel_job=AsyncMock(return_value=False),
-        has_active_job_workspace_access=AsyncMock(return_value=active_access),
+        job_editor_is_open=AsyncMock(return_value=editor_open),
         delete_checkpoint_thread=AsyncMock(),
     )
 
@@ -65,25 +65,29 @@ def retirement_spies(monkeypatch):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("lane", ["stateless", "pinned", None])
 @pytest.mark.parametrize(
-    "active_access,detail",
+    "editor_open,detail",
     [
-        (True, "Close active workspace access, then retry cancellation"),
+        (
+            True,
+            {
+                "code": "job_editor_open",
+                "message": "The editor of this job is open. Close it, then try again.",
+            },
+        ),
         (False, "Job cancellation blocked because workspace state changed"),
     ],
 )
 async def test_rejected_nonterminal_cancel_reports_workspace_conflict(
-    monkeypatch, lane, active_access, detail
+    monkeypatch, lane, editor_open, detail
 ):
-    store = rejection_store(
-        lane, _job("paused", lane=lane), active_access=active_access
-    )
+    store = rejection_store(lane, _job("paused", lane=lane), editor_open=editor_open)
     main = _bind_runtime(monkeypatch, store, True)
     cleanup, cascade, settle, finish = retirement_spies(monkeypatch)
     async with _cancel_client(main, monkeypatch, store) as client:
         response = await client.put(f"/api/jobs/{JOB_ID}/cancel")
     assert response.status_code == 409
     assert response.json() == {"detail": detail}
-    store.has_active_job_workspace_access.assert_awaited_once_with(JOB_ID)
+    store.job_editor_is_open.assert_awaited_once_with(JOB_ID)
     settle.assert_not_awaited()
     finish.assert_not_awaited()
     store.delete_checkpoint_thread.assert_not_awaited()
@@ -103,7 +107,7 @@ async def test_rejected_missing_or_completed_cancel_preserves_terminal_response(
     monkeypatch, lane, status
 ):
     refreshed = None if status is None else _job(status, lane=lane)
-    store = rejection_store(lane, refreshed, active_access=True)
+    store = rejection_store(lane, refreshed, editor_open=True)
     main = _bind_runtime(monkeypatch, store, True)
     retirement_spies(monkeypatch)
     async with _cancel_client(main, monkeypatch, store) as client:
@@ -112,7 +116,7 @@ async def test_rejected_missing_or_completed_cancel_preserves_terminal_response(
     assert response.json() == {
         "detail": "Job cannot be cancelled (already completed or cancelled)"
     }
-    store.has_active_job_workspace_access.assert_not_awaited()
+    store.job_editor_is_open.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -120,14 +124,14 @@ async def test_rejected_missing_or_completed_cancel_preserves_terminal_response(
 async def test_rejected_cancel_of_already_cancelled_job_keeps_existing_cleanup(
     monkeypatch, lane
 ):
-    store = rejection_store(lane, _job("cancelled", lane=lane), active_access=True)
+    store = rejection_store(lane, _job("cancelled", lane=lane), editor_open=True)
     main = _bind_runtime(monkeypatch, store, True)
     _, _, _, finish = retirement_spies(monkeypatch)
     async with _cancel_client(main, monkeypatch, store) as client:
         response = await client.put(f"/api/jobs/{JOB_ID}/cancel")
     assert response.status_code == 200, response.json()
     assert response.json() == {"status": "cancelled"}
-    store.has_active_job_workspace_access.assert_not_awaited()
+    store.job_editor_is_open.assert_not_awaited()
     finish.assert_awaited_once()
 
 
@@ -135,7 +139,7 @@ async def test_rejected_cancel_of_already_cancelled_job_keeps_existing_cleanup(
 @pytest.mark.parametrize("lane", ["stateless", "pinned", None])
 async def test_accepted_cancel_does_not_classify_workspace_access(monkeypatch, lane):
     row = _job("paused", lane=lane)
-    store = rejection_store(lane, row, active_access=True)
+    store = rejection_store(lane, row, editor_open=True)
     store.get_job = AsyncMock(return_value=row)
 
     async def accept(*_args, **_kwargs):
@@ -154,7 +158,7 @@ async def test_accepted_cancel_does_not_classify_workspace_access(monkeypatch, l
         response = await client.put(f"/api/jobs/{JOB_ID}/cancel")
     assert response.status_code == 200, response.json()
     assert response.json() == {"status": "cancelled"}
-    store.has_active_job_workspace_access.assert_not_awaited()
+    store.job_editor_is_open.assert_not_awaited()
     finish.assert_awaited_once()
 
 
@@ -163,7 +167,7 @@ async def test_cancel_authorization_failure_does_not_query_workspace_access(
     monkeypatch,
 ):
     store = rejection_store(
-        "stateless", _job("paused", lane="stateless"), active_access=True
+        "stateless", _job("paused", lane="stateless"), editor_open=True
     )
     main = _bind_runtime(monkeypatch, store, True)
 
@@ -176,13 +180,13 @@ async def test_cancel_authorization_failure_does_not_query_workspace_access(
     assert response.status_code == 403
     store.get_job.assert_not_awaited()
     store.cancel_stateless_job.assert_not_awaited()
-    store.has_active_job_workspace_access.assert_not_awaited()
+    store.job_editor_is_open.assert_not_awaited()
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("lane", ["stateless", "pinned", None])
 async def test_deadline_cancel_cas_loss_remains_unchanged_without_access_query(lane):
-    store = rejection_store(lane, _job("paused", lane=lane), active_access=True)
+    store = rejection_store(lane, _job("paused", lane=lane), editor_open=True)
     operations = JobControlOperations(
         SimpleNamespace(
             store=store,
@@ -194,7 +198,7 @@ async def test_deadline_cancel_cas_loss_remains_unchanged_without_access_query(l
         JOB_ID, job=_job("paused", lane=lane), expected_execution_deadline="original"
     )
     assert result == {"status": "unchanged"}
-    store.has_active_job_workspace_access.assert_not_awaited()
+    store.job_editor_is_open.assert_not_awaited()
     store.get_job.assert_not_awaited()
 
 
@@ -207,7 +211,7 @@ async def test_existing_stateless_cancel_conflicts_precede_access_classification
     if conflict == "deletion":
         # Match the JSONB text shape returned by asyncpg.
         refreshed["context"] = '{"_stateless_delete_pending": true}'
-    store = rejection_store("stateless", refreshed, active_access=True)
+    store = rejection_store("stateless", refreshed, editor_open=True)
     main = _bind_runtime(monkeypatch, store, True)
     retirement_spies(monkeypatch)
     if conflict == "completion":
@@ -230,4 +234,4 @@ async def test_existing_stateless_cancel_conflicts_precede_access_classification
             else "existing control conflict"
         )
     }
-    store.has_active_job_workspace_access.assert_not_awaited()
+    store.job_editor_is_open.assert_not_awaited()

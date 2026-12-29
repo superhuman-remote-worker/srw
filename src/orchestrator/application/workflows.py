@@ -7,15 +7,16 @@ inbound replies, guidance, pending actions and freeze notifications.
 
 from __future__ import annotations
 
+import functools
 import logging
 from typing import Any
 
 from orchestrator.application import (
     controls as controls_composition,
     jobs as jobs_composition,
+    live as live_composition,
     preparation as preparation_composition,
     projects as projects_composition,
-    sessions as sessions_composition,
 )
 from orchestrator.application.resources import ApplicationResources, bound
 from orchestrator.routers import (
@@ -53,7 +54,6 @@ from orchestrator.services import (
     runtime_actor,
     session_wake,
     sudo_gate as sudo_gate_module,
-    thread_admission as thread_admission_service,
     thread_permissions as thread_permission_operations,
     vm_workspace_policy,
 )
@@ -162,6 +162,7 @@ def automations_dependencies(
         project_job=lambda job: jobs_composition.with_cloud_review_mode(
             resources, jobs_composition.redact_job_config_override(job)
         ),
+        live=functools.partial(live_composition.live_start_dependencies, resources),
     )
 
 
@@ -311,9 +312,7 @@ def officer_post_view_dependencies(
 def officer_post_lifecycle_dependencies(
     resources: ApplicationResources,
 ) -> officer_post_lifecycle_service.OfficerPostLifecycleDependencies:
-    """R1.B07 lane O. ``create_thread`` (B06's one session funnel) and
-    ``end_thread_flow`` (B09's stand-down) are consumed as ports, never
-    re-implemented."""
+    """The remaining post controls can end a thread but cannot start one."""
     return officer_post_lifecycle_service.OfficerPostLifecycleDependencies(
         store=resources.postgres_db,
         persistent_provisioner=persistent_provisioner_module.persistent_provisioner,
@@ -321,11 +320,6 @@ def officer_post_lifecycle_dependencies(
         policy=officer_post_policy_dependencies(resources),
         kick_officer_event_drain=session_wake.kick_event_drain,
         deliver_officer_note=session_wake.deliver_officer_note,
-        create_thread=bound(
-            thread_admission_service.create_thread,
-            sessions_composition.thread_admission_dependencies,
-            resources,
-        ),
         end_thread_flow=lambda *args, **kwargs: (
             controls_composition.thread_retirement_operations(
                 resources

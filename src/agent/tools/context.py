@@ -36,6 +36,7 @@ from shared.runtime.core.product_capabilities import (
     ProvenanceStatus,
 )
 from agent.core.phase import live_session_replan_reason
+from agent.core.source_embeddings import SourceEmbeddings
 from agent.core.workspace import WorkspaceManager
 
 logger = logging.getLogger(__name__)
@@ -77,6 +78,7 @@ class SessionRuntimeFacts:
     knowledge_index_attached: bool = False
     email_access_tier: EmailAccessTier | None = None
     email_connection_failed: bool = False
+    #: A session can request an exact send review. Jobs have separate authorization.
     email_direct_send_enabled: bool = False
     knowledge_binding_available: bool = False
     knowledge_store_available: bool = False
@@ -243,11 +245,18 @@ class ToolContext:
     )
     datasources: Dict[str, Any] = field(default_factory=dict)
     config: Dict[str, Any] = field(default_factory=dict)
+    # The version (Git blob id) of each knowledge note this runtime has read in
+    # full or written, by (knowledge base, note). Replacing a note's whole text
+    # sends it along, so nobody else's change is overwritten unseen.
+    kb_versions: Dict[tuple[str, str], Optional[str]] = field(default_factory=dict)
     redaction_secrets: tuple = ()  # Credential values to withhold from this context's tool output that its
     # own workspace does not reveal — a worktree child's fresh WorkspaceManager
     # knows none of the parent's repository tokens (tool_output_redaction.py).
     _job_id: Optional[str] = None  # Direct job_id override
     citation_engine: Optional[Any] = None  # CitationEngine, imported lazily
+    # Embeddings of registered sources, running behind the tool calls. The job's
+    # or session's end settles them; a subagent's context shares its parent's.
+    source_embeddings: SourceEmbeddings = field(default_factory=SourceEmbeddings)
     _source_registry: Dict[str, int] = field(
         default_factory=dict
     )  # path/url -> source_id
@@ -316,7 +325,7 @@ class ToolContext:
         # and push per turn (src/persistent_graph.py:949).
     )
     session_task_manager: Optional[Any] = (
-        None  # SessionTaskManager (persistent session todos)
+        None  # SessionTaskManager or JobTaskManager (the agent's own task list)
     )
     knowledge_graph: Optional[Any] = (
         None  # KnowledgeGraphDB (system Neo4j for knowledge base)
@@ -325,6 +334,12 @@ class ToolContext:
     knowledge_bindings: List["KnowledgeBinding"] = field(
         default_factory=list
     )  # Native + selected external OKF KB scopes
+    # The memory this session or job was started with: "write", "read" or
+    # "unavailable"; None without one. The server decides, on every call.
+    picked_memory: Optional[str] = None
+    # The session also sees its user's own notes.
+    own_memory: bool = False
+    memory_was_read: bool = False
     runtime_actor: Optional[Any] = (
         None  # Hidden server-derived RuntimeActorContext; never a tool argument
     )
@@ -355,6 +370,11 @@ class ToolContext:
         # called by the voice subagent's runtime). Consumed by check_todos,
         # which writes the ``live_session_ended`` state flag.
     )
+    live_session_failure: Optional[str] = (
+        None  # Why that session failed instead of ending, as a sentence for a
+        # person (``end_live_session``); None after an ordinary end. Part of
+        # the same flag.
+    )
     _live_lease: Optional[Any] = field(
         default=None, repr=False
     )  # LiveLease: the job's lease for its live connector, read from the job
@@ -371,11 +391,17 @@ class ToolContext:
         # audited_tools. Replaces the tactical->strategic boundary as the
         # drain point, which stops firing often enough as phases grow.
     )
+    # Messages of other agents that are in the conversation and not confirmed yet.
+    _unconfirmed_peer_keys: Set[str] = field(default_factory=set, init=False)
     _delivered_reply_keys: Set[str] = field(
         default_factory=set
     )  # Content keys of queued replies already appended to the conversation.
     # Pinned workers use this process-locally while their ack is in flight.
-    # Stateless workers hydrate it from checkpointed delivered_reply_keys.
+    # Every worker hydrates it from checkpointed delivered_reply_keys.
+    _restored_reply_keys: Set[str] = field(
+        default_factory=set, init=False
+    )  # Those of a pinned job's checkpoint: what the server still offers of them
+    # was read before, and its confirmation got lost with the Pod.
     _stateless_worker: bool = False
     _worker_lease_token: Optional[int] = None
     _parent_execution_authority: Optional["ParentExecutionAuthority"] = (
@@ -386,6 +412,7 @@ class ToolContext:
     _snapshot_callback: Optional[Any] = (
         None  # Callable[[str], None] — pre-write file snapshot for undo
     )
+    mail_preview: Optional[Callable[..., dict]] = None
     orchestrator_client: Optional[Any] = None  # OrchestratorClient for delegation
     _thread_id: Optional[str] = (
         None  # Persistent-session thread UUID. Set by persistent_session so
@@ -407,6 +434,7 @@ class ToolContext:
     _job_metadata: Dict[str, Any] = field(
         default_factory=dict
     )  # job_id, project_id, priority, config_name, repo_name
+    mcp_binding: Any = field(default=None, repr=False)
     _resolved_tool_names: List[str] = field(
         default_factory=list
     )  # Parent's actually-loaded tool names, stashed post-load: the runtime
@@ -732,6 +760,7 @@ class ToolContext:
                 verify_aux=self.verify_aux,
                 verify_prompt=self.verify_citation_prompt,
                 on_event=self.citation_event_callback,
+                embeddings=self.source_embeddings,
             )
 
         return self.citation_engine
@@ -883,7 +912,9 @@ class ToolContext:
         """
         source_key = self._normalize_anchor_key(file_path)
         if source_key in self._source_registry:
-            return self._source_registry[source_key]
+            source_id = self._source_registry[source_key]
+            self.get_citation_engine().ensure_source_embedding(source_id)
+            return source_id
 
         if cloud_metadata is None:
             cloud_metadata = self.get_cloud_anchor(source_key)
@@ -936,6 +967,7 @@ class ToolContext:
         """
         if url in self._source_registry:
             source_id = self._source_registry[url]
+            self.get_citation_engine().ensure_source_embedding(source_id)
             fetch_error = self._inaccessible_sources.get(url)
             return source_id, fetch_error
 
@@ -1105,16 +1137,18 @@ class ToolContext:
             self._replan_request = None
         return reason
 
-    def end_live_session(self, reason: str) -> None:
+    def end_live_session(self, reason: str, *, failure: Optional[str] = None) -> None:
         """The job's own live session ended: ask for the strategic phase.
 
         Called by the subagent runtime when the primary voice subagent
         settles because its session ended. Parks the reason for the
         ``live_session_ended`` state flag and requests the replan (``live
         session ended: <reason>``) in one step, so ``check_todos`` never sees
-        one without the other.
+        one without the other. ``failure``: why the session failed instead of
+        ending; the job then stops with it (``live_failure_stop``).
         """
         with self._phase_request_lock:
+            self.live_session_failure = failure
             self._live_session_end = str(reason or "ended")
             self._replan_request = live_session_replan_reason(self._live_session_end)
 

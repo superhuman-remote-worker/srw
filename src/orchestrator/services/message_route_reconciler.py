@@ -80,14 +80,17 @@ TIMEOUT_SYSTEM_REPLY = (
 ResumeFn = Callable[..., Awaitable[bool]]
 
 
-def _parse_freeze(job: Dict[str, Any]) -> Dict[str, Any]:
-    freeze = job.get("freeze_data")
-    if isinstance(freeze, str):
+def _parse_document(value: Any) -> Dict[str, Any]:
+    if isinstance(value, str):
         try:
-            freeze = json.loads(freeze)
+            value = json.loads(value)
         except (TypeError, ValueError):
-            freeze = None
-    return freeze if isinstance(freeze, dict) else {}
+            value = None
+    return value if isinstance(value, dict) else {}
+
+
+def _parse_freeze(job: Dict[str, Any]) -> Dict[str, Any]:
+    return _parse_document(job.get("freeze_data"))
 
 
 def _freeze_matches_route(job: Dict[str, Any], route: Dict[str, Any]) -> bool:
@@ -107,6 +110,22 @@ def _freeze_matches_route(job: Dict[str, Any], route: Dict[str, Any]) -> bool:
     return str(freeze.get("thread_id") or "") == str(route.get("thread_id") or "")
 
 
+async def _text_waits_for_the_wake(db: Any, job: Dict[str, Any]) -> bool:
+    """True when a wake of the job's VM is under way that delivers a text."""
+    context = _parse_document(job.get("context"))
+    vm = _parse_document(context.get("vm"))
+    if not context.get("queued_feedback") or not (
+        vm.get("_suspend_remote_io_closed") or vm.get("idle_wake_operation_id")
+    ):
+        return False
+    from orchestrator.services.vm_idle_lifecycle import VMIdleLifecycleStore
+
+    wake = await VMIdleLifecycleStore(db).get_open_for_owner(str(job["id"]))
+    return wake is not None and bool(
+        wake["wake_execution_requested"] or wake["post_ready_resume_requested"]
+    )
+
+
 async def _resume_timed_out_route(
     db: Any, route: Dict[str, Any], resume_job: Optional[ResumeFn]
 ) -> str:
@@ -115,6 +134,9 @@ async def _resume_timed_out_route(
     ``skipped_terminal``: terminal job — the route audit transition (already
     written by the claim CAS) is all it gets. ``skipped_generation``: the job
     is not frozen on this route (an answer won the job CAS) — nothing to do.
+    ``skipped_waking``: the job's VM wakes for a text (an answer, or this
+    notice from an earlier tick). The job stays frozen until the VM is awake,
+    and "no one has answered" must not follow an answer.
     ``resumed`` / ``resume_lost``: the resume CAS outcome.
     """
     job = await db.get_job(str(route["job_id"]))
@@ -124,6 +146,8 @@ async def _resume_timed_out_route(
         return "skipped_terminal"
     if not _freeze_matches_route(job, route):
         return "skipped_generation"
+    if await _text_waits_for_the_wake(db, job):
+        return "skipped_waking"
     if resume_job is None:
         logger.error(
             "message routes: no resume hook configured — route %s timed out "

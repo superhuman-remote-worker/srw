@@ -11,18 +11,21 @@ rotating a single job. knowledge-base/knowledge/features/loop_campaign_schedulin
 
 import logging
 import os
-from typing import Any, Dict, List, Optional
+from typing import Annotated, Any, Dict, List, Literal, Optional
 
 import httpx
 from langchain_core.tools import tool
 
 from agent.tools.context import ToolContext
+from agent.tools.vocabulary import KEEP_ORDER
 
 from shared.tool_catalog.definitions import (
     LOOP_PLAN_TOOLS_METADATA as LOOP_PLAN_TOOLS_METADATA,
 )
 
 logger = logging.getLogger(__name__)
+
+DispositionOutcomeValue = Literal["ship", "extend", "kill"]
 
 
 def create_loop_plan_tools(context: ToolContext) -> List[Any]:
@@ -34,7 +37,9 @@ def create_loop_plan_tools(context: ToolContext) -> List[Any]:
         stages: Optional[List[str]] = None,
         title: str = "",
         acceptance: Optional[List[str]] = None,
-        disposition_outcome: Optional[str] = None,
+        disposition_outcome: Optional[
+            Annotated[DispositionOutcomeValue, KEEP_ORDER]
+        ] = None,
         disposition_notes: Optional[str] = None,
     ) -> str:
         """File this loop's next campaign plan with the orchestrator.

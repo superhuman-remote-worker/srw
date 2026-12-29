@@ -213,6 +213,48 @@ def test_expert_tag_update_preserves_role_and_unset_config(catalogue_wire):
     assert env.calls == ["approved", "save"]
 
 
+def test_expert_source_hides_a_header_value_and_a_save_keeps_it(catalogue_wire):
+    """The editor loads the source and saves the whole fragment."""
+    env = catalogue_wire
+    config = {
+        "llm": {"model": "m", "extra_headers": {"Authorization": "Bearer mine"}},
+        "limits": {"max_iterations": 5},
+    }
+    env.store.get_expert_visible_by_id.return_value = expert_row(config=config)
+    env.store.get_expert_by_id.return_value = expert_row(config=config)
+    env.store.update_expert.return_value = expert_row(config=config)
+
+    read = env.client.get(f"/api/experts/{EXPERT_ID}/source")
+    assert read.status_code == 200
+    shown = read.json()["config"]
+    assert shown["llm"]["extra_headers"] == {"Authorization": "***"}
+    assert "Bearer mine" not in read.text
+
+    shown["limits"] = {"max_iterations": 9}
+    saved = env.client.put(f"/api/experts/{EXPERT_ID}", json={"config": shown})
+    assert saved.status_code == 200
+    assert env.store.update_expert.await_args.kwargs["config"] == {
+        "llm": config["llm"],
+        "limits": {"max_iterations": 9},
+    }
+    assert "Bearer mine" not in saved.text
+
+
+def test_an_imported_expert_with_a_hidden_value_is_refused(catalogue_wire):
+    env = catalogue_wire
+    body = {
+        "name": "copy",
+        "display_name": "Copy",
+        "expert_type": "worker",
+        "config": {"llm": {"extra_headers": {"Authorization": "***"}}},
+    }
+    for path in ("/api/experts", "/api/experts/import"):
+        response = env.client.post(path, json=body)
+        assert response.status_code == 422
+        assert "llm.extra_headers.Authorization" in response.json()["detail"]
+    env.store.create_expert.assert_not_awaited()
+
+
 def test_duplicate_rejects_legacy_credentials_before_save_prelude(catalogue_wire):
     env = catalogue_wire
     env.store.get_expert_visible_by_id.return_value = expert_row(

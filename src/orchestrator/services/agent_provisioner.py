@@ -28,6 +28,7 @@ from shared.image_identity import ImageObservation
 from shared.runtime.core.loader import canonical_config_name
 from shared.tls_trust import TrustCaSource
 
+from orchestrator.database.postgres import REPORTED_JOB_METADATA_KEY
 from orchestrator.services.agent_pod_entrypoint import (
     agent_exec_command,
     validate_config_name,
@@ -480,6 +481,8 @@ class AgentProvisioner:
             "WORKSPACE_STORAGE_CLASS", "longhorn-ephemeral"
         )
         self._max_agents: int = int(os.environ.get("MAX_AGENTS", "10"))
+        self._cpu_request = os.getenv("AGENT_CPU_REQUEST", "").strip() or "250m"
+        self._memory_request = os.getenv("AGENT_MEMORY_REQUEST", "").strip() or "512Mi"
         self._min_agents: int = int(os.environ.get("MIN_AGENTS", "0"))
         self._agent_buffer: int = int(os.environ.get("AGENT_BUFFER", "0"))
         self._reserved_session_slots: int = int(
@@ -649,8 +652,8 @@ class AgentProvisioner:
         thread_id: Optional[str] = None,
         config_name: str = "worker_base",
         expert_id: Optional[str] = None,
-        cpu_request: str = "250m",
-        memory_request: str = "512Mi",
+        cpu_request: str | None = None,
+        memory_request: str | None = None,
         cpu_limit: str = "1000m",
         memory_limit: str = "2Gi",
         expected_runtime_generation: str | None = None,
@@ -662,7 +665,7 @@ class AgentProvisioner:
             purpose: ``"job"`` or ``"session"``.
             thread_id: Thread UUID (required for session purpose).
             config_name: Agent config to use.
-            cpu_request/memory_request: Resource requests.
+            cpu_request/memory_request: Override the chart's agent requests.
             cpu_limit/memory_limit: Resource limits.
             image: A custom harness image to run on its own entrypoint;
                 ``None`` runs the installed default agent image.
@@ -877,8 +880,8 @@ class AgentProvisioner:
             thread_id=thread_id,
             config_name=config_name,
             expert_id=expert_id,
-            cpu_request=cpu_request,
-            memory_request=memory_request,
+            cpu_request=cpu_request or self._cpu_request,
+            memory_request=memory_request or self._memory_request,
             cpu_limit=cpu_limit,
             memory_limit=memory_limit,
             pvc_name=pvc_name,
@@ -2389,7 +2392,8 @@ class AgentProvisioner:
             return 0
 
     async def busy_agent_count_for_image(self, image: str) -> int:
-        """Count registered agents running ``image`` that hold a processing job.
+        """Count registered agents running ``image`` that hold a processing job
+        or still work on one that was deleted.
 
         Such a pod is live but cannot take another job, so dispatch subtracts
         it from :meth:`active_count_for_image` before deciding whether a
@@ -2401,9 +2405,13 @@ class AgentProvisioner:
             async with self._db.acquire() as conn:
                 count = await conn.fetchval(
                     "SELECT COUNT(DISTINCT a.id) FROM agents a "
-                    "JOIN jobs j ON j.assigned_agent_id = a.id "
-                    "WHERE a.image = $1 AND j.status = 'processing'",
+                    "LEFT JOIN jobs j ON j.assigned_agent_id = a.id "
+                    "AND j.status = 'processing' "
+                    "WHERE a.image = $1 AND (j.id IS NOT NULL OR ("
+                    "a.status = 'working' AND a.current_job_id IS NULL "
+                    "AND a.metadata->>$2::text IS NOT NULL))",
                     image,
+                    REPORTED_JOB_METADATA_KEY,
                 )
                 return int(count or 0)
         except Exception as e:

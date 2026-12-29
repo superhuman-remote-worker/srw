@@ -90,6 +90,14 @@ def create_control_plane_tools(context: ToolContext) -> List[Any]:
                 "spoken."
             ),
         )
+        then_wait: bool = Field(
+            default=False,
+            description=(
+                "Live voice subagents only: after sending, also wait for the "
+                "next question or the end of the session, as wait_agent does. "
+                "It comes back under `next`, in this same step."
+            ),
+        )
 
     class StopAgentInput(BaseModel):
         handle: str = Field(description="The target subagent handle.")
@@ -121,14 +129,16 @@ def create_control_plane_tools(context: ToolContext) -> List[Any]:
         message: str,
         reply_to: Optional[str] = None,
         call_action: Optional[str] = None,
+        then_wait: bool = False,
     ) -> Dict[str, Any]:
         runtime = ensure_runtime(context)
-        if reply_to or call_action:
+        if reply_to or call_action or then_wait:
             return await runtime.message_agent(
                 str(handle).strip(),
                 str(message),
                 reply_to=str(reply_to).strip() if reply_to else None,
                 call_action=call_action,
+                then_wait=then_wait,
             )
         return await runtime.message_agent(str(handle).strip(), str(message))
 

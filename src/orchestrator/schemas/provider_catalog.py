@@ -1,6 +1,6 @@
 """Provider key, endpoint and default model request contracts."""
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 
 VALID_API_KEY_PROVIDERS = {
@@ -10,6 +10,7 @@ VALID_API_KEY_PROVIDERS = {
     "groq",
     "openrouter",
     "mistral",
+    "cortecs",
     "codex",
     "vision",
 }
@@ -60,15 +61,35 @@ class LlmEndpointUpdate(BaseModel):
     allow_insecure: bool = False
 
 
+class EmbeddingChoice(BaseModel):
+    text: str = Field(min_length=1)
+    pictures: str | None = Field(min_length=1)
+
+
 class AdminDefaultModelSet(BaseModel):
     """Request body for setting a default LLM model on the system.
 
     ``model`` is the model ID to resolve via the registry (e.g.
     ``RedHatAI/gemma-4-31B-it-FP8-Dynamic``, ``gpt-4o``). Pass an empty
-    string to clear the default.
+    string to clear the default. The two live voices may name a stored voice
+    instead: ``expert`` is its id.
     """
 
-    model: str = Field(..., description="Model ID; empty string clears the default")
+    model: str | None = Field(
+        None, description="Model ID; empty string clears the default"
+    )
+    expert: str | None = Field(
+        None,
+        min_length=1,
+        description="For live_voice and live_voice_fallback: the id of a voice that "
+        "is shared with everybody, instead of model",
+    )
+
+    @model_validator(mode="after")
+    def _one_of_them(self) -> "AdminDefaultModelSet":
+        if (self.model is None) == (self.expert is None):
+            raise ValueError("Give either model or expert")
+        return self
 
 
 # Slots admins can pin cluster-wide via Admin → Providers → Defaults. The
@@ -97,12 +118,15 @@ VALID_DEFAULT_MODEL_KINDS = {
     "search_fallback",
     "rerank",
     "live_voice",
+    "live_voice_fallback",
     "image_generation",
+    "media_embedding",
 }
 
 
 #: The catalog capability a default pin of each kind must name (``citation``
-#: and ``browser`` are chat models; the search fallback is a search row).
+#: and ``browser`` are chat models; the search fallback is a search row and the
+#: backup voice a live voice).
 DEFAULT_PIN_CAPABILITY_BY_KIND: dict[str, str] = {
     "chat": "chat",
     "auxiliary": "auxiliary",
@@ -117,18 +141,23 @@ DEFAULT_PIN_CAPABILITY_BY_KIND: dict[str, str] = {
     "search_fallback": "search",
     "rerank": "rerank",
     "live_voice": "live_voice",
+    "live_voice_fallback": "live_voice",
     "image_generation": "image_generation",
+    "media_embedding": "media_embedding",
 }
 
 
 # System-scoped API keys only cover shared providers. Codex auth is
-# user-bound through the proxy and isn't appropriate for a system key.
+# user-bound through the proxy and isn't appropriate for a system key. Same set
+# as the ``valid_system_api_key_provider`` CHECK on ``system_api_keys``.
 VALID_SYSTEM_API_KEY_PROVIDERS = {
     "openai",
     "anthropic",
     "google",
     "groq",
     "openrouter",
+    "mistral",
+    "cortecs",
     "vision",
 }
 

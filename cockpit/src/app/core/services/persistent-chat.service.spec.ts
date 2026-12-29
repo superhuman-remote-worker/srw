@@ -146,7 +146,8 @@ function createService(
 ) {
   const mockHttp: any = {
     get: vi.fn().mockReturnValue(of({ messages: [], total: 0 })),
-    post: vi.fn().mockReturnValue(of({})),
+    post: vi.fn().mockImplementation((url: string) =>
+      of(url.endsWith('/input') ? {accepted: true} : {})),
     patch: vi.fn().mockReturnValue(of({ status: 'updated' })),
     delete: vi.fn().mockReturnValue(of({})),
   };
@@ -1358,11 +1359,16 @@ describe('PersistentChatService — connect()', () => {
     await service.connect('thread-B');
 
     // Resolve A only after B owns the state and both transports.
-    slowAMeta.next({ status: 'active', title: 'Thread A', total_turns: 1 });
+    slowAMeta.next({
+      status: 'active', title: 'Thread A', total_turns: 1, project_id: 'p-A',
+      memory: { id: 'a', name: 'Anna', deleted: false },
+    });
     slowAMeta.complete();
     await connectA;
 
     expect(service.threadId()).toBe('thread-B');
+    // Neither who the other session is.
+    expect(service.sessionMemory()).toBeNull();
     expect(service.sessionTitle()).toBe('Thread B');
     expect(service.turns().map((turn) => turn.id)).toEqual(['b-user']);
     expect(sseInstances).toHaveLength(1);
@@ -2641,8 +2647,8 @@ describe('PersistentChatService — SSE event dispatch', () => {
   });
 
   it('approveAll sends an explicit approval_id per entry', async () => {
-    // _resolve_pending_permission falls back to "most-recent-pending"
-    // when no id is given — with N gates open that resolves the WRONG one.
+    // Without an id _resolve_pending_permission decides only a gate that
+    // waits alone — with N gates open it decides nothing.
     const { service, es, mockHttp } = await setup();
     fireSseMessage(
       es,
@@ -3686,6 +3692,218 @@ describe('PersistentChatService — REST sends', () => {
     return ctx;
   }
 
+  async function runningSession() {
+    const ctx = await readySession();
+    const projection = {
+      cursor: 0, reset: true, conversation_revision: 0, queue_enabled: true, can_queue: true, can_steer: true,
+      steer_enabled: true, activation_id: 'a', turn_id: 7, items: [] as any[],
+    };
+    Object.assign(ctx.mockCache, {
+      getSubmissions: vi.fn(async () => undefined), saveSubmissions: vi.fn(async () => {}),
+      clearSubmissions: vi.fn(async () => {}),
+    });
+    ctx.mockHttp.get.mockImplementation((url: string) =>
+      url.endsWith('/submissions') ? of({...projection}) : activeSessionGet(url));
+    fireSseMessage(ctx.sseInstances[0], {method: 'turn.started', params: {
+      activation_id: 'a', turn_id: 7, started_at: '2026-12-01T10:00:00Z', server_time: '2026-12-01T10:02:14Z',
+    }}, '1:2');
+    await ctx.service.submissions.attach('thread-r', 'account');
+    return {...ctx, projection};
+  }
+
+  it('restores a peer’s opening prompt by input ID while its answer is already streaming', async () => {
+    const {service, mockHttp, projection, sseInstances} = await runningSession();
+    const history = new Subject<any>();
+    mockHttp.get.mockImplementation((url: string) => url.endsWith('/messages')
+      ? history : url.endsWith('/submissions') ? of({...projection}) : activeSessionGet(url));
+    const opening = {turn_id: 8, input_id: 'peer-id', activation_id: 'b',
+      started_at: '2026-12-01T10:01:00Z', server_time: '2026-12-01T10:01:08Z'};
+    fireSseMessage(sseInstances[0], {method: 'turn.started', params: opening}, '1:3');
+    fireSseMessage(sseInstances[0], {method: 'token', params: {content: 'answer'}}, '1:4');
+    const clock = service.turnClock();
+    await vi.waitFor(() => expect(history.observed).toBe(true));
+    expect(mockHttp.get).toHaveBeenCalledWith(expect.stringMatching(/\/messages$/),
+      expect.objectContaining({params: {before: opening.started_at, limit: 16}}));
+    history.next({conversation_revision: 0, messages: [
+      {id: 'same-text', role: 'human', turn_number: 8, content: 'essay'},
+      {id: 'peer-id', role: 'human', turn_number: 8, content: 'essay'},
+    ]});
+    await vi.waitFor(() => expect(service.turns().filter(isUserTurn)).toHaveLength(1));
+    expect(service.turns().slice(-2)).toMatchObject([
+      {kind: 'user', id: 'peer-id', content: 'essay'},
+      {kind: 'assistant', id: '8', status: 'streaming', events: [{kind: 'text', content: 'answer'}]},
+    ]);
+    expect(service.turnClock()).toBe(clock);
+  });
+
+  it.each(['queue', 'agent'])('binds a delayed %s receipt without reading or duplicating the initiating prompt', async lane => {
+    const {service, mockHttp, sseInstances} = await runningSession();
+    fireSseMessage(sseInstances[0], {method: 'turn.completed', params: {turn_id: 7}}, '1:3');
+    const receipt = new Subject<any>();
+    mockHttp.post.mockReturnValueOnce(receipt);
+    mockHttp.get.mockClear();
+    await service.sendMessage('essay');
+    await vi.waitFor(() => expect(receipt.observed).toBe(true));
+    fireSseMessage(sseInstances[0], {method: 'turn.started', params: {
+      turn_id: 8, input_id: 'original', activation_id: 'b',
+    }}, '1:4');
+    await service.submissions.refresh();
+    receipt.next({accepted: true, turn_id: 8, [lane]: lane === 'queue'
+      ? {message_id: 'msg_legacy', input_id: 'original'} : {message_id: 'original'}});
+    await vi.waitFor(() => expect(service.outbox()).toHaveLength(0));
+    await service.submissions.refresh();
+    expect(service.turns().filter(isUserTurn)).toMatchObject([{id: 'original', content: 'essay'}]);
+    expect(service.pendingTurnCount()).toBe(0);
+    expect(mockHttp.get.mock.calls.some(([url]) => url.endsWith('/messages'))).toBe(false);
+  });
+
+  it('skips the history lookup for a known staged prompt and rejects a delayed peer read after switching', async () => {
+    const {service, mockHttp, projection, sseInstances} = await runningSession();
+    projection.items = [{id: 'q', message_id: 'staged-id', turn_id: 8, ordinal: 1,
+      version: 3, state: 'started', content: 'staged', created_at: '2026-12-01T10:01:00Z'}];
+    projection.cursor = 3;
+    const history = new Subject<any>();
+    mockHttp.get.mockImplementation((url: string) => url.endsWith('/messages')
+      ? history : url.endsWith('/submissions') ? of({...projection}) : activeSessionGet(url));
+    fireSseMessage(sseInstances[0], {method: 'turn.started', params: {
+      turn_id: 8, input_id: 'staged-id', activation_id: 'b',
+    }}, '1:3');
+    await vi.waitFor(() => expect(service.turns().filter(isUserTurn)).toHaveLength(1));
+    expect(history.observed).toBe(false);
+    fireSseMessage(sseInstances[0], {method: 'turn.started', params: {
+      turn_id: 9, input_id: 'late-id', activation_id: 'c',
+    }}, '1:4');
+    await vi.waitFor(() => expect(history.observed).toBe(true));
+    service.disconnect();
+    history.next({conversation_revision: 0, messages: [
+      {id: 'late-id', role: 'human', turn_number: 9, content: 'late'},
+    ]});
+    await Promise.resolve();
+    expect(service.turns().filter(isUserTurn)).toHaveLength(0);
+  });
+
+  it('stages Queue even before the queue-only capability read has caught up to turn.started', async () => {
+    const {service, mockHttp, projection} = await runningSession();
+    Object.assign(projection, {turn_id: null, activation_id: null, can_queue: false,
+      steer_enabled: false, can_steer: false});
+    await service.submissions.refresh();
+    mockHttp.post.mockImplementationOnce((_url: string, body: Record<string, unknown>) => {
+      const row = {...body, id: 'later', version: 1, ordinal: 1, state: 'waiting'};
+      projection.items = [row];
+      projection.cursor = 1;
+      return of({accepted: true, item: row});
+    });
+    await service.sendMessage('afterwards');
+    expect(mockHttp.post.mock.calls[0][0]).toMatch(/\/submissions$/);
+    expect(mockHttp.post.mock.calls[0][1]).toMatchObject({action: 'queue', target_turn_id: 7});
+    await vi.waitFor(() => expect(service.submissions.queued()).toHaveLength(1));
+    expect(service.pendingTurnCount()).toBe(0);
+  });
+
+  it('uses the original request and target on transport retry without another turn or clock', async () => {
+    const {service, mockHttp, projection, sseInstances} = await runningSession();
+    const clock = service.turnClock();
+    expect(clock).toMatchObject({turnId: '7', elapsed: 134000});
+    mockHttp.post.mockReturnValueOnce(throwError(() => ({status: 0})));
+    await service.sendMessage('focus', {action: 'steer'});
+    await vi.waitFor(() => expect(service.outboxStalled()).toBe(true));
+    const [url, original] = mockHttp.post.mock.calls[0];
+    expect(url).toMatch(/\/submissions$/);
+    expect(original).toMatchObject({
+      action: 'steer', content: 'focus', target_turn_id: 7, activation_id: 'a', expected_conversation_revision: 0,
+    });
+    const row = {...original, id: 'correction-1', turn_id: 7, state: 'held', version: 1, ordinal: 1};
+    projection.activation_id = 'successor';
+    projection.turn_id = 8;
+    mockHttp.post.mockImplementationOnce(() => {
+      projection.items = [row];
+      projection.cursor = 1;
+      return of({accepted: true, item: row});
+    });
+    service.retryQueuedSends();
+    await vi.waitFor(() => expect(service.outbox()).toHaveLength(0));
+    expect(mockHttp.post.mock.calls[1]).toEqual([url, original]);
+    expect(service.submissions.corrections()).toHaveLength(1);
+    expect(service.submissions.queued()).toHaveLength(0);
+    expect(service.pendingTurnCount()).toBe(0);
+    expect(service.turns().filter(isUserTurn)).toHaveLength(0);
+    expect(service.turnClock()).toBe(clock);
+    projection.items = [{...row, version: 2, state: 'included'}];
+    projection.cursor = 2;
+    const frame = {method: 'turn.correction', params: {turn_id: 7, id: row.id, content: 'focus'}};
+    fireSseMessage(sseInstances[0], frame, '1:3');
+    fireSseMessage(sseInstances[0], frame, '1:3');
+    await vi.waitFor(() => expect(service.submissions.corrections()).toHaveLength(0));
+    expect(service.currentStreamingTurn()?.events).toEqual([
+      expect.objectContaining({kind: 'correction', content: 'focus'}),
+    ]);
+    expect(service.turnClock()).toBe(clock);
+    fireSseMessage(sseInstances[0], {method: 'turn.completed', params: {turn_id: 7}}, '1:4');
+    expect(service.turnClock()).toBeNull();
+  });
+
+  it('retires the exact optimistic send from a change read even if the POST never answers', async () => {
+    const {service, mockHttp, projection, sseInstances} = await runningSession();
+    const response = new Subject<any>();
+    mockHttp.post.mockReturnValueOnce(response);
+    await service.sendMessage('later', {action: 'queue'});
+    const [, body] = mockHttp.post.mock.calls[0];
+    projection.items = [{...body, id: 'queue-1', state: 'waiting', version: 1, ordinal: 1}];
+    projection.cursor = 1;
+    fireSseNamedEvent(sseInstances[0], 'transcript.changed', {});
+    await vi.waitFor(() => expect(service.outbox()).toHaveLength(0));
+    expect(service.submissions.queued()).toHaveLength(1);
+    expect(service.turns().filter(isUserTurn)).toHaveLength(0);
+    response.error({status: 0});
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(service.outboxStalled()).toBe(false);
+    expect(service.error()).toBeNull();
+  });
+
+  it.each(['review', 'uncertain'])('keeps a copied draft out of /input while %s blocks a fresh turn', async state => {
+    const {service, mockHttp, projection, sseInstances} = await runningSession();
+    projection.items = [{id: 'correction-1', turn_id: 7, state, action: 'steer',
+      version: 2, ordinal: 1, content: 'focus'}];
+    projection.cursor = 2;
+    fireSseMessage(sseInstances[0], {method: 'turn.completed', params: {turn_id: 7}}, '1:3');
+    await vi.waitFor(() => expect(service.submissions.corrections()).toHaveLength(1));
+    expect(await service.sendMessage('focus')).toBe(false);
+    expect(mockHttp.post).not.toHaveBeenCalled();
+    expect(service.outbox()).toHaveLength(0);
+    expect(service.error()).toBe('chat.followUp.pending');
+    projection.items.push({id: 'task', state: 'waiting', action: 'queue', version: 1, ordinal: 2});
+    projection.cursor = 3;
+    await service.submissions.refresh();
+    await vi.waitFor(() => expect(service.submissions.queued()).toHaveLength(1));
+    expect(service.submissions.paused()).toBe(state === 'uncertain');
+    expect(service.isAwaitingTurn()).toBe(state !== 'uncertain');
+  });
+
+  it('does not convert a stale Steer into a new request on the next readiness signal', async () => {
+    const {service, mockHttp, sseInstances} = await runningSession();
+    mockHttp.post.mockReturnValueOnce(throwError(() => ({status: 409, error: {detail: {code: 'stale_target'}}})));
+    await service.sendMessage('focus', {action: 'steer'});
+    await vi.waitFor(() => expect(service.outboxStalled()).toBe(true));
+    expect(service.outbox()[0]).toMatchObject({requiresReview: true, displayContent: 'focus'});
+    fireSseMessage(sseInstances[0], {method: 'ready'}, '1:4');
+    expect(mockHttp.post).toHaveBeenCalledOnce();
+    expect(service.takeQueuedSendForReview(service.outbox()[0].localId)).toBe('focus');
+    expect(service.outbox()).toHaveLength(0);
+  });
+
+  it('never sends Steer to a legacy server or treats an empty reply as an input receipt', async () => {
+    const {service, mockHttp} = await readySession();
+    expect(await service.sendMessage('correction', {action: 'steer'})).toBe(false);
+    expect(mockHttp.post).not.toHaveBeenCalled();
+    mockHttp.post.mockReturnValueOnce(of({}));
+    await service.sendMessage('ordinary');
+    await vi.waitFor(() => expect(service.outboxStalled()).toBe(true));
+    expect(service.outbox()).toHaveLength(1);
+    expect(service.pendingTurnCount()).toBe(0);
+    expect((service as any).sendKickstartTimer).toBeNull();
+  });
+
   it('sendMessage POSTs to /input with the user content', async () => {
     const ctx = await readySession();
     await ctx.service.sendMessage('hello');
@@ -3897,7 +4115,7 @@ describe('PersistentChatService — REST sends', () => {
   async function acceptedSendToAsleepSession(
     threadId: string,
     answer: () => Record<string, unknown>,
-    { lane = 'stateless', accepted = {} }: { lane?: 'stateless' | 'pinned'; accepted?: unknown } = {},
+    { lane = 'stateless', accepted = {accepted: true} }: { lane?: 'stateless' | 'pinned'; accepted?: unknown } = {},
   ) {
     const ctx = createService();
     ctx.service.threadId.set(threadId);
@@ -4273,6 +4491,9 @@ describe('PersistentChatService — REST sends', () => {
       expect(ctx.reads()).toBe(1);
       expect(ctx.service.threadStatus()).toBe('suspended');
       expect(ctx.service.workspaceLifecycle()).toEqual(vmWaking);
+      expect(ctx.service.outbox()).toHaveLength(1);
+      expect(ctx.service.pendingTurnCount()).toBe(0);
+      expect(ctx.service.isAwaitingTurn()).toBe(false);
       expect(ctx.service.containerLifecycle()).toBeNull();
       await vi.advanceTimersByTimeAsync(3 * WATCHDOG_INTERVAL_MS);
       expect(ctx.reads()).toBe(1);
@@ -7330,6 +7551,48 @@ describe('PersistentChatService — direct session WS (prepare + connection)', (
     expect(lifecycleEs).toBeUndefined();
   });
 
+  it('shows the error of a VM that failed for good and stops starting the session', async () => {
+    vi.useFakeTimers();
+    try {
+      const ctx = createService();
+      ctx.mockHttp.get.mockImplementation(
+        connectGetMock({ connectionResponses: [throwError(() => ({ status: 425 }))] }),
+      );
+      ctx.mockHttp.post.mockImplementation((url: string) =>
+        url.endsWith('/prepare')
+          ? throwError(() => ({
+              status: 409,
+              error: { detail: { code: 'session_vm_failed', message: 'x', vm_error: 'No space.' } },
+            }))
+          : of({}),
+      );
+
+      await ctx.service.connect('t-vm-failed');
+      await flushMicrotasks();
+      const prepares = () =>
+        ctx.mockHttp.post.mock.calls.filter((c: any) => String(c[0]).endsWith('/prepare')).length;
+
+      expect(ctx.service.error()).toBe('errors.sessions.vmFailed');
+      expect(ctx.service.vmFailure()).toBe('errors.sessions.vmFailed');
+      expect(ctx.service.isStartingSession()).toBe(false);
+      expect(prepares()).toBe(1);
+
+      // The event stream opens later; that must not wipe the error, and no
+      // timer asks for the session again.
+      ctx.sseInstances[0].readyState = 1;
+      ctx.sseInstances[0].onopen?.({} as Event);
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(ctx.service.error()).toBe('errors.sessions.vmFailed');
+      expect(ctx.service.isStartingSession()).toBe(false);
+      expect(prepares()).toBeLessThanOrEqual(2);
+
+      ctx.service.disconnect();
+      expect(ctx.service.vmFailure()).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('a terminal SSE cancels a delayed 425 before it can POST prepare or restart control', async () => {
     vi.useFakeTimers();
     try {
@@ -9593,6 +9856,175 @@ describe('PersistentChatService — stateless End (busy, retryable, pending retr
     }
   });
 
+  it('asks about the lost storage when only a message waits for it', async () => {
+    const confirmSpy = vi.spyOn(globalThis, 'confirm').mockReturnValue(false);
+    try {
+      const ctx = createService();
+      ctx.mockHttp.get.mockImplementation(
+        sessionGetWithMeta(() => ({
+          execution_lane: 'stateless',
+          container_lifecycle: { state: 'waking', since: null, reason_code: 'volume_missing' },
+        })),
+      );
+      await ctx.service.connect('thread-storage-gone');
+      fireSseOpen(ctx.sseInstances[0]);
+      ctx.mockHttp.delete.mockReturnValue(
+        throwError(() => ({
+          status: 409,
+          error: { detail: { code: 'stateless_end_busy', queue_state: 'queued', pending_input: true } },
+        })),
+      );
+
+      await expect(ctx.service.endSession()).resolves.toBe('kept');
+
+      expect(confirmSpy).toHaveBeenCalledExactlyOnceWith('sessions.confirmStorageGone');
+    } finally {
+      confirmSpy.mockRestore();
+    }
+  });
+
+  const uploads = [{ folder: 'docs', count: 1, files: ['a.txt'] }];
+  const uploadsPending = () =>
+    throwError(() => ({
+      status: 409,
+      error: { detail: { code: 'cloud_uploads_pending', folders: uploads } },
+    }));
+
+  it('asks before giving up files that are not uploaded, and keeps their names', async () => {
+    const confirmSpy = vi.spyOn(globalThis, 'confirm').mockReturnValue(true);
+    try {
+      const ctx = createService();
+      ctx.mockHttp.get.mockImplementation(
+        sessionGetWithMeta(() => ({ execution_lane: 'stateless' })),
+      );
+      await ctx.service.connect('thread-uploads');
+      fireSseOpen(ctx.sseInstances[0]);
+      ctx.mockHttp.delete
+        .mockReturnValueOnce(uploadsPending())
+        .mockReturnValueOnce(of({ status: 'ended', lost_uploads: uploads }));
+
+      await expect(ctx.service.endSession()).resolves.toBe('done');
+
+      expect(confirmSpy).toHaveBeenCalledTimes(1);
+      expect(ctx.mockHttp.delete.mock.calls[1][0]).toContain('force=true');
+      expect(ctx.service.cloudUploadsLost()).toEqual(uploads);
+    } finally {
+      confirmSpy.mockRestore();
+    }
+  });
+
+  it('leaves the End to be retried when the person gives the uploads time', async () => {
+    const confirmSpy = vi.spyOn(globalThis, 'confirm').mockReturnValue(false);
+    try {
+      const ctx = createService();
+      let ended = false;
+      ctx.mockHttp.get.mockImplementation(
+        sessionGetWithMeta(() => ({
+          execution_lane: 'stateless',
+          ...(ended && { status: 'ended', metadata: { cloud_uploads_lost: { folders: uploads } } }),
+        })),
+      );
+      await ctx.service.connect('thread-uploads-wait');
+      fireSseOpen(ctx.sseInstances[0]);
+      ctx.mockHttp.delete.mockReturnValue(uploadsPending());
+      await expect(ctx.service.endSession()).resolves.toBe('retryable');
+      expect(ctx.mockHttp.delete).toHaveBeenCalledTimes(1);
+      expect(ctx.service.cloudUploadsLost()).toEqual([]);
+
+      // A session ended elsewhere shows them from the thread.
+      ended = true;
+      await ctx.service.endSession();
+      expect(ctx.service.cloudUploadsLost()).toEqual(uploads);
+    } finally {
+      confirmSpy.mockRestore();
+    }
+  });
+
+  it('says in a running session which files its home folder has', async () => {
+    const aside = (name: string) => ({
+      folder: 'docs', count: 1, files: ['a.txt'], kept_in: `~/unsent-cloud-files/${name}`,
+    });
+    const shown = (name: string) => ({
+      folder: 'docs', count: 1, files: ['a.txt'], keptIn: `~/unsent-cloud-files/${name}`,
+    });
+    const ctx = createService();
+    let status = 'active';
+    let folders = [aside('docs-1'), ...uploads];
+    ctx.mockHttp.get.mockImplementation(
+      sessionGetWithMeta(() => ({
+        execution_lane: 'stateless',
+        status,
+        metadata: { cloud_uploads_lost: { folders } },
+      })),
+    );
+    // A page that opens later reads them from the thread.
+    await ctx.service.connect('thread-put-aside');
+    fireSseOpen(ctx.sseInstances[0]);
+    expect(ctx.service.cloudFilesPutAside()).toEqual([shown('docs-1')]);
+    expect(ctx.service.cloudUploadsLost()).toEqual([]);
+
+    // Each event is the whole of it: the person may have taken some, or all.
+    let id = 0;
+    for (const names of [['docs-1', 'docs-2'], ['docs-2'], [], ['docs-1', 'docs-2']]) {
+      fireSseMessage(
+        ctx.sseInstances[0],
+        { method: 'cloud_mount.files_put_aside', params: { folders: names.map(aside) } },
+        `1:${++id}`,
+      );
+      expect(ctx.service.cloudFilesPutAside()).toEqual(names.map(shown));
+    }
+
+    // So is the thread, read again.
+    folders = [aside('docs-2')];
+    await (ctx.service as any).loadThreadMeta('thread-put-aside', (ctx.service as any).connectGeneration, {
+      fresh: true,
+    });
+    expect(ctx.service.cloudFilesPutAside()).toEqual([shown('docs-2')]);
+
+    // The End names all of them, with the way back.
+    status = 'ended';
+    ctx.mockHttp.delete.mockReturnValue(of({ status: 'ended', lost_uploads: [aside('docs-1'), aside('docs-2')] }));
+    await expect(ctx.service.endSession()).resolves.toBe('done');
+    expect(ctx.service.cloudUploadsLost()).toEqual([shown('docs-1'), shown('docs-2')]);
+    expect(ctx.service.cloudFilesPutAside()).toEqual([]);
+  });
+
+  it('says in a sleeping session which files wait for the next message', async () => {
+    const waits = { folder: 'docs', count: 1, files: ['a.txt'], waits: true };
+    const ctx = createService();
+    let status = 'active';
+    let folders: unknown[] = [];
+    ctx.mockHttp.get.mockImplementation(
+      sessionGetWithMeta(() => ({
+        execution_lane: 'stateless',
+        status,
+        metadata: { cloud_uploads_lost: { folders } },
+      })),
+    );
+    await ctx.service.connect('thread-waits');
+    fireSseOpen(ctx.sseInstances[0]);
+    expect(ctx.service.cloudUploadsLost()).toEqual([]);
+
+    // It falls asleep, and the page follows its state alone.
+    status = 'suspended';
+    folders = [waits, ...uploads];
+    await (ctx.service as any).loadThreadMeta('thread-waits', (ctx.service as any).connectGeneration, {
+      fresh: true, lifecycleOnly: true,
+    });
+    expect(ctx.service.cloudUploadsLost()).toEqual([waits]);
+
+    // A message woke it. Its folders are not up yet, and then they are.
+    const report = (mounted: boolean, id: string) => fireSseMessage(
+      ctx.sseInstances[0],
+      { method: 'cloud_mount.files_put_aside', params: { folders: [], mounted } },
+      id,
+    );
+    report(false, '1:1');
+    expect(ctx.service.cloudUploadsLost()).toEqual([waits]);
+    report(true, '1:2');
+    expect(ctx.service.cloudUploadsLost()).toEqual([]);
+  });
+
   it('leaves a busy stateless session running, never retrying, when the user declines', async () => {
     const confirmSpy = vi.spyOn(globalThis, 'confirm').mockReturnValue(false);
     try {
@@ -9649,6 +10081,56 @@ describe('PersistentChatService — stateless End (busy, retryable, pending retr
     expect(ctx.service.retirementDisposition()).toBe('ended');
     expect(ctx.service.endRetryAvailable()).toBe(true);
     expect(ctx.sseInstances[0].close).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    // Its text on the page is about a job, so the sentence of the API is shown.
+    [503, 'vm_check_failed', 'The session was not ended: it could not be checked whose disk its VM runs on.'],
+    [409, 'session_vm_is_starting', 'errors.code.session_vm_is_starting, in the words of the app'],
+  ])('/done says why an End was refused (%s %s)', async (status, code, shown) => {
+    const ctx = createService();
+    vi.spyOn((ctx.service as any).transloco, 'translate').mockImplementation((key: any) =>
+      key.startsWith('errors.code.') ? `${key}, in the words of the app` : key,
+    );
+    ctx.mockHttp.get.mockImplementation(sessionGetWithMeta(() => ({ execution_lane: 'pinned' })));
+    await ctx.service.connect('thread-pinned-refused');
+    fireSseOpen(ctx.sseInstances[0]);
+    const message = 'The session was not ended: it could not be checked whose disk its VM runs on.';
+    ctx.mockHttp.delete.mockReturnValue(
+      throwError(() => ({ status, error: { detail: { code, message } } })),
+    );
+
+    await ctx.service.sendMessage('/done');
+
+    await vi.waitFor(() => expect(ctx.service.error()).toBe(shown));
+    expect(ctx.service.threadStatus()).toBe('active');
+  });
+
+  it.each([
+    [503, 'vm_check_failed', false],
+    [409, 'session_vm_is_starting', false],
+    [409, 'session_vm_did_not_start', false],
+    [409, 'session_vm_start_needs_help', false],
+    [409, 'vm_stop_needs_help', false],
+    // The session is ending all the same, or may be.
+    [409, 'session_end_left_open', true],
+    [503, undefined, true],
+    [500, undefined, true],
+  ])('/done keeps "Ending session..." only if the End may have begun (%s %s)', async (status, code, stays) => {
+    const ctx = createService();
+    ctx.mockHttp.get.mockImplementation(sessionGetWithMeta(() => ({ execution_lane: 'pinned' })));
+    await ctx.service.connect('thread-pinned-refused');
+    fireSseOpen(ctx.sseInstances[0]);
+    const detail = code ? { code, message: 'Refused.' } : 'The runtime did not answer.';
+    ctx.mockHttp.delete.mockReturnValue(throwError(() => ({ status, error: { detail } })));
+
+    await ctx.service.sendMessage('/done');
+
+    await vi.waitFor(() => expect(ctx.service.error()).not.toBeNull());
+    const said = ctx.service
+      .turns()
+      .filter((t: any) => t.kind === 'system' && t.content === 'Ending session...');
+    expect(said).toHaveLength(stays ? 1 : 0);
   });
 
   it('keeps a stateless session live when the fenced End had not started', async () => {
@@ -11746,7 +12228,7 @@ describe('PersistentChatService — usage.updated telemetry', () => {
       expect(turns.find(isSystemTurn)!.subagentRecovery).toMatchObject({ declined: 1, retired: 1, finished: 1 });
     });
 
-    it('renders a single call the per-child path recovered exactly as before', () => {
+    it('preserves the original recovered call inside the activity group', () => {
       // No marker anywhere: the old path writes no tool row for an orphaned
       // call, or leaves a durable one alone, and adds an event of its own.
       const legacyEvent = {
@@ -11768,8 +12250,9 @@ describe('PersistentChatService — usage.updated telemetry', () => {
       for (const turns of [orphaned, durable]) {
         const turn = turns.find(isAssistantTurn) as AssistantTurn;
         const groups = groupEvents(turn.events);
-        expect(groups.map((g) => g.kind)).toEqual(['single']);
+        expect(groups.map((g) => g.kind)).toEqual(['folded']);
         const call = turn.events.find(isToolCall)!;
+        expect(groups[0]).toMatchObject({events: [call]});
         expect('recovery' in call).toBe(false);
         expect(call.status).toBe('completed');
         const notice = turns.find(isSystemTurn)!;
@@ -11808,9 +12291,9 @@ describe('PersistentChatService — usage.updated telemetry', () => {
 
       const turn = turns.find(isAssistantTurn) as AssistantTurn;
       const groups = groupEvents(turn.events);
-      expect(groups.map((g) => g.kind)).toEqual(['delegate_batch', 'single']);
+      expect(groups.map((g) => g.kind)).toEqual(['delegate_batch', 'folded']);
       const batch = groups[0] as { kind: 'delegate_batch'; events: ToolCallEvent[] };
-      const lone = (groups[1] as { kind: 'single'; event: ToolCallEvent }).event;
+      const [lone] = (groups[1] as { kind: 'folded'; events: ToolCallEvent[] }).events;
 
       const loneView = toolCardViewFromEvent(lone);
       expect(loneView.status).toBe('ok');
@@ -12199,6 +12682,16 @@ describe('PersistentChatService — renameThread', () => {
       expect.stringContaining('/persistent/threads/thread-1'),
       { title: 'New name' },
     );
+  });
+
+  it('knows whose memory a session has, with its project, from the first read', async () => {
+    const { service, mockHttp } = createService();
+    mockHttp.get.mockImplementation((url: string) => of(url.endsWith('/persistent/threads/thread-1')
+      ? { status: 'active', title: 'Mail', project_id: 'p1', memory: { id: 'a', name: 'Anna', deleted: false } }
+      : {}));
+    service.threadId.set('thread-1');
+    await (service as unknown as { loadThreadMeta(id: string): Promise<unknown> }).loadThreadMeta('thread-1');
+    expect(service.sessionMemory()).toEqual({ memory: { id: 'a', name: 'Anna', deleted: false }, projectId: 'p1' });
   });
 
   it('updates sessionTitle when renaming the active thread', async () => {
@@ -13714,6 +14207,25 @@ describe('PersistentChatService — control transport is declared, never inferre
     expect(ctx.service.workspaceTier()).toBe('sandbox');
   });
 
+  it('the card names the number of files as soon as a read has it, and keeps it', async () => {
+    const ctx = await socketlessSession(upgradeable);
+    ctx.mockHttp.post.mockReturnValue(of({ state: 'pending' }));
+    ctx.service.upgradeWorkspace('sandbox');
+    TestBed.tick();
+    expect(ctx.service.workspaceUpgradeProgress()?.files).toBeNull();
+
+    await reread(ctx, {
+      workspace_upgrade: { target_tier: 'sandbox', phase: 'provisioning', file_count: 55 },
+    });
+    expect(ctx.service.workspaceUpgradeProgress()).toEqual(
+      expect.objectContaining({ active: 'starting', files: 55 }),
+    );
+    await reread(ctx, { workspace_upgrade: { target_tier: 'sandbox', phase: 'copying' } });
+    expect(ctx.service.workspaceUpgradeProgress()).toEqual(
+      expect.objectContaining({ active: 'copying', files: 55 }),
+    );
+  });
+
   it('after the done frame, a read that still says copying does not bring the card back', async () => {
     const ctx = await socketlessSession(upgradeable);
     ctx.mockHttp.post.mockReturnValue(of({ state: 'pending' }));
@@ -14290,6 +14802,28 @@ describe('PersistentChatService — control transport is declared, never inferre
     expect(ctx.service.error()).toBeNull();
     expect((ctx.service as any).controlOutbox).toEqual([]);
     expect(ctx.wsInstances).toHaveLength(0);
+  });
+
+  it('says that the files of the VM are gone only when the server says so', async () => {
+    const ctx = await socketlessSession();
+    const read = async (row: Record<string, unknown>) => {
+      ctx.mockHttp.get.mockReturnValue(of({ status: 'ended', ...row }));
+      await (ctx.service as any).loadThreadMeta(
+        'socketless', (ctx.service as any).connectGeneration, { fresh: true },
+      );
+      return ctx.service.vmFilesNotSaved();
+    };
+    const gone = { vm_files_not_saved: 'no_snapshot_store' };
+    expect(await read(gone)).toBe(true);
+    // An older server doesn't send the field.
+    expect(await read({})).toBe(false);
+
+    ctx.mockHttp.delete.mockReturnValue(of({ status: 'ended', ...gone }));
+    await ctx.service.endSession();
+    expect(ctx.service.vmFilesNotSaved()).toBe(true);
+    ctx.mockHttp.delete.mockReturnValue(of({ status: 'ended' }));
+    await ctx.service.endSession();
+    expect(ctx.service.vmFilesNotSaved()).toBe(false);
   });
 
   it('the palette offers exactly the commands this session can carry', async () => {
@@ -15003,9 +15537,13 @@ describe('PersistentChatComponent — pending VM IDE ownership', () => {
     expect(host.api.closeThreadIdeLease).toHaveBeenCalledExactlyOnceWith(threadId, leaseId);
   });
 
-  it('already closes the pending lease at the existing five-minute polling timeout', async () => {
+  it('closes the pending lease after 15 minutes by the clock', async () => {
     pending();
-    await vi.advanceTimersByTimeAsync(303_000);
+    poll.next({status: 'restoring'});
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(tab.closed).toBe(false);
+    vi.setSystemTime(Date.now() + 15 * 60_000);
+    await vi.advanceTimersByTimeAsync(3000);
     expect(host.api.closeThreadIdeLease).toHaveBeenCalledExactlyOnceWith(threadId, leaseId);
     expect(tab.closed).toBe(true);
     expect(host.toast.warning).toHaveBeenCalledWith('jobs.lifecycle.wakeTimedOut');

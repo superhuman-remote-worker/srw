@@ -102,7 +102,11 @@ def _flag(value: Any) -> bool:
 async def _is_officer_thread(store: Any, thread: Mapping[str, Any]) -> bool:
     """An officer's or a conference's thread: by its own markers, or as the
     project's current or an earlier officer post (§4.5)."""
-    officer = (_metadata(thread).get("config_override") or {}).get("officer") or {}
+    metadata = _metadata(thread)
+    if "officer_talk" in metadata or thread.get("memory_id"):
+        # Somebody else is speaking there, with a memory of their own.
+        return True
+    officer = (metadata.get("config_override") or {}).get("officer") or {}
     if isinstance(officer, dict) and (
         _flag(officer.get("enabled")) or _flag(officer.get("conference"))
     ):
@@ -137,8 +141,7 @@ async def refusal(
         return "no_grant"
     if not deps.enabled():
         return "not_available"
-    row = await store.get_user_memory(str(user_id))
-    if row and row.get("paused"):
+    if await store.get_memory_paused(str(user_id)):
         return "paused"
     project_id = thread.get("project_id")
     if project_id and not await memory.projects_allow([str(project_id)], deps):

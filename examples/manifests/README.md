@@ -64,6 +64,29 @@ lists: one already in SRW by name, a skill folder next to the manifest
 sends inline, and one written out in the manifest that is put in front of the agent at
 the start of each work phase (at the start of a job without phases). Without a `skills` key an Expert gets the default list;
 `skills: []` gives it none ([configuration guide § Skills](../../config/README.md)).
+[voice.yaml](voice.yaml) is an Expert that only speaks (`driver: live`). A live Job
+(`liveSession: true`) names it in `spec.execution.voice`, beside its ordinary
+Expert, and adds what the voice should know for this Job in
+`spec.execution.voicePrompt`:
+
+```yaml
+spec:
+  liveSession: true
+  execution:
+    expert: {ref: {name: front-desk}}
+    voice: {ref: {name: calm-evening}}
+    voicePrompt: "Today the pool closes at 18:00."
+    connectors: {line: {ref: {name: hotel-line}}}
+    session: {connector: line, id: rtc_0a1b2c}
+```
+
+[voice-of-three-models.yaml](voice-of-three-models.yaml) is a voice put together from
+three models of the catalog, one that hears, one that talks and one that speaks
+([A voice of three models](../../docs/api.md#a-voice-of-three-models)).
+Applying such a Job follows the rules of a job request, with the same refusals
+([Choose the voice of a live job](../../docs/api.md#choose-the-voice-of-a-live-job)).
+A voice can also keep the sentences it is tried out with, in `live.test`
+([Try a voice out](../../docs/api.md#try-a-voice-out-before-people-talk-with-it)).
 New execution snapshots record the selected concrete SRW image; reapplying a Job
 after a rollout preserves its existing execution.
 The [2026-09-10 k3d verification](verification/k3d-installed-harness-2026-09-10.json)
@@ -625,10 +648,10 @@ Any other image is refused with `422`: "Generic hosting runs only images on the
 installation's approved list (manifestHosting.approvedImages)."
 
 Running an approved image also needs the `custom_harness_images` capability grant
-(Admin → Grants). It is denied by default, resolves user, then project, then global,
+(Settings → Grants). It is denied by default, resolves user, then project, then global,
 and administrators bypass it. Without it admission returns `403`: "Running approved
 harness images requires the 'custom_harness_images' capability grant. Ask an
-administrator to grant it (Admin → Grants)."
+administrator to grant it (Settings → Grants)."
 
 ### Approved images on unverified clusters
 
@@ -1078,3 +1101,52 @@ virtual Jobs, existing Job API selection, Session configuration updates and
 End/Resume, and sandbox/virtual/no-workspace Sessions, including exact cleanup.
 
 The [readiness page](v1-readiness.md) lists the later local acceptance records.
+
+## Project officers
+
+A Project can declare several officers. Each key under `spec.officers`
+names a wake check and a worker. The example creates the pair on hold.
+Review the worker's prompt and connector selection before releasing it.
+
+```yaml
+apiVersion: srw/v1alpha1
+kind: Project
+metadata:
+  name: night-shift
+spec:
+  resources: {}
+  officers:
+    assistant:
+      state: Held
+      notices:
+        woken: true
+        stillRunningHours: 6
+      wake:
+        schedule:
+          cron: "5 * * * *"
+          timezone: UTC
+        workspace: none
+      worker:
+        workspace: virtual
+        connectors: []
+        maxFiresPerDay: 12
+        prompt: Review outstanding project work and report what needs attention.
+```
+
+Apply with `srw apply -f night-shift.yaml`. The caller must be a project
+owner or administrator with the unattended operations grant and a token
+with the `admin` scope. A half can select an `expert` by project alias,
+a bundled `expertName` or a stored `expertId`. A `workspace` can also
+name a project workspace template. List connector aliases in `connectors`.
+An empty list selects none. By default the worker uses its owner's
+defaults and the check inherits the worker's selection.
+
+An officer edit in the [API](../../docs/api.md#project-officers) publishes
+a new Project revision. Export the current Project before editing it.
+Removing a name from the applied mapping removes both automations. The
+officer's memory, the jobs and the Git history stay. `memory` on an officer
+names one of the project's memories; left out, a new officer gets one with its
+own name. A Job takes a memory as `spec.execution.memory`.
+A new project receives a managed knowledge repository for the file.
+The example selects no connectors, so the worker can use officer memory
+but cannot read a charter through the knowledge tools.

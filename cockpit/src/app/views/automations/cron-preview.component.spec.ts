@@ -57,3 +57,9 @@ describe('computeCronSummary', () => {
     expect(summary.nextRuns).toHaveLength(1);
   });
 });
+
+it.each(['0 0 9 * * *', '0 9 * * * 30 2027'])('refuses extra cron fields in %s', expr => {
+  const summary = computeCronSummary(expr, 'UTC', 3);
+  expect(summary.valid).toBe(false);
+  expect(summary.nextRuns).toEqual([]);
+});

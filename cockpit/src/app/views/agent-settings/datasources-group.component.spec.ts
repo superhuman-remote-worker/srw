@@ -1,4 +1,5 @@
-import {describe, expect, it} from 'vitest';
+import {describe, expect, it, vi} from 'vitest';
+import {signal} from '@angular/core';
 import {
   activeDatasourceIds,
   allDatasourcesSelected,
@@ -339,5 +340,29 @@ describe('datasources-group select-all state', () => {
   it('is false when there are no selectable datasources', () => {
     const ds = [makeDs('repo', 'repository')];
     expect(allDatasourcesSelected(ds, null, true)).toBe(false);
+  });
+});
+
+describe('mail delivery choices', () => {
+  it('isolates addresses by mailbox and resets delivery after a lower access choice', () => {
+    const picker = Object.create(DatasourcesGroupComponent.prototype);
+    const mail = makeDs('inbox', 'email', true);
+    picker.contextKey = () => 'project';
+    picker.mailJobs = () => true;
+    picker.mailLevel = () => 'send';
+    picker.settingsChange = {emit: vi.fn()};
+    picker.initialMail = () => undefined;
+    picker.mailChanges = signal({});
+    picker.selectedList = () => [mail];
+    expect(picker.getMailboxes()).toEqual({});
+    picker.updateMail('inbox', {mode: 'contacts'});
+    const entry = {contact_id: 'contact', address_id: 'a', address: 'person@example.test'};
+    picker.toggleAddress('inbox', entry);
+    expect(picker.getMailboxes().inbox.contacts).toEqual([entry]);
+    expect(picker.selectedAddress(picker.mailChoice('inbox'), {...entry, address: 'other@example.test'})).toBe(false);
+    picker.changeMailAccess(mail, 'read');
+    expect(picker.getMailboxes().inbox).toEqual({mode: 'draft', access: 'read', contacts: []});
+    picker.contextKey = () => 'other';
+    expect(picker.getMailboxes()).toEqual({});
   });
 });

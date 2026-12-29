@@ -74,6 +74,7 @@ async def test_actual_dead_probe_holds_instead_of_speculative_deleted(db, durabl
                 delete_workspace=delete,
                 trigger_dispatch=dispatch,
                 probe=AsyncMock(return_value=False),
+                workspace_has_ended=AsyncMock(return_value=True),
                 **kwargs,
             )
     else:
@@ -85,6 +86,7 @@ async def test_actual_dead_probe_holds_instead_of_speculative_deleted(db, durabl
             delete_workspace=delete,
             trigger_dispatch=dispatch,
             probe=AsyncMock(return_value=False),
+            workspace_has_ended=AsyncMock(return_value=True),
             **kwargs,
         )
         assert outcome["held_for_resume"] is True
@@ -397,6 +399,7 @@ async def test_stateless_report_without_durable_command_refuses_explicitly(db):
             delete_workspace=AsyncMock(side_effect=AssertionError("untyped cleanup")),
             trigger_dispatch=Mock(side_effect=AssertionError("automatic redispatch")),
             probe=AsyncMock(return_value=False),
+            workspace_has_ended=AsyncMock(return_value=True),
             expected_status="processing",
         )
     assert await current_job(db, job_id) == original

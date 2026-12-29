@@ -7,7 +7,7 @@ from shared.model_makers import MODEL_COLOR_PATTERN
 from shared.subscription_routing import validate_routing_params
 
 _COLOR_DESCRIPTION = (
-    "The model's colour (legion view, Admin → Models): the admin's own "
+    "The model's colour (legion view, Settings → Models): the admin's own "
     "'#rrggbb' (stored lower-case, used as it is in both themes) or a default "
     "key (copper, lapis, grey, ink, teal, violet, mauve, olive) that each "
     "client renders per theme. Null means the default for the model's maker."
@@ -26,6 +26,7 @@ LLM_MODEL_CAPABILITIES = (
     "rerank",
     "live_voice",
     "image_generation",
+    "media_embedding",
 )
 
 
@@ -33,9 +34,8 @@ LLM_MODEL_CAPABILITIES = (
 # touching every consumer (resolver, dispatcher, default-model fallback),
 # so the schema-level CHECK constraint and this Literal are kept in sync.
 # ``rerank`` is the memory reranker's slot (a Cohere-shaped ``/rerank`` route;
-# migration 0240). It is wired like ``embedding`` — required by the readiness
-# gate, one default pin, flat ``RERANK_*`` env at dispatch — until embedding
-# and rerank become optional together.
+# migration 0240). Like embedding it is auto-pinned when available, with
+# flat ``RERANK_*`` env at dispatch. Memory recall needs both roles.
 # ``live_voice`` is a full-duplex voice model (GPT-Live; migration 0536). A
 # phone-line connector names it; it is never bound as a chat model, never
 # required by readiness and never injected at dispatch. It is the row's only
@@ -58,6 +58,7 @@ VALID_CATALOG_CAPABILITIES = (
     "rerank",
     "live_voice",
     "image_generation",
+    "media_embedding",
 )
 
 #: Capabilities a catalog row must carry alone (a contradiction otherwise).
@@ -66,8 +67,8 @@ EXCLUSIVE_CATALOG_CAPABILITIES = ("live_voice", "image_generation")
 #: Capabilities whose default never falls back to the first enabled row: the
 #: slot stays empty until an admin (or the user) pins a model, because an
 #: enabled row of this kind spends money per call (image_generation decision
-#: D1, 2026-11-17).
-PIN_ONLY_CAPABILITIES = ("image_generation",)
+#: D1, 2026-11-17), or would speak though nobody chose it (live_voice).
+PIN_ONLY_CAPABILITIES = ("live_voice", "image_generation", "media_embedding")
 
 
 VALID_CATALOG_PROVIDER_KINDS = ("system", "endpoint")
@@ -85,6 +86,7 @@ CatalogCapabilityLiteral = Literal[
     "rerank",
     "live_voice",
     "image_generation",
+    "media_embedding",
 ]
 
 
@@ -96,6 +98,8 @@ def exclusive_capability_problem(capabilities: list[str] | None) -> str | None:
     any other slot, so each is the row's only capability.
     """
     caps = list(capabilities or [])
+    if "media_embedding" in caps and set(caps) - {"embedding", "media_embedding"}:
+        return "Picture search can only be combined with embedding."
     for cap in EXCLUSIVE_CATALOG_CAPABILITIES:
         if cap in caps and len(set(caps)) > 1:
             return f"{cap} must be the only capability of a catalog row"

@@ -1,0 +1,60 @@
+[
+  {
+    "name": "both put together",
+    "voice": 0,
+    "backup": {"name": "own:night-desk", "voice": 1, "instructions": "You are the night desk. Speak calmly. Room 47 is free."},
+    "message": {
+      "model": "own:front-desk",
+      "backup": {
+        "model": "own:night-desk",
+        "instructions": "You are the night desk. Speak calmly. Room 47 is free.",
+        "stt": {"api": "openai-transcriptions", "base_url": "http://stt.example:8000/v1", "model": "Systran/faster-whisper-small"},
+        "llm": {
+          "api": "openai-chat",
+          "base_url": "http://llm.example:8080/v1",
+          "model": "gemma-4-12b-it",
+          "request_fields": {"max_tokens": 300, "chat_template_kwargs": {"enable_thinking": false}}
+        },
+        "tts": {"api": "openai-speech", "base_url": "http://tts.example:8000/v1", "model": "de_DE-mls-medium", "response_format": "wav"}
+      }
+    }
+  },
+  {
+    "name": "put together, then installed",
+    "voice": 0,
+    "backup": {"name": "cascade-gpu", "installed_voice": "anna", "instructions": "Speak calmly."},
+    "message": {
+      "model": "own:front-desk",
+      "backup": {"model": "cascade-gpu", "voice": "anna", "instructions": "Speak calmly."}
+    }
+  },
+  {
+    "name": "installed, then put together",
+    "voice": null,
+    "backup": {"name": "own:night-desk", "voice": 1, "instructions": ""},
+    "message": {
+      "model": "cascade-gpu",
+      "backup": {
+        "model": "own:night-desk",
+        "instructions": "",
+        "stt": {"api": "openai-transcriptions", "base_url": "http://stt.example:8000/v1", "model": "Systran/faster-whisper-small"},
+        "llm": {
+          "api": "openai-chat",
+          "base_url": "http://llm.example:8080/v1",
+          "model": "gemma-4-12b-it",
+          "request_fields": {"max_tokens": 300, "chat_template_kwargs": {"enable_thinking": false}}
+        },
+        "tts": {"api": "openai-speech", "base_url": "http://tts.example:8000/v1", "model": "de_DE-mls-medium", "response_format": "wav"}
+      }
+    }
+  },
+  {
+    "name": "both installed",
+    "voice": null,
+    "backup": {"name": "cascade-cpu", "instructions": "Speak calmly."},
+    "message": {
+      "model": "cascade-gpu",
+      "backup": {"model": "cascade-cpu", "instructions": "Speak calmly."}
+    }
+  }
+]

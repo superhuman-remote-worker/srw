@@ -20,8 +20,13 @@ from orchestrator.services.completion_effect_reconciliation import (
     graft_commit_message,
     probe_graft_commit,
 )
+from orchestrator.services.gitea import MAX_FILE_READ_BYTES
 
 logger = logging.getLogger(__name__)
+
+#: How much one graft copies. Every file is in memory at once, as base64 in one
+#: request. What does not fit is left on the subjob's branch and named in a note.
+GRAFT_LIMIT_BYTES = MAX_FILE_READ_BYTES
 
 
 class SubjobOutputStore(Protocol):
@@ -51,7 +56,12 @@ class SubjobOutputForge(Protocol):
     ) -> list[dict[str, Any]] | None: ...
 
     async def get_file_bytes(
-        self, repo_name: str, path: str, *, ref: str | None = None
+        self,
+        repo_name: str,
+        path: str,
+        *,
+        ref: str | None = None,
+        max_bytes: int = ...,
     ) -> bytes | None: ...
 
     async def change_files(
@@ -192,7 +202,7 @@ async def graft_subjob_output(
         raise RuntimeError("could not read the subjob tree for durable graft")
     tree = tree_result or []
     output_blobs = [
-        entry["path"]
+        (entry["path"], entry.get("size") or 0)
         for entry in tree
         if entry.get("type") == "blob" and entry["path"].startswith("output/")
     ]
@@ -206,8 +216,17 @@ async def graft_subjob_output(
     dest = f"outputs/{ordinal}-{config_name}-{short_id}"
 
     files: list[dict[str, Any]] = []
-    for path in output_blobs:
-        data = await forge.get_file_bytes(repo_name, path, ref=subjob_branch)
+    left_out: list[tuple[str, int]] = []
+    copied = 0
+    for path, size in output_blobs:
+        if copied + size > GRAFT_LIMIT_BYTES:
+            # Not a failed read: it would never fit, however often it is retried.
+            # Decided by size alone, so a repeat of the command decides the same.
+            left_out.append((path, size))
+            continue
+        data = await forge.get_file_bytes(
+            repo_name, path, ref=subjob_branch, max_bytes=GRAFT_LIMIT_BYTES
+        )
         if data is None:
             logger.warning("Graft %s: failed to read %s; aborting graft", job_id, path)
             if completion_command_id is not None:
@@ -215,10 +234,30 @@ async def graft_subjob_output(
             await store.update_job_merge_status(job_id, merge_status="graft-failed")
             return {"status": "error", "reason": "read-failed", "path": path}
         rel = path[len("output/") :]
+        copied += size
         files.append(
             {
                 "path": f"{dest}/{rel}",
                 "content_b64": base64.b64encode(data).decode("ascii"),
+            }
+        )
+    file_count = len(files)
+    if left_out:
+        logger.warning(
+            "Graft %s: %d file(s) over the size limit stay on %s",
+            job_id,
+            len(left_out),
+            subjob_branch,
+        )
+        note = (
+            "These files of the subjob were too large to copy here. They are on "
+            f"the branch `{subjob_branch}` of this repository:\n\n"
+            + "".join(f"- {path} ({size} bytes)\n" for path, size in left_out)
+        )
+        files.append(
+            {
+                "path": f"{dest}/NOT_COPIED-{short_id}.md",
+                "content_b64": base64.b64encode(note.encode("utf-8")).decode("ascii"),
             }
         )
 
@@ -249,7 +288,7 @@ async def graft_subjob_output(
         "Grafted subjob %s/%s output (%d files) to %s:%s",
         short_id,
         config_name,
-        len(files),
+        file_count,
         base_branch,
         dest,
     )
@@ -258,7 +297,8 @@ async def graft_subjob_output(
         "base_branch": base_branch,
         "output_path": dest,
         "ordinal": ordinal,
-        "files": len(files),
+        "files": file_count,
+        **({"left_out": [path for path, _ in left_out]} if left_out else {}),
     }
 
 

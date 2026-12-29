@@ -90,7 +90,7 @@ def _patch_endpoint(
     gitea = MagicMock()
     gitea.is_initialized = True
 
-    async def _get_file_bytes(repo_name, path, ref=None):
+    async def _get_file_bytes(repo_name, path, ref=None, *, max_bytes=None):
         return gitea_files.get(path)
 
     gitea.get_file_bytes = AsyncMock(side_effect=_get_file_bytes)

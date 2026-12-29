@@ -56,6 +56,13 @@ from orchestrator.services.job_admission_creation import (
     JobAdmissionCreationInputs,
     create_admitted_job,
 )
+from orchestrator.services.job_create_keys import (
+    JobCreateKey,
+    JobCreateKeyTaken,
+    earlier_job,
+    job_create_key,
+    request_body,
+)
 from orchestrator.services.live.admission import (
     CONTEXT_KEY as LIVE_CONTEXT_KEY,
     LiveAdmissionDependencies,
@@ -64,6 +71,7 @@ from orchestrator.services.live.admission import (
     refuse_session_contradictions,
 )
 from orchestrator.services.workspace_defaults_resolution import network_http_error
+from shared.personal_memory import MemoryNotInProject
 from shared.job_phases import (
     PHASES_KEY,
     is_phases_value,
@@ -244,6 +252,42 @@ class JobAdmissionDependencies:
     load_expert: Callable[[str], Awaitable[dict[str, Any] | None]] | None = None
 
 
+@dataclass(frozen=True)
+class JobAdmissionCheck:
+    """What admission worked out for a request that it did not carry out."""
+
+    user_id: str | None
+    principal: dict[str, Any] | None
+    project_id: str | None
+    workspace_backend: str | None
+    #: The memory the request names, as its ID.
+    memory_id: str | None = None
+
+
+async def check_job(
+    *,
+    command: JobCreate,
+    actor: JobAdmissionActor,
+    origin: JobAdmissionOrigin,
+    dependencies: JobAdmissionDependencies,
+) -> JobAdmissionCheck:
+    """Refuse what :func:`admit_job` would refuse now, and create nothing.
+
+    The one thing it cannot know is the network, which the INSERT's transaction
+    decides. A live job is not possible here: its admission opens a session.
+    Changes ``command`` like an admission does.
+    """
+    result = await _admit(
+        command=command,
+        actor=actor,
+        origin=origin,
+        dependencies=replace(dependencies, live=None),
+        check_only=True,
+    )
+    assert isinstance(result, JobAdmissionCheck)
+    return result
+
+
 async def admit_job(
     *,
     command: JobCreate,
@@ -252,6 +296,35 @@ async def admit_job(
     dependencies: JobAdmissionDependencies,
 ) -> dict[str, Any]:
     """Create admitted work from an authenticated, marker-sanitized command."""
+    result = await _admit(
+        command=command, actor=actor, origin=origin, dependencies=dependencies
+    )
+    assert isinstance(result, dict)
+    return result
+
+
+async def _admit(
+    *,
+    command: JobCreate,
+    actor: JobAdmissionActor,
+    origin: JobAdmissionOrigin,
+    dependencies: JobAdmissionDependencies,
+    check_only: bool = False,
+) -> dict[str, Any] | JobAdmissionCheck:
+    # What the caller sent, before the stages below fill the command in.
+    sent = request_body(command) if command.idempotency_key else None
+    create_key: JobCreateKey | None = None
+
+    async def earlier_answer() -> dict[str, Any] | None:
+        """The job another request with this key created, if there is one."""
+        if create_key is None:
+            return None
+        return await earlier_job(
+            dependencies.creation().store,
+            create_key,
+            redact_result=dependencies.redact_result,
+        )
+
     # Validate both HTTP and trusted in-process calls before readiness/scope.
     # Readiness and tool errors stay outside the historical 500 translation.
     command.config_override = dependencies.validate_tool_overrides(
@@ -270,6 +343,11 @@ async def admit_job(
             origin=origin,
             dependencies=dependencies.scope(),
         )
+        if sent is not None:
+            create_key = job_create_key(command, sent, scope)
+            earlier = await earlier_answer()
+            if earlier is not None:
+                return earlier
         config_dependencies = dependencies.config()
         config = await prepare_job_admission_config(
             command=command,
@@ -355,6 +433,39 @@ async def admit_job(
             # An officer's ticket is unattended: no outbox among its defaults.
             unattended=officer.preparation is not None,
         )
+        memory_id = None
+        if command.memory is not None:
+            # Here: importing admission loads no database code.
+            from orchestrator.services import memory_connectors
+
+            if (
+                scope.principal is None
+                or command.thread_id
+                or command.parent_job_id
+                or scope.creator_grant_id
+            ) and command.memory != actor.own_memory:
+                memory_connectors.refuse_for_agents(command.memory)
+            store = dependencies.creation().store
+            memory_id = await memory_connectors.pick_memory(
+                store,
+                command.memory,
+                user_id=str(scope.user_id) if scope.user_id else None,
+                project_id=str(config.project_id) if config.project_id else None,
+            )
+            ids, revisions, provenance = await memory_connectors.attach(
+                store,
+                memory_id,
+                project_id=str(config.project_id),
+                datasource_ids=datasources.datasource_ids,
+                policy_revisions=datasources.policy_revisions,
+                provenance=datasources.provenance,
+            )
+            datasources = replace(
+                datasources,
+                datasource_ids=ids,
+                policy_revisions=revisions,
+                provenance=provenance or {},
+            )
         live = None
         context = officer.context
         if dependencies.live is not None:
@@ -375,10 +486,6 @@ async def admit_job(
                 datasource_ids=datasources.datasource_ids,
                 effective_user_id=scope.user_id,
                 project_id=config.project_id,
-                config_name=config.config_name,
-                expert_id=config.expert_id,
-                expert_row=config.expert_row,
-                config_override=officer.config_override,
                 dependencies=live_dependencies,
             )
             if live is not None:
@@ -396,6 +503,14 @@ async def admit_job(
             ticket_ready_at=officer.ticket_ready_at,
             dependencies=dependencies.delivery(),
         )
+        if check_only:
+            return JobAdmissionCheck(
+                user_id=scope.user_id,
+                principal=scope.principal,
+                project_id=str(config.project_id) if config.project_id else None,
+                workspace_backend=config.requested_workspace_backend,
+                memory_id=memory_id,
+            )
         result = await create_admitted_job(
             command=command,
             inputs=JobAdmissionCreationInputs(
@@ -408,6 +523,7 @@ async def admit_job(
                 requested_workspace_backend=config.requested_workspace_backend,
                 workspace_selection=workspace_selection,
                 root_creation=config.root_creation,
+                creator_grant_id=scope.creator_grant_id,
                 effective_user_id=scope.user_id,
                 project_id=config.project_id,
                 datasource_ids=datasources.datasource_ids,
@@ -419,8 +535,11 @@ async def admit_job(
                 officer_preparation=officer.preparation,
                 ticket_ready_at=officer.ticket_ready_at,
                 on_created=live.on_created if live is not None else None,
+                live_voice=live.job_inputs if live is not None else None,
                 requested_network_tier=command.network_tier,
                 caller_is_admin=bool((scope.principal or {}).get("is_admin")),
+                create_key=create_key,
+                memory_id=memory_id,
             ),
             dependencies=dependencies.creation(),
         )
@@ -443,7 +562,17 @@ async def admit_job(
         ) from exc
     except (NetworkTierRefused, InvalidNetworkSettings) as exc:
         raise network_http_error(exc) from None
-    except HTTPException:
+    except MemoryNotInProject as exc:
+        raise HTTPException(
+            409, {"code": "memory_not_found", "message": "That memory was deleted."}
+        ) from exc
+    except (JobCreateKeyTaken, HTTPException):
+        # The first request with this key committed while this one was on its
+        # way: its job may also be what this one was refused for (a ticket
+        # already claimed, a live session already bound).
+        earlier = await earlier_answer()
+        if earlier is not None:
+            return earlier
         raise
     except Exception as e:
         logger.exception("Failed to create job: %s", e)

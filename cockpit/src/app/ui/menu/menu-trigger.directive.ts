@@ -2,18 +2,15 @@ import {
   Directive,
   ElementRef,
   HostListener,
+  afterRenderEffect,
   inject,
   input,
 } from '@angular/core';
-import {AppMenuComponent, MenuPlacement} from './menu.component';
+import {AppMenuComponent, MenuPlacement, menuFocusTarget} from './menu.component';
 
 @Directive({
   selector: '[appMenuTrigger]',
   standalone: true,
-  host: {
-    'aria-haspopup': 'menu',
-    '[attr.aria-expanded]': 'isOpen()',
-  },
 })
 export class AppMenuTriggerDirective {
   appMenuTrigger = input.required<AppMenuComponent>();
@@ -21,8 +18,14 @@ export class AppMenuTriggerDirective {
 
   private host = inject(ElementRef<HTMLElement>);
 
-  protected isOpen(): boolean {
-    return this.appMenuTrigger().isOpen();
+  constructor() {
+    // On what takes the focus, which is where a screen reader looks for them.
+    afterRenderEffect(() => {
+      const expanded = this.appMenuTrigger().isOpen();
+      const target = menuFocusTarget(this.host.nativeElement);
+      target.setAttribute('aria-haspopup', 'menu');
+      target.setAttribute('aria-expanded', String(expanded));
+    });
   }
 
   @HostListener('click', ['$event'])

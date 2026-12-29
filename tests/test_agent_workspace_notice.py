@@ -989,6 +989,25 @@ async def test_the_resume_routes_pass_the_notice_into_the_resume_metadata(
     assert "workspace_notice_id" not in metadata
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("variant", ["primary", "dual"])
+async def test_the_resume_routes_pass_the_phase_approval_into_the_resume_metadata(
+    monkeypatch, variant
+):
+    approval = {
+        "phase_type": "tactical",
+        "phase_number": 1,
+        "timestamp": "2026-12-23T13:05:00.123456",
+    }
+    metadata = await _resume_through(
+        monkeypatch, variant, approved_phase_boundary=approval
+    )
+    assert metadata["approved_phase_boundary"] == approval
+
+    metadata = await _resume_through(monkeypatch, variant)
+    assert "approved_phase_boundary" not in metadata
+
+
 def test_an_older_agent_ignores_the_two_fields():
     """The resume request ignores keys it does not know, as an agent of the
     previous image does with these two."""

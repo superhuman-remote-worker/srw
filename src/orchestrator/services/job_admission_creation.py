@@ -20,10 +20,12 @@ from orchestrator.services.officer_admission import (
     OfficerAdmissionConflict,
     SlotAdmissionError,
 )
+from shared.network_tiers import Creator
 
 if TYPE_CHECKING:
     from orchestrator.schemas.job_create import JobCreate
     from orchestrator.services.job_admission_workspace import ExecutionLane
+    from orchestrator.services.job_create_keys import JobCreateKey
     from orchestrator.services.officer_admission import OfficerAdmissionPreparation
     from orchestrator.services.officer_preflight import OfficerPreflightOutcome
 
@@ -95,6 +97,21 @@ class ResolveJobOrigin(Protocol):
 
 
 @dataclass(frozen=True)
+class PlannedWork:
+    """What was settled when a job was planned (``services.scheduled_jobs``).
+
+    ``creator`` is the session or job that planned it, with its network then:
+    the job never gets a wider one, also when its creator is gone by now.
+    ``confirm`` runs in the transaction that inserts the job and raises when the
+    plan was changed or cancelled meanwhile, so that there is no job then.
+    """
+
+    origin: str
+    creator: Creator | None = None
+    confirm: Callable[[Any], Awaitable[None]] | None = None
+
+
+@dataclass(frozen=True)
 class JobAdmissionCreationDependencies:
     store: JobCreationStore
     admit_officer: AdmitOfficer
@@ -114,6 +131,8 @@ class JobAdmissionCreationDependencies:
     # decides itself whether the job wants a name. None: jobs keep their task
     # text as their name.
     name_job: Callable[[dict[str, Any]], Any] | None = None
+    # Set for a job that starts now because it was planned for now.
+    planned: PlannedWork | None = None
 
 
 @dataclass(frozen=True)
@@ -143,12 +162,22 @@ class JobAdmissionCreationInputs:
     # harness. The INSERT's snapshot re-derives it and refuses a mismatch.
     harness_image: str | None = None
     # Runs in the INSERT's transaction with the new job's id: a live job's
-    # session is bound with its job or neither is (live_session_jobs §4.2).
-    on_created: Callable[[Any, str], Awaitable[None]] | None = None
+    # session is bound with its job or neither is (live_session_jobs §4.2). The
+    # answer is what it changed on the row (a live job whose voice broke is
+    # failed from its first instant).
+    on_created: Callable[[Any, str], Awaitable[dict[str, Any] | None]] | None = None
+    # A live job's own voice and voice_prompt, for its configuration
+    # (LiveAdmission.job_inputs); empty for every other job.
+    live_voice: dict[str, Any] | None = None
     # The caller's own choice of network and its shadow-aware is_admin; the
     # INSERT's transaction decides the network (PostgresDB.create_job).
     requested_network_tier: str | None = None
     caller_is_admin: bool = False
+    creator_grant_id: str | None = None
+    # The caller's idempotency key, claimed in the INSERT's transaction.
+    create_key: JobCreateKey | None = None
+    # The memory the job is started with, resolved to its ID.
+    memory_id: str | None = None
 
 
 async def create_admitted_job(
@@ -199,7 +228,8 @@ async def create_admitted_job(
         "worktree_path": command.worktree_path,
         "delegation_context": command.delegation_context,
         "created_by_thread_id": creating_thread_id,
-        "wake_on_complete": bool(creating_thread_id),
+        "wake_on_complete": bool(creating_thread_id)
+        and command.wake_on_complete is not False,
         "datasource_ids": inputs.datasource_ids,
         "datasource_selection_provenance": inputs.provenance,
         "datasource_policy_revisions": inputs.policy_revisions,
@@ -223,13 +253,26 @@ async def create_admitted_job(
         ),
         "delivery_contract": inputs.delivery_contract,
     }
+    if inputs.creator_grant_id:
+        create_kwargs["creator_grant_id"] = inputs.creator_grant_id
+        create_kwargs["origin"] = "job"  # refined from the locked creator at INSERT
+    if dependencies.planned is not None:
+        create_kwargs["origin"] = dependencies.planned.origin
+        if dependencies.planned.creator is not None:
+            create_kwargs["planned_by"] = dependencies.planned.creator
+    if inputs.create_key is not None:
+        create_kwargs["create_key"] = inputs.create_key
     if inputs.workspace_selection is not None:
         create_kwargs["workspace_selection"] = inputs.workspace_selection
     if inputs.requested_network_tier is not None:
         create_kwargs["requested_network_tier"] = inputs.requested_network_tier
         create_kwargs["caller_is_admin"] = inputs.caller_is_admin
+    if inputs.memory_id is not None:
+        create_kwargs["memory_id"] = inputs.memory_id
     if inputs.expert_row is not None:
         create_kwargs["expert_row"] = inputs.expert_row
+    if inputs.live_voice:
+        create_kwargs["live_voice"] = inputs.live_voice
     if inputs.harness_image is not None:
         create_kwargs["harness_image"] = inputs.harness_image
         # A custom image runs on a pod started for its job: the pinned lane,
@@ -252,10 +295,15 @@ async def create_admitted_job(
             ) from exc
         except SlotAdmissionError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
+    elif dependencies.planned is not None and dependencies.planned.confirm:
+        async with dependencies.store.acquire() as conn, conn.transaction():
+            result = await dependencies.store.create_job(**create_kwargs, conn=conn)
+            await dependencies.planned.confirm(conn)
     elif inputs.on_created is not None:
         async with dependencies.store.acquire() as conn, conn.transaction():
             result = await dependencies.store.create_job(**create_kwargs, conn=conn)
-            await inputs.on_created(conn, str(result["id"]))
+            changed = await inputs.on_created(conn, str(result["id"]))
+        result.update(changed or {})
     else:
         result = await dependencies.store.create_job(**create_kwargs)
 
@@ -282,7 +330,12 @@ async def create_admitted_job(
     # Preserve best-effort scholar creation after provisioning, including the
     # fresh row lookup and its error suppression. Eligibility uses the command's
     # parent flag rather than the separate root-creation preparation value.
-    if not command.parent_job_id and officer_preflight_activated:
+    # A job that failed as it was made gets no research pass either.
+    if (
+        not command.parent_job_id
+        and officer_preflight_activated
+        and result.get("status") != "failed"
+    ):
         try:
             fresh_job = await dependencies.store.get_job(str(result["id"]))
             if fresh_job:

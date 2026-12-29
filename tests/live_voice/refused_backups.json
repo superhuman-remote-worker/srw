@@ -1,0 +1,19 @@
+[
+  {"of": 0, "set": ["backup", "cascade-gpu"], "at": "backup", "reason": "must be a mapping"},
+  {"of": 0, "set": ["backup", {}], "at": "backup.model", "reason": "is missing"},
+  {"of": 0, "set": ["backup.backup", {"model": "cascade-gpu", "instructions": ""}], "at": "backup.backup", "reason": "is not a field here"},
+  {"of": 0, "drop": "backup.instructions", "at": "backup.instructions", "reason": "is missing"},
+  {"of": 0, "set": ["backup.voice", "anna"], "at": "backup.voice", "reason": "is not a field here"},
+  {"of": 0, "drop": "backup.tts", "at": "backup.tts", "reason": "is missing"},
+  {"of": 0, "set": ["backup.tts.settings", {"speed": 5}], "at": "backup.tts.settings.speed", "reason": "must be a number from 0.25 to 4"},
+  {"of": 0, "set": ["backup.llm.base_url", "https://user:llm-key@llm.example/v1"], "at": "backup.llm.base_url", "reason": "must be an http(s) URL without credentials, query or fragment"},
+  {"of": 0, "set": ["backup.tts.api_key", "tts-key\none"], "at": "backup.tts.api_key", "reason": "has a form or characters it cannot have"},
+  {"of": 0, "set": ["instructions", "Speak warmly."], "at": "instructions", "reason": "is not a field here"},
+  {"of": 0, "drop": "tts", "at": "tts", "reason": "is missing"},
+  {"of": 1, "drop": "backup.instructions", "at": "backup.instructions", "reason": "is missing"},
+  {"of": 1, "set": ["backup.language", "en"], "at": "backup.language", "reason": "is not a field here"},
+  {"of": 1, "set": ["backup.voice", ""], "at": "backup.voice", "reason": "must not be empty"},
+  {"of": 3, "set": ["filler", "One moment."], "at": "filler", "reason": "is not a field here"},
+  {"of": 3, "drop": "backup", "at": "stt", "reason": "is missing"},
+  {"of": 3, "drop": "model", "at": "model", "reason": "is missing"}
+]

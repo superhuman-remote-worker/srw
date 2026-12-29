@@ -128,6 +128,11 @@ def _read_only_refusal(tool_name: str, query: str, *, export_bound: bool) -> str
     return refusal
 
 
+def _one_line(comment: str) -> str:
+    """A table or column comment, which may hold line breaks, as one line."""
+    return " ".join(comment.split())
+
+
 def create_postgresql_tools(context: ToolContext) -> List[Any]:
     """Create PostgreSQL tools with injected context.
 
@@ -328,10 +333,15 @@ def create_postgresql_tools(context: ToolContext) -> List[Any]:
                 if not table_name:
                     # List all tables in non-system schemas
                     cur.execute("""
-                        SELECT table_schema, table_name, table_type
-                        FROM information_schema.tables
-                        WHERE table_schema NOT IN ('pg_catalog', 'information_schema')
-                        ORDER BY table_schema, table_name
+                        SELECT t.table_schema, t.table_name, t.table_type,
+                               obj_description(c.oid, 'pg_class')
+                        FROM information_schema.tables t
+                        LEFT JOIN pg_namespace n ON n.nspname = t.table_schema
+                        LEFT JOIN pg_class c
+                            ON c.relnamespace = n.oid AND c.relname = t.table_name
+                        WHERE t.table_schema
+                            NOT IN ('pg_catalog', 'information_schema')
+                        ORDER BY t.table_schema, t.table_name
                     """)
                     rows = cur.fetchall()
 
@@ -340,68 +350,111 @@ def create_postgresql_tools(context: ToolContext) -> List[Any]:
 
                     result = f"Tables ({len(rows)}):\n\n"
                     current_schema = None
-                    for schema, name, ttype in rows:
+                    for schema, name, ttype, comment in rows:
                         if schema != current_schema:
                             current_schema = schema
                             result += f"Schema: {schema}\n"
-                        result += f"  - {name} ({ttype.lower()})\n"
+                        comment_str = f" -- {_one_line(comment)}" if comment else ""
+                        result += f"  - {name} ({ttype.lower()}){comment_str}\n"
 
                     return result
 
                 else:
                     # Describe specific table
-                    # Parse schema.table or default to public
+                    # schema.table, or a bare name on the login's search path
+                    # as in a query, else in public
                     if "." in table_name:
                         schema, tbl = table_name.split(".", 1)
                     else:
-                        schema, tbl = "public", table_name
+                        schema, tbl = "", table_name
+                    cur.execute(
+                        """
+                        SELECT c.oid, n.nspname, obj_description(c.oid, 'pg_class')
+                        FROM pg_class c
+                        JOIN pg_namespace n ON n.oid = c.relnamespace
+                        WHERE c.relname = %(tbl)s
+                          AND CASE WHEN %(schema)s = ''
+                              THEN pg_table_is_visible(c.oid) OR n.nspname = 'public'
+                              ELSE n.nspname = %(schema)s END
+                        ORDER BY pg_table_is_visible(c.oid) DESC
+                        LIMIT 1
+                    """,
+                        {"schema": schema, "tbl": tbl},
+                    )
+                    found = cur.fetchone()
+                    if not found:
+                        return f"Table '{table_name}' not found."
+                    oid, schema, table_comment = found
 
                     # Columns
                     cur.execute(
                         """
                         SELECT column_name, data_type, is_nullable,
-                               column_default, character_maximum_length
+                               column_default, character_maximum_length,
+                               col_description(%s::oid, ordinal_position::int)
                         FROM information_schema.columns
                         WHERE table_schema = %s AND table_name = %s
                         ORDER BY ordinal_position
                     """,
-                        (schema, tbl),
+                        (oid, schema, tbl),
                     )
                     columns = cur.fetchall()
 
                     if not columns:
                         return f"Table '{table_name}' not found."
 
-                    result = f"Table: {schema}.{tbl}\n\nColumns ({len(columns)}):\n"
-                    for col_name, dtype, nullable, default, max_len in columns:
+                    result = f"Table: {schema}.{tbl}\n"
+                    if table_comment:
+                        result += f"Comment: {_one_line(table_comment)}\n"
+                    result += f"\nColumns ({len(columns)}):\n"
+                    for (
+                        col_name,
+                        dtype,
+                        nullable,
+                        default,
+                        max_len,
+                        comment,
+                    ) in columns:
                         type_str = dtype
                         if max_len:
                             type_str += f"({max_len})"
                         null_str = "NULL" if nullable == "YES" else "NOT NULL"
                         default_str = f" DEFAULT {default}" if default else ""
+                        comment_str = f" -- {_one_line(comment)}" if comment else ""
                         result += (
-                            f"  - {col_name}: {type_str} {null_str}{default_str}\n"
+                            f"  - {col_name}: {type_str} {null_str}{default_str}"
+                            f"{comment_str}\n"
                         )
 
-                    # Constraints (primary key, foreign keys, unique)
+                    # Constraints (primary key, foreign keys, unique), one row
+                    # per column. From pg_constraint: information_schema lists
+                    # only tables the login owns or may change, so a read-only
+                    # login would see none.
                     cur.execute(
                         """
-                        SELECT tc.constraint_name, tc.constraint_type,
-                               kcu.column_name,
-                               ccu.table_schema AS ref_schema,
-                               ccu.table_name AS ref_table,
-                               ccu.column_name AS ref_column
-                        FROM information_schema.table_constraints tc
-                        JOIN information_schema.key_column_usage kcu
-                            ON tc.constraint_name = kcu.constraint_name
-                            AND tc.table_schema = kcu.table_schema
-                        LEFT JOIN information_schema.constraint_column_usage ccu
-                            ON tc.constraint_name = ccu.constraint_name
-                            AND tc.table_schema = ccu.table_schema
-                        WHERE tc.table_schema = %s AND tc.table_name = %s
-                        ORDER BY tc.constraint_type, tc.constraint_name
+                        SELECT con.conname,
+                               CASE con.contype WHEN 'p' THEN 'PRIMARY KEY'
+                                                WHEN 'f' THEN 'FOREIGN KEY'
+                                                ELSE 'UNIQUE' END AS contype,
+                               att.attname,
+                               ref_ns.nspname AS ref_schema,
+                               ref.relname AS ref_table,
+                               ref_att.attname AS ref_column
+                        FROM pg_constraint con
+                        CROSS JOIN LATERAL unnest(con.conkey, con.confkey)
+                            WITH ORDINALITY AS key(attnum, ref_attnum, pos)
+                        JOIN pg_attribute att
+                            ON att.attrelid = con.conrelid
+                            AND att.attnum = key.attnum
+                        LEFT JOIN pg_class ref ON ref.oid = con.confrelid
+                        LEFT JOIN pg_namespace ref_ns ON ref_ns.oid = ref.relnamespace
+                        LEFT JOIN pg_attribute ref_att
+                            ON ref_att.attrelid = con.confrelid
+                            AND ref_att.attnum = key.ref_attnum
+                        WHERE con.conrelid = %s AND con.contype IN ('p', 'f', 'u')
+                        ORDER BY contype, con.conname, key.pos
                     """,
-                        (schema, tbl),
+                        (oid,),
                     )
                     constraints = cur.fetchall()
 

@@ -217,7 +217,7 @@ async def backfill(resources: list[str], *, apply: bool) -> int:
             if price is None:
                 logger.warning(
                     "[%s] no OpenRouter price resolved (candidate=%r) — skipping. "
-                    "Set params_json.pricing_id in Admin → Models if it must price.",
+                    "Set params_json.pricing_id in Settings → Models if it must price.",
                     resource,
                     candidate,
                 )

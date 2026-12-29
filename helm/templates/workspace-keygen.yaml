@@ -1,0 +1,120 @@
+{{- if and .Values.secrets.generateMissing (not .Values.secrets.existingVmSshKeySecret) }}
+{{- $name := include "srw.vmSshKeySecretName" . }}
+{{- $existing := lookup "v1" "Secret" .Release.Namespace $name }}
+{{- $data := $existing.data | default dict }}
+{{- $job := printf "%s-workspace-keygen" (include "srw.fullname" .) }}
+{{- $labels := include "srw.componentLabels" (dict "context" . "component" "workspace-keygen") }}
+{{- /*
+Helm owns the empty envelope only. The Job fills both keys in one patch, then
+the Secret is immutable. No private key in the Helm release, no create-secrets
+permission, and no Job or RBAC on subsequent upgrades. A normal Job can run
+before --wait, when the pods waiting for ssh-privatekey cannot yet start.
+*/}}
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- $labels | nindent 4 }}
+  annotations:
+    "helm.sh/resource-policy": keep
+type: Opaque
+{{- if not (and (get $data "ssh-privatekey") (get $data "ssh-publickey")) }}
+{{- if $data }}{{- fail "incomplete workspace SSH key pair: restore both original keys before upgrading" }}{{- end }}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $job }}
+  labels:
+    {{- $labels | nindent 4 }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $job }}
+  labels:
+    {{- $labels | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: ["secrets"]
+    resourceNames: [{{ $name | quote }}]
+    verbs: ["get", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $job }}
+  labels:
+    {{- $labels | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ $job }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ $job }}
+    namespace: {{ .Release.Namespace }}
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ $job }}
+  labels:
+    {{- $labels | nindent 4 }}
+spec:
+  backoffLimit: 4
+  ttlSecondsAfterFinished: 600
+  template:
+    metadata:
+      labels:
+        {{- $labels | nindent 8 }}
+    spec:
+      serviceAccountName: {{ $job }}
+      restartPolicy: Never
+      {{- with .Values.global.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 999
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: keygen
+          image: {{ include "srw.imageRef" (dict "image" .Values.image.orchestrator) | quote }}
+          imagePullPolicy: {{ .Values.image.orchestrator.pullPolicy }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests: {cpu: 25m, memory: 64Mi}
+            limits: {cpu: 500m, memory: 256Mi}
+          command:
+            - python
+            - -c
+            - |
+              from kubernetes import client, config
+              from shared.runtime.utils.ssh_key import generate_ed25519_keypair
+
+              config.load_incluster_config()
+              api = client.CoreV1Api()
+              name, namespace = {{ $name | toJson }}, {{ .Release.Namespace | toJson }}
+              secret = api.read_namespaced_secret(name, namespace)
+              if not secret.data:
+                  pair = generate_ed25519_keypair()
+                  api.patch_namespaced_secret(name, namespace, {
+                      "metadata": {"resourceVersion": secret.metadata.resource_version},
+                      "immutable": True,
+                      "stringData": {
+                          "ssh-privatekey": pair.private_key,
+                          "ssh-publickey": pair.public_key,
+                      },
+                  })
+              elif not (secret.data.get("ssh-privatekey") and secret.data.get("ssh-publickey")):
+                  raise SystemExit("Refusing to overwrite an incomplete workspace SSH key pair")
+{{- end }}
+{{- end }}

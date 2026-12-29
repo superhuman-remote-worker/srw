@@ -16,9 +16,12 @@ load-bearing translations:
   under a filter (a set of ``AuditKind``, or one ``FilterCategory``), so
   numbering the filtered subset would be wrong.
 
-Degraded behavior: ``is_available`` is startup-latched (connect/disconnect
-only); runtime DB loss surfaces as exceptions -> 500s; the per-endpoint degraded
-shapes live in ``main.py`` and stay verbatim.
+Degraded behavior: ``is_available`` changes on connect/disconnect only (at
+startup, or later through ``connect_when_reachable``), and an unavailable store
+reads as empty. A query that fails on an available store raises
+``AuditReadError`` (503 at the routes), except in the reads that only decorate
+another answer: the counts, the time range, the claim timings, the graph tool
+calls and the cache version.
 """
 
 from __future__ import annotations
@@ -31,6 +34,7 @@ import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from typing import (
+    TYPE_CHECKING,
     Any,
     AsyncIterator,
     Dict,
@@ -45,7 +49,11 @@ from typing import (
 import asyncpg
 
 from shared.db_url import build_postgres_url
+from orchestrator.security.config_redaction import redact_public_config_override
 from shared.runtime_actor import audit_metadata_payload
+
+if TYPE_CHECKING:
+    from orchestrator.database.postgres import PostgresDB
 
 logger = logging.getLogger(__name__)
 
@@ -262,6 +270,21 @@ SELECT f.id, f.job_id, f.agent_type, f.iteration, f.step_type, f.node_name,
 {_STITCH_FROM}"""
 
 
+def _public_metadata(metadata: Any) -> Optional[Dict[str, Any]]:
+    """A row's metadata as a reader sees it. Rows written before the archiver
+    left the job's configuration out carry a copy of it; that copy goes by the
+    job API's policy."""
+    metadata = audit_metadata_payload(metadata)
+    if not metadata:
+        return metadata
+    return {
+        key: redact_public_config_override(value)
+        if key in ("config_override", "resolved_config")
+        else value
+        for key, value in metadata.items()
+    }
+
+
 def _audit_row_to_doc(r: asyncpg.Record) -> Dict[str, Any]:
     """Stitched agent_audit row -> wire doc.
 
@@ -302,7 +325,7 @@ def _audit_row_to_doc(r: asyncpg.Record) -> Dict[str, Any]:
             doc.setdefault("memory_id", payload["id"])
     # Keep payload-shadow precedence, then redact the final metadata projection.
     if "metadata" in doc:
-        doc["metadata"] = audit_metadata_payload(doc["metadata"])
+        doc["metadata"] = _public_metadata(doc["metadata"])
     return doc
 
 
@@ -404,6 +427,20 @@ _STRICT_READ_FAILURES = (
     OSError,
     asyncio.TimeoutError,
 )
+
+
+def _raise_failed_read(read: str, exc: Exception) -> None:
+    """Raise ``AuditReadError`` for a read that failed.
+
+    Returns for a value PostgreSQL cannot take, such as an id that is no UUID or
+    an offset past bigint: it names no row, so the caller answers as for one that
+    does not exist. asyncpg refuses it before the query is sent, so that
+    ``DataError`` has no severity from the server.
+    """
+    logger.warning(f"{read} failed: {exc}")
+    if not (isinstance(exc, asyncpg.DataError) and exc.severity is None):
+        raise AuditReadError(f"audit store read failed: {exc}") from exc
+
 
 #: The date line SRW puts in every system message starts with this
 #: (``shared.runtime.core.loader.current_date_line``), and ``with_current_date``
@@ -852,7 +889,7 @@ class AuditStore:
 
     @property
     def is_available(self) -> bool:
-        """Startup-latched (connect/disconnect only)."""
+        """Changes on connect/disconnect only, never on a failed read."""
         return self._available
 
     @property
@@ -1042,8 +1079,8 @@ class AuditStore:
                 "limit": effective_size,
                 "hasMore": has_more,
             }
-        except Exception as e:
-            logger.warning(f"get_job_audit failed: {e}")
+        except _STRICT_READ_FAILURES as e:
+            _raise_failed_read("get_job_audit", e)
             return empty
 
     async def get_audit_step(
@@ -1063,8 +1100,8 @@ class AuditStore:
                     _STITCH_CORE + " WHERE f.id = $2 LIMIT 1", job_id, int(step_id)
                 )
             return _audit_row_to_doc(row) if row else None
-        except Exception as e:
-            logger.warning(f"get_audit_step failed: {e}")
+        except _STRICT_READ_FAILURES as e:
+            _raise_failed_read("get_audit_step", e)
             return None
 
     async def get_audit_count(self, job_id: str) -> int:
@@ -1318,8 +1355,8 @@ class AuditStore:
                 "limit": effective_size,
                 "hasMore": (effective_skip + effective_size) < total,
             }
-        except Exception as e:
-            logger.warning(f"get_chat_history failed: {e}")
+        except _STRICT_READ_FAILURES as e:
+            _raise_failed_read("get_chat_history", e)
             return empty
 
     async def get_chat_entry(
@@ -1348,8 +1385,8 @@ class AuditStore:
                     eid,
                 )
             return self._chat_row_to_doc(row) if row else None
-        except Exception as e:
-            logger.warning(f"get_chat_entry failed: {e}")
+        except _STRICT_READ_FAILURES as e:
+            _raise_failed_read("get_chat_entry", e)
             return None
 
     @staticmethod
@@ -1413,14 +1450,14 @@ class AuditStore:
             if r["iteration"] is not None:
                 doc["iteration"] = r["iteration"]
             if r["metadata"] is not None:
-                doc["metadata"] = audit_metadata_payload(r["metadata"])
+                doc["metadata"] = _public_metadata(r["metadata"])
             if r["auxiliary_metadata"] is not None:
                 doc["auxiliary_metadata"] = audit_metadata_payload(
                     r["auxiliary_metadata"]
                 )
             return doc
-        except Exception as e:
-            logger.warning(f"get_request failed: {e}")
+        except _STRICT_READ_FAILURES as e:
+            _raise_failed_read("get_request", e)
             return None
 
     async def list_llm_requests(
@@ -1509,8 +1546,8 @@ class AuditStore:
                 "limit": limit,
                 "hasMore": (offset + limit) < total,
             }
-        except Exception as e:
-            logger.warning(f"list_llm_requests failed: {e}")
+        except _STRICT_READ_FAILURES as e:
+            _raise_failed_read("list_llm_requests", e)
             return empty
 
     async def list_claim_timings(self, job_id: str) -> List[Dict[str, Any]]:
@@ -1725,6 +1762,39 @@ class AuditStore:
         }
 
 
+async def connect_when_reachable(
+    shutdown_event: asyncio.Event,
+    *,
+    store: AuditStore,
+    audit_db: PostgresDB,
+    interval_seconds: float = 30.0,
+) -> None:
+    """Connect a store whose database did not answer at startup.
+
+    Ends once the store is connected: from then on its pool reconnects by
+    itself. The migrations startup had to skip run first, because the reader
+    would otherwise meet a database without its tables or columns; like at
+    startup, a failed migration does not keep the reads away.
+    """
+    while not store.is_available:
+        try:
+            await asyncio.wait_for(shutdown_event.wait(), timeout=interval_seconds)
+            return
+        except asyncio.TimeoutError:
+            pass
+        try:
+            # Bounded, so that shutdown never waits for a host that is gone.
+            await asyncio.wait_for(audit_db.connect(), timeout=10)
+        except Exception as exc:
+            logger.debug("Audit database still unreachable: %s", exc)
+            continue
+        try:
+            await audit_db.apply_migrations()
+        except Exception:
+            logger.exception("Audit DB migrations failed on a late connect")
+        await store.connect()
+
+
 __all__ = [
     "AUDIT_KINDS",
     "AUDIT_READ_MARGIN",
@@ -1737,5 +1807,6 @@ __all__ = [
     "FILTER_MAPPINGS",
     "FilterCategory",
     "audit_read_since",
+    "connect_when_reachable",
     "mask_current_date",
 ]

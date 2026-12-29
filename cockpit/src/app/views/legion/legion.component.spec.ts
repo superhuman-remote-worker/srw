@@ -170,6 +170,21 @@ describe('LegionComponent', () => {
       expect(row(PLATFORM).getAttribute('aria-label')).toBe('Platform');
     });
 
+    it('gives each named officer a labelled, focusable link to the Officers tab', async () => {
+      const project = READ.centuries.find((c) => c.project_id === PLATFORM)!;
+      const officers = ['mail', 'triage'].map((name) => ({
+        ...project.officer!, name, worker_id: name, thread_id: null, can_open_session: false,
+      }));
+      const fix = await mount({read: {...READ, centuries: [{...project, officer: null, officers}]}});
+      const links = Array.from(frame(fix, PLATFORM).querySelectorAll('.officer-row .dot-link'));
+      expect(links).toHaveLength(2);
+      for (const [i, officer] of officers.entries()) {
+        expect(links[i].getAttribute('data-cell')).toBe(`o:${PLATFORM}:${officer.worker_id}`);
+        expect(links[i].getAttribute('aria-label')).toContain(officer.name);
+        expect(links[i].getAttribute('href')).toBe(`/projects/${PLATFORM}?tab=officers`);
+      }
+    });
+
     it('puts the officer alone in the first row, and no empty slot without one', async () => {
       const fix = await mount({read: READ});
       const platform = frame(fix, PLATFORM);
@@ -229,7 +244,7 @@ describe('LegionComponent', () => {
       const grid = root(fix).querySelector('[role="grid"]')!;
       expect(grid.getAttribute('aria-label')).toBe('Your legion');
       const summary = root(fix).querySelector(`#${grid.getAttribute('aria-describedby')}`);
-      expect(text(summary)).toBe('Legion: 6 projects, 39 units, 15 working or waiting for you.');
+      expect(text(summary)).toBe('Legion: 6 projects, 40 units, 15 working or waiting for you.');
       expect(summary!.classList).toContain('legion-summary');
     });
 

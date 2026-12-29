@@ -7,6 +7,7 @@
  * or in a `t('…')` call, for `i18n-referenced-keys.spec.ts`.
  */
 import {
+  frameOfficers,
   centuryKey,
   isRinged,
   LEGION_STATES,
@@ -131,20 +132,21 @@ export interface LegionListView {
 export function frameListView(read: LegionRead, key: string, t: Translate, locale: string): LegionListView {
   const century = read.centuries.find((c) => centuryKey(c) === key);
   const rows: LegionListRow[] = [];
+  if (!century) return {rows, moreText: null, jobs: frameJobsTarget(key)};
   // The card's lines as one: kind and model, then the state in words.
   const line = (card: LegionCard) => `${cardMeta(card, t)} · ${[card.words, ...card.notes].join(', ')}`;
-  if (century?.officer) {
-    const card = officerCard(century.officer, century, read, t, locale);
+  for (const officer of frameOfficers(century)) {
+    const card = officerCard(officer, century, read, t, locale);
     rows.push({
-      id: officerCell(key),
+      id: officerCell(key, officer),
       title: card.title,
       line: line(card),
-      paint: modelPaint(century.officer.model, read),
-      ringed: isRinged(century.officer.state),
-      target: officerTarget(century.officer, century),
+      paint: modelPaint(officer.model, read),
+      ringed: isRinged(officer.state),
+      target: officerTarget(officer, century),
     });
   }
-  for (const unit of century?.units ?? []) {
+  for (const unit of century.units) {
     const card = unitCard(unit, read, t, locale);
     rows.push({
       id: unitCell(unit),
@@ -155,7 +157,7 @@ export function frameListView(read: LegionRead, key: string, t: Translate, local
       target: unitTarget(unit),
     });
   }
-  const more = century?.more.count ?? 0;
+  const more = century.more.count;
   return {
     rows,
     moreText: more > 0 ? t('legion.list.more', {count: more.toLocaleString(locale)}) : null,

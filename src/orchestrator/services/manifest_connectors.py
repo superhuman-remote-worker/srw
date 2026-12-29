@@ -111,6 +111,8 @@ WHERE d.id > $1 AND d.job_id IS NULL
   AND (d.manifest_resource_id IS NULL OR r.id IS NULL
        OR r.deleted_at IS NOT NULL
        OR r.linked_updated_at IS DISTINCT FROM d.updated_at
+       OR (d.type IN ('mcp','gitea_mcp','mcp_test','mcp_stdio_test','mcp_stdio_probe')
+           AND NOT (r.document->'spec' ? 'toolSelection'))
        OR NOT (r.document->'spec' ? 'credentials')
        OR (r.document->'spec'->'credentials' <> '{}'::jsonb
            AND NOT EXISTS (
@@ -266,6 +268,8 @@ def connector_document(
         "driver": driver,
         "config": connector_config(row, credential_config, declared=declared),
     }
+    if row.get("tool_selection") is not None:
+        spec["toolSelection"] = deepcopy(row["tool_selection"])
     if credentials is not None:
         spec["credentials"] = deepcopy(dict(credentials))
     if row.get("read_only") is True:
@@ -289,7 +293,8 @@ async def _load_row(db, datasource_id: UUID) -> dict[str, Any] | None:
     from orchestrator.database.postgres import _datasource_row_to_dict
 
     raw = await db.fetchrow(
-        "SELECT * FROM datasources WHERE id=$1 FOR UPDATE", datasource_id
+        "SELECT *, mcp_tool_selection(id) AS tool_selection FROM datasources WHERE id=$1 FOR UPDATE",
+        datasource_id,
     )
     return _datasource_row_to_dict(raw) if raw else None
 

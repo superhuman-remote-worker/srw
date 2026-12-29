@@ -29,11 +29,15 @@ from __future__ import annotations
 
 from contextlib import ExitStack
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from fastapi import HTTPException
 
+from orchestrator.services.cloud_connector_mounts import (
+    CLOUD_MOUNT_RULE_KEY,
+    CONNECTOR_RULE,
+)
 from orchestrator.services.config_drift import DriftItem
 
 DS_GONE = "d7555d5d-ce46-49e2-b1fa-8235d720badc"
@@ -518,6 +522,103 @@ class TestResumeConfigDrift:
         ]
         fake_db.resume_thread.assert_not_awaited()
         fake_db.record_thread_config_drift_ack.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("folder_exists", [True, False], ids=["share", "create"])
+    async def test_admin_resume_shares_the_outbox_folder_with_the_owner(
+        self, user_admin, user_a, thread_a, fake_db, fake_request, folder_exists
+    ):
+        """The folder is the session owner's. Shared with the admin who
+        resumed it, it lands in the admin's cloud and the recorded share
+        stops every later resume from giving it to the owner."""
+        backend = self._cloud_backend()
+        thread = _ended_thread(thread_a)
+        thread["main_cloud_share_handle"] = None
+        if not folder_exists:
+            thread["main_cloud_session_handle"] = None
+            thread["metadata"] = {CLOUD_MOUNT_RULE_KEY: CONNECTOR_RULE}
+        fake_db.get_user = AsyncMock(return_value=user_a)
+
+        await self._resume_and_provision(
+            user_admin, thread, fake_db, fake_request, backend
+        )
+
+        backend.resolve_user_identity.assert_awaited_once_with(
+            user_a["email"], user_a["display_name"].lower()
+        )
+        assert backend.share_session_folder.await_args.args[1] == user_a["email"]
+        assert (
+            fake_db.update_thread_main_cloud.await_args.kwargs["share_handle"]
+            == "share-1"
+        )
+
+    @pytest.mark.asyncio
+    async def test_resume_of_a_session_without_an_owner_shares_no_folder(
+        self, user_admin, thread_a, fake_db, fake_request
+    ):
+        backend = self._cloud_backend()
+        thread = _ended_thread(thread_a)
+        thread["main_cloud_share_handle"] = None
+        thread["user_id"] = None
+
+        await self._resume_and_provision(
+            user_admin, thread, fake_db, fake_request, backend
+        )
+
+        backend.share_session_folder.assert_not_awaited()
+        fake_db.update_thread_main_cloud.assert_not_awaited()
+
+    @staticmethod
+    def _cloud_backend():
+        """A main cloud where each user's account id is their email."""
+        return SimpleNamespace(
+            backend_id="nextcloud",
+            backend_instance_id="instance-1",
+            is_initialized=True,
+            is_configured=True,
+            resolve_user_identity=AsyncMock(side_effect=lambda email, _name: email),
+            share_session_folder=AsyncMock(
+                return_value=SimpleNamespace(to_db=lambda: "share-1")
+            ),
+        )
+
+    @staticmethod
+    async def _resume_and_provision(caller, thread, db, request, backend):
+        """Resume as ``caller`` and run the folder work it leaves behind."""
+        from tests._b09_control_seams import resume_thread
+
+        db.get_user_cloud_identity = AsyncMock(return_value={})
+        db.update_thread_main_cloud = AsyncMock(return_value=True)
+        background: list = []
+
+        def keep(coroutine):
+            background.append(coroutine)
+            return MagicMock()
+
+        with (
+            _patch_caller_and_db(caller, db),
+            patch(
+                "orchestrator.services.thread_resume.thread_config_drift",
+                _fake_drift([]),
+            ),
+            patch(
+                "orchestrator.main.app.state.resources.main_cloud_router",
+                SimpleNamespace(for_thread=lambda _thread: backend),
+            ),
+            patch(
+                "orchestrator.services.thread_resume.outbox_selected",
+                AsyncMock(return_value="outbox-1"),
+            ),
+            patch(
+                "orchestrator.services.thread_resume.ensure_new_outbox_folder",
+                AsyncMock(return_value=SimpleNamespace(to_db=lambda: "folder-1")),
+            ),
+            patch("asyncio.create_task", side_effect=keep),
+        ):
+            result = await resume_thread(str(thread["id"]), request)
+            for coroutine in background:
+                await coroutine
+        assert result["status"] == "created"
 
     @pytest.mark.asyncio
     async def test_corrupt_revision_refuses_at_resume_with_403(

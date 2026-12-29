@@ -49,6 +49,11 @@ if TYPE_CHECKING:
         InfrastructureMeteringBootstrap,
     )
     from orchestrator.services.job_dispatcher import JobDispatchState
+    from orchestrator.services.kb_changes import FeedMemory
+    from orchestrator.services.kb_files import FileBudget
+    from orchestrator.services.kb_embedder import KbEmbedder
+    from orchestrator.services.kb_picture_embedder import KbPictureEmbedder
+    from shared.commit_turns import CommitTurns
     from orchestrator.services.kb_task_registry import KbDatasourceTaskRegistry
     from orchestrator.services.keycloak_admin import KeycloakGroupSync
     from orchestrator.services.knowledge_projection import KnowledgeGraphHandle
@@ -114,6 +119,14 @@ class ApplicationResources:
     # same object across requests, and none may be shared by two applications.
     job_dispatch_state: JobDispatchState
     kb_datasource_tasks: KbDatasourceTaskRegistry
+    #: Embeds the notes that writes and sweeps store.
+    kb_embedder: KbEmbedder
+    kb_picture_embedder: KbPictureEmbedder
+    #: Who writes to a knowledge base over the API waits here, per branch.
+    kb_write_turns: CommitTurns
+    #: What the change feeds of the knowledge bases keep between requests.
+    kb_feeds: FeedMemory
+    kb_file_budget: FileBudget
     cloud_task_registry: CloudTaskRegistry
     project_repair_state: ProjectRepairState
     stateless_workspace_ensure_registry: StatelessWorkspaceEnsureRegistry

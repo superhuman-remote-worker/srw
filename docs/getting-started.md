@@ -1,20 +1,65 @@
 ---
 title: Get started
-description: Install SRW with the generated installer on a fresh k3s node or an existing cluster, or locally on k3d, then run your first session and job.
+description: Try SRW in one Docker container or install it on Kubernetes, then run your first session and job.
 ---
 
 # Get started
 
-SRW installs as one Helm chart. There are two ways to get a running system:
+The same Helm chart powers each installation.
 
+- **[One-container trial](trial.md)** for testing on a trusted Linux amd64
+  host with Docker. It includes a K3s node, a local HTTPS address and a
+  generated administrator login. It requires privileged access.
 - **The generated installer** (recommended). A form on the SRW website writes
   your Helm values, Secrets, an `install.sh` and a runbook. It works on a fresh
   Linux machine running k3s or on a Kubernetes cluster you already have.
 - **Local k3d from a clone**, for development and for evaluating changes to
   SRW itself on a Linux workstation.
 
-Both end in the same place: Cockpit, SRW's web app, where you add models and
+Each opens Cockpit, SRW's web app, where you add models and
 start work. That part is described at the end of this page.
+
+## Requirements
+
+For a [Docker trial](trial.md#host-sizing), start with **2 vCPU and 6 GiB
+RAM** on Linux amd64. Both trial images also ran on 4 GiB, with about
+250 MiB available at peak. Allow **25 GiB of free space** on Docker's
+storage filesystem, plus space for any downloaded archive and your data.
+
+For **Evaluation on k3s**, we recommend **4 vCPU and 8 GiB RAM**. This
+profile includes Nextcloud and keeps a spare worker ready. On the smaller
+3 vCPU, 7 GiB node, the job finished, but the spare worker had to wait
+32 seconds for the workspace to release resources.
+
+### Measured memory use
+
+| Setup | Host | Light jobs | Idle RAM | Peak RAM |
+|---|---|---:|---:|---:|
+| Docker trial | 2 vCPU, 4 GiB | 1 | 2.90 GiB | 3.57 GiB |
+| Preloaded Docker trial | 2 vCPU, 4 GiB | 1 | 3.03 GiB | 3.58 GiB |
+| Preloaded Docker trial | 2 vCPU, 6 GiB | 2 concurrent | 3.04 GiB | 4.28 GiB |
+| Evaluation v0.6.1 | 3 vCPU, 7 GiB | 1 | 3.75 GiB | 4.26 GiB |
+| Evaluation v0.6.1 | 4 vCPU, 8 GiB | 1 | 3.77 GiB | 4.45 GiB |
+
+We sampled memory every two seconds across each dedicated Linux VM,
+including the OS and cluster services. Idle RAM is the median after
+startup. Peak RAM is the highest sample during the jobs and worker
+replacement. Each run kept a chat open while the jobs wrote, read and
+delivered small files through Git. The VMs had no swap. A test endpoint
+supplied model replies and the browser ran on a separate machine.
+
+Kubernetes schedules pods using their resource requests. When the two
+Evaluation workers overlapped, the pods requested **3.23 vCPU and
+6.82 GiB RAM** even though the node used only 4.45 GiB at peak. Allow
+extra capacity for parallel work, builds, optional services and local
+model inference.
+
+### Production and development
+
+Start planning with **8 vCPU and 16 GiB RAM** for the Production platform
+or a [full k3d development cluster](local-kubernetes.md#prerequisites).
+Size production clusters for the workload and availability you need.
+Include memory for each running VM if you use KubeVirt.
 
 ## Install with the generated installer
 
@@ -41,7 +86,7 @@ Then it shows a runbook and offers **Download installation ZIP**.
 
 | Profile | Use it for | What it sets up |
 |---|---|---|
-| **Evaluation** — everything bundled | Trying SRW on a machine only you can reach | Postgres, identity, Git, cloud storage and search in one release, with every generated password in `values.yaml`. Agent pods scale to zero when idle. |
+| **Evaluation** — everything bundled | Trying SRW on a machine only you can reach | Postgres, identity, Git, cloud storage and search in one release, with every generated password in `values.yaml`. Keeps one agent warm for the first job. |
 | **Production** — your Secrets, your services | An installation people rely on | Credentials in a separate Secret you apply. Each bundled service (Postgres, identity provider, Git, cloud storage) can be swapped for one you already run. Optional **HA databases with CloudNativePG**: two instances per database with automatic failover and a second orchestrator replica. |
 | **Production + VMs** — full virtual machines per job | Work that needs its own kernel or root | Everything in Production, plus KubeVirt workspaces with gated `sudo`. Needs nodes with hardware virtualization. |
 
@@ -59,22 +104,18 @@ The ZIP contains:
 - `runbook.md` — the same steps the page shows, from preparing the node to the
   first login.
 
-### Requirements
+### Installer prerequisites
 
-- **A single k3s node:** at least 8 vCPU and 16 GiB RAM for the platform
-  itself. Each concurrently running agent pod needs roughly another 1 vCPU and
-  1 GiB (the form sets the maximum number of workers). With VMs, add the guest
-  memory of each VM.
 - **An existing cluster:** Kubernetes 1.28 or newer, an ingress controller, a
   default StorageClass, and a CNI that enforces NetworkPolicy (Calico, Cilium,
   Antrea, OVN, or k3s with kube-router; Flannel alone ignores policies). On a
   cluster that enforces no policy, container workspaces don't start (see
-  [The start-up check](security-model.md#the-start-up-check)). Budget the same
-  8 vCPU and 16 GiB for the namespace.
+  [The start-up check](security-model.md#the-start-up-check)). Check the
+  allocatable resources on each node, existing workloads and namespace quotas.
 - **CPU architecture:** x86-64 (`linux/amd64`) nodes. SRW's images are built
   for amd64 only, so ARM hosts (arm64, such as a Raspberry Pi or AWS Graviton)
   cannot run them.
-- **On the machine you install from:** Bash, `kubectl`, Helm 3.12 or newer,
+- **On the machine you install from:** Bash, `kubectl`, Helm 3.12 or newer (Helm 4 too),
   `ssh-keygen` and `base64`.
 - **DNS and network:** with a domain, point a wildcard record `*.<domain>` and
   `<domain>` itself at the ingress. SRW serves Cockpit on `<domain>` and uses
@@ -119,11 +160,13 @@ every value it sets, upgrades and VM workspaces.
 
 ### Models
 
-SRW needs models for four capabilities before it accepts jobs and sessions:
-**chat**, **embedding** (4096-dimensional vectors), **auxiliary** (memory
-extraction, curation and titles) and **rerank** (memory recall ordering). One
-OpenRouter API key can supply all four. [Models](models.md) lists suitable
-models and other providers.
+Set defaults for **chat** and **auxiliary** to start ordinary sessions and
+jobs. One tool-capable model can handle both. Add **embedding** (vectors with
+up to 4,096 numbers) for vector search and memory recall and **rerank** for
+recall ordering. Experts with explicit memory requirements still need the
+corresponding models. The models can come from your own OpenAI-compatible server
+or from a provider of your choice. [Models](models.md) lists suitable models and
+a fully self-hosted setup.
 
 With an OpenRouter key, SRW can be ready at the first login: in the form, open
 **Preconfigure model access**, tick **Preconfigure providers or an endpoint**
@@ -136,15 +179,14 @@ and Qwen3 Reranker 8B and pins the four defaults.
 Otherwise you add models in Cockpit after the first login (below). The form's
 **Use AI subscriptions** option instead installs a proxy that lets you connect a
 supported subscription account under **Settings → Administration →
-Subscriptions**; a subscription may not supply every capability, so you may
-still need a provider for the rest.
+Subscriptions**. Import a supported model and check both required defaults.
 
 ## Run SRW locally with k3d
 
 To develop SRW, or to evaluate a change before it is released, run the chart
-from a clone on a single-node k3d cluster on a Linux workstation (8 vCPU and
-16 GiB RAM for the cluster). The values file there contains published
-development credentials; never expose that installation to other people.
+from a clone on a single-node k3d cluster on a Linux workstation. We recommend
+8 vCPU and 16 GiB RAM for this development setup. The values file contains
+published development credentials. Keep that installation private.
 
 ```bash
 git clone https://github.com/superhuman-remote-worker/srw.git
@@ -171,11 +213,12 @@ missing, and creating a job or session fails with HTTP 503.
 2. On the **Providers** tab, add your API key under **Provider API Keys** (for
    example OpenRouter), or register an OpenAI-compatible server under **System
    Endpoints**.
-3. On the **Catalog** tab, add a model for each capability: pick the provider,
-   tick its **Capabilities**, enter the **Model ID** and choose **Add model**.
+3. On the **Catalog** tab, pick the provider, tick **Chat** and
+   **Auxiliary** for a model that supports both, enter the **Model ID** and
+   choose **Add model**.
    For a system endpoint, **Discover available models** lists what it serves.
-4. On the **Defaults** tab, check the default for chat, embedding, auxiliary
-   and rerank. SRW pins the first model of a capability as its default
+4. On the **Defaults** tab, check the defaults for chat and auxiliary.
+   SRW pins the first model of a capability as its default
    automatically when none is set.
 
 The banner disappears when every required capability has a model and a
@@ -194,13 +237,22 @@ what you typed goes with you into the new session. When the header is short
 of room, the button shows only its icon. On a running session, the same
 button opens the session's settings beside the conversation.
 
-Above the message box, the new chat shows your **legion**: what you have
-running and standing by. Each project is a frame, with the project's officer
-alone in its first row. Each job and automation of your projects, and each of
-your own sessions, is a dot in the colour of its model, and a ring around a
-dot means that it is working or waiting for you. Point at a dot to see what
-it is, and click it to open it; from the keyboard, the legion is one Tab stop
-and the arrow keys move between the dots. On a touch screen, tap a frame to
+The line right above the message box names the **project** and the
+**workspace** the session will use. Change either one there. A chat opened from
+a project starts in that project: use **New chat** on the project's page, or
+**New chat** in the rail while the page is open. Any other new chat starts in
+the project of your last session, or in your only project besides the personal
+one. Without either, it starts in your personal project. **New Session** and
+**New Job** start with the same project. The assistant uses a shell, so its
+sessions start with a Container where your deployment offers one. If you have
+not connected your cloud, the line offers that too.
+
+Above that line, the new chat shows your **legion**: what you have
+running and standing by. Each project is a frame with one dot per officer
+at the top. Below them, each job, ordinary automation and session of yours
+has a dot in the colour of its model. A ring means it is working or waiting
+for you. Point at a dot to see what it represents and click to open it.
+The legion is one Tab stop. Use the arrow keys to move between dots. On a touch screen, tap a frame to
 see its work as a list. The round **i** button at the top right names the
 colours. Until you have work, it says "No one in the field yet. Your
 sessions, jobs and automations fall in here." with a link, **Set up an
@@ -226,11 +278,26 @@ choose **New Job**. **Description** is the only required field: describe what
 the agent should accomplish, optionally pick a **Project**, an expert and
 documents, then choose **Create Job**.
 
+To let it run later, turn on **Start later** first, give the date and the time,
+and choose **Plan job**. The job starts once, by itself, also when your browser
+is closed. Until then it stands under **Upcoming** on the jobs page, where you
+can change or cancel it.
+
 The job's status badge moves from **Created** (waiting for a workspace and an
 agent) to **Processing**. With the default **Review** autonomy, the agent
-stops at **Pending Review** when it believes the work is done: open
-**Review** on the jobs page, inspect the result and choose **Approve** to mark
-it **Completed**. To let a job complete on its own, set **Autonomy** to
+stops at **Pending Review** when it believes the work is done. Open
+**Review** on the jobs page: it shows the task, whether the files the agent
+named are really there, the agent's summary with what it checked, and the
+files and screenshots themselves.
+
+- **Approve** marks the job **Completed**. It asks for a second click, because
+  a completed job cannot be resumed. If the job has an open pull request,
+  merge that first.
+- **Request changes** sends the job back to the agent with what you write. The
+  page shows the new result when the agent hands it in.
+
+A completed or failed job keeps its page: choose **View result** on the jobs
+page. To let a job complete on its own, set **Autonomy** to
 **Full** in the job's execution settings (your administrator may need to allow
 that level for you). [Concepts](concepts.md) explains statuses and autonomy
 levels.

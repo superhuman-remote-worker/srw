@@ -211,10 +211,12 @@ export class WorkspacePickerComponent {
   private readonly resolvedDefault = computed<{mode: Mode | null; template: string | null; layer: string}>(() => {
     const roleKey = this.role() === 'job' ? 'jobs' : 'sessions';
     const p = this.lastDefaultPreview();
-    // The Session's cloud connectors took its default up to a Container (the
-    // server's rule); the Project's defaults don't know its connectors.
-    if (p?.sources?.tier === 'cloud_connectors') {
-      return {mode: modeOf(p.backend), template: p.template_name ?? null, layer: 'cloud_connectors'};
+    // The Session's cloud connectors, or its Expert's shell tools, took its
+    // default up to a Container (the server's rules); the Project's defaults
+    // know neither.
+    const lifted = p?.sources?.tier;
+    if (p && (lifted === 'cloud_connectors' || lifted === 'expert_shell')) {
+      return {mode: modeOf(p.backend), template: p.template_name ?? null, layer: lifted};
     }
     const d = this.defaults();
     if (d) {
@@ -276,12 +278,13 @@ export class WorkspacePickerComponent {
     networkOptions(this.network()?.choices, (key, params) => this.transloco.translate(key, params), this.networkStored()));
 
   /** The workspace mode this run gets, as far as the picker can tell. */
-  private readonly effectiveMode = computed<Mode | null>(() => {
+  readonly effectiveMode = computed<Mode | null>(() => {
     const c = this.choice();
     switch (c.kind) {
       case 'none': return 'none';
       case 'default': return this.resolvedDefault().mode;
-      case 'ref': return modeOf(c.backend);
+      // The template itself, once loaded: a stored binding does not name its tier.
+      case 'ref': return modeOf(this.find(c.ref.scope.kind, c.ref.scope.name, c.ref.name)?.resource.spec.backend ?? c.backend);
       case 'inline': return modeOf(c.spec.backend);
     }
   });
@@ -329,7 +332,8 @@ export class WorkspacePickerComponent {
     });
     effect(() => {
       const p = this.preview();
-      if (p && untracked(() => this.choice().kind === 'default')) this.lastDefaultPreview.set(p);
+      // A preview that names the default as its source is about it whatever is chosen now.
+      if (p && (p.source === 'default' || untracked(() => this.choice().kind === 'default'))) this.lastDefaultPreview.set(p);
     });
     // A Network chosen under one Project may be wider than the next one allows:
     // back to the default rather than a request the server refuses.

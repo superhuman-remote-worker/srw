@@ -73,7 +73,9 @@ async def _person(database):
         vault,
     )
     await database.execute(
-        "INSERT INTO user_memories(user_id, content) VALUES($1, '## About the user\n- Ann\n')",
+        "INSERT INTO agent_memories(project_id, user_id, name, path, content) "
+        "VALUES($1, $2, 'Your notes', 'memory/MEMORY.md', '## About the user\n- Ann\n')",
+        default["id"],
         user["id"],
     )
     await database.execute(
@@ -108,10 +110,19 @@ def _deps(database, monkeypatch, forge, calls):
     outside = Outside(monkeypatch)
 
     async def end_thread_flow(
-        thread_id, thread, *, permanent, force, ahead_of_permanent_delete=False
+        thread_id,
+        thread,
+        *,
+        permanent,
+        force,
+        abandon_uploads,
+        ahead_of_permanent_delete=False,
+        leave_another_claim=False,
     ):
         # The soft End is always on its way to the permanent Delete.
         assert ahead_of_permanent_delete is not permanent
+        # Nobody would read a refusal of these deletes.
+        assert leave_another_claim is permanent
         calls.append(("end", thread_id, permanent))
         if permanent:
             await database.execute("DELETE FROM threads WHERE id=$1", UUID(thread_id))
@@ -149,7 +160,7 @@ def _deps(database, monkeypatch, forge, calls):
 async def _gone(database, person):
     assert await database.get_user(person.user_id) is None
     assert not await database.fetchval(
-        "SELECT count(*) FROM user_memories WHERE user_id=$1", UUID(person.user_id)
+        "SELECT count(*) FROM agent_memories WHERE user_id=$1", UUID(person.user_id)
     )
     assert not await database.fetchval(
         "SELECT count(*) FROM threads WHERE id = ANY($1::uuid[])",

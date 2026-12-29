@@ -50,7 +50,7 @@ func (d *driver) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.Method == "GET" && r.URL.Path == "/readyz" {
 		if d.x.ready() {
-			reply(w, 200, map[string]bool{"ok": true})
+			reply(w, 200, map[string]any{"ok": true, "transports": transports})
 		} else {
 			fail(w, 503, "not_ready")
 		}
@@ -92,7 +92,12 @@ func (d *driver) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			reply(w, 502, map[string]any{"error": s.failure})
 			return
 		}
-		reply(w, 200, map[string]any{"status": s.snapshot().Status})
+		answer := map[string]any{"status": s.snapshot().Status}
+		if s.switched != nil {
+			// The backup speaks, and why the call's own voice does not.
+			answer["backup"] = s.switched
+		}
+		reply(w, 200, answer)
 		return
 	}
 	if !strings.HasPrefix(r.URL.Path, "/v1/sessions/") {
@@ -217,12 +222,19 @@ func (d *driver) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if t.Target == "" {
 				t.Target = s.h.TransferTarget
 			}
-			if strings.TrimSpace(t.Target) == "" {
+			if strings.TrimSpace(t.Target) == "" || s.h.page() {
 				fail(w, 400, "missing_target")
 				return
 			}
 			body = map[string]any{"target_uri": t.Target}
 			op = "refer"
+		} else if s.h.page() {
+			if !s.closeTalk("srw_close_" + s.h.SessionID) {
+				fail(w, 409, "not_active")
+				return
+			}
+			reply(w, 200, map[string]any{"ok": true})
+			return
 		}
 		ctx, cancel := context.WithCancel(r.Context())
 		stop := context.AfterFunc(s.ctx, cancel)

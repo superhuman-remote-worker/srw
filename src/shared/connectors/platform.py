@@ -13,6 +13,8 @@ The kinds, and what the uuid names:
 * ``project-cloud:<project>``: the project's folder in the main cloud;
 * ``project-cloud-checkout:<project>``: the project folder checked out into
   a job's workspace;
+* ``project-memory:<project>``: the project's memories, one of which a
+  session, job or officer picks when it attaches the connector;
 * ``user-cloud-root:<user>``: the user's personal root in the main cloud;
 * ``cloud-outbox:<user>``: the user's session outbox in the main cloud.
 
@@ -46,12 +48,16 @@ PROJECT_KB = "project-kb"
 PROJECT_CLOUD = "project-cloud"
 #: A project's folder checked out into a job's workspace.
 PROJECT_CLOUD_CHECKOUT = "project-cloud-checkout"
+#: A project's named memories.
+PROJECT_MEMORY = "project-memory"
 #: A user's personal root in the main cloud.
 USER_CLOUD_ROOT = "user-cloud-root"
 #: A user's session outbox in the main cloud.
 CLOUD_OUTBOX = "cloud-outbox"
 #: Kinds whose uuid is a project: that project's own connectors.
-PROJECT_KINDS = frozenset({PROJECT_KB, PROJECT_CLOUD, PROJECT_CLOUD_CHECKOUT})
+PROJECT_KINDS = frozenset(
+    {PROJECT_KB, PROJECT_CLOUD, PROJECT_CLOUD_CHECKOUT, PROJECT_MEMORY}
+)
 #: Kinds whose uuid is a user: that user's own connectors.
 USER_KINDS = frozenset({USER_CLOUD_ROOT, CLOUD_OUTBOX})
 _KB_TYPE = "kb"
@@ -70,6 +76,11 @@ def managed_key(kind: str, uid: Any) -> str:
 def project_kb_key(project_id: Any) -> str:
     """The managed key of ``project_id``'s own knowledge base connector."""
     return managed_key(PROJECT_KB, project_id)
+
+
+def project_memory_key(project_id: Any) -> str:
+    """The managed key of ``project_id``'s memory connector."""
+    return managed_key(PROJECT_MEMORY, project_id)
 
 
 def project_cloud_key(project_id: Any) -> str:
@@ -304,6 +315,7 @@ _KB_REFUSALS = {
 _SUBJECTS = {
     PROJECT_CLOUD: "The project cloud folder connector",
     PROJECT_CLOUD_CHECKOUT: "The project cloud checkout connector",
+    PROJECT_MEMORY: "The project memory connector",
     USER_CLOUD_ROOT: "The personal cloud folder connector",
     CLOUD_OUTBOX: "The session outbox connector",
 }
@@ -348,6 +360,7 @@ __all__ = [
     "PROJECT_CLOUD_CHECKOUT",
     "PROJECT_KB",
     "PROJECT_KINDS",
+    "PROJECT_MEMORY",
     "REFUSAL_ACTIONS",
     "USER_CLOUD_ROOT",
     "USER_KINDS",
@@ -368,6 +381,7 @@ __all__ = [
     "platform_owned_sql",
     "project_cloud_key",
     "project_kb_key",
+    "project_memory_key",
     "project_managed_keys",
     "user_managed_keys",
 ]

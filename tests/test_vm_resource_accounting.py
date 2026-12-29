@@ -130,6 +130,94 @@ def test_protocol_two_external_launcher_keeps_node_charge_without_srw_budget_ide
     assert node.held == ResourceVector(0, 0, 0)
 
 
+@pytest.mark.parametrize("pending", [False, True])
+@pytest.mark.parametrize("marker", ["reservation_id", "provision_generation"])
+def test_foreign_marked_launcher_charges_external_without_local_reservation(
+    pending, marker
+):
+    value, reservation = setup()
+    value["protocol"] = 2
+    value["vms"] = []
+    value["vmis"] = []
+    pod = value["pods"][0]
+    request = ResourceVector(1200, 512 * 1024**2, 1, 50000000, 1, 1)
+    pod.update(
+        namespace="other-installation",
+        vmi_uid=None,
+        reservation_id=None,
+        provision_generation=None,
+        requests=request.to_six_dict(),
+    )
+    pod[marker] = str(uuid4())
+    value["nodes"][0]["allocatable"].update(
+        ephemeral_storage_bytes=1000000000, tun_devices=8, vhost_net_devices=8
+    )
+    if pending:
+        pod.update(node_uid=None, node_name=None)
+    facts = result(value, [])
+    node = facts.nodes[reservation.node_uid]
+    assert node.external == (ZERO if pending else request)
+    assert facts.pending_external == (request if pending else ZERO)
+    assert node.held == ZERO
+
+    # Moving the same marker into this installation still holds admission.
+    pod["namespace"] = value["namespace"]
+    with pytest.raises(ResourceAdmissionError, match="legacy_occupancy_unclassified"):
+        result(value, [])
+
+
+@pytest.mark.parametrize("protocol", [1, 2])
+def test_foreign_pod_cannot_claim_exact_local_launcher_charge(protocol):
+    value, reservation = setup()
+    value["protocol"] = protocol
+    reservation = replace(reservation, version=protocol)
+    pod = value["pods"][0]
+    pod["namespace"] = "other-installation"
+    # Even copied local identities cannot exclude a foreign Pod from demand.
+    node = result(value, [reservation]).nodes[reservation.node_uid]
+    assert node.active == reservation.vector
+    assert node.external == ResourceVector(**pod["requests"])
+
+
+def _marked_launcher_without_owner(namespace, *, scheduled=True):
+    """A launcher with both SRW markers that no VM of this installation owns."""
+    value, reservation = setup()
+    value["protocol"] = 2
+    value["vms"] = value["vmis"] = []
+    request = ResourceVector(1200, 512 * 1024**2, 1, 50000000, 1, 1)
+    value["pods"][0].update(
+        namespace=namespace or value["namespace"],
+        vmi_uid=None,
+        requests=request.to_six_dict(),
+        **({} if scheduled else {"node_uid": None, "node_name": None}),
+    )
+    value["nodes"][0]["allocatable"].update(
+        ephemeral_storage_bytes=1000000000, tun_devices=8, vhost_net_devices=8
+    )
+    return value, reservation, request
+
+
+def test_another_installations_launcher_is_external_demand_on_its_node():
+    # A second SRW installation on the cluster stamps the same markers on its
+    # launchers. Its VM takes room on the node and holds up nothing else.
+    value, reservation, request = _marked_launcher_without_owner("another-srw")
+    node = result(value, []).nodes[reservation.node_uid]
+    assert node.external == request
+    assert node.held == ZERO
+    value, reservation, request = _marked_launcher_without_owner(
+        "another-srw", scheduled=False
+    )
+    facts = result(value, [])
+    assert facts.nodes[reservation.node_uid].external == ZERO
+    assert facts.pending_external == request
+
+
+def test_a_marked_launcher_without_owner_in_the_own_namespace_still_holds():
+    value, _reservation, _request = _marked_launcher_without_owner(None)
+    with pytest.raises(ResourceAdmissionError, match="legacy_occupancy_unclassified"):
+        result(value, [])
+
+
 def test_protocol_two_rejects_extra_live_launcher_for_attributable_vm():
     value, reservation = setup()
     value["protocol"] = 2

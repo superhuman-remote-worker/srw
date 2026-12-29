@@ -118,13 +118,19 @@ async def test_detail_reads_exact_authorized_row_and_preserves_optional_audit(
         "cloud_review_mode": "open_folder",
         # A row that states no ``phases`` (a job from before the setting).
         "phases": None,
+        "review_skipped": False,
         # Nor does it name an Expert or a model.
         "expert_display_name": None,
         "model": None,
         "model_source": None,
+        "admission_model_notices": [],
         # Nor a network (a job from before jobs had their own).
         "network_tier": None,
         "network_tier_source": None,
+        # Nor a memory: it is nobody in particular.
+        "memory": None,
+        # Nobody cancelled it.
+        "cancelled_by": None,
     }
     # Existing access-row mutation remains observable to in-process callers.
     assert row["audit_count"] == count
@@ -647,3 +653,52 @@ async def test_read_dependencies_do_not_share_audit_or_projection_state(reads):
     assert first["audit_count"] == 7 and "other" not in first
     assert second["audit_count"] is None and second["other"] is True
     other_audit.get_audit_count.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_detail_shows_the_outcome_of_a_job_whose_expert_declares_outcomes(reads):
+    row = {
+        "id": JOB,
+        "resolved_config": {"agent": {"completion": {"outcomes": ["wake", "no_wake"]}}},
+        "freeze_data": {"outcome": "no_wake"},
+    }
+
+    result = await read_job(job_id=JOB, authorized_job=row, dependencies=reads.deps)
+
+    assert result["outcome"] == "no_wake"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("context", [{}, {"verification_skipped": {"at": "now"}}])
+async def test_detail_says_whether_the_configured_review_was_skipped(reads, context):
+    row = {"id": JOB, "status": "completed", "context": context}
+
+    result = await read_job(job_id=JOB, authorized_job=row, dependencies=reads.deps)
+
+    assert result["review_skipped"] is bool(context)
+
+
+@pytest.mark.asyncio
+async def test_detail_has_no_outcome_key_for_an_undeclared_value(reads):
+    row = {"id": JOB, "resolved_config": {"agent": {}}, "freeze_data": {"outcome": "x"}}
+
+    result = await read_job(job_id=JOB, authorized_job=row, dependencies=reads.deps)
+
+    assert "outcome" not in result
+
+
+@pytest.mark.asyncio
+async def test_project_origin_filter_precedes_limit_and_combines_with_status(reads):
+    await read_project_jobs(
+        project_id=PROJECT,
+        status="completed",
+        origins=["user", "wake_check"],
+        limit=17,
+        dependencies=reads.deps,
+    )
+    query, *params = reads.conn.fetch.await_args.args
+    assert (
+        "AND js.status = $2 AND j.origin = ANY($3::text[]) ORDER BY js.created_at DESC LIMIT $4"
+        in query
+    )
+    assert params == [PROJECT, "completed", ["user", "wake_check"], 17]

@@ -96,6 +96,11 @@ def session_tool_view_dependencies(
             sessions_composition.thread_admission_dependencies,
             resources,
         ),
+        expert_shell_takes_a_container=bound(
+            thread_admission_service.expert_shell_takes_a_container,
+            sessions_composition.thread_admission_dependencies,
+            resources,
+        ),
     )
 
 
@@ -200,6 +205,7 @@ def thread_transport_dependencies(
         forwarding=pinned_forwarding_dependencies(resources),
         stateless_input=stateless_input_dependencies(resources),
         turn_locks=resources.thread_turn_locks,
+        composer=resources.settings.session_composer,
     )
 
 

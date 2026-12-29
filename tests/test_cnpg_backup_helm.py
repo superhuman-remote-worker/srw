@@ -216,6 +216,34 @@ def test_objectstore_validates_against_the_real_crd():
     jsonschema.validate(_store(*BACKUP_ON, *_all_cnpg()), schema)
 
 
+def test_wal_max_parallel_absent_by_default():
+    """Unset, the plugin archives one WAL segment at a time."""
+    wal = _store(*BACKUP_ON, *_all_cnpg())["spec"]["configuration"]["wal"]
+    assert "maxParallel" not in wal
+
+
+def test_wal_max_parallel_renders_when_set():
+    """The CRD types it integer: a quoted "4" fails at apply."""
+    import jsonschema
+
+    store = _store(*BACKUP_ON, *_all_cnpg(), "databases.backup.wal.maxParallel=4")
+    value = store["spec"]["configuration"]["wal"]["maxParallel"]
+    assert value == 4
+    assert type(value) is int
+    schema = yaml.safe_load(
+        (ROOT / "tests/data/barman_objectstore_crd.yaml").read_text()
+    )
+    jsonschema.validate(store, schema)
+
+
+def test_schema_rejects_wal_max_parallel_zero():
+    """0 would render nothing and silently mean one at a time."""
+    stderr = _render_fails(
+        *BACKUP_ON, *_all_cnpg(), "databases.backup.wal.maxParallel=0"
+    )
+    assert "maxParallel" in stderr
+
+
 # --- cluster wiring --------------------------------------------------------
 
 

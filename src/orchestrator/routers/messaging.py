@@ -40,6 +40,7 @@ from orchestrator.services import officer_message_actions as officer_actions
 from orchestrator.services.inbound_reply import (
     InboundReplyDependencies,
     route_inbound_reply,
+    reply_delivery_text,
 )
 
 logger = logging.getLogger(__name__)
@@ -117,16 +118,22 @@ async def reply_to_agent_message(
     LLM turn via the non-destructive guidance lane
     (``delivery_strategy="guidance_next_turn"``); only a job with no live
     run is resumed to deliver an urgent message. Otherwise the reply is
-    queued and injected at the next tactical→strategic phase boundary.
+    queued and the agent reads it at its next break: a finished to-do, or
+    after a few minutes (``queued_until_next_break``). A failed or cancelled
+    job reads it once it is resumed (``queued_until_resume``); for a
+    completed job it is only recorded (``recorded_after_disposition``).
+    An answer to an ended officer worker job starts a follow-up job
+    (``starts_officer_run``), or waits on hold (``officer_on_hold``).
     """
     dependencies = get_inbound_reply_dependencies(request)
-    await require_job_control(request, dependencies.store, job_id)
+    user, _job = await require_job_control(request, dependencies.store, job_id)
     try:
         delivery_strategy, sequence = await route_inbound_reply(
             job_id=job_id,
             thread_id=thread_id,
             message=body.message,
             urgent=body.urgent,
+            resolver_id=str(user["id"]),
             dependencies=dependencies,
         )
 
@@ -137,6 +144,7 @@ async def reply_to_agent_message(
             "sequence": sequence,
             "file_path": file_path,
             "delivery_strategy": delivery_strategy,
+            "delivery_message": reply_delivery_text(delivery_strategy),
         }
 
     except ValueError as e:

@@ -46,7 +46,7 @@ def _job(*, lane="pinned", workspace=None, context=None, **extra):
             True,
             id="context-as-json-string",
         ),
-        pytest.param(_job(lane="stateless"), False, id="stateless-lane"),
+        pytest.param(_job(lane="stateless"), True, id="stateless-ready-k8s"),
         pytest.param(
             _job(config_override={"workspace": {"backend": "vm"}}),
             False,
@@ -71,9 +71,7 @@ def _job(*, lane="pinned", workspace=None, context=None, **extra):
         pytest.param(_job(context={}), False, id="no-workspace-container"),
     ],
 )
-def test_job_end_teardown_is_due_only_for_a_live_kubernetes_job_off_the_stateless_lane(
-    job, due
-):
+def test_job_end_teardown_is_due_only_for_a_live_kubernetes_job(job, due):
     assert job_end_teardown_due(job) is due
 
 
@@ -177,9 +175,7 @@ async def test_a_job_that_is_not_due_starts_nothing():
         return []
 
     assert (
-        start_job_end_teardown(
-            JOB_ID, _job(lane="stateless"), teardown, source="diff_accept"
-        )
+        start_job_end_teardown(JOB_ID, _job(context={}), teardown, source="diff_accept")
         is None
     )
     await asyncio.sleep(0)

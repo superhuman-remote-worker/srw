@@ -445,6 +445,7 @@ class TestReconcilerTick:
             "idle_exited": 0,
             "idle_release_queued": 0,
             "restores_continued": 0,
+            "starts_retried": 0,
         }
 
     @pytest.mark.asyncio

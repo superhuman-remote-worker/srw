@@ -135,6 +135,10 @@ class ModelCandidate:
     #: True when the row exists but its stored routing disagrees with what
     #: discovery now resolves. Surfaced, never silently rewritten.
     routing_drift: bool = False
+    #: ``params_json`` of the row, for a service with an API of its own. Such a
+    #: model has no chat protocol, so no routing is written; ``None`` for a
+    #: model of the proxy.
+    params: Mapping[str, Any] | None = None
 
     def to_public(self) -> dict[str, Any]:
         return {
@@ -154,6 +158,7 @@ class ModelCandidate:
             "registered": self.registered,
             "catalog_id": self.registered_catalog_id,
             "routing_drift": self.routing_drift,
+            **({} if self.params is None else {"params": dict(self.params)}),
         }
 
 
@@ -169,6 +174,8 @@ class DiscoveryResult:
     #: True when attribution ran at all. False => sources are unknown, and the
     #: UI must say so instead of implying a model has no source.
     attribution_complete: bool = True
+    #: The HTTP status of the listing, where the route shows it.
+    status: int | None = None
 
     def to_public(self) -> dict[str, Any]:
         return {
@@ -386,6 +393,7 @@ async def import_candidates(
     requested_ids: Iterable[str] | None,
     include_review: bool,
     context_window_cap: int | None = None,
+    seeded_from: str = "subscription-proxy:discover",
 ) -> ImportOutcome:
     """Register the administrator's selection as catalog rows. Idempotent.
 
@@ -401,6 +409,7 @@ async def import_candidates(
     * A ``needs_review`` model is rejected unless the caller opted in, and is
       then stored with ``needs_review`` on its routing block plus the safe
       Chat Completions protocol, so nothing silently inherits Codex behaviour.
+    * A candidate with ``params`` is stored with exactly those.
     * ``context_window_cap`` lowers a row's window, never raises it (see
       :func:`_capped_context_window`).
     """
@@ -431,7 +440,8 @@ async def import_candidates(
 
         needs_review = candidate.support == SUPPORT_NEEDS_REVIEW
         is_image = "image_generation" in (candidate.capabilities or ())
-        params: dict[str, Any] = {}
+        params: dict[str, Any] = dict(candidate.params or {})
+        routing: dict[str, Any] = {}
         if is_image:
             # An image row names its wire shape the way research rows do
             # (provider + ops); it has no chat protocol, and its routing block
@@ -448,7 +458,7 @@ async def import_candidates(
                 subscription_sources=candidate.sources,
                 needs_review=needs_review,
             )
-        else:
+        elif candidate.params is None:
             protocol = candidate.client_protocol or PROTOCOL_OPENAI_CHAT
             if candidate.max_output_tokens:
                 params["max_output_tokens"] = candidate.max_output_tokens
@@ -473,7 +483,7 @@ async def import_candidates(
                 ),
                 params_json=params or None,
                 enabled=True,
-                seeded_from="subscription-proxy:discover",
+                seeded_from=seeded_from,
                 on_conflict_do_nothing=True,
             )
         except Exception as exc:  # pragma: no cover - DB-shape dependent

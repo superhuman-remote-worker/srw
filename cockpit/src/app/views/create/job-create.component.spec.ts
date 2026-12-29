@@ -3,13 +3,16 @@ import { signal } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
 import { ActivatedRoute, Router, convertToParamMap } from '@angular/router';
 import { of, Subject, throwError } from 'rxjs';
-import { Expert, JobCreateRequest, Project } from '../../core/models/api.model';
+import { Expert, JobCreateRequest, Project, Thread } from '../../core/models/api.model';
 import { SESSION_TOOL_GROUPS_TIMEOUT_MS, SessionToolGroupsResponse } from '../../core/services/api.service';
 import { WorkspaceChoice } from '../../core/models/workspace-template.model';
 import { ApiService } from '../../core/services/api.service';
 import { CapabilitiesService } from '../../core/services/capabilities.service';
 import { ErrorMessageService } from '../../core/services/error-message.service';
 import { ModelService } from '../../core/services/model.service';
+import { ScheduledJobsService } from '../../core/services/scheduled-jobs.service';
+import { SettingsService } from '../../core/services/settings.service';
+import { SessionListService } from '../../core/services/session-list.service';
 import { UserService } from '../../core/services/user.service';
 import { JobArtifactService } from '../../core/services/job-artifact.service';
 import { ViewportService } from '../../core/services/viewport.service';
@@ -245,7 +248,7 @@ describe('JobCreateComponent utilities', () => {
  * note there about JIT and signal inputs).
  */
 describe('JobCreateComponent project picker', () => {
-  function setup(queryProject: string | null, deepLinked: Project | null = null) {
+  function setup(queryProject: string | null, deepLinked: Project | null = null, sessions: Partial<Thread>[] = []) {
     const errors = {translate: vi.fn((_e: unknown, k?: string) => k ?? '')};
     const api = {
       getProjects: vi
@@ -279,7 +282,10 @@ describe('JobCreateComponent project picker', () => {
         },
         {provide: Router, useValue: router},
         {provide: UserService, useValue: {currentUserId: signal('user-1'), currentUser: signal(null)}},
+        {provide: SessionListService, useValue: {readOwn: () => of(sessions)}},
         {provide: ErrorMessageService, useValue: errors},
+        {provide: ScheduledJobsService, useValue: {plan: vi.fn()}},
+        {provide: SettingsService, useValue: {timezone: () => 'Europe/Berlin'}},
         {provide: ModelService, useValue: models},
         {provide: ViewportService, useValue: {isMobile: signal(false)}},
         {
@@ -343,6 +349,27 @@ describe('JobCreateComponent project picker', () => {
     api.getProjects.mockReturnValue(of([theirs, ACTIVE_PROJECT]));
     component['loadProjects']('user-1');
     expect(component.selectedProjectId()).toBe('proj-1');
+  });
+
+  it('starts in the project New chat would open in: the last Session’s, then the only other one', () => {
+    const hotel = {id: 'proj-hotel', name: 'Hotel Lindenhafen', status: 'active', is_default: false, user_role: 'editor'} as Project;
+    const lab = {...hotel, id: 'proj-lab', name: 'Lab'} as Project;
+    const {component, api} = setup(null, null, [
+      {user_id: 'user-1', project_id: 'proj-hotel', last_activity: '2026-12-02T10:00:00Z'},
+    ]);
+    (component as unknown as {userService: {currentUser: {set(u: unknown): void}}}).userService.currentUser.set({id: 'user-1'});
+    api.getProjects.mockReturnValue(of([ACTIVE_PROJECT, hotel, lab]));
+    component['loadProjects']('user-1');
+    expect(component.selectedProjectId()).toBe('proj-hotel');
+    // Emptying the form goes back to the same one.
+    component.onProjectIdChange('proj-lab');
+    component.resetForm();
+    expect(component.selectedProjectId()).toBe('proj-hotel');
+
+    const first = setup(null);
+    first.api.getProjects.mockReturnValue(of([ACTIVE_PROJECT, hotel]));
+    first.component['loadProjects']('user-1');
+    expect(first.component.selectedProjectId()).toBe('proj-hotel');
   });
 
   it('keeps a deep-linked archived project selected and flagged', () => {
@@ -443,6 +470,49 @@ describe('JobCreateComponent project picker', () => {
     await component.onSubmit();
 
     expect(api.createJob).not.toHaveBeenCalled();
+  });
+
+  describe('starting later', () => {
+    function planned(plan = vi.fn().mockReturnValue(of({start_local: '2099-01-15T15:00:00'}))) {
+      const made = setup(null);
+      const {component} = made;
+      TestBed.inject(ScheduledJobsService).plan = plan;
+      component.formData.description = 'Check the build';
+      return {...made, plan};
+    }
+
+    it("offers the next full hour in the person's zone, and goes back to now", () => {
+      const {component} = planned();
+      component.toggleStartLater();
+      expect(component.startLater()?.timezone).toBe('Europe/Berlin');
+      expect(component.startLater()?.start_at).toMatch(/^\d{4}-\d\d-\d\dT\d\d:00$/);
+      component.toggleStartLater();
+      expect(component.startLater()).toBeNull();
+    });
+
+    it('stores the same request instead of creating the job', async () => {
+      const {component, api, plan, router} = planned();
+      component.startLater.set({start_at: '2099-01-15T15:00', timezone: 'Europe/Berlin'});
+      const request = component.buildRequest();
+      await component.onSubmit();
+      expect(api.createJob).not.toHaveBeenCalled();
+      expect(plan).toHaveBeenCalledWith(request, {start_at: '2099-01-15T15:00', timezone: 'Europe/Berlin'});
+      expect(router.navigate).toHaveBeenCalledWith(['/jobs']);
+      expect(component.formData.description).toBe('');
+    });
+
+    it('keeps the form when the time has passed or the server refuses', async () => {
+      const {component, plan} = planned(vi.fn().mockReturnValue(throwError(() => new Error('x'))));
+      component.startLater.set({start_at: '2020-01-15T15:00', timezone: 'Europe/Berlin'});
+      await component.onSubmit();
+      expect(plan).not.toHaveBeenCalled();
+      expect(component.errorMessage()).toBe('jobs.startLater.past');
+      component.startLater.set({start_at: '2099-01-15T15:00', timezone: 'Europe/Berlin'});
+      await component.onSubmit();
+      expect(component.errorMessage()).toBe('errors.jobs.createFailed');
+      expect(component.isSubmitting()).toBe(false);
+      expect(component.formData.description).toBe('Check the build');
+    });
   });
 
   describe('after the job is created', () => {
@@ -927,6 +997,44 @@ describe('JobCreateComponent project picker', () => {
       component.onNetworkChoice('no-internet');
       component.resetForm();
       expect(component.networkTier()).toBeNull();
+    });
+  });
+
+  describe('the memory', () => {
+    function withPick(memory: {id: string; name: string} | null, unfinished = false) {
+      const made = setup(null);
+      Object.assign(made.component.agentSettings ?? (made.component.agentSettings = {
+        vmSizingValid: () => true, getOverrides: () => ({}), getTaskOverrides: () => ({}), hasExpertChanges: () => false,
+        getSelectedDatasourceIds: () => ['kb-1'], getInstructions: () => null,
+      } as unknown as JobCreateComponent['agentSettings']), {
+        getMemory: () => memory, memoryUnfinished: () => unfinished,
+      });
+      made.component.formData.description = 'Sort the mail';
+      return made;
+    }
+
+    it('is sent by its ID, and shown by its name in the manifest', async () => {
+      const {component, api} = withPick({id: 'a', name: 'Anna'});
+      component.toggleManifest();
+      expect(component.manifestText()).toContain('memory: Anna');
+      await component.onSubmit();
+      expect(api.createJob.mock.calls.at(-1)![0]).toMatchObject({memory: 'a'});
+    });
+
+    it('is not sent for nobody in particular', async () => {
+      const {component, api} = withPick(null);
+      await component.onSubmit();
+      expect(api.createJob.mock.calls.at(-1)![0]).not.toHaveProperty('memory');
+    });
+
+    it('starts nothing while a new one is named and not made', async () => {
+      const {component, api} = withPick(null, true);
+      await component.onSubmit();
+      expect(api.createJob).not.toHaveBeenCalled();
+      expect(component.memoryUnfinished()).toBe(true);
+      expect(component.isSubmitting()).toBe(false);
+      component.clearError();
+      expect(component.memoryUnfinished()).toBe(false);
     });
   });
 

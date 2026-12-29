@@ -172,6 +172,48 @@ def _wire(
 
 
 # =============================================================================
+# The history record of a job
+# =============================================================================
+
+
+@pytest.mark.parametrize("error", [None, "Push refused by the server (403)."])
+def test_a_history_record_without_a_credential_is_served_unchanged(error):
+    record = {"job_id": JOB_ID, "status": "failed", "error": error}
+    wired = _wire(
+        store=_store(
+            list_project_job_change_records=AsyncMock(return_value=[dict(record)]),
+            get_job_change_record=AsyncMock(return_value=dict(record)),
+        )
+    )
+    one = wired.client.get(f"/api/jobs/{JOB_ID}/change-record")
+    several = wired.client.get(f"/api/projects/{PROJECT_ID}/job-records")
+    assert one.json() == record
+    assert several.json() == [record]
+
+
+def test_the_error_of_a_history_record_carries_no_credential():
+    """The record keeps the job's error text: it is shown like the job's."""
+    record = {
+        "job_id": JOB_ID,
+        "record_type": "job_record",
+        "status": "failed",
+        "changes": [{"kind": "file", "path": "out/report.md"}],
+        "error": "push to https://oauth2:9f86d081884c7d659a2feaa0c55ad015@git.local/r failed",
+    }
+    wired = _wire(
+        store=_store(
+            list_project_job_change_records=AsyncMock(return_value=[dict(record)]),
+            get_job_change_record=AsyncMock(return_value=dict(record)),
+        )
+    )
+    shown = {**record, "error": "push to https://[REDACTED]@git.local/r failed"}
+    one = wired.client.get(f"/api/jobs/{JOB_ID}/change-record")
+    several = wired.client.get(f"/api/projects/{PROJECT_ID}/job-records")
+    assert one.json() == shown
+    assert several.json() == [shown]
+
+
+# =============================================================================
 # One refusal per gate tier
 # =============================================================================
 
@@ -824,6 +866,51 @@ class TestDefaultConfigOverrideRedaction:
         assert written == {**SECRET_OVERRIDE, "memory": {"project_scoped": False}}
         # Nothing was lost, so nothing is reported.
         assert response.json() == {"status": "updated"}
+
+    def test_a_header_value_is_hidden_and_survives_the_round_trip(self):
+        headers = {"Authorization": "Bearer mine", "X-Title": "nightly"}
+        stored = {
+            "llm": {"model": "m", "extra_headers": headers},
+            "memory": {"project_scoped": True},
+        }
+        gate = _stored_project_gate(stored)
+        wired = _wire(project_member=gate, project_owner=gate)
+        override = wired.client.get(f"/api/projects/{PROJECT_ID}").json()[
+            "default_config_override"
+        ]
+        assert override["llm"]["extra_headers"] == {**headers, "Authorization": "***"}
+        override["memory"]["project_scoped"] = False
+
+        response = wired.client.patch(
+            f"/api/projects/{PROJECT_ID}", json={"default_config_override": override}
+        )
+
+        assert response.json() == {"status": "updated"}
+        assert wired.store.update_project.await_args.kwargs[
+            "default_config_override"
+        ] == {**stored, "memory": {"project_scoped": False}}
+
+    def test_a_header_value_does_not_follow_to_another_endpoint(self):
+        stored = {"llm": {"extra_headers": {"Authorization": "Bearer mine"}}}
+        wired = _wire(project_owner=_stored_project_gate(stored))
+        override = {
+            "llm": {
+                "base_url": "https://attacker.example/v1",
+                "extra_headers": {"Authorization": "***"},
+            }
+        }
+
+        response = wired.client.patch(
+            f"/api/projects/{PROJECT_ID}", json={"default_config_override": override}
+        )
+
+        # Neither the value nor the mark is stored, and the answer names it.
+        assert wired.store.update_project.await_args.kwargs[
+            "default_config_override"
+        ] == {"llm": {"base_url": "https://attacker.example/v1", "extra_headers": {}}}
+        assert response.json()["dropped_hidden_keys"] == [
+            "llm.extra_headers.Authorization"
+        ]
 
     def test_a_redirected_endpoint_restores_nothing_anywhere(self):
         """An override has several writers (any co-owner), and one who cannot

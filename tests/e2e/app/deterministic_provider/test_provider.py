@@ -13,6 +13,7 @@ import pytest_asyncio
 import yaml
 import uvicorn
 
+from shared.embedding_recipes import embedding_request
 from tests.e2e.app.deterministic_provider.provider import (
     CHAT_MODEL_ID,
     EMBEDDING_DIMENSIONS,
@@ -1811,11 +1812,16 @@ async def test_armed_window_answers_and_accounts_every_expected_probe(
     control: httpx.AsyncClient,
     inference: httpx.AsyncClient,
 ) -> None:
-    armed = await arm_probe_window(control, "attach-dual-001", 2)
+    armed = await arm_probe_window(control, "attach-dual-001", 3)
     assert armed.status_code == 201
-    assert armed.json()["expected_probes"] == 2
+    assert armed.json()["expected_probes"] == 3
 
-    for request in (PROBE_REQUEST, {**PROBE_REQUEST, "input": ["dimension probe"]}):
+    for request in (
+        PROBE_REQUEST,
+        {**PROBE_REQUEST, "input": ["dimension probe"]},
+        # The model catalog's test before an embedding model becomes a default.
+        embedding_request(EMBEDDING_MODEL_ID, "ping", "content", "none"),
+    ):
         response = await inference.post("/v1/embeddings", json=request)
         assert response.status_code == 200
         body = response.json()
@@ -1825,11 +1831,11 @@ async def test_armed_window_answers_and_accounts_every_expected_probe(
         assert all(isinstance(value, float) for value in vector)
 
     state = (await control.get("/control/probe-windows/attach-dual-001")).json()
-    assert state["consumed_probes"] == 2
+    assert state["consumed_probes"] == 3
     assert state["excess_probes"] == 0
     assert state["settled"] is True
-    assert [call["outcome"] for call in state["calls"]] == ["success", "success"]
-    assert [call["sequence"] for call in state["calls"]] == [1, 2]
+    assert [call["outcome"] for call in state["calls"]] == ["success"] * 3
+    assert [call["sequence"] for call in state["calls"]] == [1, 2, 3]
     overview = (await control.get("/control/scenarios")).json()
     assert overview["unscoped_unexpected_calls"] == 0
     assert overview["active_probe_window"] == "attach-dual-001"
@@ -2024,3 +2030,27 @@ async def test_workspace_command_stale_stage_cannot_reserve_after_prior_call_fin
     state = (await control.get(f"/control/scenarios/{run_id}")).json()
     assert state["worker_job_tool_steps"] == 1
     assert state["pending_calls"] == 0
+
+
+async def test_delivery_job_writes_reads_and_declares_the_same_file(control, inference):
+    run_id = "trial-001"
+    await arm(control, run_id, scenario="delivery-job")
+    tools = [
+        {"type": "function", "function": {"name": name}}
+        for name in ("write_file", "read_file", "job_complete")
+    ]
+    for tool in tools:
+        response = await inference.post(
+            "/v1/chat/completions",
+            json=chat_request(run_id, extra={"tools": tools}),
+        )
+        assert response.status_code == 200
+        call = response.json()["choices"][0]["message"]["tool_calls"][0]["function"]
+        assert call["name"] == tool["function"]["name"]
+        arguments = json.loads(call["arguments"])
+        if call["name"] == "job_complete":
+            assert arguments["deliverables"] == ["trial.txt"]
+        else:
+            assert arguments["path"] == "trial.txt"
+            if call["name"] == "write_file":
+                assert arguments["content"] == f"SRW delivery {run_id}\n"

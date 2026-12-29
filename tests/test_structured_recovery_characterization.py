@@ -228,6 +228,7 @@ async def test_public_triage_keeps_action_defaults_and_advisory_fallback(
                 "https://fixture.invalid",
                 "fixture-key",
                 None,
+                None,
             )
         ),
     )

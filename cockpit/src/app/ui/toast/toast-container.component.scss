@@ -67,7 +67,10 @@
 
 .app-toast__message {
   flex: 1;
-  overflow-wrap: break-word;
+
+  // `anywhere`, not `break-word`: only this one lets the flex item get narrower
+  // than a long file name.
+  overflow-wrap: anywhere;
 }
 
 .app-toast__close {
@@ -110,4 +113,14 @@
     min-width: 0;
     max-width: 100%;
   }
+}
+
+.app-toast__action {
+  background: none;
+  border: none;
+  color: var(--text-primary);
+  font: inherit;
+  font-weight: 600;
+  text-decoration: underline;
+  cursor: pointer;
 }

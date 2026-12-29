@@ -1,0 +1,105 @@
+import {assertBar, bar, call, callButton, expect, gateway, inBar, open, picture, test} from './harness';
+
+/**
+ * The bar of a running talk at the sizes and in the languages it must hold,
+ * with the longest name an automation may have. LIVE_TALK_CAPTURE=<directory>
+ * also keeps a picture of every state.
+ */
+
+const LONG_NAME =
+  'Front desk and concierge of the Grand Hotel by the lake, evenings, weekends and public holidays (2026/2027)';
+const THEMES = {light: 'travertine', dark: 'senate'} as const;
+const WORDS = {
+  'en-US': {
+    call: 'Call', again: 'Try again', end: 'End', interrupt: 'Interrupt', mute: 'Mute', cancel: 'Cancel', close: 'Close',
+    transcript: 'Show transcript', assistant: 'AI assistant',
+  },
+  'de-DE': {
+    call: 'Anrufen', again: 'Noch einmal versuchen', end: 'Beenden', interrupt: 'Unterbrechen', mute: 'Stummschalten', cancel: 'Abbrechen',
+    close: 'Schließen', transcript: 'Transkript zeigen', assistant: 'KI-Assistent',
+  },
+};
+const LINES = [
+  ['user', 'Good evening, is the pool still open, and can we have breakfast a little earlier tomorrow?'],
+  ['assistant', 'Good evening. The pool is open until ten.'],
+  ['assistant', ' Breakfast starts at half past six; I can have a table ready for you at six.'],
+  ['user', 'Six would be perfect. The booking runs under Donaudampfschifffahrtsgesellschaftskapitän.'],
+  ['assistant', 'Done: a table for two at six.'],
+];
+
+for (const [look, theme] of Object.entries(THEMES)) {
+  test(`a talk, ${look}`, async ({page}, {project}) => {
+    const words = WORDS[(project.use.locale ?? 'en-US') as keyof typeof WORDS];
+    // Hold the start back, to see the talk being set up.
+    let go = () => undefined as void;
+    const held = new Promise<void>((resolve) => (go = resolve));
+    await page.route('**/live-sessions', async (route) => {
+      await held;
+      await route.continue();
+    });
+    await open(page, {scenario: {name: LONG_NAME}, theme});
+    await expect(callButton(page, words.call)).toBeVisible();
+    await picture(page, `${look}-1-call-button`);
+    await callButton(page, words.call).click();
+    await expect(inBar(page, words.cancel)).toBeVisible();
+    await expect(bar(page).getByText(words.assistant, {exact: true})).toBeVisible();
+    await expect(bar(page).locator('.note')).toBeVisible();
+    await assertBar(page, 'connecting');
+    await picture(page, `${look}-2-connecting`);
+
+    go();
+    await expect(inBar(page, words.end)).toBeVisible();
+    await assertBar(page, 'listening');
+    await picture(page, `${look}-3-listening`);
+
+    for (const [i, [speaker, text]] of LINES.entries()) {
+      await gateway(page, {do: 'say', message: {type: 'transcript', id: `${i}`, speaker, text, final: true}});
+    }
+    await gateway(page, {do: 'say', message: {type: 'state', state: 'speaking'}});
+    await gateway(page, {do: 'tone', hz: 700, ms: 8000});
+    await gateway(page, {do: 'say', message: {type: 'error', code: 'stage_failed', message: 'x', fatal: false}});
+    await expect(inBar(page, words.interrupt)).toBeEnabled();
+    await expect(bar(page).locator('.problem')).toBeVisible();
+    await assertBar(page, 'speaking');
+    await inBar(page, words.transcript).click();
+    await expect(bar(page).locator('.transcript-bubble')).toHaveCount(4);
+    const panel = (await bar(page).locator('.panel').boundingBox())!;
+    const viewport = page.viewportSize()!;
+    expect(panel.x).toBeGreaterThanOrEqual(0);
+    expect(panel.x + panel.width).toBeLessThanOrEqual(viewport.width);
+    expect(panel.y + panel.height, 'the transcript ends on the screen').toBeLessThanOrEqual(viewport.height);
+    await picture(page, `${look}-4-speaking-transcript`);
+
+    await gateway(page, {do: 'finish', reason: 'voice_failed', code: 1011});
+    await expect(inBar(page, words.close)).toBeVisible();
+    await assertBar(page, 'ended');
+    await picture(page, `${look}-5-ended`);
+  });
+
+  test(`a start that is refused, ${look}`, async ({page}, {project}) => {
+    const words = WORDS[(project.use.locale ?? 'en-US') as keyof typeof WORDS];
+    // The longest reason there is.
+    await open(page, {
+      scenario: {name: LONG_NAME, refusal: {status: 409, detail: {code: 'no_live_voice_model', message: 'x'}}},
+      theme,
+    });
+    await callButton(page, words.call).click();
+    await expect(inBar(page, words.close)).toBeVisible();
+    await expect(inBar(page, words.again)).toBeVisible();
+    await assertBar(page, 'refused');
+    await picture(page, `${look}-6-refused`);
+  });
+}
+
+test('a muted talk on the page of its job', async ({page}, {project}) => {
+  const words = WORDS[(project.use.locale ?? 'en-US') as keyof typeof WORDS];
+  await call(page, {scenario: {name: LONG_NAME}}, words);
+  await inBar(page, words.mute).click();
+  await inBar(page, words.transcript).click();
+  await bar(page).locator('.panel a').click();
+  // The card of the call says what the transcript said; that got out of its way.
+  await expect(page.locator('app-job-live-session-card')).toBeVisible();
+  await expect(bar(page).locator('.panel')).toHaveCount(0);
+  await assertBar(page, 'muted');
+  await picture(page, 'light-7-muted-on-the-job');
+});

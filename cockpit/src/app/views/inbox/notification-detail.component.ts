@@ -18,6 +18,7 @@ import {
   SudoRequestRow,
 } from '../../core/models/notification.model';
 import {ActionCenterService} from '../../core/services/action-center.service';
+import {ErrorMessageService} from '../../core/services/error-message.service';
 import {NotificationService} from '../../core/services/notification.service';
 import {SudoService} from '../../core/services/sudo.service';
 import {AppBadgeComponent, type BadgeTone} from '../../ui/badge';
@@ -38,10 +39,15 @@ const CATEGORY_ICON: Record<string, string> = {
   incident: 'error',
   officer_question: 'campaign',
   officer_runtime: 'military_tech',
+  officer_woken: 'alarm_on',
+  officer_still_running: 'hourglass_top',
+  officer_failing: 'error',
+  officer_wake_failing: 'error',
   agent_message: 'mail',
   session_wake: 'smart_toy',
   loop_event: 'all_inclusive',
   automation_disabled: 'schedule',
+  scheduled_job: 'event_busy',
   user_registered: 'person_add',
   session_permission: 'key',
   sudo_request: 'admin_panel_settings',
@@ -147,10 +153,17 @@ export function sudoSecondsLeft(req: SudoRequestRow, now = Date.now()): number {
 
       @if (n().body) {
         <div class="notification-body">
-          <markdown [data]="n().body"></markdown>
+          @if (n().category === 'officer_woken') {
+            <p class="plain-body">{{ n().body }}</p>
+          } @else {
+            <markdown [data]="n().body"></markdown>
+          }
         </div>
       }
 
+      @if (deliveryMessage()) {
+        <p role="status">{{ deliveryMessage() }}</p>
+      }
       @if (error()) {
         <div class="action-error">{{ error() }}</div>
       }
@@ -158,6 +171,7 @@ export function sudoSecondsLeft(req: SudoRequestRow, now = Date.now()): number {
       <div class="action-bar">
         <app-notification-actions
           [actions]="n().actions"
+          [rowId]="n().id"
           [resolved]="!!n().resolved_at"
           [busy]="acting()"
           (act)="onAct($event)"
@@ -652,6 +666,7 @@ export class NotificationDetailComponent {
   readonly sudoRules = inject(SudoService);
   private readonly router = inject(Router);
   private readonly transloco = inject(TranslocoService);
+  private readonly errors = inject(ErrorMessageService);
 
   readonly n = computed<Notification>(() => this.item().notification);
   readonly icon = computed(() => categoryIcon(this.n().category));
@@ -662,6 +677,11 @@ export class NotificationDetailComponent {
   readonly sourceMissing = signal(false);
   readonly acting = signal(false);
   readonly error = signal<string | null>(null);
+  private readonly replyDelivery = signal<{id: string; text: string} | null>(null);
+  readonly deliveryMessage = computed(() => {
+    const delivery = this.replyDelivery();
+    return delivery?.id === this.n().id ? delivery.text : null;
+  });
 
   // Sudo auto-approval rule form (the sudo pane only).
   newRulePattern = '';
@@ -739,9 +759,14 @@ export class NotificationDetailComponent {
   onAct(event: NotificationActEvent): void {
     this.acting.set(true);
     this.error.set(null);
-    this.actionCenter.act(this.n().id, event.type, event.params).subscribe({
+    this.replyDelivery.set(null);
+    const notificationId = this.n().id;
+    this.actionCenter.act(notificationId, event.type, event.params).subscribe({
       next: (res) => {
         this.acting.set(false);
+        event.accepted();
+        const delivery = res.result?.['delivery_message'];
+        this.replyDelivery.set(typeof delivery === 'string' ? {id: notificationId, text: delivery} : null);
         const nav = res.result?.['navigate'];
         if (typeof nav === 'string' && nav) this.router.navigateByUrl(nav);
         else if (this.messageThread()) this.loadSource(this.n().id); // a reply extends the thread
@@ -749,10 +774,14 @@ export class NotificationDetailComponent {
       error: (err: {error?: {detail?: unknown}}) => {
         this.acting.set(false);
         const detail = err?.error?.detail;
+        // A refusal with a code ({code, message}) has a sentence of its own.
+        const coded = !!detail && typeof detail === 'object' && 'code' in detail;
         this.error.set(
           typeof detail === 'string'
             ? detail
-            : this.transloco.translate('notifications.detail.actionFailed'),
+            : coded
+              ? this.errors.translate(err, 'notifications.detail.actionFailed')
+              : this.transloco.translate('notifications.detail.actionFailed'),
         );
       },
     });

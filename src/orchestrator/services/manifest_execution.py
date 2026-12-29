@@ -21,6 +21,7 @@ from orchestrator.services.generic_harness_runtime import (
     build_generic_launch,
     pinned_image,
 )
+from orchestrator.services.job_canceller import record_canceller_on_conn
 from orchestrator.services.manifest_approved_images import (
     ApprovedImagesConfigurationError,
     approved_image_entry,
@@ -43,6 +44,11 @@ def job_network(prepared) -> str | None:
     """A Job manifest's own choice of network (``spec.execution.network``),
     or ``None`` for the default. The schema allows only the three names."""
     return prepared["resolved"]["spec"]["execution"].get("network")
+
+
+def job_memory(prepared) -> str | None:
+    """The memory a Job manifest starts with (``spec.execution.memory``)."""
+    return prepared["resolved"]["spec"]["execution"].get("memory")
 
 
 class ManifestExecutionService:
@@ -108,11 +114,20 @@ class ManifestExecutionService:
             )
         return entry
 
-    async def admit(self, prepared, resource, user, *, request=None, network_tier=None):
+    async def admit(
+        self,
+        prepared,
+        resource,
+        user,
+        *,
+        request=None,
+        network_tier=None,
+        memory=None,
+    ):
         """Admit a Job manifest as a job. ``network_tier`` is the Job's own
         choice of network (``None``: the project's default, then the
         installation's), checked as the executing account in the INSERT's
-        transaction."""
+        transaction. ``memory`` names the Project's memory it starts with."""
         resolved = prepared["resolved"]
         spec = resolved["spec"]
         scope = resolved["metadata"]["scope"]
@@ -163,7 +178,7 @@ class ManifestExecutionService:
         ) and not await self.db.user_can_run_custom_harness_images(user, project_id):
             raise HTTPException(
                 403,
-                "Running approved harness images requires the 'custom_harness_images' capability grant. Ask an administrator to grant it (Admin → Grants).",
+                "Running approved harness images requires the 'custom_harness_images' capability grant. Ask an administrator to grant it (Settings → Grants).",
             )
         datasource_ids, policy_revisions = [], {}
         live_alias = (execution.get("session") or {}).get("connector")
@@ -283,6 +298,17 @@ class ManifestExecutionService:
             "worker_base",
             {"workspace": {"backend": backend or "sandbox"}},
         )
+        # Before the snapshot, which freezes the voice the Job names.
+        live = None
+        if spec.get("liveSession"):
+            live = await self._live_session(
+                execution,
+                live_connector_id,
+                datasource_ids,
+                user_id=str(user["id"]),
+                project_id=project_id,
+                voice=self._named_voice(prepared),
+            )
         snapshot = {
             key: deepcopy(prepared[key])
             for key in ("document", "resolved", "revision", "dependencies")
@@ -347,6 +373,7 @@ class ManifestExecutionService:
                 description=spec.get("task", {}).get("text", ""),
                 datasource_ids=datasource_ids,
                 policy_revisions=policy_revisions,
+                **(live.job_inputs if live is not None else {}),
             )
             snapshot["resolved"]["spec"]["execution"]["expert"]["inline"]["runtime"][
                 "config"
@@ -377,20 +404,27 @@ class ManifestExecutionService:
                 if not self.workspace:
                     raise HTTPException(422, "Native workspace hosting is unavailable.")
                 await self.workspace.validate(workspace, user, request=request)
+        from orchestrator.services import memory_connectors
+
+        memory_id = await memory_connectors.pick_memory(
+            self.db, memory, user_id=str(user["id"]), project_id=project_id
+        )
+        if memory_id and adapter == "generic":
+            raise HTTPException(
+                422, "A memory needs the SRW harness; a generic image has none."
+            )
+        datasource_ids, policy_revisions, _ = await memory_connectors.attach(
+            self.db,
+            memory_id,
+            project_id=project_id,
+            datasource_ids=datasource_ids,
+            policy_revisions=policy_revisions,
+        )
         snapshot["harness_adapter"] = adapter
         snapshot["revision"] = content_revision(snapshot["resolved"]["spec"])
         snapshot["resource"] = resource
         context = {"manifest_task_data": deepcopy(spec.get("task", {}).get("data"))}
-        live = None
-        if spec.get("liveSession"):
-            live = await self._live_session(
-                execution,
-                live_connector_id,
-                datasource_ids,
-                config_name=config_name,
-                expert_row=srw_expert_row(private, expert_type="worker"),
-                config_override=config_override,
-            )
+        if live is not None:
             context["live_session"] = live.context_value
         # Domain authority and datasource locks stay in the common insertion
         # funnel. Private image config never passes through jobs.config_override.
@@ -405,7 +439,6 @@ class ManifestExecutionService:
             project_id=project_id,
             job_id=job_id,
             requested_workspace_backend=backend or "sandbox",
-            execution_lane="pinned",
             harness_image=custom_image,
             datasource_ids=datasource_ids,
             datasource_policy_revisions=policy_revisions,
@@ -421,6 +454,7 @@ class ManifestExecutionService:
             workspace_selection=workspace_receipt,
             requested_network_tier=network_tier,
             caller_is_admin=bool(user.get("is_admin")),
+            **({"memory_id": memory_id} if memory_id else {}),
         )
         if live is None:
             job = await create()
@@ -438,25 +472,51 @@ class ManifestExecutionService:
             await hand_off(live, job, LivePodClient(self.db))
         return job["id"]
 
+    def _named_voice(self, prepared):
+        """The voice a live-session Job names (``execution.voice``), whose
+        reference the resolver followed with the author's rights."""
+        from orchestrator.services.inline_expert import srw_expert_row
+        from orchestrator.services.live.voices import (
+            INLINE_VOICE,
+            VoiceRefused,
+            called,
+            named_voice,
+        )
+        from orchestrator.services.manifest_runtime_ownership import (
+            require_srw_launch_configuration,
+        )
+
+        voice = prepared["resolved"]["spec"]["execution"].get("voice")
+        if voice is None:
+            return None
+        authored = prepared["document"]["spec"]["execution"].get("voice") or {}
+        name = (authored.get("ref") or {}).get("name")
+        private = require_srw_launch_configuration(
+            voice["inline"]["runtime"],
+            trusted_image=self.srw_image,
+            approved_images=self._approved_images,
+        )
+        try:
+            return named_voice(
+                srw_expert_row(private, expert_type="worker"),
+                called(name) if name else INLINE_VOICE,
+            )
+        except VoiceRefused as exc:
+            raise exc.answer() from None
+
     async def _live_session(
         self,
         execution,
         connector_id,
         datasource_ids,
         *,
-        config_name,
-        expert_row,
-        config_override,
+        user_id,
+        project_id,
+        voice=None,
     ):
         """A live-session Job's session (live_session_jobs §3.3): the same
         rules as REST admission, against the manifest's own connectors."""
-        from orchestrator.services.live.admission import (
-            LiveAdmission,
-            resolve_live_voice,
-        )
-        from orchestrator.services.live.instructions import LiveVoiceError
-        from orchestrator.services.live.store import LiveSessionStore
-        from shared.connectors.builtin import spec_for_type
+        from orchestrator.services.live.admission import admit_session
 
         if connector_id is None or connector_id not in datasource_ids:
             raise HTTPException(
@@ -464,36 +524,16 @@ class ManifestExecutionService:
                 "execution.session.connector must name an srw.datasource/v1 "
                 "connector of this Job.",
             )
-        connector = await self.db.get_datasource(connector_id)
-        spec = spec_for_type((connector or {}).get("type"))
-        if connector is None or spec is None or not spec.live:
-            raise HTTPException(
-                422, "execution.session.connector is not a live connector."
-            )
-        try:
-            voice = await resolve_live_voice(
-                self.db,
-                config_name=config_name,
-                expert_id=None,
-                expert_row=expert_row,
-                config_override=config_override,
-            )
-        except LiveVoiceError as exc:
-            raise HTTPException(422, str(exc)) from None
-        sessions = LiveSessionStore(self.db)
-        async with self.db.acquire() as conn:
-            session = await sessions.ensure_session(
-                conn,
-                connector_id=connector_id,
-                provider_session_id=execution["session"]["id"],
-                origin="manifest",
-            )
-        if session.get("job_id") is not None:
-            raise HTTPException(409, "This live session is already bound to a job.")
-        if session["status"] not in ("ringing", "active"):
-            raise HTTPException(409, f"This live session is {session['status']}.")
-        return LiveAdmission(
-            session=session, connector=connector, voice=voice, sessions=sessions
+        return await admit_session(
+            self.db,
+            connector_id=connector_id,
+            alias=execution["session"]["connector"],
+            provider_session_id=execution["session"]["id"],
+            origin="manifest",
+            user_id=user_id,
+            project_id=project_id,
+            voice=voice,
+            voice_prompt=execution.get("voicePrompt") or "",
         )
 
     async def secret(self, ref, authority, *, materialize):
@@ -1034,7 +1074,7 @@ class ManifestExecutionService:
             )
         return {"accepted": True, "attempt": attempt, "outcome": outcome}
 
-    async def cancel(self, work_id):
+    async def cancel(self, work_id, *, cancelled_by=None):
         snapshot = await self.store.execution("Job", work_id)
         if not snapshot or snapshot["harness_adapter"] != "generic":
             return False
@@ -1043,5 +1083,7 @@ class ManifestExecutionService:
             await self.db.update_job_status(
                 work_id, status="cancelled", expected_status=job["status"]
             )
+            async with self.db.acquire() as conn:
+                await record_canceller_on_conn(conn, UUID(work_id), cancelled_by)
         await self.reconcile_one(str(snapshot["id"]))
         return True

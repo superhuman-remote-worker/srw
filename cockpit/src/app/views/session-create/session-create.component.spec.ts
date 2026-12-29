@@ -441,6 +441,79 @@ describe('SessionCreateComponent submit flow', () => {
     await pending;
   });
 
+  describe('the memory', () => {
+    /** The settings with a pick, as the list of connectors answers it. */
+    function settings(memory: {id: string; name: string} | null, unfinished = false) {
+      return {
+        vmSizingValid: () => true,
+        delegationCapValid: () => true,
+        getOverrides: () => ({}),
+        getTaskOverrides: () => ({}),
+        getSelectedDatasourceIds: () => ['kb-1'],
+        getSelectedDatasourceAccess: () => ({}),
+        getMemory: () => memory,
+        memoryUnfinished: () => unfinished,
+      } as unknown as SessionCreateComponent['agentSettings'];
+    }
+
+    it('is sent by its ID, and shown by its name in the manifest', async () => {
+      const {fixture, http} = setup();
+      const component = fixture.componentInstance;
+      component.agentSettings = settings({id: 'a', name: 'Anna'});
+      component.toggleManifest();
+      expect(component.manifestText()).toContain('memory: Anna');
+      const pending = component.createSession();
+      const request = http.expectOne((r) => r.url.endsWith('/persistent/threads') && r.method === 'POST');
+      expect(request.request.body.memory).toBe('a');
+      expect(request.request.body.datasource_ids).toEqual(['kb-1']);
+      request.flush({thread_id: 'thread-xyz'});
+      await pending;
+    });
+
+    it('is not sent for nobody in particular', async () => {
+      const {fixture, http} = setup();
+      fixture.componentInstance.agentSettings = settings(null);
+      const pending = fixture.componentInstance.createSession();
+      const request = http.expectOne((r) => r.url.endsWith('/persistent/threads') && r.method === 'POST');
+      expect(request.request.body).not.toHaveProperty('memory');
+      request.flush({thread_id: 'thread-xyz'});
+      await pending;
+    });
+
+    it('starts nothing while a new one is named and not made', async () => {
+      const {fixture, http} = setup();
+      const component = fixture.componentInstance;
+      component.agentSettings = settings(null, true);
+      await component.createSession();
+      http.expectNone((r) => r.url.endsWith('/persistent/threads') && r.method === 'POST');
+      expect(component.memoryUnfinished()).toBe(true);
+      expect(component.creating()).toBe(false);
+    });
+
+    it("leaves the user's own notes out only when they are switched off", async () => {
+      const {fixture, http} = setup();
+      const component = fixture.componentInstance;
+      component.agentSettings = settings(null);
+      const send = async () => {
+        const pending = component.createSession();
+        const request = http.expectOne((r) => r.url.endsWith('/persistent/threads') && r.method === 'POST');
+        request.flush({detail: 'refused'}, {status: 400, statusText: 'Bad Request'});
+        await pending;
+        return request.request.body;
+      };
+      expect(await send()).not.toHaveProperty('personal_memory');
+      component.notesAlong.set(false);
+      expect(await send()).toHaveProperty('personal_memory', false);
+      component.toggleManifest();
+      expect(component.manifestText()).toContain('personal_memory: false');
+    });
+
+    it('is not carried over from the session a new one starts from', () => {
+      expect(mapThreadToPrefill({project_ids: ['p1'], memory: {id: 'a', name: 'Anna', deleted: false}, metadata: {}}))
+        .not.toHaveProperty('memory');
+    });
+  });
+
   it('omits workspace for the default choice', async () => {
     const {fixture, http} = setup();
     const pending = fixture.componentInstance.createSession();
@@ -1063,7 +1136,9 @@ describe('SessionCreateComponent "Start a new session" prefill (session_config_d
     },
   };
 
-  function setup(from: string | undefined, threadSource: Observable<Record<string, unknown> | null>) {
+  function setup(
+    from: string | undefined, threadSource: Observable<Record<string, unknown> | null>, query: Record<string, string> = {},
+  ) {
     const navigate = vi.fn().mockResolvedValue(true);
     const api = stubApi(null, threadSource);
     const providers: unknown[] = [
@@ -1081,6 +1156,8 @@ describe('SessionCreateComponent "Start a new session" prefill (session_config_d
     ];
     if (from !== undefined) {
       providers.push({provide: ActivatedRoute, useValue: activatedRouteWithFrom(from)});
+    } else if (Object.keys(query).length) {
+      providers.push({provide: ActivatedRoute, useValue: {snapshot: {queryParamMap: convertToParamMap(query)}}});
     }
     TestBed.configureTestingModule({providers});
     TestBed.overrideComponent(SessionCreateComponent, {set: {imports: [], template: ''}});
@@ -1125,7 +1202,7 @@ describe('SessionCreateComponent "Start a new session" prefill (session_config_d
    *  and any number of duplicate calls to the same endpoint, which is the
    *  point: these tests care about the FINAL converged state, not the exact
    *  request count for any one ordering. */
-  function drainAll(http: HttpTestingController, projects: unknown[] = PROJECTS): void {
+  function drainAll(http: HttpTestingController, projects: unknown[] = PROJECTS, sessions: unknown[] = []): void {
     for (let round = 0; round < 20; round++) {
       const pending = http.match(() => true);
       if (pending.length === 0) return;
@@ -1141,6 +1218,8 @@ describe('SessionCreateComponent "Start a new session" prefill (session_config_d
           req.flush({config: {}});
         } else if (url.includes('/projects?user_id=')) {
           req.flush(projects);
+        } else if (url.endsWith('/persistent/threads')) {
+          req.flush({threads: sessions});
         } else if (/\/experts\/(expert-\d)\?/.test(url)) {
           const id = url.match(/\/experts\/(expert-\d)\?/)![1];
           req.flush({...EXPERTS.find((e) => e.id === id), config: {llm: {}}, id});
@@ -1162,6 +1241,24 @@ describe('SessionCreateComponent "Start a new session" prefill (session_config_d
     expect(component.selectedProjectIds()).toEqual(new Set(['proj-1'])); // account default
     expect(component.selectedExpert()?.id).toBe('expert-1'); // ordinary effective default
     expect(component.prefillDatasourceIds()).toBeNull(); // picker keeps server default_selected
+  });
+
+  it('opens in the project the user last had a Session in, or the one the page names', () => {
+    const projects = [
+      ...PROJECTS,
+      {id: 'proj-hotel', name: 'Hotel', status: 'active', is_default: false, user_role: 'viewer'},
+      {id: 'proj-lab', name: 'Lab', status: 'active', is_default: false, user_role: 'owner'},
+    ];
+    const sessions = [{user_id: 'user-1', project_id: 'proj-hotel', last_activity: '2026-12-02T10:00:00Z'}];
+    for (const [query, expected] of [[{}, 'proj-hotel'], [{project: 'proj-lab'}, 'proj-lab'], [{project: 'gone'}, 'proj-hotel']] as const) {
+      TestBed.resetTestingModule();
+      const {fixture, component, http, setSessionModelOverride} = setup(undefined, of(null), query);
+      (TestBed.inject(UserService).currentUser as unknown as {set(u: unknown): void}).set({id: 'user-1'});
+      fixture.detectChanges();
+      attachAgentSettingsStub(component, setSessionModelOverride);
+      drainAll(http, projects, sessions);
+      expect(component.selectedProjectIds()).toEqual(new Set([expected]));
+    }
   });
 
   it('all four prefills apply when the source-thread fetch settles BEFORE this form\'s own loads', () => {

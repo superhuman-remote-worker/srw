@@ -48,6 +48,7 @@ backups/
 output/
 
 # Test and coverage artifacts
+eval/kb_pictures/
 .pytest_cache/
 .coverage
 coverage.xml
@@ -75,7 +76,6 @@ knowledge-history/
 project_documentation/
 *.md
 !config/**/*.md
-!src/orchestrator/config/prompts/*.md
 !requirements.txt
 
 # Advanced-LLM-Chat subproject (separate deployment)

@@ -6,6 +6,7 @@ from uuid import uuid4
 
 import pytest
 
+from shared.vm_disk_unusable import DISK_UNUSABLE_TEXT
 from tests.test_job_projection import redact
 
 
@@ -29,6 +30,7 @@ def progress(**changes):
     "reason,words",
     [
         ("capacity_wait", "capacity"),
+        ("previous_vm_wait", "previous vm"),
         ("golden_wait", "disk"),
         ("preparation_wait", "preparation"),
         ("headscale_wait", "network"),
@@ -37,6 +39,8 @@ def progress(**changes):
         ("controller_unavailable", "controller"),
         ("job_admission_expired", "deadline"),
         ("execution_manifest_changed", "execution"),
+        ("retained_disk_changed", "disk cannot be found"),
+        ("disk_unusable", DISK_UNUSABLE_TEXT.lower()),
     ],
 )
 def test_bounded_progress_and_safe_resume_advice(monkeypatch, reason, words):
@@ -59,7 +63,14 @@ def test_bounded_progress_and_safe_resume_advice(monkeypatch, reason, words):
     assert "SECRET" not in json.dumps(result)
     assert "10.42.0.19" not in json.dumps(result)
     assert source == before
-    if reason in {"job_admission_expired", "execution_manifest_changed"}:
+    # Once an operator has brought the disk back, a Resume starts the VM.
+    if reason in {"controller_unavailable", "disk_unusable"}:
+        assert result["vm_creation"]["resumable"] is True
+    if reason in {
+        "job_admission_expired",
+        "execution_manifest_changed",
+        "retained_disk_changed",
+    }:
         assert result["vm_creation"]["resumable"] is False
 
 
@@ -67,6 +78,7 @@ def test_bounded_progress_and_safe_resume_advice(monkeypatch, reason, words):
     "reason,resource,expected",
     [
         ("controller_count_wait", None, "count"),
+        ("previous_vm_wait", None, "previous_vm"),
         ("controller_unavailable", None, "controller"),
         ("resource_wait", {"state": "waiting"}, "resource"),
         ("resource_wait", None, "unknown"),

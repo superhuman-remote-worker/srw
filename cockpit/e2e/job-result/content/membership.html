@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Membership | Tidepool Aquarium</title>
+<style>
+  :root { color-scheme: light dark; --ink: #0d2b33; --soft: #47656c; --paper: #f5fafa; --card: #ffffff; --line: #cfe0e1; --deep: #0b5563; --coral: #e4572e; --on-deep: #f2fbfb; }
+  @media (prefers-color-scheme: dark) { :root { --ink: #e8f4f4; --soft: #9dbabd; --paper: #071c22; --card: #0d2a32; --line: #1d444d; --deep: #6fd0d6; --coral: #ff8661; --on-deep: #06262c; } }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--paper); color: var(--ink); font: 16px/1.55 "Avenir Next", Inter, "Noto Sans", sans-serif; }
+  header { display: flex; justify-content: space-between; align-items: center; padding: 20px 6vw; }
+  .brand { font-weight: 700; font-size: 20px; letter-spacing: -0.02em; }
+  nav { display: flex; gap: 28px; color: var(--soft); }
+  nav b { color: var(--ink); }
+  .hero { padding: 40px 6vw 28px; }
+  h1 { max-width: 15ch; margin: 0 0 14px; font-size: clamp(34px, 5.2vw, 64px); line-height: 1.02; letter-spacing: -0.035em; }
+  .hero p { max-width: 52ch; margin: 0; color: var(--soft); font-size: 18px; }
+  .toggle { display: inline-flex; margin-top: 26px; padding: 4px; border: 1px solid var(--line); border-radius: 999px; background: var(--card); }
+  .toggle span { padding: 7px 18px; border-radius: 999px; color: var(--soft); }
+  .toggle .on { background: var(--deep); color: var(--on-deep); font-weight: 600; }
+  .plans { display: grid; grid-template-columns: 1fr 1.15fr 1fr; gap: 20px; align-items: end; padding: 12px 6vw 44px; }
+  .plan { padding: 26px; border: 1px solid var(--line); border-radius: 18px; background: var(--card); }
+  .plan.main { padding: 36px 28px; border: 2px solid var(--deep); }
+  .plan h2 { margin: 0; font-size: 20px; }
+  .price { margin: 10px 0 4px; font-size: 44px; font-weight: 700; letter-spacing: -0.04em; }
+  .price small { color: var(--soft); font-size: 15px; font-weight: 400; letter-spacing: 0; }
+  ul { margin: 14px 0 22px; padding: 0; list-style: none; color: var(--soft); }
+  li { padding: 7px 0; border-top: 1px solid var(--line); }
+  .cta { display: block; padding: 12px; border: 1px solid var(--deep); border-radius: 10px; color: var(--deep); font-weight: 600; text-align: center; }
+  .main .cta { background: var(--coral); border-color: var(--coral); color: #fff; }
+  .faq { display: grid; grid-template-columns: 1fr 2fr; gap: 40px; padding: 44px 6vw 70px; border-top: 1px solid var(--line); }
+  .faq h2 { margin: 0; font-size: 30px; letter-spacing: -0.02em; }
+  .faq p { margin: 0 0 6px; font-weight: 600; } .faq div div { padding: 0 0 20px; color: var(--soft); } .faq div div p { color: var(--ink); }
+  @media (max-width: 720px) { nav { display: none; } .plans, .faq { grid-template-columns: 1fr; } .plan.main { order: -1; } .hero { padding-top: 16px; } }
+</style>
+</head>
+<body>
+<header><span class="brand">Tidepool</span><nav><span>Visit</span><span>Animals</span><b>Membership</b><span>Events</span></nav></header>
+<section class="hero"><h1>Come back whenever the tide does.</h1><p>A membership pays for itself on the third visit and helps look after 4,200 animals.</p><div class="toggle"><span>Monthly</span><span class="on">Yearly, two months free</span></div></section>
+<section class="plans">
+  <div class="plan"><h2>Solo</h2><div class="price">€70 <small>a year</small></div><ul><li>Unlimited visits</li><li>Members' mornings</li><li>10% in the café</li></ul><span class="cta">Choose Solo</span></div>
+  <div class="plan main"><h2>Family</h2><div class="price">€140 <small>a year</small></div><ul><li>Two adults, all children under 17</li><li>Feeding tour once a month</li><li>Four guest tickets</li><li>10% in the café and shop</li></ul><span class="cta">Choose Family</span></div>
+  <div class="plan"><h2>Patron</h2><div class="price">€320 <small>a year</small></div><ul><li>Everything in Family</li><li>Evening behind the scenes</li><li>Your name at the reef tank</li></ul><span class="cta">Choose Patron</span></div>
+</section>
+<section class="faq"><h2>Before you join</h2><div><div><p>Can I change plans later?</p>Yes. The difference is charged for the months that are left.</div><div><p>What if I only visit in summer?</p>The monthly plan can be paused for up to six months a year.</div><div><p>Do children need their own card?</p>No, they are on the Family card.</div></div></section>
+<script>document.documentElement.dataset.ran = window.origin;</script>
+</body>
+</html>

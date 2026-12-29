@@ -371,7 +371,6 @@ CONTROL_ROUTES = {
     ): "require_job_control",
     ("POST", "/api/jobs/{job_id}/workspace-recovery/retry"): "require_job_control",
     ("POST", "/api/jobs/{job_id}/upgrade-to-vm"): "require_job_control",
-    ("POST", "/api/vms"): "require_job_control",
     ("DELETE", "/api/jobs/{job_id}/snapshot"): "require_job_control",
     ("PUT", "/api/jobs/{job_id}/snapshot/pin"): "require_job_control",
     ("POST", "/api/jobs/{job_id}/promote"): "require_job_control",

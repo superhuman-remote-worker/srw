@@ -23,9 +23,16 @@ from __future__ import annotations
 import logging
 import os
 import re
-from dataclasses import dataclass
-from typing import Any, Awaitable, Callable, Optional
+from dataclasses import dataclass, field
+from typing import Any, Awaitable, Callable, Mapping, Optional
 
+from shared.request_fields import (
+    REQUEST_FIELDS_KEY,
+    read_request_fields,
+    request_fields_problem,
+    request_fields_route_problem,
+    request_fields_wire,
+)
 from shared.subscription_routing import (
     LEGACY_CODEX_PROXY_ENDPOINT_LABEL,
     RoutingMetadata,
@@ -44,9 +51,9 @@ class UnknownModelError(LookupError):
 
     def __init__(self, model_id: str) -> None:
         super().__init__(
-            f"Unknown model '{model_id}'. Configure it via Admin → Models "
+            f"Unknown model '{model_id}'. Configure it via Settings → Models "
             f"(a catalog row anchored to a system API key or a system endpoint "
-            f"registered under Admin → Providers)."
+            f"registered under Settings → Models → Providers)."
         )
         self.model_id = model_id
 
@@ -67,6 +74,11 @@ class ModelMeta:
     # settings.max_output_tokens before _resolve_max_output_tokens clamps to the
     # context backstop. See knowledge-base/knowledge/features/reasoning_aware_max_output_tokens.md §5.2.
     max_output_tokens: Optional[int] = None
+    # What the images of one request may add up to for this model (stored in
+    # models.params_json like the output cap; 0 = no limit), seeded into the
+    # dispatched ``llm`` block over the family's settings.
+    max_request_image_bytes: Optional[int] = None
+    max_request_images: Optional[int] = None
     reasoning_level: Optional[str] = None
     origin: str = "catalog"
     endpoint_id: Optional[str] = None
@@ -84,6 +96,22 @@ class ModelMeta:
     # catalog id every reference stores). ``None`` sends ``model_id``. The
     # catalog guarantees ``model_id`` is this name plus a same-family suffix.
     served_model_id: Optional[str] = None
+    # The row's own request fields (``params_json.request_fields``,
+    # shared.request_fields) as the row stores them; ``request_fields_wire``
+    # is what dispatch writes next to the model. Not part of the hash: it is
+    # an object.
+    request_fields: Optional[Any] = field(default=None, hash=False)
+    embedding: Optional[dict[str, Any]] = field(default=None, hash=False)
+
+    @property
+    def request_fields_wire(self) -> Optional[str]:
+        """The fields as the one text a config carries, ``None`` for none.
+
+        Raises ``ValueError`` for a stored value that is no JSON object (a row
+        written past the catalog's check): the model must not run without
+        them, at another price.
+        """
+        return request_fields_wire(read_request_fields(self.request_fields))
 
 
 _FACTORY_PROVIDERS = {
@@ -93,6 +121,7 @@ _FACTORY_PROVIDERS = {
     "groq",
     "openrouter",
     "mistral",
+    "cortecs",
     "codex",
 }
 
@@ -298,7 +327,7 @@ def family_of(model_id: str, default: str = "default") -> str:
     formatting, etc.).
 
     The heuristic strips common provider prefixes (``openrouter/``,
-    ``groq/``, ``codex/``, ``openai/``) and pattern-matches against the
+    ``groq/``, ``cortecs/``, ``codex/``, ``openai/``) and pattern-matches against the
     known family names. Deliberately minimal and explicit-loss: returns
     ``default`` on any miss rather than inventing new families.
     """
@@ -308,7 +337,7 @@ def family_of(model_id: str, default: str = "default") -> str:
     if not isinstance(model_id, str):
         return default
     name = model_id.lower()
-    for prefix in ("openrouter/", "groq/", "codex/"):
+    for prefix in ("openrouter/", "groq/", "cortecs/", "codex/"):
         if name.startswith(prefix):
             name = name[len(prefix) :]
             if "/" in name:
@@ -353,6 +382,10 @@ def family_of(model_id: str, default: str = "default") -> str:
     # Only those two tiers: another 6.2 id stays on gpt-6 until it is read.
     if re.match(r"gpt-6\.2-(?:astra|sol)(?:$|[-:])", name):
         return "gpt-6.2"
+    # 6.3 Astra has its own family (6.2's contract plus audio input). Only
+    # that tier: another 6.3 id stays on gpt-6 until its page is read.
+    if re.match(r"gpt-6\.3-astra(?:$|[-:])", name):
+        return "gpt-6.3"
     # GPT-6 (Astra) — a single flagship row today, no tier suffixes. Must sit
     # below the codex checks (which now also cover a future gpt-6 codex
     # variant) so the two resolvers agree; family_matcher.detect_family orders
@@ -463,7 +496,7 @@ def family_of(model_id: str, default: str = "default") -> str:
 
 # Routing prefixes a catalog id may carry ahead of the provider's own name;
 # the agent's LLM factories strip them before sending.
-_ROUTING_PREFIXES = ("openrouter/", "groq/", "mistral/", "codex/")
+_ROUTING_PREFIXES = ("openrouter/", "groq/", "mistral/", "cortecs/", "codex/")
 
 
 def _without_routing_prefix(model_id: str) -> str:
@@ -471,6 +504,52 @@ def _without_routing_prefix(model_id: str) -> str:
         if model_id.lower().startswith(prefix):
             return model_id[len(prefix) :]
     return model_id
+
+
+def with_endpoint(
+    row: Mapping[str, Any], endpoint: Optional[Mapping[str, Any]]
+) -> dict[str, Any]:
+    """``row`` with the ``endpoint_*`` columns the catalog read joins to it."""
+    joined = dict(row)
+    if row.get("provider_kind") == "endpoint":
+        endpoint = endpoint or {}
+        joined.update(
+            endpoint_id=row.get("provider_ref"),
+            endpoint_base_url=endpoint.get("base_url"),
+            endpoint_label=endpoint.get("label"),
+            endpoint_transport_kind=endpoint.get("transport_kind"),
+        )
+    return joined
+
+
+def request_fields_row_problem(
+    row: Mapping[str, Any], endpoint: Optional[Mapping[str, Any]] = None
+) -> Optional[str]:
+    """Why a catalog row can't be saved with its request fields, or ``None``.
+
+    Both writers ask here, Admin → Models and the Helm seed: what the fields
+    name, and whether the client this row runs on sends them
+    (``shared.request_fields``). ``endpoint`` is the row's endpoint, for a row
+    that has one.
+    """
+    params = row.get("params_json")
+    value = params.get(REQUEST_FIELDS_KEY) if isinstance(params, Mapping) else None
+    if value is None or value == {}:
+        return None
+    problem = request_fields_problem(value)
+    if problem is not None:
+        return problem
+    joined = with_endpoint(row, endpoint)
+    return request_fields_route_problem(
+        _catalog_row_to_meta(joined).provider,
+        via_subscription_proxy=bool(joined.get("endpoint_id"))
+        and is_subscription_endpoint(
+            transport_kind=joined.get("endpoint_transport_kind"),
+            label=joined.get("endpoint_label"),
+            base_url=joined.get("endpoint_base_url"),
+        ),
+        capabilities=row.get("capabilities") or (),
+    )
 
 
 def served_model_problem(
@@ -527,6 +606,28 @@ def _params_max_output_tokens(row: dict[str, Any]) -> Optional[int]:
     return ival if ival > 0 else None
 
 
+def _params_image_limit(row: dict[str, Any], key: str) -> Optional[int]:
+    """An image limit from a catalog row's ``params_json``; ``0`` = no limit.
+
+    None for a missing or malformed value (→ the family's value applies).
+    """
+    pj = row.get("params_json")
+    value = pj.get(key) if isinstance(pj, dict) else None
+    if isinstance(value, bool):
+        return None
+    try:
+        limit = int(value)
+    except (TypeError, ValueError):
+        return None
+    return limit if limit >= 0 else None
+
+
+def _params_request_fields(row: dict[str, Any]) -> Optional[Any]:
+    """The row's request fields as stored; ``None`` when it has none."""
+    pj = row.get("params_json")
+    return (pj.get(REQUEST_FIELDS_KEY) or None) if isinstance(pj, dict) else None
+
+
 def _catalog_row_to_meta(row: dict[str, Any]) -> ModelMeta:
     """Build a ModelMeta from a ``models`` catalog row joined to its transport.
 
@@ -542,6 +643,8 @@ def _catalog_row_to_meta(row: dict[str, Any]) -> ModelMeta:
     provider_kind = row["provider_kind"]
     provider_ref = row["provider_ref"]
     capability = row.get("capability") or "chat"
+    params = row.get("params_json")
+    embedding = params.get("embedding") if isinstance(params, dict) else None
     if provider_kind == "endpoint":
         routing = routing_from_params(row.get("params_json"))
         transport_kind = row.get("endpoint_transport_kind")
@@ -565,6 +668,8 @@ def _catalog_row_to_meta(row: dict[str, Any]) -> ModelMeta:
                 routing.subscription_sources,
             ),
             max_output_tokens=_params_max_output_tokens(row),
+            max_request_image_bytes=_params_image_limit(row, "max_request_image_bytes"),
+            max_request_images=_params_image_limit(row, "max_request_images"),
             reasoning_level=row.get("reasoning_level"),
             origin="catalog",
             endpoint_id=str(row["endpoint_id"]) if row.get("endpoint_id") else None,
@@ -574,6 +679,8 @@ def _catalog_row_to_meta(row: dict[str, Any]) -> ModelMeta:
             or protocol_for_factory_provider(provider),
             subscription_sources=routing.subscription_sources,
             served_model_id=row.get("served_model_id") or None,
+            request_fields=_params_request_fields(row),
+            embedding=embedding,
         )
     provider = _factory_provider(provider_ref)
     return ModelMeta(
@@ -587,10 +694,14 @@ def _catalog_row_to_meta(row: dict[str, Any]) -> ModelMeta:
             provider, row.get("context_window"), row["model_id"]
         ),
         max_output_tokens=_params_max_output_tokens(row),
+        max_request_image_bytes=_params_image_limit(row, "max_request_image_bytes"),
+        max_request_images=_params_image_limit(row, "max_request_images"),
         reasoning_level=row.get("reasoning_level"),
         origin="catalog",
         capability=capability,
         served_model_id=row.get("served_model_id") or None,
+        request_fields=_params_request_fields(row),
+        embedding=embedding,
     )
 
 
@@ -601,6 +712,7 @@ _PROVIDER_CLIENT_PROTOCOL = {
     "codex": "openai-responses",
     "openai": "openai-chat",
     "openrouter": "openai-chat",
+    "cortecs": "openai-chat",
     "local": "openai-chat",
 }
 

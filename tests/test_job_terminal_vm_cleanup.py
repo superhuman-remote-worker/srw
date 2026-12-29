@@ -4,7 +4,7 @@ import asyncio
 from contextlib import asynccontextmanager
 import logging
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import ANY, AsyncMock, MagicMock
 
 import pytest
 from fastapi import FastAPI
@@ -815,7 +815,7 @@ async def test_terminal_vm_archive_keeps_reserved_storage_and_attests_charge(
     assert complete.await_args.kwargs["provisioner"] is provisioner
 
 
-def _container_teardown(owner_row, *, entity_type="jobs"):
+def _container_teardown(owner_row):
     """The real ``archive_and_cleanup_workspace`` over a Kubernetes workspace."""
     from orchestrator.services.container_provisioner import (
         WorkspaceTeardownIdentity,
@@ -831,7 +831,6 @@ def _container_teardown(owner_row, *, entity_type="jobs"):
     )
     store = SimpleNamespace(
         get_job=AsyncMock(return_value=owner_row),
-        get_thread=AsyncMock(return_value=owner_row),
     )
     container = SimpleNamespace(
         is_available=True,
@@ -853,7 +852,7 @@ def _container_teardown(owner_row, *, entity_type="jobs"):
         container,
         identity,
         thread_retirement.archive_and_cleanup_workspace(
-            str(owner_row["id"]), entity_type, dependencies=dependencies
+            str(owner_row["id"]), dependencies=dependencies
         ),
     )
 
@@ -890,7 +889,12 @@ async def test_job_end_does_not_capture_a_pod_that_is_not_restored(restore_requi
     if restore_required:
         expected |= {"capture_snapshot": False, "require_snapshot": False}
     else:
-        expected |= {"strict_terminal_snapshot": True, "non_strict_retry": True}
+        expected |= {
+            "strict_terminal_snapshot": True,
+            "non_strict_retry": True,
+            "on_snapshot_captured": ANY,
+            "keep_unsaved": ANY,
+        }
     container.release_workspace.assert_awaited_once_with(
         WorkspaceOwner.job(JOB_ID), **expected
     )
@@ -900,7 +904,8 @@ async def test_job_end_does_not_capture_a_pod_that_is_not_restored(restore_requi
 @pytest.mark.parametrize("status", ["completed", "failed", "cancelled"])
 async def test_job_end_capture_is_strict(status):
     """Every end of a job takes the strict, quiesced capture, with one
-    non-strict second try (the provisioner runs both)."""
+    non-strict second try (the provisioner runs both), and keeps the workspace
+    when both fail."""
     from orchestrator.services.workspace_lifecycle import WorkspaceOwner
 
     job = {
@@ -918,23 +923,6 @@ async def test_job_end_capture_is_strict(status):
         strict=True,
         strict_terminal_snapshot=True,
         non_strict_retry=True,
-    )
-
-
-@pytest.mark.asyncio
-async def test_session_teardown_ignores_the_job_restore_marker():
-    from orchestrator.services.workspace_lifecycle import WorkspaceOwner
-
-    thread = {
-        "id": JOB_ID,
-        "metadata": {"workspace_container": _k8s_workspace(True)},
-    }
-    container, identity, teardown = _container_teardown(thread, entity_type="threads")
-
-    assert await teardown == ["k8s thread workspace released"]
-    container.release_workspace.assert_awaited_once_with(
-        WorkspaceOwner.session(JOB_ID),
-        reclaim_volume=True,
-        teardown_identity=identity,
-        strict=True,
+        on_snapshot_captured=ANY,
+        keep_unsaved=ANY,
     )

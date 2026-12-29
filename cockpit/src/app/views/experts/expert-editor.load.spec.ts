@@ -8,6 +8,8 @@ import {afterEach, beforeAll, beforeEach, describe, expect, it, vi} from 'vitest
 import en from '../../../assets/i18n/en.json';
 import {ApiService} from '../../core/services/api.service';
 import {ModelGroup, ModelService} from '../../core/services/model.service';
+import {AdvancedAccordionComponent} from '../agent-settings/advanced-accordion.component';
+import type {InferenceReset} from '../agent-settings/inference-reset';
 import {DRAFT_TOOL_PREVIEW_DEBOUNCE_MS, ExpertEditorComponent} from './expert-editor.component';
 import {ExpertSkillsEditorComponent} from './expert-skills-editor.component';
 
@@ -49,7 +51,7 @@ function create(data: Record<string, unknown> = {}, models: ModelGroup[] = []) {
     ],
     providers: [
       {provide: ApiService, useValue: api},
-      {provide: ModelService, useValue: {models: signal(models), loaded: signal(true), load: vi.fn()}},
+      {provide: ModelService, useValue: {models: signal(models), loaded: signal(true), load: vi.fn(), reasoningByModel: signal({})}},
       {provide: Router, useValue: router},
       {
         provide: ActivatedRoute,
@@ -630,5 +632,62 @@ describe('ExpertEditorComponent Skills section', () => {
       expect(lastPreviewOverride()!['skills']).toEqual([]);
       expect(editor.toolPreview()).toBe(answer);
     });
+  });
+});
+
+describe('ExpertEditorComponent model change', () => {
+  beforeAll(async () => {
+    await ɵresolveComponentResources(() => Promise.resolve(''));
+  });
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    api.updateExpert.mockReturnValue(of({}));
+  });
+
+  /** A stored worker expert with the real advanced controls in place. */
+  function load(llm: Record<string, unknown>) {
+    api.getExpertSource.mockReturnValue(of(structuredClone({...SOURCE, expert_type: 'worker', config: {llm}})));
+    const editor = create().componentInstance;
+    const advanced = TestBed.runInInjectionContext(() => new AdvancedAccordionComponent());
+    Object.defineProperty(editor, 'advancedGroup', {value: () => advanced});
+    (editor as unknown as {applyPrefill(f: Record<string, unknown>): void}).applyPrefill(editor.rawFragment());
+    const reset = (editor as unknown as {inferenceReset: InferenceReset}).inferenceReset;
+    return {
+      editor, advanced, reset,
+      savedLlm: () => {
+        editor.save();
+        return (api.updateExpert.mock.calls.at(-1)![1].config as Record<string, unknown>)['llm'];
+      },
+    };
+  }
+
+  it("another family: the stored values are saved no more, and the editor says so", () => {
+    const {editor, advanced, reset, savedLlm} = load({model: 'gpt-5.4', temperature: 0.2, top_k: 7, timeout: 30});
+    expect(advanced.temperature()).toBe(0.2);
+    editor.onModelChange('claude-opus-5');
+    expect(advanced.temperature()).toBeNull();
+    expect(reset.notice()).toEqual({count: 2, model: 'claude-opus-5'});
+    expect(savedLlm()).toEqual({model: 'claude-opus-5', timeout: 30});
+  });
+
+  it('Undo saves them with the new model', () => {
+    const {editor, reset, savedLlm} = load({model: 'gpt-5.4', temperature: 0.2, top_k: 7});
+    editor.onModelChange('claude-opus-5');
+    reset.undo();
+    expect(savedLlm()).toEqual({model: 'claude-opus-5', temperature: 0.2, top_k: 7});
+  });
+
+  it('a model of the same family keeps them', () => {
+    const {editor, reset, savedLlm} = load({model: 'gpt-5.4', temperature: 0.2});
+    editor.onModelChange('gpt-5');
+    expect(reset.notice()).toBeNull();
+    expect(savedLlm()).toEqual({model: 'gpt-5', temperature: 0.2});
+  });
+
+  it('going back to the base default takes the stored model out', () => {
+    const {editor, savedLlm} = load({model: 'gpt-5.4', timeout: 30});
+    editor.onModelChange('');
+    expect(savedLlm()).toEqual({timeout: 30});
   });
 });

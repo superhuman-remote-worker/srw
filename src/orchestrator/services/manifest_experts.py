@@ -17,6 +17,7 @@ from uuid import UUID, uuid4
 
 from fastapi import HTTPException
 
+from orchestrator.services.expert_unavailable import ExpertUnavailable
 from orchestrator.services.manifest_approved_images import approved_image_entry
 from orchestrator.services.manifest_store import ManifestStore, decoded
 from shared.manifests import parse_documents, preview_documents
@@ -25,6 +26,7 @@ from shared.runtime.core.srw_manifest_config import (
     SRW_HARNESS_ADAPTER,
     srw_private_config,
 )
+from shared.runtime.live.live_block import is_live
 
 _ANNOTATIONS = {
     "display_name": "srw.io/display-name",
@@ -147,6 +149,68 @@ def refuse_contradicting_extends(
             raise HTTPException(422, message)
 
 
+def refuse_empty_todo_templates(
+    config: Any,
+    *,
+    config_name: str | None,
+    asset_name: str | None = None,
+    layers: Any = (),
+) -> None:
+    """422 when an authored Expert plans in phases on a base whose to-do
+    template lists no to-do (``todos: []``): the job would get the built-in
+    to-dos back. The templates come from ``asset_name``'s folder, else from
+    the base's. Save paths only: a stored Expert keeps running, and the job's
+    log says it.
+    """
+    from shared.runtime.core.loader import (
+        resolve_bundled_config_path,
+        unsupported_todo_template,
+    )
+
+    if not config_name and not asset_name:
+        return  # a role's root brings no templates of its own
+    try:
+        config_path, asset_dir = resolve_bundled_config_path(
+            config_name or "worker_base"
+        )
+        if asset_name:
+            _, asset_dir = resolve_bundled_config_path(asset_name)
+    except ValueError:
+        return  # the base itself is refused by its own check
+    message = unsupported_todo_template(
+        config_path,
+        asset_dir,
+        [config, *(layers if isinstance(layers, list) else ())],
+    )
+    if message:
+        raise HTTPException(422, message)
+
+
+def refuse_unsupported_spec(spec: Any, *, expert_type: str | None = None) -> None:
+    """The write-time rules on an authored Expert manifest spec (an applied
+    document, a Project's inline Expert or a Job's inline Expert). A no-op for
+    another adapter; the private config is read, never merged."""
+    runtime = spec.get("runtime") if isinstance(spec, dict) else None
+    refuse_contradicting_spec_extends(spec, expert_type=expert_type)
+    if not isinstance(runtime, dict) or runtime.get("adapter") != SRW_HARNESS_ADAPTER:
+        return
+    private = runtime.get("config")
+    if isinstance(private, dict):
+        from orchestrator.services.live.voices import refuse_unusable_voice
+
+        refuse_unusable_voice(
+            private.get("config"),
+            private.get("prompts"),
+            layers=private.get("layers", ()),
+        )
+        refuse_empty_todo_templates(
+            private.get("config"),
+            config_name=private.get("config_name"),
+            asset_name=private.get("asset_name"),
+            layers=private.get("layers", ()),
+        )
+
+
 def refuse_contradicting_spec_extends(
     spec: Any, *, expert_type: str | None = None
 ) -> None:
@@ -228,6 +292,9 @@ def expert_manifest(
         private["asset_name"] = row["harness_asset_name"]
     if "harness_config_layers" in row:
         private["layers"] = deepcopy(row["harness_config_layers"])
+    if is_live(private["config"]):
+        # A voice is its live block; it stands on no base expert.
+        private.pop("config_name", None)
     runtime["config"] = private
     srw_private_config(document)
     from shared.runtime.core.workspace_selection import (
@@ -313,7 +380,7 @@ async def bundled_expert_for_execution(db, selector: str) -> dict[str, Any] | No
     )
     if resource is None:
         if catalog_asset:
-            raise HTTPException(
+            raise ExpertUnavailable(
                 409, "The selected bundled Expert is retired or unavailable."
             )
         return None
@@ -619,11 +686,16 @@ async def seed_bundled_expert_manifests(
 ) -> dict[str, int]:
     """Insert missing shipped manifests; an existing catalog revision stays owned.
 
-    Upgrades are reviewable manifest updates. Restarting the server must never
-    silently overwrite an operator's changes to a previously imported resource.
+    Exact shipped content can receive a once-only repair as a new revision.
+    Restarting never overwrites an operator's changes to an imported resource.
     """
     added = 0
     preserved = 0
+    from orchestrator.services.bundled_expert_upgrades import (
+        CENTURION_UPGRADES,
+        upgrade_bundled_expert,
+    )
+
     async with db.transaction_scope():
         store = ManifestStore(db)
         await store.lock_catalog()
@@ -635,6 +707,10 @@ async def seed_bundled_expert_manifests(
                     document["spec"]["runtime"]["image"] = image
                 await store.lock_identity(document)
                 metadata = document["metadata"]
+                for version in CENTURION_UPGRADES:
+                    await upgrade_bundled_expert(
+                        db, store, config_dir, document, version=version
+                    )
                 if await store.by_name("Expert", metadata["scope"], metadata["name"]):
                     preserved += 1
                     continue

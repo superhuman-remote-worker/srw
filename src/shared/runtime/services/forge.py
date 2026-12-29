@@ -8,10 +8,16 @@ A per-repository token is the universal credential here — every forge
 supports one, unlike GitHub Apps which are GitHub-only.
 """
 
+import asyncio
+import base64
+import binascii
+import codecs
+import hashlib
+import io
 import json
 import logging
 import os
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
 from dataclasses import dataclass, field
 from typing import Any, Optional
 from urllib.parse import quote, urlparse
@@ -161,14 +167,213 @@ class ForgeRepo:
         validate_forge_name(self.repo)
 
 
-class GitHubClient:
-    """KB-sized GitHub API client with the native Gitea client's call shape.
+def git_blob_sha(data: bytes) -> str:
+    """The object id Git gives these bytes as a blob."""
+    digest = hashlib.sha1(b"blob %d\0" % len(data), usedforsecurity=False)
+    digest.update(data)
+    return digest.hexdigest()
 
-    The KB writer commits exactly one note at a time, so GitHub's single-file
-    Contents API is sufficient. Multi-file writes are rejected explicitly:
-    implementing those atomically would require the Git Data API and is a
-    separate design decision.
+
+@dataclass(frozen=True)
+class BlobRead:
+    """Only return bytes that match the blob in the caller's tree."""
+
+    status: str
+    data: bytes = field(default=b"", repr=False)
+    size: int | None = None
+
+    @classmethod
+    def verified(cls, data: bytes, version: str) -> "BlobRead":
+        if git_blob_sha(data) != version:
+            return cls("unreadable")
+        return cls("found", data=data, size=len(data))
+
+    @classmethod
+    async def from_response(
+        cls, response: httpx.Response, version: str, max_bytes: int
+    ) -> "BlobRead":
+        if response.status_code == 404:
+            return cls("missing")
+        if response.status_code != 200:
+            return cls("unavailable")
+        # A decompressor can expand a single block past the entire limit.
+        if response.headers.get("content-encoding", "identity").lower() != "identity":
+            return cls("unavailable")
+        try:
+            size = int(response.headers["content-length"])
+        except (KeyError, ValueError):
+            size = None
+        if size is not None and size > max_bytes:
+            return cls("too_large", size=size)
+        with io.BytesIO() as data:
+            async for chunk in response.aiter_bytes():
+                if data.tell() + len(chunk) > max_bytes:
+                    return cls("too_large")
+                data.write(chunk)
+            return await asyncio.to_thread(cls.verified, data.getvalue(), version)
+
+
+@dataclass(frozen=True)
+class FileRead:
+    """Distinguish a missing file from a silent forge or unreadable text."""
+
+    status: str
+    text: str = ""
+    blob_sha: Optional[str] = None
+    last_commit_sha: Optional[str] = None
+
+    @classmethod
+    def from_response(cls, response: httpx.Response) -> "FileRead":
+        if response.status_code == 404:
+            return cls("missing")
+        if response.status_code != 200:
+            return cls("unavailable")
+        try:
+            body = response.json()
+        except ValueError:
+            return cls("unavailable")
+        if not isinstance(body, dict) or body.get("type") != "file":
+            return cls("unreadable")
+        blob_sha = str(body.get("sha") or "") or None
+        last_commit = str(body.get("last_commit_sha") or "") or None
+        encoded = body.get("content")
+        if (
+            body.get("encoding") != "base64"
+            or not isinstance(encoded, str)
+            # Large files can come back with only their size.
+            or (not encoded and body.get("size"))
+        ):
+            return cls("unreadable", blob_sha=blob_sha, last_commit_sha=last_commit)
+        try:
+            data = base64.b64decode(encoded)
+            # Contents can follow a symlink while reporting the link's id.
+            if git_blob_sha(data) != blob_sha:
+                return cls("unreadable", blob_sha=blob_sha, last_commit_sha=last_commit)
+            text = data.decode("utf-8")
+        except (binascii.Error, UnicodeDecodeError):
+            return cls("unreadable", blob_sha=blob_sha, last_commit_sha=last_commit)
+        return cls("found", text=text, blob_sha=blob_sha, last_commit_sha=last_commit)
+
+
+def commit_page(
+    commits: list[dict], *, path: str | None, files: bool = False
+) -> list[dict]:
+    """The fields both forges give us, without overlapping path pages."""
+    if not isinstance(commits, list):
+        raise ValueError("Expected a list of commits")
+    page = []
+    for item in commits[:50] if path else commits:
+        commit = item["commit"]
+        author = commit.get("author") or {}
+        entry = {
+            "sha": item["sha"],
+            "parents": [parent["sha"] for parent in item.get("parents") or []],
+            "message": commit.get("message", ""),
+            "author": author.get("name", ""),
+            "date": author.get("date", ""),
+        }
+        if path or files:
+            entry["committed_at"] = (commit.get("committer") or {}).get("date", "")
+        if files:
+            entry["files"] = [f["filename"] for f in item.get("files") or []]
+        page.append(entry)
+    return page
+
+
+@dataclass(frozen=True)
+class FilesCommit:
+    """The outcome of one commit of one or more files.
+
+    ``committed`` (with the forge's commit id), ``refused`` (a version is not
+    the current one any more, or a new file exists already; nothing landed),
+    ``unknown`` (a 5xx: it may or may not have landed, so the caller reads
+    again) or ``unanswered`` (a timeout or a broken connection: it may even
+    land later).
     """
+
+    status: str
+    commit_sha: Optional[str] = None
+    detail: str = ""
+
+
+def file_content(file: Mapping[str, Any]) -> bytes | str:
+    """Raw bytes for streaming, or base64 supplied by a caller."""
+    return file["content"] if "content" in file else file["content_b64"]
+
+
+def _text_blocks(data: bytes) -> Iterator[str]:
+    """GitHub tree entries carry UTF-8 text. A character can span two blocks."""
+    decoder = codecs.getincrementaldecoder("utf-8")()
+    for start in range(0, len(data), 8192):
+        yield decoder.decode(data[start : start + 8192])
+    yield decoder.decode(b"", final=True)
+
+
+async def stream_file_json(body: dict, *, inline: bool = False) -> AsyncIterator[bytes]:
+    """Encode one block at a time. Only the last block may have base64 padding."""
+    fields = body.copy()
+    if "files" in fields or "tree" in fields:
+        name = "files" if "files" in fields else "tree"
+        files = fields.pop(name)
+        yield json.dumps(fields)[:-1].encode() + b',"' + name.encode() + b'":['
+        for index, file in enumerate(files):
+            if index:
+                yield b","
+            async for block in stream_file_json(file, inline=name == "tree"):
+                yield block
+        yield b"]}"
+        return
+
+    content = fields.pop("content", None)
+    if content is None:
+        yield json.dumps(fields).encode()
+        return
+    yield json.dumps(fields)[:-1].encode() + b',"content":"'
+    if inline:
+        for text in _text_blocks(content):
+            yield json.dumps(text)[1:-1].encode()
+    elif isinstance(content, bytes):
+        data = memoryview(content)
+        block_size = 48 * 1024
+        for start in range(0, len(data), block_size):
+            block = data[start : start + block_size]
+            if len(data) <= block_size:
+                yield base64.b64encode(block)
+            else:
+                yield await asyncio.to_thread(base64.b64encode, block)
+    else:
+        block_size = 64 * 1024
+        for start in range(0, len(content), block_size):
+            block = content[start : start + block_size]
+            yield json.dumps(block)[1:-1].encode()
+    yield b'"}'
+
+
+_INLINE_BYTES = 1024 * 1024
+
+
+def _inline_text(encoded: str | bytes) -> bytes | None:
+    """Only decode files small enough to go in GitHub's tree."""
+    if len(encoded) > 4 * ((_INLINE_BYTES + 2) // 3):
+        return None
+    data = (
+        encoded
+        if isinstance(encoded, bytes)
+        else base64.b64decode(encoded, validate=True)
+    )
+    if len(data) > _INLINE_BYTES:
+        return None
+    if not data.isascii():
+        try:
+            for _ in _text_blocks(data):
+                pass
+        except UnicodeDecodeError:
+            return None
+    return data
+
+
+class GitHubClient:
+    """Keep the KB writer's calls the same on GitHub and Gitea."""
 
     def __init__(self, target: ForgeRepo) -> None:
         if target.forge != "github":
@@ -210,8 +415,8 @@ class GitHubClient:
             return None
         return "/".join(quote(part, safe="") for part in candidate.split("/"))
 
-    async def list_tree(self, repo_name: str, ref: str) -> list[dict[str, str]] | None:
-        """Return GitHub's recursive tree normalized to path/type/sha."""
+    async def list_tree(self, repo_name: str, ref: str) -> list[dict[str, Any]] | None:
+        """Keep the mode and blob size from GitHub's recursive tree."""
         if not self._matches_repo(repo_name):
             return None
         safe_ref = self._ref_segment(ref)
@@ -247,6 +452,7 @@ class GitHubClient:
                     "path": str(entry["path"]),
                     "type": str(entry["type"]),
                     "sha": str(entry["sha"]),
+                    **{key: entry[key] for key in ("size", "mode") if key in entry},
                 }
                 for entry in entries
                 if isinstance(entry, dict)
@@ -330,6 +536,248 @@ class GitHubClient:
             return True
         logger.warning("GitHub KB write failed (HTTP %s)", response.status_code)
         return False
+
+    async def commit_files(
+        self, repo_name: str, branch: str, files: list[dict], message: str
+    ) -> FilesCommit:
+        """Contents handles one file. Several need one fast-forward of the branch."""
+        if not self._matches_repo(repo_name) or not files:
+            return FilesCommit("refused", detail="missing files or wrong repository")
+        if len(files) > 1 or "blob" in files[0]:
+            return await self._commit_tree(repo_name, branch, files, message)
+        (file,) = files
+        path = self._content_path(str(file["path"]))
+        if path is None:
+            return FilesCommit("refused", detail="unusable path")
+        body = {"message": message, "branch": branch}
+        if file.get("sha"):
+            body["sha"] = file["sha"]
+        if file["operation"] != "delete":
+            body["content"] = file_content(file)
+        try:
+            async with httpx.AsyncClient(timeout=30.0, transport=_transport) as client:
+                response = await client.request(
+                    "DELETE" if file["operation"] == "delete" else "PUT",
+                    f"{self._repo_api()}/contents/{path}",
+                    headers={**self._headers(), "Content-Type": "application/json"},
+                    content=stream_file_json(body),
+                )
+            answer = response.json()
+        except (httpx.HTTPError, ValueError) as exc:
+            return FilesCommit("unanswered", detail=type(exc).__name__)
+        if response.status_code in (200, 201):
+            commit = answer.get("commit") if isinstance(answer, dict) else None
+            return FilesCommit("committed", commit_sha=(commit or {}).get("sha"))
+        # 409: the version moved. 422: a create over an existing file.
+        refused = response.status_code in (404, 409, 422)
+        return FilesCommit(
+            "refused" if refused else "unknown",
+            detail=f"status {response.status_code}",
+        )
+
+    async def _commit_tree(
+        self, repo: str, branch: str, files: list[dict], message: str
+    ) -> FilesCommit:
+        ref = self._ref_segment(branch)
+        paths = {f.get("path") for f in files}
+        if (
+            not ref
+            or len(paths) != len(files)
+            or not all(map(self._content_path, paths))
+        ):
+            return FilesCommit("refused", detail="invalid branch or paths")
+        head = await self.get_branch_head_sha(repo, branch)
+        if not head or not self._ref_segment(head):
+            return FilesCommit("unknown", detail="cannot read head")
+        git = f"{self._repo_api()}/git"
+        updating = False
+        try:
+            async with httpx.AsyncClient(
+                headers=self._headers(), timeout=30.0, transport=_transport
+            ) as client:
+                response = await client.get(
+                    f"{git}/trees/{_encode_ref(head)}", params={"recursive": "1"}
+                )
+                response.raise_for_status()
+                base = response.json()
+                if base.get("truncated") or not base["sha"]:
+                    return FilesCommit("unknown", detail="incomplete tree")
+                entries = {item["path"]: item for item in base["tree"]}
+                changes = []
+                uploads = []
+                for file in files:
+                    path, operation = file["path"], file["operation"]
+                    old = entries.get(path)
+                    if operation == "create":
+                        if old is not None or file.get("sha"):
+                            return FilesCommit("refused", detail="path exists")
+                    elif (
+                        operation not in ("update", "delete")
+                        or not old
+                        or old["type"] != "blob"
+                        or not file.get("sha")
+                        or old["sha"] != file["sha"]
+                    ):
+                        return FilesCommit("refused", detail="version changed")
+                    entry = {
+                        "path": path,
+                        "type": "blob",
+                        "mode": old["mode"] if old else "100644",
+                    }
+                    if operation == "delete":
+                        entry["sha"] = None
+                    elif "blob" in file:
+                        if not isinstance(file["blob"], str) or not file["blob"]:
+                            return FilesCommit("refused", detail="missing blob id")
+                        entry["sha"] = file["blob"]
+                    else:
+                        content = file_content(file)
+                        text = _inline_text(content)
+                        if text is None:
+                            uploads.append((entry, content))
+                        else:
+                            entry["content"] = text
+                    changes.append(entry)
+                for entry, content in uploads:
+                    response = await client.post(
+                        f"{git}/blobs",
+                        headers={"Content-Type": "application/json"},
+                        content=stream_file_json(
+                            {"encoding": "base64", "content": content}
+                        ),
+                    )
+                    response.raise_for_status()
+                    blob = response.json()["sha"]
+                    if not isinstance(blob, str) or not blob:
+                        return FilesCommit("unknown", detail="missing blob id")
+                    entry["sha"] = blob
+                response = await client.post(
+                    f"{git}/trees",
+                    headers={"Content-Type": "application/json"},
+                    content=stream_file_json(
+                        {"base_tree": base["sha"], "tree": changes}
+                    ),
+                )
+                response.raise_for_status()
+                tree = response.json()["sha"]
+                response = await client.post(
+                    f"{git}/commits",
+                    json={"message": message, "parents": [head], "tree": tree},
+                )
+                response.raise_for_status()
+                commit = response.json()["sha"]
+                if not commit:
+                    return FilesCommit("unknown", detail="missing commit id")
+                updating = True
+                response = await client.patch(
+                    f"{git}/refs/heads/{ref}", json={"sha": commit, "force": False}
+                )
+                if response.status_code == 200:
+                    return FilesCommit("committed", commit_sha=commit)
+                status = (
+                    "refused" if response.status_code in (404, 409, 422) else "unknown"
+                )
+                return FilesCommit(status, detail=f"status {response.status_code}")
+        except (
+            httpx.HTTPError,
+            KeyError,
+            TypeError,
+            ValueError,
+            AttributeError,
+        ) as exc:
+            return FilesCommit(
+                "unanswered" if updating else "unknown", detail=type(exc).__name__
+            )
+
+    async def get_commits(
+        self,
+        repo_name: str,
+        sha: str = "main",
+        page: int = 1,
+        limit: int = 20,
+        path: str | None = None,
+        files: bool = False,
+    ) -> list[dict] | None:
+        """The branch's commits, newest first, as ``GiteaClient.get_commits``."""
+        # GitHub's list has no changed files. The index falls back to the
+        # header date when the forge cannot give it that list.
+        if files or not self._matches_repo(repo_name):
+            return None
+        try:
+            async with httpx.AsyncClient(timeout=30.0, transport=_transport) as client:
+                response = await client.get(
+                    f"{self._repo_api()}/commits",
+                    params={
+                        "sha": sha,
+                        "page": page,
+                        "per_page": min(limit, 50) if path else limit,
+                        **({"path": path} if path else {}),
+                    },
+                    headers=self._headers(),
+                )
+            if response.status_code != 200:
+                return None
+            return commit_page(response.json(), path=path)
+        except (
+            httpx.HTTPError,
+            ValueError,
+            KeyError,
+            TypeError,
+            AttributeError,
+        ) as exc:
+            logger.warning("GitHub KB commit list failed: %s", exc)
+            return None
+
+    async def read_blob(
+        self, repo_name: str, path: str, *, ref: str, version: str, max_bytes: int
+    ) -> BlobRead:
+        """GitHub serves the tree's blob directly, even for large files."""
+        blob = self._ref_segment(version)
+        if (
+            not self._matches_repo(repo_name)
+            or not self._content_path(path)
+            or not blob
+        ):
+            return BlobRead("unavailable")
+        try:
+            async with httpx.AsyncClient(timeout=30.0, transport=_transport) as client:
+                async with client.stream(
+                    "GET",
+                    f"{self._repo_api()}/git/blobs/{blob}",
+                    headers={
+                        **self._headers(),
+                        "Accept": "application/vnd.github.raw+json",
+                        "Accept-Encoding": "identity",
+                    },
+                ) as response:
+                    return await BlobRead.from_response(response, version, max_bytes)
+        except httpx.HTTPError:
+            return BlobRead("unavailable")
+
+    async def read_text_file(
+        self,
+        repo_name: str,
+        path: str,
+        *,
+        ref: str | None = None,
+        timeout: float = 10.0,
+    ) -> FileRead:
+        """Read a single file at a branch or commit without fetching the archive."""
+        safe_path = self._content_path(path)
+        if not self._matches_repo(repo_name) or safe_path is None:
+            return FileRead("unavailable")
+        try:
+            async with httpx.AsyncClient(
+                timeout=timeout, transport=_transport
+            ) as client:
+                response = await client.get(
+                    f"{self._repo_api()}/contents/{safe_path}",
+                    params={"ref": ref} if ref else None,
+                    headers=self._headers(),
+                )
+        except httpx.HTTPError:
+            return FileRead("unavailable")
+        return FileRead.from_response(response)
 
     async def delete_path(
         self,
@@ -427,6 +875,24 @@ class GitHubClient:
         except (TypeError, ValueError, AttributeError):
             logger.warning("GitHub KB branch response was malformed")
             return None
+
+    async def commit_exists(self, repo_name: str, sha: str) -> bool | None:
+        """Whether a commit is in the repository; None without an answer."""
+        if not self._matches_repo(repo_name):
+            return None
+        safe_ref = self._ref_segment(sha)
+        if safe_ref is None:
+            return None
+        try:
+            async with httpx.AsyncClient(timeout=30.0, transport=_transport) as client:
+                response = await client.get(
+                    f"{self._repo_api()}/git/commits/{safe_ref}",
+                    headers=self._headers(),
+                )
+        except httpx.HTTPError as exc:
+            logger.warning("GitHub KB commit request failed: %s", exc)
+            return None
+        return {200: True, 404: False, 422: False}.get(response.status_code)
 
     async def download_repo_archive(
         self, repo_name: str, ref: str, dest_path: str
@@ -542,10 +1008,24 @@ def _gitlab_project_path(owner: str, repo: str) -> str:
     return quote(f"{owner}/{repo}", safe="")
 
 
+#: GitLab and Gitea have no draft field: a title with this prefix is a draft.
+_DRAFT_TITLE_PREFIX = {"gitlab": "Draft: ", "gitea": "WIP: "}
+
+
 def _request_for(
-    target: ForgeRepo, *, title: str, head: str, base: str, body: str
+    target: ForgeRepo,
+    *,
+    title: str,
+    head: str,
+    base: str,
+    body: str,
+    draft: bool = False,
 ) -> tuple[str, dict, dict]:
     """Return ``(url, headers, json_body)`` for this forge's PR endpoint."""
+    prefix = _DRAFT_TITLE_PREFIX.get(target.forge, "")
+    if draft and not title.lower().startswith(prefix.lower()):
+        title = f"{prefix}{title}"
+
     if target.forge == "gitlab":
         url = (
             f"{target.api_base}/projects/"
@@ -567,6 +1047,8 @@ def _request_for(
         "Accept": "application/json",
     }
     payload = {"title": title, "head": head, "base": base, "body": body}
+    if draft and target.forge == "github":
+        payload["draft"] = True
     return url, headers, payload
 
 
@@ -689,14 +1171,20 @@ async def get_pull_request_status(target: ForgeRepo, number: int) -> dict:
 
 
 async def open_pull_request(
-    target: ForgeRepo, *, title: str, head: str, base: str, body: str = ""
+    target: ForgeRepo,
+    *,
+    title: str,
+    head: str,
+    base: str,
+    body: str = "",
+    draft: bool = False,
 ) -> dict:
     """Open a pull/merge request. Returns ``{"number": int, "url": str}``."""
     if target.forge not in SUPPORTED_FORGES:
         raise ForgeError(f"Unsupported forge {target.forge!r}")
 
     url, headers, payload = _request_for(
-        target, title=title, head=head, base=base, body=body
+        target, title=title, head=head, base=base, body=body, draft=draft
     )
 
     try:

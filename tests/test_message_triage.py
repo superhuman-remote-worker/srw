@@ -9,7 +9,7 @@ env-var legacy fallback was removed once all call sites started passing
 from __future__ import annotations
 
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
@@ -27,6 +27,7 @@ class TestResolveFromDB:
     @pytest.mark.asyncio
     async def test_returns_none_when_no_default_model(self):
         db = SimpleNamespace(
+            transaction_scope=MagicMock(),
             get_default_llm_model=AsyncMock(return_value=None),
             get_system_api_key=AsyncMock(return_value=None),
         )
@@ -35,6 +36,7 @@ class TestResolveFromDB:
     @pytest.mark.asyncio
     async def test_returns_none_when_no_api_key(self):
         db = SimpleNamespace(
+            transaction_scope=MagicMock(),
             get_default_llm_model=AsyncMock(return_value="gpt-4o"),
             get_system_api_key=AsyncMock(return_value=None),
         )
@@ -43,6 +45,7 @@ class TestResolveFromDB:
     @pytest.mark.asyncio
     async def test_uses_catalog_base_url_when_resolved(self):
         db = SimpleNamespace(
+            transaction_scope=MagicMock(),
             get_default_llm_model=AsyncMock(
                 return_value="RedHatAI/gemma-4-31B-it-FP8-Dynamic"
             ),
@@ -60,9 +63,13 @@ class TestResolveFromDB:
                 return_value={"base_url": "http://vllm.svc/v1"}
             ),
         )
-        model, base_url, api_key, tls_pin = await message_triage._resolve_triage_config(
-            db
-        )
+        (
+            model,
+            base_url,
+            api_key,
+            tls_pin,
+            _,
+        ) = await message_triage._resolve_triage_config(db)
         assert base_url == "http://vllm.svc/v1"
         assert api_key == "sk-sys"
         assert tls_pin is None
@@ -71,14 +78,19 @@ class TestResolveFromDB:
     @pytest.mark.asyncio
     async def test_falls_back_to_openai_when_registry_misses(self):
         db = SimpleNamespace(
+            transaction_scope=MagicMock(),
             get_default_llm_model=AsyncMock(return_value="gpt-4o"),
             get_system_api_key=AsyncMock(return_value="sk-sys"),
             list_models=AsyncMock(return_value=[]),
             get_system_llm_endpoint=AsyncMock(return_value=None),
         )
-        model, base_url, api_key, tls_pin = await message_triage._resolve_triage_config(
-            db
-        )
+        (
+            model,
+            base_url,
+            api_key,
+            tls_pin,
+            _,
+        ) = await message_triage._resolve_triage_config(db)
         assert model == "gpt-4o"
         assert base_url == "https://api.openai.com/v1"
         assert api_key == "sk-sys"
@@ -94,6 +106,7 @@ class TestResolveFromDB:
             return "key"
 
         db = SimpleNamespace(
+            transaction_scope=MagicMock(),
             get_default_llm_model=AsyncMock(return_value="claude-opus-4-6"),
             get_system_api_key=AsyncMock(side_effect=capture),
             list_models=AsyncMock(return_value=[]),

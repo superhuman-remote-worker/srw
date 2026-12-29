@@ -18,6 +18,7 @@ from orchestrator.database.container_startup_stage import (
 from orchestrator.services.container_provisioner import (
     WORKSPACE_CREATION_RESERVATION_ANNOTATION,
 )
+from orchestrator.services.job_final_save import final_save_from_context
 
 
 db = fixtures.db
@@ -60,14 +61,8 @@ def _exit_before_first_ready(pod, *, exit_code=17, reason="Error", phase="Failed
     return scheduled_at
 
 
-@pytest.mark.asyncio
-async def test_cancelled_started_job_hands_off_then_cleans_exact_runtime(
-    db, monkeypatch
-):
-    job, owner, cluster, provider, runtime_uid = await fixtures._interrupted_pull(
-        db, monkeypatch
-    )
-    pod = cluster.objects["pod"]
+def _runs(pod):
+    """The Pod's container runs and is ready."""
     pod.status.phase = "Running"
     (container,) = pod.status.container_statuses
     container.ready = True
@@ -78,6 +73,31 @@ async def test_cancelled_started_job_hands_off_then_cleans_exact_runtime(
         running=SimpleNamespace(started_at=datetime.now(timezone.utc)),
         terminated=None,
     )
+
+
+def _containers_stop_with_their_pod(monkeypatch, cluster):
+    """Model only kubelet termination of a deleted Pod."""
+    delete_pod = cluster.delete_namespaced_pod
+
+    def terminate_pod(**kwargs):
+        delete_pod(**kwargs)
+        if "pod" in cluster.objects:
+            status = cluster.objects["pod"].status.container_statuses[0]
+            status.ready = False
+            status.started = False
+
+    monkeypatch.setattr(cluster, "delete_namespaced_pod", terminate_pod)
+
+
+@pytest.mark.asyncio
+async def test_cancelled_started_job_hands_off_then_cleans_exact_runtime(
+    db, monkeypatch
+):
+    job, owner, cluster, provider, runtime_uid = await fixtures._interrupted_pull(
+        db, monkeypatch
+    )
+    pod = cluster.objects["pod"]
+    _runs(pod)
 
     # The real terminal-owner trigger revokes the creator and admits exactly
     # one prepared reclaim intent for the same immutable Pod UID.
@@ -116,16 +136,7 @@ async def test_cancelled_started_job_hands_off_then_cleans_exact_runtime(
 
     # Model only kubelet termination. The production cleanup records process
     # zero and releases the finalizer after seeing all containers stopped.
-    delete_pod = cluster.delete_namespaced_pod
-
-    def terminate_pod(**kwargs):
-        delete_pod(**kwargs)
-        if "pod" in cluster.objects:
-            status = cluster.objects["pod"].status.container_statuses[0]
-            status.ready = False
-            status.started = False
-
-    monkeypatch.setattr(cluster, "delete_namespaced_pod", terminate_pod)
+    _containers_stop_with_their_pod(monkeypatch, cluster)
     assert await provider.reconcile_pending_workspace_cleanup_intents(limit=25) == {
         "settled": 1,
         "superseded": 0,
@@ -444,16 +455,7 @@ async def test_cancelled_started_v1_ssh_attention_hands_off_and_cleans_exact_run
     assert intent_after == intent_before
     assert cluster.pod_deletes == 0
 
-    delete_pod = cluster.delete_namespaced_pod
-
-    def terminate_pod(**kwargs):
-        delete_pod(**kwargs)
-        if "pod" in cluster.objects:
-            status = cluster.objects["pod"].status.container_statuses[0]
-            status.ready = False
-            status.started = False
-
-    monkeypatch.setattr(cluster, "delete_namespaced_pod", terminate_pod)
+    _containers_stop_with_their_pod(monkeypatch, cluster)
     assert await provider.reconcile_pending_workspace_cleanup_intents(limit=25) == {
         "settled": 1,
         "superseded": 0,
@@ -479,6 +481,49 @@ async def test_cancelled_started_v1_ssh_attention_hands_off_and_cleans_exact_run
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("container", ["running", "exited"])
+async def test_a_cancelled_start_on_a_kept_volume_ends_and_leaves_the_volume(
+    db, monkeypatch, container
+):
+    """An earlier start made the volume. Only this start ends: the volume holds
+    the files of an earlier run, so it stays, and its save is due."""
+    job, owner, cluster, provider, _runtime_uid = await fixtures._interrupted_pull(
+        db, monkeypatch, kept_volume=True
+    )
+    provider._snapshot_service = SimpleNamespace(is_available=True)
+    kept = cluster.objects["pvc"].metadata.uid
+    pod = cluster.objects["pod"]
+    if container == "exited":
+        _exit_before_first_ready(pod)
+    else:
+        _runs(pod)
+    assert await db.cancel_job(str(job))
+
+    cancellation = await provider.request_workspace_creation_cancellation(
+        owner, target_disposition="deleted", reclaim_shared_resources=True
+    )
+    assert cancellation["reconciliation_outcome"] == "handed_off"
+    assert await fixtures._open_authority(db, job) == {"reservations": 0, "intents": 1}
+    assert cluster.pod_deletes == 0
+    assert set(cluster.objects) == {"pvc", "service", "pod"}
+
+    _containers_stop_with_their_pod(monkeypatch, cluster)
+    assert await provider.reconcile_pending_workspace_cleanup_intents(limit=25) == {
+        "settled": 1,
+        "superseded": 0,
+        "retryable": 0,
+    }
+    assert await fixtures._open_authority(db, job) == {"reservations": 0, "intents": 0}
+    assert set(cluster.objects) == {"pvc"}
+    assert cluster.objects["pvc"].metadata.uid == kept
+    assert cluster.objects["pvc"].metadata.deletion_timestamp is None
+    save = final_save_from_context(
+        await db.fetchval("SELECT context FROM jobs WHERE id=$1", job)
+    )
+    assert (save.state, save.pvc_uid) == ("due", kept)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "unsafe",
     [
@@ -487,24 +532,16 @@ async def test_cancelled_started_v1_ssh_attention_hands_off_and_cleans_exact_run
         "wrong-owner",
         "missing-finalizer",
         "unreadable-statuses",
-        "kept-volume",
+        "replaced-volume",
         "claimed-intent",
     ],
 )
 async def test_started_job_reuse_refuses_unsafe_authority(db, monkeypatch, unsafe):
     job, owner, cluster, provider, _runtime_uid = await fixtures._interrupted_pull(
-        db, monkeypatch, kept_volume=unsafe == "kept-volume"
+        db, monkeypatch
     )
     pod = cluster.objects["pod"]
-    pod.status.phase = "Running"
-    (container,) = pod.status.container_statuses
-    container.ready = True
-    container.started = True
-    container.state = SimpleNamespace(
-        waiting=None,
-        running=SimpleNamespace(started_at=datetime.now(timezone.utc)),
-        terminated=None,
-    )
+    _runs(pod)
     assert await db.cancel_job(str(job))
 
     if unsafe == "replaced-pod":
@@ -519,6 +556,8 @@ async def test_started_job_reuse_refuses_unsafe_authority(db, monkeypatch, unsaf
         pod.metadata.finalizers = []
     elif unsafe == "unreadable-statuses":
         pod.status.container_statuses = object()
+    elif unsafe == "replaced-volume":
+        cluster.objects["pvc"].metadata.uid = str(uuid4())
     elif unsafe == "claimed-intent":
         intent_id = await db.fetchval(
             "SELECT id FROM managed_repository_workspace_cleanup_intents "
@@ -550,7 +589,7 @@ async def test_started_job_reuse_refuses_unsafe_authority(db, monkeypatch, unsaf
         "missing-status",
         "unknown-status",
         "still-running",
-        "kept-volume",
+        "replaced-volume",
         "replaced-pod",
         "wrong-annotation",
         "wrong-owner",
@@ -560,7 +599,7 @@ async def test_started_job_reuse_refuses_unsafe_authority(db, monkeypatch, unsaf
 )
 async def test_cancelled_exit17_reuse_refuses_unsafe_authority(db, monkeypatch, unsafe):
     job, owner, cluster, provider, _runtime_uid = await fixtures._interrupted_pull(
-        db, monkeypatch, kept_volume=unsafe == "kept-volume"
+        db, monkeypatch
     )
     pod = cluster.objects["pod"]
     _exit_before_first_ready(pod)
@@ -586,6 +625,8 @@ async def test_cancelled_exit17_reuse_refuses_unsafe_authority(db, monkeypatch, 
         pod.metadata.labels[owner.label_key] = str(uuid4())
     elif unsafe == "missing-finalizer":
         pod.metadata.finalizers = []
+    elif unsafe == "replaced-volume":
+        cluster.objects["pvc"].metadata.uid = str(uuid4())
     elif unsafe == "claimed-intent":
         intent_id = await db.fetchval(
             "SELECT id FROM managed_repository_workspace_cleanup_intents "

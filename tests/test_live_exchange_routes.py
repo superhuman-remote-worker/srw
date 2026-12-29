@@ -22,6 +22,7 @@ from fastapi.testclient import TestClient
 
 from orchestrator.application import connectors as connectors_composition
 from orchestrator.services import connector_lease_exchange as lease_exchange
+from orchestrator.services.connector_drivers import builtin_connector_drivers
 from orchestrator.services.connector_bind_time_launch import RESULT_PATH
 from orchestrator.services.connector_lease_exchange import (
     EXCHANGE_PATH,
@@ -394,6 +395,7 @@ def _exchange(session: dict | None = None, **db_over: Any):
         transition=AsyncMock(),
         write_events=AsyncMock(return_value=2),
         lease=AsyncMock(),
+        job_over=AsyncMock(),
         adoptable=AsyncMock(return_value=[]),
     )
     return exchange
@@ -516,9 +518,11 @@ class TestLiveSessionsOfThePod:
         exchange = _exchange(_session())
         until = datetime(2026, 10, 13, 9, 0, tzinfo=timezone.utc)
         exchange.sessions.lease.return_value = (True, until)
+        exchange.sessions.job_over.return_value = False
         outcome = await exchange.lease(POD, SESSION, LeaseBody())
         assert outcome == LiveOutcome(
-            200, {"owned": True, "lease_until": until.isoformat()}
+            200,
+            {"owned": True, "lease_until": until.isoformat(), "job_over": False},
         )
         exchange.sessions.lease.assert_awaited_once_with(
             SESSION, POD.identity_id, release=False
@@ -935,7 +939,8 @@ class TestIntrospectNamesTheExecution:
     async def test_a_jobs_lease_carries_its_job_id(self):
         job_id = uuid4()
         exchange = ConnectorLeaseExchange(
-            store=_IntrospectStore(_lease_row(lease_job_id=job_id)), drivers=None
+            store=_IntrospectStore(_lease_row(lease_job_id=job_id)),
+            drivers=builtin_connector_drivers(),
         )
         outcome = await exchange.introspect(
             identity_token=mint_token("sdi"), lease_token=mint_token("scl")
@@ -951,7 +956,7 @@ class TestIntrospectNamesTheExecution:
         thread_id = uuid4()
         exchange = ConnectorLeaseExchange(
             store=_IntrospectStore(_lease_row(lease_thread_id=thread_id)),
-            drivers=None,
+            drivers=builtin_connector_drivers(),
         )
         outcome = await exchange.introspect(
             identity_token=mint_token("sdi"), lease_token=mint_token("scl")
@@ -965,7 +970,7 @@ class TestIntrospectNamesTheExecution:
             store=_IntrospectStore(
                 _lease_row(lease_unexpired=False, lease_job_id=uuid4())
             ),
-            drivers=None,
+            drivers=builtin_connector_drivers(),
         )
         outcome = await exchange.introspect(
             identity_token=mint_token("sdi"), lease_token=mint_token("scl")

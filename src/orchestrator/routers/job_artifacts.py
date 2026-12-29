@@ -9,8 +9,9 @@ and a guessed ID from another project 403s before the manifest is touched.
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
+from urllib.parse import quote
 
-from fastapi import APIRouter, Depends, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 
 from orchestrator.security.access import require_job_access
 from orchestrator.services import job_artifacts
@@ -80,6 +81,65 @@ async def read_job_evidence_route(
         authorized_job=job,
         dependencies=dependencies.artifacts,
     )
+
+
+@router.get("/api/jobs/{job_id}/result")
+async def get_job_result(
+    request: Request,
+    job_id: str,
+    *,
+    dependencies: JobArtifactDependencies = Depends(get_job_artifact_dependencies),
+) -> dict[str, Any]:
+    """What the job handed in and what the server found (404 before its first
+    completion).
+
+    The verdict with its reasons, every named deliverable as found in the job's
+    repository at the completion commit, the evidence, the agent's own checks
+    and the reviewer's open findings. Works for finished jobs too.
+    """
+    _, job = await dependencies.require_job_access(request, dependencies.store, job_id)
+    return await job_artifacts.get_job_result(
+        job_id=job_id, authorized_job=job, dependencies=dependencies.artifacts
+    )
+
+
+@router.get("/api/jobs/{job_id}/result/items/{item_id}/content")
+async def get_job_result_item_content(
+    request: Request,
+    job_id: str,
+    item_id: str,
+    *,
+    dependencies: JobArtifactDependencies = Depends(get_job_artifact_dependencies),
+) -> Response:
+    """The bytes of one deliverable or evidence item, by its ID in the result.
+
+    The server decides the type from the bytes. All text, HTML included, is
+    sent as plain text, and what the page cannot show is an attachment, so
+    nothing an agent wrote can run on this origin. Secret-shaped values are
+    removed from evidence text; ``X-Redacted-Count`` says how many.
+    """
+    _, job = await dependencies.require_job_access(request, dependencies.store, job_id)
+    artifacts = dependencies.artifacts
+    try:
+        item = await artifacts.results.open_result_item(
+            job, item_id, store=artifacts.store, forge=artifacts.forge
+        )
+    except job_artifacts.ItemUnavailable as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+    disposition = "inline" if item.inline else "attachment"
+    headers = {
+        "Content-Disposition": (
+            f"{disposition}; filename*=UTF-8''{quote(item.filename, safe='')}"
+        ),
+        "Content-Type": item.media_type,
+        "Content-Security-Policy": "sandbox; default-src 'none'",
+        "X-Content-Type-Options": "nosniff",
+        "Cache-Control": "private, no-store",
+        "Referrer-Policy": "no-referrer",
+    }
+    if item.redacted_count:
+        headers["X-Redacted-Count"] = str(item.redacted_count)
+    return Response(content=item.data, headers=headers)
 
 
 @router.get("/api/jobs/{job_id}/todos")

@@ -260,7 +260,7 @@ async def test_v2_roster_is_kept_as_seed_4_ships_it_preserving_content_and_point
     expected_config["subagents"] = _bundle()["config"]["subagents"]
     assert expected_config["subagents"] == OLD_ROSTER
     assert _config(after) == expected_config
-    assert after["seed_version"] == 4
+    assert after["seed_version"] == 5
     assert after["version"] == before["version"] + 1
     for key in before.keys() - {
         "config",
@@ -297,7 +297,7 @@ async def test_operator_roster_variants_survive_seed_upgrade(db, edit):
     after = await db.get_expert_by_managed_key(KEY)
     assert _config(after) == _config(before)
     assert after["prompts"] == before["prompts"]
-    assert after["seed_version"] == 4
+    assert after["seed_version"] == 5
 
 
 @pytest.mark.asyncio
@@ -378,7 +378,7 @@ async def test_waiting_upgrade_rechecks_operator_edit_after_row_lock(db, edit_ro
         expected["subagents"] = _bundle()["config"]["subagents"]
         assert _config(after) == expected
         assert after["prompts"] == operator_row["prompts"]
-        assert after["seed_version"] == 4
+        assert after["seed_version"] == 5
         assert after["version"] == operator_row["version"] + 1
 
 
@@ -650,7 +650,7 @@ async def test_v3_assistant_gains_shell_unpinned_roster_and_description_once(db)
 
     after = await db.get_expert_by_managed_key(KEY)
     shipped = _bundle()
-    assert after["seed_version"] == 4
+    assert after["seed_version"] == 5
     assert _config(after)["tools"] == {
         "shell": ["run_command", "cancel_command", "shell_read"]
     }
@@ -674,6 +674,6 @@ async def test_v3_assistant_keeps_operator_description_and_tools(db):
     after = await db.get_expert_by_managed_key(KEY)
     expected = _config(before)
     expected["subagents"] = OLD_ROSTER
-    assert after["seed_version"] == 4
+    assert after["seed_version"] == 5
     assert _config(after) == expected
     assert after["description"] == "Our house assistant."

@@ -20,6 +20,7 @@ from orchestrator.services.vm_workspace_recovery_telemetry import (
     VMWorkspaceRecoveryTelemetry,
     workspace_recovery_telemetry,
 )
+from shared.content_redaction import sanitize_text
 from shared.workspace_recovery import WorkspaceRecoveryCode
 
 logger = logging.getLogger(__name__)
@@ -535,7 +536,7 @@ class VMWorkspaceRecoveryService:
                 observation=observation,
                 diagnostic={
                     "reason": "recovery_precondition_read_failed",
-                    "detail": str(exc)[:500],
+                    "detail": sanitize_text(str(exc), limit=500),
                 },
             )
             return None
@@ -704,7 +705,7 @@ class VMWorkspaceRecoveryService:
             pin_acknowledged = await self._require_retention_pin(claim)
         except Exception as exc:
             pin_acknowledged = False
-            pin_error = str(exc)[:500]
+            pin_error = sanitize_text(str(exc), limit=500)
         else:
             pin_error = "controller pin is not acknowledged"
         if not pin_acknowledged:
@@ -725,7 +726,7 @@ class VMWorkspaceRecoveryService:
                 phase="waiting_runtime",
                 diagnostic={
                     "reason": "controller_observation_failed",
-                    "detail": str(exc)[:500],
+                    "detail": sanitize_text(str(exc), limit=500),
                 },
             )
             return
@@ -765,7 +766,7 @@ class VMWorkspaceRecoveryService:
                 phase="attesting",
                 diagnostic={
                     "reason": "final_re_attestation_failed",
-                    "detail": str(exc)[:500],
+                    "detail": sanitize_text(str(exc), limit=500),
                 },
             )
             return

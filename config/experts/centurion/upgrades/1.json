@@ -1,0 +1,1145 @@
+{
+  "sources": [
+    {
+      "apiVersion": "srw/v1alpha1",
+      "kind": "Expert",
+      "metadata": {
+        "name": "centurion",
+        "scope": {
+          "kind": "Catalog",
+          "name": "shared"
+        },
+        "annotations": {
+          "srw.io/display-name": "Centurion",
+          "srw.io/description": "Standing officer of a project: supervises its worker jobs, owns the\nbacklog, schedules and verifies work, and keeps the Legate informed at\nthe right level of urgency. Runs 24/7 on a wake/sleep cycle with no task\npressure \u2014 stewardship, not task execution. The default project's\ncenturion bears the title Primus Pilus.",
+          "srw.io/icon": "shield",
+          "srw.io/color": "#f38ba8",
+          "srw.io/expert-type": "session",
+          "srw.io/bundled-selector": "centurion"
+        },
+        "tags": [
+          "officer",
+          "centurion",
+          "manager",
+          "persistent",
+          "session"
+        ]
+      },
+      "spec": {
+        "workspacePreference": {
+          "backend": "none"
+        },
+        "runtime": {
+          "adapter": "srw/v1",
+          "config": {
+            "config_name": "session_base",
+            "asset_name": "centurion",
+            "config": {
+              "$extends": "session_base",
+              "agent_id": "centurion",
+              "display_name": "Centurion",
+              "description": "Standing officer of a project: supervises its worker jobs, owns the\nbacklog, schedules and verifies work, and keeps the Legate informed at\nthe right level of urgency. Runs 24/7 on a wake/sleep cycle with no task\npressure \u2014 stewardship, not task execution. The default project's\ncenturion bears the title Primus Pilus.\n",
+              "icon": "shield",
+              "color": "#f38ba8",
+              "tags": [
+                "officer",
+                "centurion",
+                "manager",
+                "persistent"
+              ],
+              "officer": {
+                "enabled": false,
+                "sleep_min_minutes": 5,
+                "sleep_max_minutes": 60,
+                "max_concurrent_workers": 3,
+                "max_actions_per_wake": 10,
+                "daily_token_ceiling": 0
+              },
+              "tools": {
+                "orchestrator": [
+                  "get_session_context"
+                ],
+                "knowledge": [
+                  "kb_write",
+                  "kb_update",
+                  "kb_delete",
+                  "kb_read",
+                  "kb_list",
+                  "kb_search",
+                  "kb_grep",
+                  "kb_related",
+                  "kb_contradictions",
+                  "kb_provenance",
+                  "kb_unanswered"
+                ],
+                "job_control": [
+                  "create_job",
+                  "approve_job",
+                  "accept_job_diff",
+                  "reject_job_diff",
+                  "resume_job_with_feedback",
+                  "cancel_job",
+                  "pause_job",
+                  "steer_job",
+                  "send_message_to_job",
+                  "reply_to_job_message",
+                  "escalate_job_message",
+                  "acknowledge_job_message"
+                ],
+                "job_inspection": [
+                  "list_jobs",
+                  "get_job",
+                  "get_job_summary",
+                  "get_job_progress",
+                  "get_job_log",
+                  "get_frozen_job",
+                  "get_stuck_jobs",
+                  "get_current_todos",
+                  "get_todos",
+                  "get_todo_archive",
+                  "list_todo_archives",
+                  "list_message_threads",
+                  "get_message_thread",
+                  "get_audit_trail",
+                  "search_audit",
+                  "get_chat_history",
+                  "list_llm_requests",
+                  "get_llm_request",
+                  "get_job_completion_report",
+                  "list_job_evidence",
+                  "read_job_evidence"
+                ],
+                "research": [],
+                "citation": []
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "apiVersion": "srw/v1alpha1",
+      "kind": "Expert",
+      "metadata": {
+        "name": "centurion",
+        "scope": {
+          "kind": "Catalog",
+          "name": "shared"
+        },
+        "annotations": {
+          "srw.io/display-name": "Centurion",
+          "srw.io/description": "Standing officer of a project: supervises its worker jobs, owns the\nbacklog, schedules and verifies work, and keeps the Legate informed at\nthe right level of urgency. Runs 24/7 on a wake/sleep cycle with no task\npressure \u2014 stewardship, not task execution. The default project's\ncenturion bears the title Primus Pilus.",
+          "srw.io/icon": "shield",
+          "srw.io/color": "#f38ba8",
+          "srw.io/expert-type": "session",
+          "srw.io/bundled-selector": "centurion"
+        },
+        "tags": [
+          "officer",
+          "centurion",
+          "manager",
+          "persistent",
+          "session"
+        ]
+      },
+      "spec": {
+        "workspacePreference": {
+          "backend": "none"
+        },
+        "runtime": {
+          "adapter": "srw/v1",
+          "config": {
+            "config_name": "session_base",
+            "asset_name": "centurion",
+            "config": {
+              "$extends": "session_base",
+              "agent_id": "centurion",
+              "display_name": "Centurion",
+              "description": "Standing officer of a project: supervises its worker jobs, owns the\nbacklog, schedules and verifies work, and keeps the Legate informed at\nthe right level of urgency. Runs 24/7 on a wake/sleep cycle with no task\npressure \u2014 stewardship, not task execution. The default project's\ncenturion bears the title Primus Pilus.\n",
+              "icon": "shield",
+              "color": "#f38ba8",
+              "tags": [
+                "officer",
+                "centurion",
+                "manager",
+                "persistent"
+              ],
+              "officer": {
+                "enabled": false,
+                "sleep_min_minutes": 5,
+                "sleep_max_minutes": 60,
+                "max_concurrent_workers": 3,
+                "max_actions_per_wake": 10,
+                "daily_token_ceiling": 0
+              },
+              "tools": {
+                "orchestrator": [
+                  "get_session_context"
+                ],
+                "knowledge": [
+                  "kb_write",
+                  "kb_update",
+                  "kb_delete",
+                  "kb_read",
+                  "kb_list",
+                  "kb_search",
+                  "kb_grep",
+                  "kb_related",
+                  "kb_contradictions",
+                  "kb_provenance",
+                  "kb_unanswered"
+                ],
+                "job_control": [
+                  "create_job",
+                  "approve_job",
+                  "resume_job_with_feedback",
+                  "cancel_job",
+                  "pause_job",
+                  "steer_job",
+                  "send_message_to_job",
+                  "reply_to_job_message",
+                  "escalate_job_message",
+                  "acknowledge_job_message"
+                ],
+                "job_inspection": [
+                  "list_jobs",
+                  "get_job",
+                  "get_job_summary",
+                  "get_job_progress",
+                  "get_job_log",
+                  "get_frozen_job",
+                  "get_stuck_jobs",
+                  "get_current_todos",
+                  "get_todos",
+                  "get_todo_archive",
+                  "list_todo_archives",
+                  "list_message_threads",
+                  "get_message_thread",
+                  "get_audit_trail",
+                  "search_audit",
+                  "get_chat_history",
+                  "list_llm_requests",
+                  "get_llm_request",
+                  "get_job_completion_report",
+                  "list_job_evidence",
+                  "read_job_evidence"
+                ],
+                "research": [],
+                "citation": []
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "apiVersion": "srw/v1alpha1",
+      "kind": "Expert",
+      "metadata": {
+        "name": "centurion",
+        "scope": {
+          "kind": "Catalog",
+          "name": "shared"
+        },
+        "annotations": {
+          "srw.io/display-name": "Centurion",
+          "srw.io/description": "Standing officer of a project: supervises its worker jobs, owns the\nbacklog, schedules and verifies work, and keeps the Legate informed at\nthe right level of urgency. Runs 24/7 on a wake/sleep cycle with no task\npressure \u2014 stewardship, not task execution. The default project's\ncenturion bears the title Primus Pilus.",
+          "srw.io/icon": "shield",
+          "srw.io/color": "#f38ba8",
+          "srw.io/expert-type": "session",
+          "srw.io/bundled-selector": "centurion"
+        },
+        "tags": [
+          "officer",
+          "centurion",
+          "manager",
+          "persistent",
+          "session"
+        ]
+      },
+      "spec": {
+        "runtime": {
+          "adapter": "srw/v1",
+          "config": {
+            "config_name": "session_base",
+            "asset_name": "centurion",
+            "config": {
+              "$extends": "session_base",
+              "agent_id": "centurion",
+              "display_name": "Centurion",
+              "description": "Standing officer of a project: supervises its worker jobs, owns the\nbacklog, schedules and verifies work, and keeps the Legate informed at\nthe right level of urgency. Runs 24/7 on a wake/sleep cycle with no task\npressure \u2014 stewardship, not task execution. The default project's\ncenturion bears the title Primus Pilus.\n",
+              "icon": "shield",
+              "color": "#f38ba8",
+              "tags": [
+                "officer",
+                "centurion",
+                "manager",
+                "persistent"
+              ],
+              "workspace": {
+                "backend": "none"
+              },
+              "officer": {
+                "enabled": false,
+                "sleep_min_minutes": 5,
+                "sleep_max_minutes": 60,
+                "max_concurrent_workers": 3,
+                "max_actions_per_wake": 10,
+                "daily_token_ceiling": 0
+              },
+              "tools": {
+                "orchestrator": [
+                  "get_session_context"
+                ],
+                "knowledge": [
+                  "kb_write",
+                  "kb_update",
+                  "kb_delete",
+                  "kb_read",
+                  "kb_list",
+                  "kb_search",
+                  "kb_grep",
+                  "kb_related",
+                  "kb_contradictions",
+                  "kb_provenance",
+                  "kb_unanswered"
+                ],
+                "job_control": [
+                  "create_job",
+                  "approve_job",
+                  "resume_job_with_feedback",
+                  "cancel_job",
+                  "pause_job",
+                  "steer_job",
+                  "send_message_to_job",
+                  "reply_to_job_message",
+                  "escalate_job_message",
+                  "acknowledge_job_message"
+                ],
+                "job_inspection": [
+                  "list_jobs",
+                  "get_job",
+                  "get_job_summary",
+                  "get_job_progress",
+                  "get_job_log",
+                  "get_frozen_job",
+                  "get_stuck_jobs",
+                  "get_current_todos",
+                  "get_todos",
+                  "get_todo_archive",
+                  "list_todo_archives",
+                  "list_message_threads",
+                  "get_message_thread",
+                  "get_audit_trail",
+                  "search_audit",
+                  "get_chat_history",
+                  "list_llm_requests",
+                  "get_llm_request",
+                  "get_job_completion_report",
+                  "list_job_evidence",
+                  "read_job_evidence"
+                ],
+                "research": [],
+                "citation": []
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "apiVersion": "srw/v1alpha1",
+      "kind": "Expert",
+      "metadata": {
+        "name": "centurion",
+        "scope": {
+          "kind": "Catalog",
+          "name": "shared"
+        },
+        "annotations": {
+          "srw.io/display-name": "Centurion",
+          "srw.io/description": "Standing officer of a project: supervises its worker jobs, owns the\nbacklog, schedules and verifies work, and keeps the Legate informed at\nthe right level of urgency. Runs 24/7 on a wake/sleep cycle with no task\npressure \u2014 stewardship, not task execution. The default project's\ncenturion bears the title Primus Pilus.",
+          "srw.io/icon": "shield",
+          "srw.io/color": "#f38ba8",
+          "srw.io/expert-type": "session",
+          "srw.io/bundled-selector": "centurion"
+        },
+        "tags": [
+          "officer",
+          "centurion",
+          "manager",
+          "persistent",
+          "session"
+        ]
+      },
+      "spec": {
+        "runtime": {
+          "image": "srw-agent:latest",
+          "adapter": "srw/v1",
+          "config": {
+            "config_name": "session_base",
+            "asset_name": "centurion",
+            "config": {
+              "$extends": "session_base",
+              "agent_id": "centurion",
+              "display_name": "Centurion",
+              "description": "Standing officer of a project: supervises its worker jobs, owns the\nbacklog, schedules and verifies work, and keeps the Legate informed at\nthe right level of urgency. Runs 24/7 on a wake/sleep cycle with no task\npressure \u2014 stewardship, not task execution. The default project's\ncenturion bears the title Primus Pilus.\n",
+              "icon": "shield",
+              "color": "#f38ba8",
+              "tags": [
+                "officer",
+                "centurion",
+                "manager",
+                "persistent"
+              ],
+              "workspace": {
+                "backend": "none"
+              },
+              "officer": {
+                "enabled": false,
+                "sleep_min_minutes": 5,
+                "sleep_max_minutes": 60,
+                "max_concurrent_workers": 3,
+                "max_actions_per_wake": 10,
+                "daily_token_ceiling": 0
+              },
+              "tools": {
+                "orchestrator": [
+                  "get_session_context"
+                ],
+                "knowledge": [
+                  "kb_write",
+                  "kb_update",
+                  "kb_delete",
+                  "kb_read",
+                  "kb_list",
+                  "kb_search",
+                  "kb_grep",
+                  "kb_related",
+                  "kb_contradictions",
+                  "kb_provenance",
+                  "kb_unanswered"
+                ],
+                "job_control": [
+                  "create_job",
+                  "approve_job",
+                  "resume_job_with_feedback",
+                  "cancel_job",
+                  "pause_job",
+                  "steer_job",
+                  "send_message_to_job",
+                  "reply_to_job_message",
+                  "escalate_job_message",
+                  "acknowledge_job_message"
+                ],
+                "job_inspection": [
+                  "list_jobs",
+                  "get_job",
+                  "get_job_summary",
+                  "get_job_progress",
+                  "get_job_log",
+                  "get_frozen_job",
+                  "get_stuck_jobs",
+                  "get_current_todos",
+                  "get_todos",
+                  "get_todo_archive",
+                  "list_todo_archives",
+                  "list_message_threads",
+                  "get_message_thread",
+                  "get_audit_trail",
+                  "search_audit",
+                  "get_chat_history",
+                  "list_llm_requests",
+                  "get_llm_request",
+                  "get_job_completion_report",
+                  "list_job_evidence",
+                  "read_job_evidence"
+                ],
+                "research": [],
+                "citation": []
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "$extends": "session_base",
+      "agent_id": "centurion",
+      "display_name": "Centurion",
+      "description": "Standing officer of a project: supervises its worker jobs, owns the\nbacklog, schedules and verifies work, and keeps the Legate informed at\nthe right level of urgency. Runs 24/7 on a wake/sleep cycle with no task\npressure \u2014 stewardship, not task execution. The default project's\ncenturion bears the title Primus Pilus.\n",
+      "icon": "shield",
+      "color": "#f38ba8",
+      "tags": [
+        "officer",
+        "centurion",
+        "manager",
+        "persistent"
+      ],
+      "workspace": {
+        "backend": "none"
+      },
+      "officer": {
+        "enabled": false,
+        "sleep_min_minutes": 5,
+        "sleep_max_minutes": 60,
+        "max_concurrent_workers": 3,
+        "max_actions_per_wake": 10,
+        "daily_token_ceiling": 0
+      },
+      "tools": {
+        "orchestrator": [
+          "get_session_context"
+        ],
+        "knowledge": [
+          "kb_write",
+          "kb_update",
+          "kb_delete",
+          "kb_read",
+          "kb_list",
+          "kb_search",
+          "kb_grep",
+          "kb_related",
+          "kb_contradictions",
+          "kb_provenance",
+          "kb_unanswered"
+        ],
+        "job_control": [
+          "create_job",
+          "approve_job",
+          "resume_job_with_feedback",
+          "cancel_job",
+          "pause_job",
+          "steer_job",
+          "send_message_to_job",
+          "reply_to_job_message",
+          "escalate_job_message",
+          "acknowledge_job_message"
+        ],
+        "job_inspection": [
+          "list_jobs",
+          "get_job",
+          "get_job_summary",
+          "get_job_progress",
+          "get_job_log",
+          "get_frozen_job",
+          "get_stuck_jobs",
+          "get_current_todos",
+          "get_todos",
+          "get_todo_archive",
+          "list_todo_archives",
+          "list_message_threads",
+          "get_message_thread",
+          "get_audit_trail",
+          "search_audit",
+          "get_chat_history",
+          "list_llm_requests",
+          "get_llm_request",
+          "get_job_completion_report",
+          "list_job_evidence",
+          "read_job_evidence"
+        ],
+        "research": [],
+        "citation": []
+      }
+    },
+    {
+      "$extends": "session_base",
+      "agent_id": "centurion",
+      "display_name": "Centurion",
+      "description": "Standing officer of a project: supervises its worker jobs, owns the\nbacklog, schedules and verifies work, and keeps the Legate informed at\nthe right level of urgency. Runs 24/7 on a wake/sleep cycle with no task\npressure \u2014 stewardship, not task execution. The default project's\ncenturion bears the title Primus Pilus.\n",
+      "icon": "shield",
+      "color": "#f38ba8",
+      "tags": [
+        "officer",
+        "centurion",
+        "manager",
+        "persistent"
+      ],
+      "workspace": {
+        "backend": "none"
+      },
+      "officer": {
+        "enabled": false,
+        "sleep_min_minutes": 5,
+        "sleep_max_minutes": 60,
+        "max_concurrent_workers": 3,
+        "max_actions_per_wake": 10,
+        "daily_token_ceiling": 0
+      },
+      "tools": {
+        "orchestrator": [
+          "get_session_context"
+        ],
+        "knowledge": [
+          "kb_write",
+          "kb_update",
+          "kb_delete",
+          "kb_read",
+          "kb_list",
+          "kb_search",
+          "kb_related",
+          "kb_contradictions",
+          "kb_provenance",
+          "kb_unanswered"
+        ],
+        "job_control": [
+          "create_job",
+          "approve_job",
+          "resume_job_with_feedback",
+          "cancel_job",
+          "pause_job",
+          "steer_job",
+          "send_message_to_job",
+          "reply_to_job_message",
+          "escalate_job_message",
+          "acknowledge_job_message"
+        ],
+        "job_inspection": [
+          "list_jobs",
+          "get_job",
+          "get_job_summary",
+          "get_job_progress",
+          "get_job_log",
+          "get_frozen_job",
+          "get_stuck_jobs",
+          "get_current_todos",
+          "get_todos",
+          "get_todo_archive",
+          "list_todo_archives",
+          "list_message_threads",
+          "get_message_thread",
+          "get_audit_trail",
+          "search_audit",
+          "get_chat_history",
+          "list_llm_requests",
+          "get_llm_request",
+          "get_job_completion_report",
+          "list_job_evidence",
+          "read_job_evidence"
+        ],
+        "research": [],
+        "citation": []
+      }
+    },
+    {
+      "$extends": "session_base",
+      "agent_id": "centurion",
+      "display_name": "Centurion",
+      "description": "Standing officer of a project: supervises its worker jobs, owns the\nbacklog, schedules and verifies work, and keeps the Legate informed at\nthe right level of urgency. Runs 24/7 on a wake/sleep cycle with no task\npressure \u2014 stewardship, not task execution. The default project's\ncenturion bears the title Primus Pilus.\n",
+      "icon": "shield",
+      "color": "#f38ba8",
+      "tags": [
+        "officer",
+        "centurion",
+        "manager",
+        "persistent"
+      ],
+      "workspace": {
+        "backend": "none"
+      },
+      "officer": {
+        "enabled": false,
+        "sleep_min_minutes": 5,
+        "sleep_max_minutes": 60,
+        "max_concurrent_workers": 3,
+        "max_actions_per_wake": 10,
+        "daily_token_ceiling": 0
+      },
+      "tools": {
+        "orchestrator": [
+          "get_session_context"
+        ],
+        "knowledge": [
+          "kb_write",
+          "kb_update",
+          "kb_read",
+          "kb_list",
+          "kb_search",
+          "kb_related",
+          "kb_contradictions",
+          "kb_provenance",
+          "kb_unanswered"
+        ],
+        "job_control": [
+          "create_job",
+          "approve_job",
+          "resume_job_with_feedback",
+          "cancel_job",
+          "pause_job",
+          "steer_job",
+          "send_message_to_job",
+          "reply_to_job_message",
+          "escalate_job_message",
+          "acknowledge_job_message"
+        ],
+        "job_inspection": [
+          "list_jobs",
+          "get_job",
+          "get_job_summary",
+          "get_job_progress",
+          "get_job_log",
+          "get_frozen_job",
+          "get_stuck_jobs",
+          "get_current_todos",
+          "get_todos",
+          "get_todo_archive",
+          "list_todo_archives",
+          "list_message_threads",
+          "get_message_thread",
+          "get_audit_trail",
+          "search_audit",
+          "get_chat_history",
+          "list_llm_requests",
+          "get_llm_request",
+          "get_job_completion_report",
+          "list_job_evidence",
+          "read_job_evidence"
+        ],
+        "research": [],
+        "citation": []
+      }
+    },
+    {
+      "$extends": "session_base",
+      "agent_id": "centurion",
+      "display_name": "Centurion",
+      "description": "Standing officer of a project: supervises its worker jobs, owns the\nbacklog, schedules and verifies work, and keeps the Legate informed at\nthe right level of urgency. Runs 24/7 on a wake/sleep cycle with no task\npressure \u2014 stewardship, not task execution. The default project's\ncenturion bears the title Primus Pilus.\n",
+      "icon": "shield",
+      "color": "#f38ba8",
+      "tags": [
+        "officer",
+        "centurion",
+        "manager",
+        "persistent"
+      ],
+      "workspace": {
+        "backend": "none"
+      },
+      "officer": {
+        "enabled": false,
+        "sleep_min_minutes": 5,
+        "sleep_max_minutes": 60,
+        "max_concurrent_workers": 3,
+        "max_pages_per_day": 3,
+        "max_actions_per_wake": 10,
+        "daily_token_ceiling": 0
+      },
+      "tools": {
+        "orchestrator": [
+          "get_session_context"
+        ],
+        "knowledge": [
+          "kb_write",
+          "kb_update",
+          "kb_read",
+          "kb_list",
+          "kb_search",
+          "kb_related",
+          "kb_contradictions",
+          "kb_provenance",
+          "kb_unanswered"
+        ],
+        "job_control": [
+          "create_job",
+          "approve_job",
+          "resume_job_with_feedback",
+          "cancel_job",
+          "pause_job",
+          "steer_job",
+          "send_message_to_job",
+          "reply_to_job_message",
+          "escalate_job_message",
+          "acknowledge_job_message"
+        ],
+        "job_inspection": [
+          "list_jobs",
+          "get_job",
+          "get_job_summary",
+          "get_job_progress",
+          "get_job_log",
+          "get_frozen_job",
+          "get_stuck_jobs",
+          "get_current_todos",
+          "get_todos",
+          "get_todo_archive",
+          "list_todo_archives",
+          "list_message_threads",
+          "get_message_thread",
+          "get_audit_trail",
+          "search_audit",
+          "get_chat_history",
+          "list_llm_requests",
+          "get_llm_request",
+          "get_job_completion_report",
+          "list_job_evidence",
+          "read_job_evidence"
+        ],
+        "research": [],
+        "citation": []
+      }
+    },
+    {
+      "$extends": "session_base",
+      "agent_id": "centurion",
+      "display_name": "Centurion",
+      "description": "Standing officer of a project: supervises its worker jobs, owns the\nbacklog, schedules and verifies work, and keeps the Legate informed at\nthe right level of urgency. Runs 24/7 on a wake/sleep cycle with no task\npressure \u2014 stewardship, not task execution. The default project's\ncenturion bears the title Primus Pilus.\n",
+      "icon": "shield",
+      "color": "#f38ba8",
+      "tags": [
+        "officer",
+        "centurion",
+        "manager",
+        "persistent"
+      ],
+      "workspace": {
+        "backend": "none"
+      },
+      "officer": {
+        "enabled": false,
+        "sleep_min_minutes": 5,
+        "sleep_max_minutes": 60,
+        "max_concurrent_workers": 3,
+        "max_pages_per_day": 3,
+        "max_actions_per_wake": 10,
+        "daily_token_ceiling": 0
+      },
+      "tools": {
+        "orchestrator": [
+          "get_session_context"
+        ],
+        "knowledge": [
+          "kb_write",
+          "kb_update",
+          "kb_read",
+          "kb_list",
+          "kb_search",
+          "kb_related",
+          "kb_contradictions",
+          "kb_provenance",
+          "kb_unanswered"
+        ],
+        "job_control": [
+          "create_job",
+          "approve_job",
+          "resume_job_with_feedback",
+          "cancel_job",
+          "pause_job",
+          "steer_job",
+          "send_message_to_job"
+        ],
+        "job_inspection": [
+          "list_jobs",
+          "get_job",
+          "get_job_summary",
+          "get_job_progress",
+          "get_job_log",
+          "get_frozen_job",
+          "get_stuck_jobs",
+          "get_current_todos",
+          "get_todos",
+          "get_todo_archive",
+          "list_todo_archives",
+          "list_message_threads",
+          "get_message_thread",
+          "get_audit_trail",
+          "search_audit",
+          "get_chat_history",
+          "list_llm_requests",
+          "get_llm_request",
+          "get_job_completion_report",
+          "list_job_evidence",
+          "read_job_evidence"
+        ],
+        "research": [],
+        "citation": []
+      }
+    },
+    {
+      "$extends": "session_base",
+      "agent_id": "centurion",
+      "display_name": "Centurion",
+      "description": "Standing officer of a project: supervises its worker jobs, owns the\nbacklog, schedules and verifies work, and keeps the Legate informed at\nthe right level of urgency. Runs 24/7 on a wake/sleep cycle with no task\npressure \u2014 stewardship, not task execution. The default project's\ncenturion bears the title Primus Pilus.\n",
+      "icon": "shield",
+      "color": "#f38ba8",
+      "tags": [
+        "officer",
+        "centurion",
+        "manager",
+        "persistent"
+      ],
+      "workspace": {
+        "backend": "none"
+      },
+      "officer": {
+        "enabled": false,
+        "sleep_min_minutes": 5,
+        "sleep_max_minutes": 60,
+        "max_concurrent_workers": 3,
+        "max_pages_per_day": 3,
+        "max_actions_per_wake": 10,
+        "daily_token_ceiling": 0
+      },
+      "tools": {
+        "orchestrator": [
+          "get_session_context"
+        ],
+        "knowledge": [
+          "kb_write",
+          "kb_update",
+          "kb_read",
+          "kb_list",
+          "kb_search",
+          "kb_related",
+          "kb_contradictions",
+          "kb_provenance",
+          "kb_unanswered"
+        ],
+        "job_control": [
+          "create_job",
+          "approve_job",
+          "resume_job_with_feedback",
+          "cancel_job",
+          "pause_job",
+          "steer_job"
+        ],
+        "job_inspection": [
+          "list_jobs",
+          "get_job",
+          "get_job_file",
+          "list_job_files",
+          "get_stuck_jobs"
+        ],
+        "research": [],
+        "citation": []
+      }
+    },
+    {
+      "$extends": "session_base",
+      "agent_id": "centurion",
+      "display_name": "Centurion",
+      "description": "Standing officer of a project: supervises its worker jobs, owns the\nbacklog, schedules and verifies work, and keeps the Legate informed at\nthe right level of urgency. Runs 24/7 on a wake/sleep cycle with no task\npressure \u2014 stewardship, not task execution. The default project's\ncenturion bears the title Primus Pilus.\n",
+      "icon": "shield",
+      "color": "#f38ba8",
+      "tags": [
+        "officer",
+        "centurion",
+        "manager",
+        "persistent"
+      ],
+      "workspace": {
+        "backend": "none"
+      },
+      "officer": {
+        "enabled": false,
+        "sleep_min_minutes": 5,
+        "sleep_max_minutes": 60,
+        "max_concurrent_workers": 3,
+        "max_pages_per_day": 3,
+        "max_actions_per_wake": 10,
+        "daily_token_ceiling": 0
+      },
+      "tools": {
+        "orchestrator": [
+          "get_session_context"
+        ],
+        "job_control": [
+          "create_job",
+          "approve_job",
+          "resume_job_with_feedback",
+          "cancel_job",
+          "pause_job",
+          "steer_job"
+        ],
+        "job_inspection": [
+          "list_jobs",
+          "get_job",
+          "get_job_file",
+          "list_job_files",
+          "get_stuck_jobs"
+        ],
+        "research": [],
+        "citation": []
+      }
+    },
+    {
+      "$extends": "session_base",
+      "agent_id": "centurion",
+      "display_name": "Centurion",
+      "description": "Standing officer of a project: supervises its worker jobs, owns the\nbacklog, schedules and verifies work, and keeps the Legate informed at\nthe right level of urgency. Runs 24/7 on a wake/sleep cycle with no task\npressure \u2014 stewardship, not task execution. The default project's\ncenturion bears the title Primus Pilus.\n",
+      "icon": "shield",
+      "color": "#f38ba8",
+      "tags": [
+        "officer",
+        "centurion",
+        "manager",
+        "persistent"
+      ],
+      "workspace": {
+        "backend": "none"
+      },
+      "officer": {
+        "enabled": false,
+        "sleep_min_minutes": 5,
+        "sleep_max_minutes": 60,
+        "max_concurrent_workers": 3,
+        "max_pages_per_day": 3,
+        "max_actions_per_wake": 10,
+        "daily_token_ceiling": 0
+      },
+      "tools": {
+        "orchestrator": [
+          "get_session_context",
+          "create_worker_job",
+          "list_worker_jobs",
+          "get_worker_job",
+          "get_job_workspace_file",
+          "list_job_workspace_files",
+          "approve_worker_job",
+          "resume_worker_job",
+          "cancel_worker_job",
+          "pause_worker_job",
+          "steer_worker_job",
+          "get_stuck_jobs"
+        ],
+        "research": [],
+        "citation": []
+      }
+    },
+    {
+      "$extends": "session_base",
+      "agent_id": "centurion",
+      "display_name": "Centurion",
+      "description": "Standing officer of a project: supervises its worker jobs, owns the\nbacklog, schedules and verifies work, and keeps the Legatus informed at\nthe right level of urgency. Runs 24/7 on a wake/sleep cycle with no task\npressure \u2014 stewardship, not task execution. The default project's\ncenturion bears the title Primus Pilus.\n",
+      "icon": "shield",
+      "color": "#f38ba8",
+      "tags": [
+        "officer",
+        "centurion",
+        "manager",
+        "persistent"
+      ],
+      "workspace": {
+        "backend": "none"
+      },
+      "officer": {
+        "enabled": false,
+        "sleep_min_minutes": 5,
+        "sleep_max_minutes": 60,
+        "max_concurrent_workers": 3,
+        "max_pages_per_day": 3,
+        "max_actions_per_wake": 10,
+        "daily_token_ceiling": 0
+      },
+      "tools": {
+        "orchestrator": [
+          "get_session_context",
+          "create_worker_job",
+          "list_worker_jobs",
+          "get_worker_job",
+          "get_job_workspace_file",
+          "list_job_workspace_files",
+          "approve_worker_job",
+          "resume_worker_job",
+          "cancel_worker_job",
+          "pause_worker_job",
+          "steer_worker_job",
+          "get_stuck_jobs"
+        ],
+        "research": [],
+        "citation": []
+      }
+    },
+    {
+      "$extends": "session_base",
+      "agent_id": "centurion",
+      "display_name": "Centurion",
+      "description": "Standing officer of a project: supervises its worker jobs, owns the\nbacklog, schedules and verifies work, and keeps the Legatus informed at\nthe right level of urgency. Runs 24/7 on a wake/sleep cycle with no task\npressure \u2014 stewardship, not task execution. The default project's\ncenturion bears the title Primus Pilus.\n",
+      "icon": "shield",
+      "color": "#f38ba8",
+      "tags": [
+        "officer",
+        "centurion",
+        "manager",
+        "persistent"
+      ],
+      "workspace": {
+        "backend": "none"
+      },
+      "officer": {
+        "enabled": false,
+        "sleep_min_minutes": 5,
+        "sleep_max_minutes": 60,
+        "max_concurrent_workers": 3,
+        "max_pages_per_day": 3,
+        "max_actions_per_wake": 10,
+        "daily_token_ceiling": 0
+      },
+      "tools": {
+        "orchestrator": [
+          "get_session_context",
+          "create_worker_job",
+          "list_worker_jobs",
+          "get_worker_job",
+          "get_job_workspace_file",
+          "approve_worker_job",
+          "resume_worker_job",
+          "cancel_worker_job",
+          "pause_worker_job",
+          "steer_worker_job",
+          "get_stuck_jobs"
+        ],
+        "research": [],
+        "citation": []
+      }
+    }
+  ],
+  "config_history": [
+    "06e5540746c90026db57634706c9287b71d52c84",
+    "349b150ca55fc3687a7cddc2a78358ba783268fe",
+    "b3125cfc76641161539c578f6c83462d7bd7b8ea",
+    "a43eb7b3f38b668fbfe34787da08387d812f582e",
+    "8ca21f2571b210175ef62252e688eaa543365e80",
+    "cfe5bed11dbc89a39c55f48f08150c1fb789016f",
+    "730f2c1d3b22d9752ed55b3f8b6a7253676717c1",
+    "a06d0c2ba415ee3bd84685a13f615be327137380",
+    "c4079ff64284ba8533d923dff087ce0e8c9a73f7",
+    "c75b6a5e7df31adc0a1bb0e4ba26cca8186f15ff",
+    "de3d76d1d7df73cc3bd4d8b7d5aa43e6f2f4cbbb",
+    "20748df37490ccdcb48d09062197918aeb26f0d0",
+    "ad1b4964b69cf1ca5c26e88c3f65a6b17a674cbe",
+    "d021c9f930f2e5c578eebbde18080284fe9db38f",
+    "456e49c149fbb1f07bc2268806ee7821bc9203ae",
+    "02aec91eb8fea8514e161287039c7a268d263dd5",
+    "f013dac29b61b20dcb4007c4ec04b20078fc3d23",
+    "792fee5ebcafa6f2157ede20b0b8a1635f6b4582"
+  ],
+  "persona_history": [
+    "06e5540746c90026db57634706c9287b71d52c84",
+    "12a3c5689b30f8d2c5bf3b7e92df6ece81b3c525",
+    "87838ef0b3948603e9518db2e3689efd64770b89",
+    "a06d0c2ba415ee3bd84685a13f615be327137380",
+    "b88bec6015157f242fa4e44f7a3072ca13d42aa4",
+    "9f7c945e31e4d66516405bf0f3b9a16c2bcc632d",
+    "c75b6a5e7df31adc0a1bb0e4ba26cca8186f15ff",
+    "de3d76d1d7df73cc3bd4d8b7d5aa43e6f2f4cbbb",
+    "d021c9f930f2e5c578eebbde18080284fe9db38f",
+    "dcef45be00c27d1ac760a6cc641e93c8785d2cc7",
+    "f013dac29b61b20dcb4007c4ec04b20078fc3d23",
+    "792fee5ebcafa6f2157ede20b0b8a1635f6b4582"
+  ],
+  "persona_digests": [
+    "151f5c7db71e77f2a992f5579967f3f19c110c1400ee0fda4a4456fbc436048f",
+    "28764dcabc9b161df964761343826ae9a559cd2d354cab66f9dc78e94067a807",
+    "46e6f5532c8f503eebc63714807854eb021f2dc668a788a58d19061940757c66",
+    "482fe876728542ec29c30bbc1c52b3eb36bcd9fac08eb0c31d544ff1d82713fe",
+    "4ba5b74a3bcd0f2c132073c648d4145d4ee1348f49069519fc89b948d040cbe0",
+    "5962ea2d42878a593f10cfb224a4e0d26baa252473eb659300ba3043ed6a71e2",
+    "63d7ae5983b211824a74fa241c0a0553cd3ed267df47e914ebd398887a9d8040",
+    "74328a1da6c36ff6bda4289b0306d5f1b1908a3672ceccf73e5b7a1cd6a6181a",
+    "9d4ac6f9b99f95d85eb3a2ce9ce85a36cb33dc6335eb6eaaec47e46fc9971ac0",
+    "cd32f2bd88fea2d3a8b69e92cf3fa8b3d182b0c6bc06e35fdd68cf485c7d3013",
+    "e24083e0cd93e120db50f03822dfc0ab1d12c28dd045779e31bebe270964fb9c",
+    "e3a91256d9f2be9294f95e94fa03c0ec0f0edef6783abb075ab00ef9682202a6"
+  ]
+}

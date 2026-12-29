@@ -56,7 +56,10 @@ from orchestrator.routers import (
     me_legion as me_legion_routes,
     me_memory as me_memory_routes,
     memory_review as memory_review_routes,
+    mail_runtime as mail_runtime_routes,
+    session_runtime_knowledge as session_runtime_knowledge_routes,
     session_runtime_memory as session_runtime_memory_routes,
+    session_runtime_peers as session_runtime_peers_routes,
     config_catalog as config_catalog_routes,
     connector_drivers as connector_drivers_routes,
     datasources as datasources_routes,
@@ -79,6 +82,7 @@ from orchestrator.routers import (
     job_repo as job_repo_routes,
     job_review as job_review_routes,
     knowledge as knowledge_routes,
+    knowledge_bases as knowledge_bases_routes,
     loop_plan as loop_plan_routes,
     main_cloud_settings as main_cloud_settings_routes,
     manifests as manifest_routes,
@@ -91,10 +95,13 @@ from orchestrator.routers import (
     product_capabilities_router,
     project_jobs as project_jobs_routes,
     project_loops_router,
+    project_memories as project_memories_routes,
+    project_officers as project_officers_routes,
     projects as projects_routes,
     provider_catalog as provider_catalog_routes,
     run_queue_admin as run_queue_admin_routes,
     run_records as run_record_routes,
+    scheduled_jobs as scheduled_jobs_routes,
     shared_browser_router,
     ssh_access as ssh_access_routes,
     subscription_management as subscription_management_routes,
@@ -120,6 +127,7 @@ from orchestrator.routers import (
     vm_resource_inventory as vm_resource_inventory_routes,
     vm_workspace_cleanup_authority as vm_workspace_cleanup_authority_routes,
     voice as voice_routes,
+    voice_tests as voice_test_routes,
     live as live_routes,
     wopi_router,
     workspace_access as workspace_access_routes,
@@ -139,6 +147,7 @@ from orchestrator.routers.tables import TablesDependencies, router as tables_rou
 from orchestrator.security import access
 from orchestrator.services import (
     expert_catalog,
+    snapshot_service as snapshot_service_module,
     vm_workspace_recovery_store as vm_workspace_recovery_store_module,
 )
 from orchestrator.services.vm_creation_retry_store import VMCreationRetryStore
@@ -243,6 +252,9 @@ def bind_router_dependencies(app: FastAPI, resources: ApplicationResources) -> N
     )
     app.state.knowledge_dependencies_factory = (
         lambda: projects_composition.knowledge_dependencies(resources)
+    )
+    app.state.knowledge_bases_dependencies_factory = (
+        lambda: projects_composition.knowledge_bases_dependencies(resources)
     )
     app.state.citations_dependencies_factory = (
         lambda: projects_composition.citations_dependencies(resources)
@@ -363,6 +375,9 @@ def bind_router_dependencies(app: FastAPI, resources: ApplicationResources) -> N
     app.state.project_loops_dependencies_factory = (
         lambda: workflows_composition.project_loops_dependencies(resources)
     )
+    app.state.project_officers_dependencies_factory = (
+        lambda: projects_composition.project_officers_dependencies(resources)
+    )
     app.state.job_control_dependencies_factory = (
         lambda: controls_composition.job_control_route_dependencies(resources)
     )
@@ -372,6 +387,9 @@ def bind_router_dependencies(app: FastAPI, resources: ApplicationResources) -> N
     app.state.job_lifecycle_route_dependencies_factory = (
         lambda: jobs_composition.job_lifecycle_route_dependencies(resources)
     )
+    app.state.scheduled_job_route_dependencies_factory = (
+        lambda: jobs_composition.scheduled_job_route_dependencies(resources)
+    )
     app.state.thread_lifecycle_dependencies_factory = (
         lambda: controls_composition.thread_lifecycle_dependencies(resources)
     )
@@ -380,6 +398,9 @@ def bind_router_dependencies(app: FastAPI, resources: ApplicationResources) -> N
     )
     app.state.job_assignment_dependencies_factory = (
         lambda: controls_composition.job_assignment_dependencies(resources)
+    )
+    app.state.voice_test_dependencies_factory = (
+        lambda: live_composition.voice_test_dependencies(resources)
     )
     app.state.expert_catalog_dependencies_factory = (
         lambda: catalogue_composition.expert_catalog_dependencies(resources)
@@ -410,16 +431,31 @@ def bind_router_dependencies(app: FastAPI, resources: ApplicationResources) -> N
             memory=personal_memory_composition.personal_memory_dependencies(resources),
         )
     )
+    app.state.project_memories_dependencies_factory = lambda: (
+        project_memories_routes.ProjectMemoriesDependencies(
+            store=resources.postgres_db,
+            memory=personal_memory_composition.personal_memory_dependencies(resources),
+        )
+    )
     app.state.memory_review_dependencies_factory = lambda: (
         memory_review_routes.MemoryReviewRouteDependencies(
             store=resources.postgres_db,
             memory=personal_memory_composition.personal_memory_dependencies(resources),
         )
     )
+    app.state.runtime_connectors_factory = (
+        lambda: preparation_composition.runtime_connectors(resources)
+    )
     app.state.session_runtime_memory_dependencies_factory = lambda: (
         session_runtime_memory_routes.SessionRuntimeMemoryDependencies(
             store=resources.postgres_db,
             memory=personal_memory_composition.personal_memory_dependencies(resources),
+        )
+    )
+    app.state.session_runtime_peers_dependencies_factory = lambda: (
+        session_runtime_peers_routes.SessionRuntimePeersDependencies(
+            store=resources.postgres_db,
+            messages_per_hour=resources.settings.peer_messages_per_hour,
         )
     )
     app.state.bench_dependencies_factory = lambda: jobs_composition.bench_dependencies(
@@ -456,7 +492,8 @@ def configure_process_routers(resources: ApplicationResources) -> None:
     vm_workspace_cleanup_authority_routes.configure(
         store_factory=lambda: vm_workspace_recovery_store_module.VMWorkspaceRecoveryStore(
             resources.postgres_db
-        )
+        ),
+        snapshot_store=lambda: snapshot_service_module.snapshot_service,
     )
     vm_creation_retry_authority_routes.configure(
         store_factory=lambda: VMCreationRetryStore(resources.postgres_db)
@@ -471,10 +508,12 @@ def include_routers(app: FastAPI) -> None:
     app.include_router(graph_router)
     app.include_router(uploads_router)
     app.include_router(automations_router)
+    app.include_router(scheduled_jobs_routes.router)
     app.include_router(canvases_router)
     app.include_router(internal_canvases_router)
     app.include_router(wopi_router)
     app.include_router(project_loops_router)
+    app.include_router(project_officers_routes.router)
     app.include_router(product_capabilities_router)
     app.include_router(shared_browser_router)
     app.include_router(vm_guest_router)
@@ -510,11 +549,14 @@ def include_routers(app: FastAPI) -> None:
     app.include_router(capacity_routes.router)
     app.include_router(user_administration_routes.router)
     app.include_router(job_diagnostics_routes.router)
+    # Before the experts: ``/api/experts/{expert_id}`` would take its path.
+    app.include_router(voice_test_routes.router)
     app.include_router(expert_catalog_routes.router)
     app.include_router(datasources_routes.router)
     app.include_router(connector_drivers_routes.router)
     app.include_router(projects_routes.router)
     app.include_router(knowledge_routes.router)
+    app.include_router(knowledge_bases_routes.router)
     app.include_router(citations_routes.router)
     app.include_router(media_routes.router)
     app.include_router(ide_routes.router)
@@ -529,8 +571,12 @@ def include_routers(app: FastAPI) -> None:
     app.include_router(cloud_user_root_routes.router)
     app.include_router(me_legion_routes.router)
     app.include_router(me_memory_routes.router)
+    app.include_router(project_memories_routes.router)
     app.include_router(memory_review_routes.router)
+    app.include_router(mail_runtime_routes.router)
+    app.include_router(session_runtime_knowledge_routes.router)
     app.include_router(session_runtime_memory_routes.router)
+    app.include_router(session_runtime_peers_routes.router)
     app.include_router(agent_thread_workspace_routes.router)
     app.include_router(agent_git_swap_routes.router)
     app.include_router(job_assignment_routes.router)

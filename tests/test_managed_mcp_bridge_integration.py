@@ -568,3 +568,19 @@ def test_the_gates_corpus_program_and_verdict_hold_against_the_real_pod(pod):
     # (One body is a whoami call whose arguments name notes_write.)
     for line in pod.received():
         assert ("tools/call", "notes_write") not in _readings(line), line
+
+
+@pytest.mark.asyncio
+async def test_stdio_enforces_selection_before_process(pod):
+    from tests.test_managed_mcp_front_integration import _check_selection
+
+    await _check_selection(pod, _entry)
+    assert sum(b"tools/call" in line for line in pod.received()) == 1
+
+
+@pytest.mark.asyncio
+async def test_stdio_catalog_is_list_only(pod):
+    from tests.test_managed_mcp_front_integration import _check_catalog
+
+    await _check_catalog(pod, _entry)
+    assert not any(b"tools/call" in line for line in pod.received())

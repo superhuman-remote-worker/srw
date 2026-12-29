@@ -81,6 +81,9 @@ export const TOOL_CATEGORIES: Readonly<Record<string, string>> = {
   message_agent: 'delegation',
   stop_agent: 'delegation',
   list_agents: 'delegation',
+  // The other running agents of the project
+  list_peers: 'peers',
+  message_peer: 'peers',
 };
 
 function toolsOf(category: string): string[] {

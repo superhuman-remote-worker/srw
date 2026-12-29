@@ -63,6 +63,7 @@ export interface FormNode {
   modelCapability: string | null;
   nullable: boolean;
   pattern: string | null;
+  maxLength: number | null;
   integer: boolean;
   minimum: number | null;
   maximum: number | null;
@@ -109,7 +110,16 @@ export type FieldState =
   | ChoiceState
   | {[key: string]: FieldState};
 
-export type ProblemReason = 'required' | 'pattern' | 'not_a_number' | 'invalid_json' | 'too_few';
+export type ProblemReason =
+  | 'required'
+  | 'pattern'
+  | 'too_long'
+  | 'not_a_number'
+  | 'not_whole'
+  | 'out_of_range'
+  | 'invalid_json'
+  | 'too_few'
+  | 'too_many';
 
 export interface FormProblem {
   /** JSON pointer into the request body, e.g. `/config/host`. */
@@ -167,6 +177,7 @@ function blankNode(fields: Partial<FormNode>): FormNode {
     modelCapability: null,
     nullable: false,
     pattern: null,
+    maxLength: null,
     integer: false,
     minimum: null,
     maximum: null,
@@ -250,6 +261,7 @@ export function parseSchema(
         nullable,
         widget: textWidget(schema, secret),
         pattern: schema.pattern ?? null,
+        maxLength: schema.maxLength ?? null,
       };
     case 'integer':
     case 'number':
@@ -574,11 +586,16 @@ export function problemsOf(
   }
   switch (node.kind) {
     case 'text':
+      if (node.maxLength !== null && (value as string).length > node.maxLength) {
+        return [{pointer, reason: 'too_long'}];
+      }
       return node.pattern && !matches(node.pattern, value as string)
         ? [{pointer, reason: 'pattern'}]
         : [];
-    case 'number':
-      return typeof value === 'number' ? [] : [{pointer, reason: 'not_a_number'}];
+    case 'number': {
+      const reason = numberProblem(node, value);
+      return reason ? [{pointer, reason}] : [];
+    }
     case 'json':
       return typeof value === 'string' ? [{pointer, reason: 'invalid_json'}] : [];
     case 'object': {
@@ -587,19 +604,23 @@ export function problemsOf(
         problemsOf(field, values[field.key], `${pointer}/${escapePointer(field.key)}`, editing, field.required),
       );
     }
-    case 'map':
-      return (state as MapRow[]).flatMap((row) => {
+    case 'map': {
+      const own = tooMany(node, Object.keys(value as object).length, pointer);
+      return [...own, ...(state as MapRow[]).flatMap((row) => {
         const key = row.key.trim();
         if (!key) return [];
         const at = `${pointer}/${escapePointer(key)}`;
         const own: FormProblem[] =
           node.keyPattern && !matches(node.keyPattern, key) ? [{pointer: at, reason: 'pattern'}] : [];
         return [...own, ...problemsOf(node.entry!, row.value, at, editing, false)];
-      });
+      })];
+    }
     case 'list': {
       const items = state as FieldState[];
       const filled = (value as unknown[]).length;
-      const own: FormProblem[] = filled < node.minItems ? [{pointer, reason: 'too_few'}] : [];
+      const own: FormProblem[] = filled < node.minItems
+        ? [{pointer, reason: 'too_few'}]
+        : tooMany(node, filled, pointer);
       return [
         ...own,
         ...items.flatMap((item, i) => problemsOf(node.item!, item, `${pointer}/${i}`, editing, false)),
@@ -613,6 +634,17 @@ export function problemsOf(
     default:
       return [];
   }
+}
+
+function numberProblem(node: FormNode, value: unknown): ProblemReason | null {
+  if (typeof value !== 'number') return 'not_a_number';
+  if (node.integer && !Number.isInteger(value)) return 'not_whole';
+  const outside = (node.minimum !== null && value < node.minimum) || (node.maximum !== null && value > node.maximum);
+  return outside ? 'out_of_range' : null;
+}
+
+function tooMany(node: FormNode, filled: number, pointer: string): FormProblem[] {
+  return node.maxItems !== null && filled > node.maxItems ? [{pointer, reason: 'too_many'}] : [];
 }
 
 function matches(pattern: string, value: string): boolean {
@@ -666,16 +698,18 @@ export function formValue(
     const slotState = state.slots[slot.name];
     Object.assign(credentials, (toValue(node, slotState) ?? {}) as Record<string, unknown>);
     // A slot's keys sit at the top of the credentials object.
-    const values = slotState as {[key: string]: FieldState};
+    const variant = node.kind === 'choice' ? slotState as ChoiceState : null;
+    const active = variant ? node.branches[variant.branch].node : node;
+    const values = (variant ? variant.values[variant.branch] : slotState) as {[key: string]: FieldState};
     const blank = toValue(node, slotState) === undefined;
     if (blank && !(slot.required && !keepsSecrets)) continue;
     const before = problems.length;
-    for (const field of fieldsOf(node)) {
+    for (const field of fieldsOf(active)) {
       const needed = field.required || (replacing && field.secret && field.kind === 'text');
       problems.push(...problemsOf(field, values[field.key], slotPointer(field), keepsSecrets, needed));
     }
     // A required slot whose schema requires no key still needs one.
-    const first = fieldsOf(node).find((field) => field.kind !== 'const');
+    const first = fieldsOf(active).find((field) => field.kind !== 'const');
     if (blank && problems.length === before && first) {
       problems.push({pointer: slotPointer(first), reason: 'required'});
     }
@@ -730,6 +764,10 @@ export function renderedPointers(model: GenericFormModel, state: GenericFormStat
     collectPointers(field, config[field.key], `/config/${escapePointer(field.key)}`, out);
   }
   for (const {slot, node} of model.slots) {
+    if (node.kind === 'choice') {
+      collectPointers(node, state.slots[slot.name], '/credentials', out);
+      continue;
+    }
     const values = (state.slots[slot.name] ?? {}) as {[key: string]: FieldState};
     for (const field of fieldsOf(node)) {
       collectPointers(field, values[field.key], slotPointer(field), out);

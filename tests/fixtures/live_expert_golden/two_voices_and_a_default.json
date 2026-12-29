@@ -1,0 +1,71 @@
+{
+  "back_office": {
+    "briefing": "\n\nThe voice was briefed with these facts. It answers what they cover by itself and hands you everything else; rely on them in your answers too.\n<voice_facts>\nOpen from nine to five.\n</voice_facts>",
+    "entry": "night"
+  },
+  "order": [
+    "voice",
+    "night"
+  ],
+  "subagents": {
+    "default": "night",
+    "llm": {},
+    "roster": {
+      "night": {
+        "_ref": "11111111-1111-4111-8111-111111111111",
+        "_ref_kind": "db",
+        "_ref_name": "workshop-voice",
+        "agent_id": "night",
+        "description": "The stored expert workshop-voice.",
+        "display_name": "Workshop Voice",
+        "driver": "live",
+        "live": {
+          "facts": "Open from nine to five.",
+          "greeting": "Workshop, an AI assistant speaking.",
+          "persona": "You answer for a bicycle workshop.",
+          "voice": "cedar"
+        },
+        "llm": {
+          "_inherit_llm": true,
+          "model": "golden-model-a"
+        },
+        "tags": [
+          "worker"
+        ]
+      },
+      "voice": {
+        "agent_id": "voice",
+        "description": "The guest on the line.",
+        "display_name": "voice",
+        "driver": "live",
+        "isolation": "shared",
+        "live": {
+          "answer_timeout_s": 12,
+          "facts": "Breakfast is from seven to ten.",
+          "greeting": "Front desk, you are speaking with an AI assistant.",
+          "persona": "You are the front desk of a small hotel.",
+          "texts": {
+            "fallback": "Tell the guest that nobody can look that up now.",
+            "follow_up": "Tell the guest that it takes a little longer.",
+            "goodbye": "Wish the guest a good day."
+          },
+          "voice": "marin"
+        },
+        "llm": {
+          "_inherit_llm": true,
+          "model": "golden-model-a"
+        },
+        "write_policy": "none"
+      }
+    }
+  },
+  "voice": {
+    "entry": "night",
+    "fallback": "Tell the caller: I have noted your request. A colleague will get back to you as soon as possible.",
+    "greeting_instruction": "Greet the caller now with exactly these words, then listen: \"Workshop, an AI assistant speaking.\"",
+    "instructions": "You answer for a bicycle workshop.\n\n## Facts\nOpen from nine to five.\n\n<SRW's rules>",
+    "voice": "cedar",
+    "voice_named": true
+  },
+  "warnings": null
+}

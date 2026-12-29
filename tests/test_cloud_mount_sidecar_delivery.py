@@ -1188,6 +1188,102 @@ async def test_the_agents_report_is_kept_only_for_this_pods_plan():
     assert len(merges) == 1
 
 
+def _put_aside(name="docs-20261225T010000Z", **changed) -> dict:
+    return {
+        "folder": "docs",
+        "count": 1,
+        "files": ["draft.odt"],
+        "kept_in": f"~/unsent-cloud-files/{name}",
+        **changed,
+    }
+
+
+@pytest.mark.asyncio
+async def test_the_agent_reports_what_the_home_folder_has():
+    from fastapi import HTTPException
+
+    from orchestrator.routers.agent_thread_workspace import (
+        agent_report_cloud_files_put_aside,
+    )
+
+    given_up = {"folder": "home", "count": 1, "files": ["a.txt"]}
+    waits = {"folder": "team", "count": 1, "files": ["b.txt"], "waits": True}
+
+    class _Store:
+        known = True
+        kept = [given_up, waits, _put_aside("gone")]
+
+        async def change_thread_cloud_uploads_lost(
+            self, thread_id, change, *, listed_at
+        ):
+            assert thread_id == THREAD_ID
+            if not self.known:
+                return None
+            newest = listed_at is not None and listed_at >= 7
+            before, self.kept = self.kept, change(list(self.kept), newest)
+            return before, self.kept
+
+    store = _Store()
+
+    async def report(folders, **more):
+        return await agent_report_cloud_files_put_aside(
+            _Request({"folders": folders, "listed_at": 7, **more}, store), THREAD_ID
+        )
+
+    found = [_put_aside(), _put_aside("b", count=None, files=["n" * 500], more=1)]
+    # The entries of an End, and nothing else the agent sent. What an End gave
+    # up is not in the home folder: the agent cannot know of it.
+    kept = [_put_aside(), _put_aside("b", count=None, files=["n" * 400])]
+    answer = {"ok": True, "changed": True, "folders": kept}
+    # An older list, or one that is not whole, only adds.
+    before = store.kept
+    for time in (6, None):
+        store.kept = before
+        added = [_put_aside("gone"), *kept]
+        said = await report(found, listed_at=time, mounted=True)
+        assert said == {**answer, "folders": added}
+        assert store.kept == [given_up, waits, *added]
+        said = await report([], listed_at=time, mounted=True)
+        assert said == {**answer, "changed": False, "folders": added}
+    assert await report(found) == answer
+    assert store.kept == [given_up, waits, *kept]
+    assert await report(found) == {**answer, "changed": False}
+    # Its folder is up, so its client uploads them.
+    assert await report(found, mounted=True) == answer
+    kept = [given_up, *kept]
+    assert store.kept == kept
+    for refused_body in (
+        {},
+        {"folders": "docs"},
+        {"folders": ["docs"]},
+        {"folders": [_put_aside(str(i)) for i in range(66)]},
+        {"folders": [], "listed_at": "7"},
+        {"folders": [], "listed_at": True},
+        {"folders": [], "listed_at": 0},
+        {"folders": [], "listed_at": 1 << 63},
+        {"folders": [_put_aside(kept_in=None)]},
+        {"folders": [_put_aside(kept_in="/etc/passwd")]},
+        {"folders": [_put_aside("../.ssh")]},
+        {"folders": [_put_aside("a\nb")]},
+        {"folders": [_put_aside("x" * 400)]},
+        ["docs"],
+        ValueError("not json"),
+    ):
+        with pytest.raises(HTTPException) as refused:
+            await agent_report_cloud_files_put_aside(
+                _Request(refused_body, store), THREAD_ID
+            )
+        assert refused.value.status_code == 422, refused_body
+    assert store.kept == kept
+    # The person has taken them all.
+    assert await report([]) == {"ok": True, "changed": True, "folders": []}
+    assert store.kept == [given_up]
+    store.known = False
+    with pytest.raises(HTTPException) as refused:
+        await report(found)
+    assert refused.value.status_code == 404
+
+
 @pytest.mark.asyncio
 async def test_a_sandbox_upgraded_to_a_vm_gets_the_vms_folders_not_the_pods(
     monkeypatch,

@@ -222,6 +222,27 @@ class RetainedStorage:
             raise RuntimeError("Captured retained workspace PVC identity changed.")
         return pvc.metadata.uid
 
+    async def _refuse_lost_volume(self, binding):
+        """No VM starts on a disk whose volume is gone; an operator may bring it back.
+
+        Before anything is written, so the disk stays free for the next start.
+        Not in ``probe()``: a clean-up reads the disk too, and needs no volume.
+        """
+        from vm_controller.controller import RootdiskUnusable, _rootdisk_is_lost
+
+        try:
+            pvc = await asyncio.to_thread(
+                self.controller.core_api.read_namespaced_persistent_volume_claim,
+                name=storage_name(binding),
+                namespace=self.namespace,
+            )
+        except ApiException as exc:
+            if exc.status != 404:
+                raise
+            return
+        if _rootdisk_is_lost(pvc) and binding["pvc_uid"] in (None, pvc.metadata.uid):
+            raise RootdiskUnusable
+
     async def ensure(self, manifest, binding, job_id):
         binding = storage_binding(binding)
         async with self.controller._workspace_lifecycle(binding["owner_id"]):
@@ -232,6 +253,7 @@ class RetainedStorage:
         from vm_controller.controller import CDI_GROUP, CDI_VERSION, CDI_PLURAL
 
         await self._assert_not_recovery_pinned(binding)
+        await self._refuse_lost_volume(binding)
         await self._claim_serialized(binding, job_id)
         name = storage_name(binding)
         templates = manifest["spec"].pop("dataVolumeTemplates", [])

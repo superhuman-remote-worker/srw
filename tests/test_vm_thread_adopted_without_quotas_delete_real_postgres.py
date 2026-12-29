@@ -258,7 +258,7 @@ async def test_nonquota_audit_delete_refuses_inexact_source_or_unsettled_debt(
     assert owner["live_thread_id"] == current["id"] and owner["deleted_at"] is None
 
 
-async def cleaned_retirement(db, current, *, permanent):
+async def cleaned_retirement(db, current, *, permanent, vm_was_made=True):
     thread_id = str(current["id"])
     retirement = await db.begin_pinned_thread_retirement(thread_id, permanent=permanent)
     assert retirement["state"] == "pending", retirement
@@ -337,6 +337,9 @@ async def cleaned_retirement(db, current, *, permanent):
             vm_provisioner=SimpleNamespace(
                 lifecycle_available=True,
                 release_vm_captured=stop_vm,
+                # Its disk outlives it, so its End saves nothing.
+                vm_takes_its_disk=AsyncMock(return_value=False),
+                rootdisk_went_with_vm=AsyncMock(return_value=False),
                 attest_vm_cleanup_stop=attest_vm_cleanup_stop,
             ),
             agent_provisioner=agent,
@@ -355,7 +358,11 @@ async def cleaned_retirement(db, current, *, permanent):
     await operations.cleanup_pinned_thread_retirement(
         retirement, cleanup_agent_pod=True
     )
-    if not permanent:
+    if not vm_was_made:
+        assert not await db.fetchval(
+            "SELECT metadata ? 'vm' FROM threads WHERE id=$1", current["id"]
+        )
+    elif not permanent:
         assert await db.merge_thread_vm_context_if_provision_generation(
             thread_id, vm["provision_generation"], {"status": "deleted"}
         )

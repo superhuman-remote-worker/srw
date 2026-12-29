@@ -3,8 +3,8 @@
 A remote server (http or sse) is a URL plus optional auth, gated by the
 installation (``MCP_DATASOURCES_ENABLED``) and validated before the caller
 is authenticated.  The server and its credentials are the access boundary:
-SRW binds every tool the server lists, so a read-only project link changes
-nothing.
+the owner's selection limits the listed tools. A read-only project link
+does not classify remote tools.
 
 Two specs, one implementation: ``srw.mcp/v1`` (stdio) owns the stored
 ``mcp`` type and ``srw.mcp-remote/v1`` (http and sse) serves its remote rows.
@@ -196,6 +196,11 @@ class McpDriver(DatasourceDriver):
             fields={
                 "datasource_id": str(row["id"]) if row.get("id") else None,
                 **server_questions_fields(row),
+                **{
+                    k: row[k]
+                    for k in ("tool_selection", "selection_expires_at")
+                    if k in row
+                },
             },
         )
 
@@ -265,6 +270,58 @@ class McpDriver(DatasourceDriver):
             )
         return leaves
 
+    def saved_secrets(
+        self, credentials: Mapping[str, Any]
+    ) -> list[tuple[str | int, ...]]:
+        """The leaves alone: the rest is the transport and the auth type, so
+        a server without a credential moves to another host freely."""
+        return [path for path, _key in self.secret_leaves(credentials)]
+
+
+def mcp_headers(credentials: Mapping[str, Any]) -> dict[str, str]:
+    from shared.mcp_sdk import bearer_authorization
+
+    headers: dict[str, str] = {}
+    auth = credentials.get("auth") or {}
+    if auth.get("type") == "bearer":
+        headers["Authorization"] = bearer_authorization(auth["token"])
+    elif auth.get("type") == "headers":
+        headers.update(auth.get("headers") or {})
+    return headers
+
+
+#: A header or URL value shorter than this is read as a setting, not as a
+#: credential.  Servers take settings there (``X-MCP-Toolsets: issues``,
+#: ``?read_only=true``), and such a word also stands in ordinary tool names
+#: and descriptions.
+_MIN_SECRET_LENGTH = 20
+
+
+def check_catalog_text(values, url, credentials, headers):
+    """Refuse reflected authentication values in untrusted catalog metadata.
+
+    The token fields and the ``Authorization`` header are credentials at any
+    length; another header or a URL parameter only when it is long enough to
+    be one.
+    """
+    from urllib.parse import parse_qsl, urlsplit
+
+    parts = urlsplit(url)
+    settings = [value for _, value in parse_qsl(parts.query)]
+    secrets = {
+        parts.password,
+        credentials.get("token"),
+        (credentials.get("auth") or {}).get("token"),
+    }
+    for name, value in headers.items():
+        if name.lower() == "authorization":
+            secrets.update((value, value.partition(" ")[2]))
+        else:
+            settings.append(value)
+    secrets.update(value for value in settings if len(value) >= _MIN_SECRET_LENGTH)
+    if any(secret and secret in value for value in values for secret in secrets):
+        raise ValueError("Unsafe catalog")
+
 
 async def test_mcp_datasource(
     connection_url: str | None,
@@ -277,24 +334,20 @@ async def test_mcp_datasource(
     transport = str(credentials.get("transport") or "http").lower()
 
     async def _probe() -> dict[str, Any]:
-        from shared.mcp_sdk import bearer_authorization, open_client
+        from shared.mcp_sdk import open_client
 
         async with AsyncExitStack() as stack:
-            headers: dict[str, str] = {}
-            auth = credentials.get("auth") or {}
-            if auth.get("type") == "bearer":
-                headers["Authorization"] = bearer_authorization(auth["token"])
-            elif auth.get("type") == "headers":
-                headers.update(auth.get("headers") or {})
-
+            headers = mcp_headers(credentials)
             client = await open_client(
                 stack,
                 url=connection_url,
                 transport="sse" if transport == "sse" else "http",
                 headers=headers,
             )
-            listing = await client.list_tools()
-            names = [tool.name for tool in listing.tools]
+            from shared.mcp_selection import list_catalog
+
+            names = [tool.name for tool in await list_catalog(client, refresh=True)]
+            check_catalog_text(names, connection_url, credentials, headers)
             preview = ", ".join(names[:8])
             if len(names) > 8:
                 preview += ", …"

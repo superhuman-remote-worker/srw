@@ -44,6 +44,11 @@ from datetime import datetime, timezone
 from typing import Any
 
 from orchestrator.services.cloud_mount_sidecar import UNAVAILABLE_REASONS
+from shared.runtime.services.cloud_mount import mount_state_name, mount_state_names
+from shared.runtime.services.cloud_mount.pending_uploads import (
+    put_aside_list,
+    with_put_aside,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -137,6 +142,49 @@ def report_entries(
             "updated_at": stamp,
         }
     return entries
+
+
+async def record_files_put_aside(
+    store: Any, thread_id: str, said: Any, *, mounted: bool = False
+) -> tuple[bool, list[dict[str, Any]]] | None:
+    """Keep what the agent of a running Session ``said`` that the home folder
+    has (``put_aside_list``). That is the whole of it, so what is not there any
+    more goes from the thread's record; a list that is older than the record's,
+    or has no time, only adds. What an End gave up is none of it, and stays.
+    Files that wait for their folder's next client (``waits``) stay unless it
+    runs now (``mounted``), or the folder was detached and they were put aside.
+
+    Whether that is news, and what the home folder has by the record now. None
+    for an unknown thread. Raises ``ValueError`` for a list that cannot be one.
+    """
+    listed = put_aside_list(said)
+    found = listed["folders"]
+
+    def change(known: list[dict[str, Any]], newest: bool) -> list[dict[str, Any]]:
+        places = {entry.get("kept_in") for entry in known}
+        moved = mount_state_names(
+            entry["folder"] for entry in found if entry["kept_in"] not in places
+        )
+
+        # Without a time, it is what this attach has just moved.
+        late = listed["listed_at"] is not None and not newest
+
+        def stays(entry: Mapping[str, Any]) -> bool:
+            if not entry.get("waits") or late:
+                return not entry.get("kept_in")
+            if mounted and newest:
+                return False
+            return mount_state_name(entry.get("folder") or "") not in moved
+
+        return [*filter(stays, known), *with_put_aside(known, found, newest=newest)]
+
+    changed = await store.change_thread_cloud_uploads_lost(
+        thread_id, change, listed_at=listed["listed_at"]
+    )
+    if changed is None:
+        return None
+    before, after = changed
+    return before != after, [entry for entry in after if entry.get("kept_in")]
 
 
 def remote_status(

@@ -25,6 +25,7 @@ from orchestrator.application import (
     background_tasks as background_tasks_composition,
     catalogue as catalogue_composition,
     jobs as jobs_composition,
+    preparation as preparation_composition,
     workflows as workflows_composition,
     workspace as workspace_composition,
 )
@@ -43,12 +44,14 @@ from orchestrator.services import (
     imap_poller as imap_poller_module,
     inbound_reply as inbound_reply_service,
     job_dispatcher,
+    job_workspace_runtime,
     nats_bridge as nats_bridge_module,
     notification_actions as notification_action_service,
     notification_service as notification_service_module,
     officer_paging as officer_paging_service,
     orchestrator_identity,
     persistent_provisioner as persistent_provisioner_module,
+    memory_connectors,
     project_cloud_connectors,
     readiness as readiness_service,
     session_wake,
@@ -84,6 +87,24 @@ def bind_officer_wake_metering(resources: ApplicationResources) -> None:
     session_wake.bind_officer_wake_metering(
         resources.postgres_db, lambda: resources.usage_ledger
     )
+
+
+def bind_default_job_lane(resources: ApplicationResources) -> None:
+    """Bind the lane resolver of job admission to the store, for the Jobs that
+    reach ``create_job`` without a lane."""
+
+    def default_job_lane(backend: str) -> str | None:
+        return job_workspace_runtime.resolve_requested_job_execution_lane(
+            None,
+            default_stateless=resources.settings.stateless_worker_default_enabled,
+            needs_vm=backend == "vm",
+            needs_sandbox=backend == "sandbox",
+            dependencies=preparation_composition.job_workspace_runtime_dependencies(
+                resources
+            ),
+        )
+
+    resources.postgres_db.default_job_lane = default_job_lane
 
 
 async def open_stores(resources: ApplicationResources) -> tuple[bool, Any]:
@@ -169,6 +190,7 @@ async def open_stores(resources: ApplicationResources) -> tuple[bool, Any]:
     # The datasource write-through describes a row's Connector with the
     # application's own drivers (manifest_connectors).
     resources.postgres_db.connector_drivers = resources.connector_drivers
+    bind_default_job_lane(resources)
     resources.postgres_db.manifest_skills_provider = (
         lambda *args, **kwargs: catalogue_composition.expert_catalog_service(
             resources
@@ -298,11 +320,6 @@ async def open_stores(resources: ApplicationResources) -> tuple[bool, Any]:
             "ensure_elevenlabs_tts_endpoint failed at startup", exc_info=True
         )
 
-    # Pin a default for each required capability that has catalog rows but no
-    # pin (bare-metal init.py rows, installs upgraded with rows never pinned).
-    # Best-effort: logs and leaves the pin to the admin on failure.
-    await readiness_service.try_auto_pin_required_defaults(resources.postgres_db)
-
     # Usage-metering ledger (Slice 4). Writes go to the auditdb usage_events
     # table (None → no-op when the audit tier is absent); rates resolve against
     # the app-DB usage_rates table created by the migration above. Built here so
@@ -319,6 +336,14 @@ async def open_stores(resources: ApplicationResources) -> tuple[bool, Any]:
         canonical_usage_rates,
     )
     bind_officer_wake_metering(resources)
+
+    # Pin a default for each required capability that has catalog rows but no
+    # pin (bare-metal init.py rows, installs upgraded with rows never pinned).
+    # A model that also reads pictures gets four metered test requests.
+    await readiness_service.try_auto_pin_required_defaults(
+        resources.postgres_db, usage_ledger=resources.usage_ledger
+    )
+
     # Rollup over the ledger (Phase 6 / D-1): aggregates the auditdb usage_events
     # firehose into the app-DB usage_daily mirror (+ rollup_state watermark) and
     # serves /api/usage from it for closed days, raw for the open tail. Same
@@ -398,6 +423,15 @@ async def establish_main_cloud_authority(
         logger.error(
             "Project cloud folder connectors backfill failed; it retries "
             "at the next start",
+            exc_info=True,
+        )
+    # Every project has its memory connector. Idempotent on every replica;
+    # one that is missing is made when a memory is picked.
+    try:
+        await memory_connectors.backfill_memory_connectors(resources.postgres_db)
+    except Exception:
+        logger.error(
+            "Memory connectors backfill failed; it retries at the next start",
             exc_info=True,
         )
     # Every approved user has their own session outbox (main cloud slice
@@ -493,6 +527,14 @@ async def bind_services(resources: ApplicationResources) -> None:
         logger.error(
             "Protected session folders backfill failed; it retries at the next start",
             exc_info=True,
+        )
+    # What an orchestrator of the version before still saved to the two old
+    # memory tables while this one was starting. Goes with those tables.
+    try:
+        await resources.postgres_db.copy_older_memory_rows()
+    except Exception:
+        logger.error(
+            "Older memory rows not copied; tried again at the next start", exc_info=True
         )
     try:
         _legacy_overlay = await resources.postgres_db.get_system_setting("main_cloud")
@@ -815,6 +857,7 @@ async def stop_application(
     10. provider mints still running (C5,
         ``connector_minted_credentials.settle_background_mints``), waited for
         a bounded time so what a provider minted is recorded for its revoke.
+    11. queued usage writes finish before the audit store closes.
 
     Work that provisions or awaits other work is stopped before the leaf work
     it may be waiting on. A drain that fails is logged and the next one still
@@ -879,6 +922,9 @@ async def stop_application(
             ),
         ),
     )
+    # Let queued usage writes finish before either database pool closes.
+    if resources.usage_ledger is not None:
+        drains += (("usage writes", resources.usage_ledger.drain),)
     for label, drain in drains:
         try:
             await drain()
@@ -943,8 +989,8 @@ async def lifespan(app: FastAPI):
     if os.getenv("LLM_BASE_URL"):
         logger.error(
             "LLM_BASE_URL is set but no longer honoured. Self-hosted models "
-            "must now be configured via Admin → Providers (system endpoint) "
-            "+ Admin → Models (catalog row) or via "
+            "must now be configured via Settings → Models → Providers (system endpoint) "
+            "+ Settings → Models (catalog row) or via "
             "helm.llm.seed.systemEndpoints[]. Unset LLM_BASE_URL and seed "
             "the endpoint in helm to migrate. See "
             "https://docs.superhuman-remote-worker.com/models/."

@@ -422,6 +422,46 @@ def test_a_settled_unpublished_creation_names_no_runtime_or_backing(change, acce
             stateless_settled_retirement_authority(metadata)
 
 
+@pytest.mark.parametrize(
+    "backing_id,accepted",
+    [
+        ("k8s-pod:agent-workspaces:55555555-5555-4555-8555-555555555555", True),
+        ("k8s-pvc:agent-workspaces:66666666-6666-4666-8666-666666666666", True),
+        ("k8s-pvc:elsewhere:66666666-6666-4666-8666-666666666666", False),
+        ("k8s-pvc:agent-workspaces:pvc-uid", False),
+        ("k8s-pod:agent-workspaces:66666666-6666-4666-8666-666666666666", False),
+        (None, False),
+    ],
+)
+def test_a_settled_refused_restore_names_the_pod_or_the_volume(backing_id, accepted):
+    """The files of the released Pod wait in its snapshot or on its volume."""
+    unpublished = {
+        **UNPUBLISHED,
+        "restored": {
+            "replaces_uid": "55555555-5555-4555-8555-555555555555",
+            "suspension_intent_id": "77777777-7777-4777-8777-777777777777",
+            "clear_intent_id": "88888888-8888-4888-8888-888888888888",
+        },
+    }
+    metadata = {
+        "_stateless_workspace_retirement_settled": {
+            "terminal_token": 1,
+            "cleanup_complete": True,
+            "permanent": False,
+            "backing_id": backing_id,
+            "runtime_incarnation": None,
+            "snapshot_restore_required": True,
+            "unpublished_creation": unpublished,
+        }
+    }
+    if accepted:
+        settled = stateless_settled_retirement_authority(metadata)
+        assert settled["unpublished_creation"] == unpublished
+    else:
+        with pytest.raises(RuntimeError):
+            stateless_settled_retirement_authority(metadata)
+
+
 def test_settled_workspace_absence_proof_is_unsupported():
     with pytest.raises(RuntimeError, match="absence proof is unsupported"):
         stateless_settled_retirement_authority(

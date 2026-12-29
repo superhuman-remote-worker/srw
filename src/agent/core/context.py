@@ -35,6 +35,7 @@ from langchain_core.messages import (
 )
 
 from shared.runtime.core.context_entries import is_context_entry, is_legacy_injection
+from agent.core.image_budget import ImageBudget, request_within_budget
 from agent.core.native_compaction import (
     DEFAULT_OUTPUT_RESERVE,
     STRATEGY_AUXILIARY,
@@ -51,14 +52,15 @@ from agent.core.native_compaction import (
     summary_from_reply,
 )
 from shared.runtime.core.image_tokens import (
+    DEFAULT_MAX_REQUEST_IMAGE_BYTES,
     content_to_summary_text,
     estimate_image_block_tokens,
     has_image_content,
     split_text_and_image_blocks,
-    split_text_and_images,
 )
 from shared.runtime.core.message_markers import (
     COMPACTION_SUMMARY_KEY,
+    CORRECTION_ID_KEY,
     LEGACY_SUMMARY_PREFIX,
     PERSIST_ROLE_EVENT,
     PERSIST_ROLE_KEY,
@@ -186,6 +188,8 @@ def select_pinned_for_reseat(
     """
     present = {protected_identity(m) for m in kept if is_protected_message(m)}
     pinned: List[BaseMessage] = []
+    # Iterate the original slice, never the identity set. A series of
+    # corrections must keep acceptance order even if all have the same text.
     for msg in summarized:
         if not is_pinned_for_phase(msg, current_phase_key):
             continue
@@ -1062,6 +1066,10 @@ class ContextConfig:
     # model summarizes itself where the caller allows it (WP6); None or
     # anything else = the auxiliary fold. See agent.core.native_compaction.
     compaction: Optional[Dict[str, Any]] = None
+    # What the images of one request may add up to (``llm.max_request_*``,
+    # agent.core.image_budget). 0 / None = no limit.
+    max_request_image_bytes: int = DEFAULT_MAX_REQUEST_IMAGE_BYTES
+    max_request_images: Optional[int] = None
 
 
 def _replayed_reasoning(msg: BaseMessage) -> str:
@@ -1384,6 +1392,9 @@ class ContextManager:
             )
         self.token_counter = self._default_counter
         self._state = ContextManagementState()
+        # Set by agent.core.image_budget.ImageRetry after a refused request;
+        # holds until the model or its limits change.
+        self.lowered_image_budget: Optional[ImageBudget] = None
         self._summarization_call_timeout = summarization_call_timeout
         # Optional async (event_name, params) callback for compaction
         # progress (knowledge-base/knowledge/features/context_summarization_rework.md). The
@@ -1404,6 +1415,7 @@ class ContextManager:
         # instead of whole post-boundary turns. None when the last call did not
         # actually compact. See knowledge-base/knowledge/issues/persistent_session_midturn_message_loss.md.
         self._last_compaction_boundary_id: Optional[str] = None
+        self._last_compaction_protected_ids: tuple[str, ...] = ()
         # The last conversation turn the newest summary covers, in the
         # persistent-session transport's turn numbering: the compaction
         # checkpoint's `boundary_turn`, set where the transport writes the
@@ -1476,9 +1488,26 @@ class ContextManager:
             timeout=timeout,
         )
 
+    @property
+    def image_budget(self) -> ImageBudget:
+        """What the images of one request may add up to: the configured budget,
+        or the lower one a refused request taught us."""
+        return self.lowered_image_budget or ImageBudget(
+            max_bytes=self.config.max_request_image_bytes,
+            max_images=self.config.max_request_images,
+        )
+
     def clear_last_request(self) -> None:
         """Forget the kept main request (the next compaction folds)."""
         self._last_request = None
+
+    def invalidate_rewound_context(self) -> None:
+        """A rewound session must never fork a request from the abandoned turn."""
+        self.clear_last_request()
+        self._state.last_provider_input_tokens = None
+        self._last_compaction_boundary_id = None
+        self._last_compaction_protected_ids = ()
+        self.compaction_boundary_turn = None
 
     def _as_compaction_view(
         self, original: BaseMessage, view: BaseMessage
@@ -1513,6 +1542,7 @@ class ContextManager:
         knowledge-history/done/session_model_switch_stale_context_manager_empty_response.md.
         """
         self.config = config
+        self.lowered_image_budget = None
         # A model switch compacts with the fold (WP6 decision 3): the kept
         # request was sent by the previous model's client.
         self._last_request = None
@@ -1781,13 +1811,14 @@ class ContextManager:
     def _shed_image_messages(
         self, messages: List[BaseMessage]
     ) -> Tuple[List[BaseMessage], int]:
-        """Replace every multimodal image ``HumanMessage`` with a text marker.
+        """Replace the images of every ``HumanMessage`` with a text marker.
 
         Shared by both compaction-time elision tiers (S3). Image re-deliveries
         (the synthetic "image content from tool call …" messages, or a user's
         own uploaded image) are lossless to shed — the model already processed
         the image — and carry no tool-call pairing contract, so this is
-        unconditionally safe. Returns a new list (same length, order, and ids
+        unconditionally safe. The message's text stays: with an upload it is
+        what the person wrote. Returns a new list (same length, order, and ids
         preserved) and the number of messages shed.
         """
         result = list(messages)
@@ -1796,14 +1827,15 @@ class ContextManager:
             if is_protected_message(msg):
                 continue
             if isinstance(msg, HumanMessage) and has_image_content(msg.content):
-                tokens = self.token_counter([msg])
-                _text, n_images = split_text_and_images(msg.content)
+                text, images = split_text_and_image_blocks(msg.content)
+                tokens = self.token_counter([HumanMessage(content=images)])
+                marker = (
+                    f"[image content elided by compaction: {len(images)} image(s), "
+                    f"~{tokens:,} tokens. The model already processed it; "
+                    f"re-read the source if the visual is needed again.]"
+                )
                 replacement = HumanMessage(
-                    content=(
-                        f"[image content elided by compaction: {n_images} image(s), "
-                        f"~{tokens:,} tokens. The model already processed it; "
-                        f"re-read the source if the visual is needed again.]"
-                    )
+                    content=f"{marker}\n{text}" if text else marker
                 )
                 if getattr(msg, "id", None):
                     replacement.id = msg.id
@@ -1954,11 +1986,11 @@ class ContextManager:
     def _format_messages_for_summary(self, messages: List[BaseMessage]) -> List[str]:
         """Format messages into transcript parts for the summarizer.
 
-        One part per user message, and one per assistant message together
-        with the results of the tool calls it made, so the chunk planner never
-        separates a call from its result. User and assistant text go in full;
-        tool arguments and results are capped (``summary_tool_*_chars``), an
-        error result keeping its head and its tail. Bracketed role tags keep
+        One part per user message or injected event, and one per assistant
+        message together with the results of the tool calls it made, so the
+        chunk planner never separates a call from its result. Their text goes
+        in full; tool arguments and results are capped (``summary_tool_*_chars``),
+        an error result keeping its head and its tail. Bracketed role tags keep
         the summarizer from reading the transcript as a conversation to
         continue (pi's stated reason for the same format).
 
@@ -2036,7 +2068,11 @@ class ContextManager:
                 # text + "[image: ...]" markers, never stringified base64.
                 text = content_to_summary_text(msg.content)
                 if text.strip():
-                    parts.append(f"[User]: {text}")
+                    # A HumanMessage is also the carrier of injected events
+                    # (a job notice, a wake text): not the user's words.
+                    role = msg.additional_kwargs.get(PERSIST_ROLE_KEY)
+                    tag = "Event" if role == PERSIST_ROLE_EVENT else "User"
+                    parts.append(f"[{tag}]: {text}")
             elif isinstance(msg, AIMessage):
                 lines: List[str] = []
                 text = content_to_summary_text(msg.content)
@@ -2082,6 +2118,13 @@ class ContextManager:
         settings = compaction_settings(self.config.compaction)
         if not settings.native:
             return None, None
+        if any(
+            is_protected_message(m) and m.additional_kwargs.get(CORRECTION_ID_KEY)
+            for m in conversation
+        ):
+            # A native fork replays the prior request verbatim. It cannot
+            # omit already-sent pins or safely send a tentative correction.
+            return None, "protected_correction"
         instruction = recipe_instruction(settings.recipe)
         if instruction is None:
             return None, "unknown_recipe"
@@ -2096,6 +2139,7 @@ class ContextManager:
             scrub_history_tool_call_arguments(list(added or [])),
             instruction_with_focus(instruction, focus),
         )
+        fork = request_within_budget(self, fork)
         tokens = fork_input_tokens(last, fork[len(last.messages) :], self.token_counter)
         reserve = output_cap(last.llm) or DEFAULT_OUTPUT_RESERVE
         window = max(self.config.model_max_context_tokens, 1)
@@ -2385,6 +2429,7 @@ class ContextManager:
         # sets it. A no-op / skipped compaction leaves it None so the transport
         # falls back to boundary_turn rather than recording a stale boundary_seq.
         self._last_compaction_boundary_id = None
+        self._last_compaction_protected_ids = ()
         self.last_compaction_failed = False
 
         # Filter out the legacy transient injections BEFORE processing: they
@@ -2755,6 +2800,13 @@ class ContextManager:
             self._current_phase_key,
             preserve_identity=self.preserve_message_identity,
         )
+        # These rows were inside the cut, yet excluded from the summary.
+        # Capture their ordered identities before restatements or unpinning.
+        if self.preserve_message_identity:
+            end = len(compacted_tail) - len(fresh_recent)
+            self._last_compaction_protected_ids = tuple(
+                str(msg.id) for msg in compacted_tail[1:end] if msg.id
+            )
         if restate_after_summary is not None:
             try:
                 restated = list(restate_after_summary(system_msgs + compacted_tail))
@@ -2780,16 +2832,18 @@ class ContextManager:
         # call" signal; see __init__) and drop the now-stale provider anchor.
         self._note_compaction_success()
 
-        # Record the summarized/kept boundary for the persistent transport: the
-        # newest message the summary covers is original_conversation[safe_start-1]
-        # (original, not sanitized, so the id matches the persisted row). Its seq
-        # becomes boundary_seq, so resume loads exactly the messages after it
-        # (seq > boundary_seq), never whole post-boundary turns.
-        self._last_compaction_boundary_id = (
-            getattr(original_conversation[safe_start - 1], "id", None)
-            if safe_start >= 1
-            else None
+        # A pin at the cut is excluded from the summary and may not even
+        # have a row yet (pickup before provider confirmation). Anchor the
+        # cursor on the last row covered, using its original durable id.
+        boundary = next(
+            (
+                m
+                for m in reversed(original_conversation[:safe_start])
+                if not is_protected_message(m)
+            ),
+            None,
         )
+        self._last_compaction_boundary_id = getattr(boundary, "id", None)
 
         # Completion stats for the context.compacted event (read by the
         # persistent transport's _record_compaction).

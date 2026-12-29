@@ -30,7 +30,7 @@ from tests.tls_pin_fixtures import caused_by, pin_of
 from tests.tls_pin_fixtures import tls_certs, tls_server  # noqa: F401
 
 #: Providers whose factory builds a ReasoningChatOpenAI (OpenAI wire format).
-OPENAI_SHAPED = ("openai", "codex", "openrouter", "mistral")
+OPENAI_SHAPED = ("openai", "codex", "openrouter", "mistral", "cortecs")
 #: Every provider an endpoint row can route to.
 ENDPOINT_PROVIDERS = OPENAI_SHAPED + ("anthropic",)
 
@@ -83,7 +83,7 @@ def _transports(llm):
 
 
 # ---------------------------------------------------------------------------
-# OpenAI-shaped factories (openai, codex, openrouter, mistral)
+# OpenAI-shaped factories (openai, codex, openrouter, mistral, cortecs)
 # ---------------------------------------------------------------------------
 
 

@@ -25,11 +25,13 @@ from __future__ import annotations
 
 import copy
 import json
+import socket
 from datetime import datetime, timezone
 from typing import Any, Callable
 from unittest.mock import patch
 
 import anthropic
+import httpcore
 import httpx
 import openai
 import pytest
@@ -40,8 +42,10 @@ from agent.api.turn_executor import StatelessTurnExecutor
 from agent.core.context import ToolRetryManager
 from agent.persistent_graph import _is_retryable_llm_error
 from orchestrator.services.completion import (
+    LLM_OUTAGE_REPEAT_CEILING,
     determine_job_status,
     llm_outage_fingerprint,
+    llm_outage_repeat_key,
 )
 from shared.runtime.core import loader
 from shared.runtime.core.llm_retry import (
@@ -97,6 +101,15 @@ PROXY_NOT_LOADED = {
         "code": "model_not_found",
         "param": "model",
     }
+}
+# MiniMax with no credit left. DeepSeek and OpenRouter answer 402 as well; Z.ai
+# puts the same words on a 429, Anthropic on a 400 invalid_request_error.
+NO_CREDIT = {
+    "type": "error",
+    "error": {
+        "type": "insufficient_balance_error",
+        "message": "insufficient balance (1008)",
+    },
 }
 PROVIDER_OUTAGE = {
     "error": {"message": "The server is overloaded", "type": "server_error"}
@@ -554,6 +567,44 @@ _CASES = [
         ),
         "quota_exhausted",
     ),
+    ("402 no credit", lambda: _openai_status(402, NO_CREDIT), "quota_exhausted"),
+    (
+        "402 plain-text body",
+        lambda: _openai_status(402, text="Payment Required"),
+        "quota_exhausted",
+    ),
+    (
+        "stringified 402 that lost its exception class",
+        lambda: Exception("Error code: 402 - insufficient balance (1008)"),
+        "quota_exhausted",
+    ),
+    (
+        "429 no credit",
+        lambda: _openai_status(
+            429,
+            {
+                "error": {
+                    "code": "1113",
+                    "message": "Insufficient balance or no resource package.",
+                }
+            },
+        ),
+        "quota_exhausted",
+    ),
+    (
+        "anthropic 400 no credit",
+        lambda: _anthropic_status(
+            400,
+            {
+                "type": "error",
+                "error": {
+                    "type": "invalid_request_error",
+                    "message": "Your credit balance is too low to access the API.",
+                },
+            },
+        ),
+        "quota_exhausted",
+    ),
     (
         "anthropic 429 with an integer code",
         lambda: _anthropic_status(
@@ -829,6 +880,96 @@ async def test_deterministic_rejection_is_one_request_and_fails_on_both_lanes(
 
 
 @pytest.mark.asyncio
+async def test_no_credit_is_one_request_and_names_the_billing(
+    request, tmp_path, monkeypatch
+):
+    """Only the provider's account can fix it: not the request, not a wait."""
+    result, wire = await _execute_once(request, tmp_path, monkeypatch, 402, NO_CREDIT)
+
+    assert len(wire) == 1
+    assert result.get("freeze_data") is None
+    status, message = determine_job_status(
+        {"id": "job", "status": "processing", "context": {}}, result
+    )
+    assert status == "failed"
+    assert CONTRIBUTOR in message
+    assert "HTTP 402: insufficient balance (1008)" in message
+    assert "top up the account" in message
+    assert "compacts context" not in message
+    assert FIXTURE_KEY not in message
+
+
+def _name_resolution_failure():
+    """What httpx raises when the host has no address. httpcore maps the
+    resolver's error without ``from``, so it is only the context."""
+    text = "[Errno -3] Temporary failure in name resolution"
+    mapped = httpcore.ConnectError(text)
+    mapped.__context__ = socket.gaierror(-3, "Temporary failure in name resolution")
+    error = httpx.ConnectError(text)
+    error.__cause__ = mapped
+    return error
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("raised", "cause"),
+    [
+        pytest.param(
+            _name_resolution_failure(),
+            "name resolution failed for llm-404.invalid",
+            id="dns",
+        ),
+        pytest.param(
+            httpx.ConnectError("All connection attempts failed"),
+            "no connection to llm-404.invalid",
+            id="refused",
+        ),
+    ],
+)
+async def test_unreachable_endpoint_is_named_as_such_when_the_job_gives_up(
+    request, tmp_path, monkeypatch, raised, cause
+):
+    """The SDK says only "Connection error.". The endpoint never answered, so
+    neither the conversation nor the model is at fault."""
+    result, wire = await _execute_once(
+        request,
+        tmp_path,
+        monkeypatch,
+        0,
+        None,
+        # The digits must not read as a request the provider rejected with a 404.
+        base_url="https://llm-404.invalid/v1",
+        raise_error=raised,
+    )
+    assert len(wire) == 6
+    freeze = result["freeze_data"]
+    assert freeze["classification"] == "transient"
+    assert cause in freeze["error_summary"]
+    assert llm_outage_fingerprint(freeze) is None
+
+    now = datetime.now(timezone.utc).isoformat()
+    outage = {
+        "attempt": 1,
+        "first_failed_at": now,
+        "last_failed_at": now,
+        "fingerprint": llm_outage_fingerprint(freeze),
+        "repeat_key": llm_outage_repeat_key(freeze),
+        "repeats": 1,
+        "shape_nudge_attempted": True,
+    }
+    job = {"id": "job", "status": "processing", "context": {"llm_outage": outage}}
+    assert determine_job_status(job, result) == ("paused", None)
+
+    outage["repeats"] = LLM_OUTAGE_REPEAT_CEILING - 1
+    status, message = determine_job_status(job, result)
+    assert status == "failed"
+    assert cause in message
+    assert "network" in message
+    for wrong in ("compacts context", "not an outage", "nudge"):
+        assert wrong not in message
+
+
+@pytest.mark.asyncio
 @pytest.mark.usefixtures("worker_runtime")
 async def test_provider_outage_keeps_inner_retries_and_outer_redispatch(
     request, tmp_path, monkeypatch
@@ -1017,7 +1158,7 @@ def test_rejection_message_names_model_status_and_provider_fields():
     assert "param 'reasoning_effort'" in message
     assert "code 'unsupported_value'" in message
     assert "does not support 'max'" in message
-    assert "Admin → Models" in message
+    assert "Settings → Models" in message
     assert FIXTURE_KEY not in message
 
 

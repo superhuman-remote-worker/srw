@@ -59,11 +59,14 @@ logger = logging.getLogger(__name__)
 CONTROL_PLANE_CATEGORIES = frozenset(
     {
         "delegation",
+        # A child shares its parent's credential, so to the other agents it
+        # would be its parent.
+        "peers",
         "core",
         "communication",
         "loop",
         "evaluation",
-        "session_task",
+        "tasks",
         "canvas",
         "orchestrator",
         "job_control",
@@ -532,7 +535,10 @@ def overlay_live_llm(child_llm: Any, live: Any) -> Any:
         "base_url",
         "api_key",
         "model_max_context_tokens",
+        "max_request_image_bytes",
+        "max_request_images",
         "served_model",
+        "request_fields",
         "tls_pinned_cert",
     ):
         value = getattr(live, key, None)
@@ -744,6 +750,15 @@ def _apply_child_skills(
     cfg.extra["_resolved_skills"] = scope_skills_for_tools(payload, list(names))
 
 
+def _apply_parent_timezone(cfg: Any, parent_context: Any) -> None:
+    """The date line of a child is in the zone of its parent's person."""
+    from shared.runtime.core.loader import TIMEZONE_CONFIG_KEY
+
+    parent_config = getattr(parent_context, "config", None)
+    if isinstance(parent_config, Mapping) and parent_config.get(TIMEZONE_CONFIG_KEY):
+        cfg.extra[TIMEZONE_CONFIG_KEY] = parent_config[TIMEZONE_CONFIG_KEY]
+
+
 def write_child_skill_files(
     own_skills: Mapping[str, Any], workspace_manager: Any, *, handle: str
 ) -> None:
@@ -811,6 +826,7 @@ def drop_missing_before_tool_bindings(
 def build_context_manager(cfg: Any) -> Any:
     """``PersistentSession._build_context_config`` / ``_setup_context_manager``."""
     from agent.core.context import ContextConfig, ContextManager
+    from agent.core.image_budget import request_image_limits
     from agent.core.summarizer import load_summarizer_prompt
 
     ctx, lim = cfg.context_management, cfg.limits
@@ -824,6 +840,7 @@ def build_context_manager(cfg: Any) -> Any:
             keep_window_max_tool_result_chars=ctx.keep_window_max_tool_result_chars,
             model_max_context_tokens=lim.model_max_context_tokens,
             image_tokens=lim.image_tokens,
+            **request_image_limits(cfg.llm),
         ),
         model=cfg.llm.model or "gpt-4",
         summarization_call_timeout=cfg.auxiliary.summarization_call_timeout,
@@ -936,6 +953,7 @@ def rebase_context(
     ctx._replan_request = None
     # A child has no live session of its own and never holds its parent's lease.
     ctx._live_session_end = None
+    ctx.live_session_failure = None
     ctx._live_lease = None
     ctx._phase_request_lock = threading.Lock()
     ctx._reply_drain_requested = False
@@ -945,6 +963,8 @@ def rebase_context(
     ctx._instruction_read_stamps = {}
     ctx._pending_memories = []
     ctx._delivered_reply_keys = set()
+    ctx._unconfirmed_peer_keys = set()
+    ctx._restored_reply_keys = set()
     ctx._source_registry = {}
     ctx._current_phase = None
     ctx._current_phase_number = None
@@ -968,6 +988,7 @@ def rebase_context(
     ctx._limits = cfg.limits
     ctx._instruction_files = list(cfg.instruction_files)
     ctx._resolved_tool_names = []
+    ctx.mcp_binding = None
     return ctx
 
 
@@ -1152,6 +1173,7 @@ async def build_child(
         entry_tool_names(entry), parent_names, write_policy=write_policy
     )
     _apply_child_skills(cfg, own_skills, parent_context, names)
+    _apply_parent_timezone(cfg, parent_context)
     if dropped:
         logger.info(
             "subagent %s (%s): %d tool(s) not bound — %s",
@@ -1245,6 +1267,26 @@ async def build_child(
 
         llm = (llm_factory or _default_llm_factory)(cfg.llm, cfg.limits)
         llm_with_tools = bind_child_tools(llm, tools, cfg)
+        from agent.tools.mcp.binding import install
+
+        def rebind_mcp():
+            from agent.tools.registry import TOOL_REGISTRY
+
+            # The child's ceiling is frozen at spawn, including parent restrictions.
+            allowed = [n for n in names if n in TOOL_REGISTRY]
+            fresh = load_tools(allowed, ctx)
+            ctx._resolved_tool_names = [t.name for t in fresh]
+            fresh = apply_instruction_enforcement(
+                apply_description_overrides(fresh), ctx
+            )
+            tools[:] = apply_write_policy(
+                fresh, policy=write_policy, handle=handle, owned_paths=owned
+            )
+            if env is not None:
+                env.tools[:] = tools
+            return bind_child_tools(llm, tools, cfg), tools
+
+        install(ctx, rebind_mcp, llm_with_tools, tools)
         subagent_environment = render_subagent_environment(
             entry,
             budgets,

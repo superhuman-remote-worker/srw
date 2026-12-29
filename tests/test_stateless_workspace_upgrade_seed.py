@@ -218,4 +218,4 @@ async def test_claim_bundle_requests_send_the_seed_capability():
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as transport:
         client._client = transport
         await client.get_claim_bundle("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", 7)
-    assert seen == ["workspace_upgrade_seed.v1"]
+    assert "workspace_upgrade_seed.v1" in seen[0].split(",")

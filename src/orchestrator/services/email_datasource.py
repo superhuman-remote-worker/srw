@@ -1,4 +1,4 @@
-"""Email datasource (IMAP/SMTP managed connector) — orchestrator-side helpers.
+"""Email datasource (IMAP/SMTP and Microsoft Graph) — orchestrator-side helpers.
 
 Pure validation logic for ``type='email'`` datasources, plus the synchronous
 connectivity probe behind ``POST /api/datasources/{id}/test``. No FastAPI/DB
@@ -16,9 +16,14 @@ Spec: knowledge-base/knowledge/features/email_datasource.md ("Trust and permissi
 from __future__ import annotations
 
 import imaplib
+import ssl
+import base64
+import re
+from shared import mail_transport
 import smtplib
 from typing import Any
 
+from shared.mail_addresses import address, recipient_rule
 from shared.datasource_policy import (
     EMAIL_TIER_ORDER,
     email_effective_access,
@@ -33,6 +38,10 @@ _ALLOWED_CONFIG_KEYS = {
     "drafts_folder",
     "from_address",
     "recipient_allowlist",
+    "send_limit",
+    "tls_pins",
+    "signature",
+    "allow_all_recipients",
     "unattended_send",
 }
 
@@ -80,6 +89,23 @@ def validate_email_config(
         raw.get("recipient_allowlist"), "recipient_allowlist"
     )
 
+    everyone = raw.get("allow_all_recipients", False)
+    if not isinstance(everyone, bool) or everyone != ("*" in recipient_allowlist):
+        raise ValueError("Using * requires explicit allow_all_recipients confirmation")
+    for rule in recipient_allowlist:
+        if rule != "*":
+            try:
+                recipient_rule(rule)
+            except ValueError as exc:
+                raise ValueError(
+                    "recipient_allowlist expects addresses, domains or confirmed *"
+                ) from exc
+    limit = raw.get("send_limit")
+    if limit is not None and (type(limit) is not int or limit < 1):
+        raise ValueError("send_limit must be a positive whole number")
+    signature = raw.get("signature", "")
+    if not isinstance(signature, str) or len(signature) > 4000:
+        raise ValueError("Signature must be plain text up to 4000 characters")
     drafts_folder = raw.get("drafts_folder", DEFAULT_DRAFTS_FOLDER)
     if not isinstance(drafts_folder, str) or not drafts_folder.strip():
         raise ValueError("email config drafts_folder must be a non-empty string")
@@ -89,6 +115,10 @@ def validate_email_config(
         if not isinstance(from_address, str) or not from_address.strip():
             raise ValueError("email config from_address must be a non-empty string")
         from_address = from_address.strip()
+        try:
+            address(from_address)
+        except ValueError as exc:
+            raise ValueError("Invalid from_address") from exc
 
     unattended_send = raw.get("unattended_send", False)
     if not isinstance(unattended_send, bool):
@@ -103,7 +133,7 @@ def validate_email_config(
     if unattended_send and not owner_has_send_grant:
         raise ValueError(
             "unattended_send requires the 'email_autonomous_send' capability "
-            "grant; without it email_send pauses for human approval"
+            "grant. Without it, leave a draft for review."
         )
 
     return {
@@ -112,6 +142,14 @@ def validate_email_config(
         "drafts_folder": drafts_folder.strip(),
         "from_address": from_address,
         "recipient_allowlist": recipient_allowlist,
+        **({"send_limit": limit} if limit else {}),
+        **(
+            {"tls_pins": mail_transport.validate_pins(raw["tls_pins"])}
+            if "tls_pins" in raw
+            else {}
+        ),
+        **({"signature": signature.strip()} if signature.strip() else {}),
+        **({"allow_all_recipients": True} if everyone else {}),
         "unattended_send": unattended_send,
     }
 
@@ -156,6 +194,10 @@ def validate_email_credentials(
             "email credentials are required: username, password (app password) "
             "and an imap server block"
         )
+    if creds.get("backend") == "microsoft_graph":
+        from orchestrator.services import mail_graph
+
+        return mail_graph.validate(creds)
     unknown = sorted(set(creds) - _ALLOWED_CREDENTIAL_KEYS)
     if unknown:
         raise ValueError(f"Unknown email credentials field(s): {', '.join(unknown)}")
@@ -163,7 +205,7 @@ def validate_email_credentials(
     backend = creds.get("backend", "imap_smtp")
     if backend != "imap_smtp":
         raise ValueError(
-            "email credentials backend must be 'imap_smtp' (the only v1 backend)"
+            "email credentials backend must be 'imap_smtp' or 'microsoft_graph'"
         )
     username = creds.get("username")
     if not isinstance(username, str) or not username.strip():
@@ -224,13 +266,40 @@ def email_dispatch_config(
         "folders": [v for v in folders if v],
         "drafts_folder": drafts_folder.strip(),
         "from_address": from_address,
-        "recipient_allowlist": [v for v in allowlist if v],
-        "unattended_send": bool(raw.get("unattended_send"))
+        "recipient_allowlist": [
+            v
+            for v in allowlist
+            if v and (v != "*" or raw.get("allow_all_recipients") is True)
+        ],
+        **({"tls_pins": raw["tls_pins"]} if raw.get("tls_pins") else {}),
+        **(
+            {"signature": raw["signature"]}
+            if isinstance(raw.get("signature"), str) and raw["signature"]
+            else {}
+        ),
+        **(
+            {"allow_all_recipients": True}
+            if raw.get("allow_all_recipients") is True and "*" in allowlist
+            else {}
+        ),
+        "unattended_send": raw.get("unattended_send") is True
         and owner_can_autonomous_send,
     }
 
 
 def _quote_mailbox(name: str) -> str:
+    def encode(match):
+        if match[0] == "&":
+            return "&-"
+        value = (
+            base64.b64encode(match[0].encode("utf-16-be"))
+            .decode()
+            .rstrip("=")
+            .replace("/", ",")
+        )
+        return f"&{value}-"
+
+    name = re.sub(r"&|[^ -~]+", encode, name)
     escaped = name.replace("\\", "\\\\").replace('"', '\\"')
     return f'"{escaped}"'
 
@@ -240,6 +309,7 @@ def probe_email_connection(
     config: dict[str, Any] | None,
     *,
     timeout: float = 10.0,
+    checked_ips=None,
 ) -> dict[str, Any]:
     """Synchronous IMAP (+ SMTP for the send tier) connectivity probe.
 
@@ -273,94 +343,64 @@ def probe_email_connection(
             ),
         }
 
-    imap_security = imap_cfg.get("security", "ssl")
-    imap_port = imap_cfg.get("port") or _DEFAULT_PORTS["imap"].get(imap_security, 993)
-
-    try:
-        if imap_security == "starttls":
-            imap = imaplib.IMAP4(imap_host, imap_port, timeout=timeout)
-            imap.starttls()
-        else:
-            imap = imaplib.IMAP4_SSL(imap_host, imap_port, timeout=timeout)
-    except (OSError, imaplib.IMAP4.error) as e:
-        return {
-            "status": "error",
-            "message": f"IMAP connection to {imap_host}:{imap_port} failed: {e}",
-        }
-
-    missing: list[str] = []
-    try:
+    pins = conf.get("tls_pins") or {}
+    for kind in ("imap", "smtp") if access == "send" else ("imap",):
+        label = kind.upper()
+        server = creds.get(kind)
+        if not server:
+            return {"status": "error", "message": f"Missing {label} settings"}
+        ips = checked_ips[kind] if checked_ips is not None else None
         try:
-            imap.login(username, password)
-        except imaplib.IMAP4.error as e:
-            return {
+            client = mail_transport.connect(
+                kind, server, pins, timeout=timeout, ips=ips
+            )
+        except ssl.SSLCertVerificationError as exc:
+            reason = {
+                10: "expired",
+                9: "not yet valid",
+                62: "wrong host name",
+                64: "wrong host address",
+                18: "self-signed",
+            }.get(getattr(exc, "verify_code", None), "untrusted or changed")
+            result = {
                 "status": "error",
-                "message": f"IMAP login failed (check username/app password): {e}",
+                "message": f"{label} certificate is {reason}. Verify its SHA-256 fingerprint independently before trusting it.",
             }
-        for folder in folders:
             try:
-                status, _ = imap.status(_quote_mailbox(folder), "(MESSAGES)")
-            except imaplib.IMAP4.error:
-                status = "NO"
-            if status != "OK":
-                missing.append(folder)
-    except OSError as e:
-        return {
-            "status": "error",
-            "message": f"IMAP connection to {imap_host}:{imap_port} failed: {e}",
-        }
-    finally:
-        try:
-            imap.logout()
-        except Exception:
-            pass
-
-    if missing:
-        return {
-            "status": "error",
-            "message": f"IMAP folder(s) not found: {', '.join(missing)}",
-        }
-
-    smtp_ok = False
-    if access == "send":
-        smtp_cfg = creds.get("smtp") or {}
-        smtp_host = smtp_cfg.get("host")
-        if not smtp_host:
+                result["details"] = mail_transport.inspect_certificate(
+                    kind, server, timeout=timeout, ips=ips
+                )
+            except (OSError, imaplib.IMAP4.error, smtplib.SMTPException, ValueError):
+                pass
+            return result
+        except (OSError, ValueError, imaplib.IMAP4.error, smtplib.SMTPException):
             return {
                 "status": "error",
-                "message": "access='send' requires an smtp block in credentials",
+                "message": f"{label} connection failed. Check host, port, security and certificate settings.",
             }
-        smtp_security = smtp_cfg.get("security", "ssl")
-        smtp_port = smtp_cfg.get("port") or _DEFAULT_PORTS["smtp"].get(
-            smtp_security, 465
-        )
         try:
-            if smtp_security == "starttls":
-                smtp = smtplib.SMTP(smtp_host, smtp_port, timeout=timeout)
-                smtp.starttls()
-            else:
-                smtp = smtplib.SMTP_SSL(smtp_host, smtp_port, timeout=timeout)
+            if kind == "smtp":
+                client.ehlo()
+            client.login(username, password)
+            if kind == "imap":
+                for folder in folders:
+                    if client.status(_quote_mailbox(folder), "(MESSAGES)")[0] != "OK":
+                        return {
+                            "status": "error",
+                            "message": "IMAP folder not found or inaccessible. Check the folder allowlist.",
+                        }
+        except (imaplib.IMAP4.error, smtplib.SMTPException, OSError):
+            return {
+                "status": "error",
+                "message": f"{label} sign-in or mailbox access failed. Check credentials and permissions.",
+            }
+        finally:
             try:
-                smtp.ehlo()
-                smtp.login(username, password)
-            finally:
-                try:
-                    smtp.quit()
-                except Exception:
-                    pass
-        except smtplib.SMTPAuthenticationError as e:
-            return {
-                "status": "error",
-                "message": f"SMTP auth failed (check username/app password): {e}",
-            }
-        except (OSError, smtplib.SMTPException) as e:
-            return {
-                "status": "error",
-                "message": f"SMTP connection to {smtp_host}:{smtp_port} failed: {e}",
-            }
-        smtp_ok = True
-
-    message = f"Connected to IMAP mailbox; verified {len(folders)} folder(s)"
-    if smtp_ok:
-        message += "; SMTP auth ok"
-    return {"status": "ok", "message": message}
+                client.logout() if kind == "imap" else client.quit()
+            except Exception:
+                mail_transport.disconnect(client, kind)
+    return {
+        "status": "ok",
+        "message": "IMAP sign-in and folders verified."
+        + (" SMTP sign-in verified." if access == "send" else ""),
+    }

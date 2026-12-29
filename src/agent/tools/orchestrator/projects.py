@@ -16,7 +16,11 @@ from shared.orch_surface.formatters import (
     truncate_text as _truncate,
 )
 
-from agent.tools.orchestrator.jobs import _get_client, _get_orchestrator_url
+from agent.tools.orchestrator.jobs import (
+    _get_client,
+    _get_orchestrator_url,
+    project_read_identity,
+)
 
 from shared.tool_catalog.definitions import (
     PROJECT_TOOLS_METADATA as PROJECT_TOOLS_METADATA,
@@ -90,7 +94,10 @@ def create_project_tools(context: ToolContext) -> List[Any]:
                 "Use a project-scoped session or create/list jobs directly."
             )
 
-        async with _get_client(user_id=context.user_id) as client:
+        identity = project_read_identity(context, project_id)
+        if identity is None:
+            return "This job can only read its own project."
+        async with _get_client(**identity) as client:
             try:
                 resp = await client.get(f"{base_url}/api/projects/{project_id}")
                 resp.raise_for_status()
@@ -131,7 +138,10 @@ def create_project_tools(context: ToolContext) -> List[Any]:
         if status:
             params["status"] = status
 
-        async with _get_client(user_id=context.user_id) as client:
+        identity = project_read_identity(context, effective_project_id)
+        if identity is None:
+            return "This job can only read its own project."
+        async with _get_client(**identity) as client:
             try:
                 resp = await client.get(
                     f"{base_url}/api/projects/{effective_project_id}/jobs",

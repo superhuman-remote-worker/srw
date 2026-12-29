@@ -838,11 +838,19 @@ def create_canvas_tools(context: ToolContext) -> list[Any]:
         if page_written:
             # Also the transport's cue that a file changed (file.checkpoint).
             state["page_written"] = path
-        note = _strict_note(
+        notes = []
+        if getattr(result, "unchanged", False):
+            notes.append(
+                f"Nothing changed: the Canvas already shows this version of {path} "
+                f"with renderer '{state.get('renderer')}'."
+            )
+        strict_note = _strict_note(
             state.get("renderer"), getattr(result, "strict_removed", ())
         )
-        if note:
-            state["note"] = note
+        if strict_note:
+            notes.append(strict_note)
+        if notes:
+            state["note"] = " ".join(notes)
         return state
 
     @tool(args_schema=_NoCanvasArguments)

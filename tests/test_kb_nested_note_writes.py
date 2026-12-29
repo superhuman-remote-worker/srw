@@ -25,14 +25,15 @@ import asyncio
 import base64
 import hashlib
 import uuid
-from contextlib import asynccontextmanager
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from orchestrator.services import kb_materialize as km
+from orchestrator.schemas.knowledge import KnowledgeMaterializeRequest
+from orchestrator.services import kb_materialize as km, knowledge_operations
 from orchestrator.services.kb_reindex import KbRepoRef
-from tests._kb_context import KbMockContext
+from shared.runtime.services.knowledge_store import StoredNote
+from tests._kb_context import attached_project_bindings
 
 PROJECT = "1a387b4d-0000-0000-0000-000000000000"
 REPO = "vault"
@@ -88,7 +89,7 @@ class FakeForge:
             self.commits.append((op, path, message))
         return True
 
-    async def get_file_content(self, repo, path):
+    async def get_file_content(self, repo, path, ref=None):
         return self.files.get(path)
 
     async def delete_path(self, repo, branch, path, message, expected_sha=None):
@@ -112,32 +113,26 @@ class FakeIndex:
         self.rows = {r["path"]: dict(r) for r in rows}  # path -> row
         self.pathless_deletes = []
 
-    @asynccontextmanager
-    async def try_reindex_lock(self, kb_id):
-        yield True
-
-    async def adopt_legacy_row(self, kb_id, note_id, path, movable_paths=None):
-        return None
-
-    async def upsert_kb_note(self, *, kb_id, note_id, path, **kw):
+    async def store_note_text(self, *, path, fields, body, blob_sha, **kw):
+        note_id = fields["note_id"]
         for p, r in self.rows.items():
             if r["note_id"] == note_id and p != path:
                 raise UniqueViolation(f"duplicate key {note_id}")
         self.rows[path] = {
             "note_id": note_id,
             "path": path,
-            "content": kw.get("content"),
+            "content": body,
+            "job_id": kw["job_id"],
         }
-        return {"id": uuid.uuid4()}
+        return StoredNote(True, blob_sha)
 
-    async def replace_note_chunks(self, **kw):
-        return None
+    async def resolve_note_links(self, kb_id, changed):
+        return 0
 
-    async def replace_note_links(self, **kw):
-        return None
-
-    async def stamp_note_indexed(self, *a, **kw):
-        return None
+    async def find_note_id_owner(self, kb_id, note_id):
+        return next(
+            (row for row in self.rows.values() if row["note_id"] == note_id), None
+        )
 
     async def delete_kb_note(self, kb_id, path):
         return self.rows.pop(path, None) is not None
@@ -177,10 +172,6 @@ def ledger_db():
 REF = KbRepoRef(forge="gitea", repo_url="", owner="", repo=REPO, branch="main")
 
 
-async def _fake_embed(body, **kw):
-    return [], None
-
-
 @pytest.fixture
 def orchestrator_seams():
     patches = [
@@ -189,8 +180,6 @@ def orchestrator_seams():
             km, "kb_client_for_repo", AsyncMock(side_effect=lambda db, g, r: g)
         ),
         patch.object(km, "embedding_version_for_service", lambda svc: "stamp"),
-        patch("orchestrator.services.kb_reindex.embed_note_chunks", _fake_embed),
-        patch("orchestrator.services.kb_reindex.note_centroid", lambda v: None),
     ]
     for p in patches:
         p.start()
@@ -221,46 +210,59 @@ def _row(blob, **over):
     return row
 
 
-def _run_tool(tool_name, args, *, files, index_rows, row=None, kg_note=None, kg=False):
+def _run_tool(
+    tool_name,
+    args,
+    *,
+    files,
+    index_rows,
+    row=None,
+    kg_note=None,
+    kg=False,
+    read_first=False,
+    job_id=None,
+    session_id=None,
+):
+    from agent.tools.context import ToolContext
     from agent.tools.knowledge import knowledge_tools as kt
 
     forge = FakeForge(files)
     index = FakeIndex(index_rows)
     db = ledger_db()
 
-    def _post(
-        project_id,
-        slug,
-        content,
-        job_id,
-        retrieval_messages=None,
-        expected_blob_sha=None,
-        mode=None,
-    ):
-        async def go():
-            return await km.materialize_knowledge_note(
-                postgres_db=db,
-                gitea_client=forge,
-                project_id=project_id,
-                slug=slug,
-                content=content,
-                job_id=job_id,
-                store=index,
-                embedding_service=object(),
-                expected_blob_sha=expected_blob_sha,
-                mode=mode,
+    deps = MagicMock(store=db, gitea_client=forge)
+
+    def post(url, *, json):
+        body = KnowledgeMaterializeRequest.model_validate(json)
+        path = next((r["path"] for r in index_rows if r["note_id"] == body.slug), None)
+        with (
+            patch(
+                "shared.runtime.services.knowledge_store.KnowledgeStore",
+                return_value=index,
+            ),
+            patch(
+                "orchestrator.services.knowledge_index.build_kb_embedding_service",
+                AsyncMock(return_value=object()),
+            ),
+            patch.object(
+                knowledge_operations, "indexed_note_path", AsyncMock(return_value=path)
+            ),
+        ):
+            result = asyncio.run(
+                knowledge_operations.materialize_knowledge_note(
+                    PROJECT, body, dependencies=deps
+                )
             )
+        return MagicMock(status_code=200, json=MagicMock(return_value=result))
 
-        return asyncio.run(go())
-
-    ctx = KbMockContext()  # the project's knowledge base is attached
-    ctx.project_id = PROJECT
-    ctx.project_ids = [PROJECT]
-    ctx.job_id = None
-    ctx.config = {}
-    ctx.workspace_manager = None
-    ctx._job_metadata = {"config_name": "developer"}
-    ctx.knowledge_store = AsyncMock()
+    ctx = ToolContext(
+        _project_id=PROJECT,
+        _thread_id=session_id,
+        _job_id=session_id or job_id,
+        _job_metadata={"config_name": "developer"},
+        knowledge_bindings=attached_project_bindings(PROJECT, [PROJECT]),
+        knowledge_store=AsyncMock(),
+    )
     ctx.knowledge_store.get_note_by_slug = AsyncMock(return_value=row)
     ctx.knowledge_store.get_inbound_links = AsyncMock(return_value=[])
     if kg:
@@ -270,17 +272,29 @@ def _run_tool(tool_name, args, *, files, index_rows, row=None, kg_note=None, kg=
     else:
         ctx.knowledge_graph = None
 
-    with patch.object(kt, "_post_vault_file", side_effect=_post):
+    with patch.object(kt.httpx, "Client") as client:
+        sent = client.return_value.__enter__.return_value.post
+        sent.side_effect = post
         with patch("agent.tools.knowledge.knowledge_tools.asyncio") as aio:
             aio.get_running_loop.side_effect = RuntimeError("no loop")
             aio.run.side_effect = asyncio.run
             tools = kt.create_kb_tools(ctx)
+        if read_first:
+            read = next(t for t in tools if t.name == "kb_read")
+            read.invoke({"note": args["note"]})
         tool = next(t for t in tools if t.name == tool_name)
         out = tool.invoke(args)
+    if session_id:
+        payload = sent.call_args.kwargs["json"]
+        assert payload["session_id"] == session_id
+        assert "job_id" not in payload
+        assert db.begin_knowledge_materialization.await_args.kwargs["job_id"] is None
+        if kg and tool_name == "kb_write":
+            assert ctx.knowledge_graph.create_note.call_args.kwargs["job_id"] is None
     return out, forge, index
 
 
-NESTED_INDEX = [{"note_id": "foo", "path": NESTED}]
+NESTED_INDEX = [{"note_id": "foo", "path": NESTED, "blob_sha": NESTED_SHA}]
 AGE_GUARD = "agent.tools.knowledge.knowledge_tools._retire_denied"
 
 
@@ -291,6 +305,46 @@ AGE_GUARD = "agent.tools.knowledge.knowledge_tools._retire_denied"
 
 @pytest.mark.usefixtures("orchestrator_seams")
 class TestAgentUpdatesANestedNote:
+    def test_a_session_writes_without_naming_its_thread_as_a_job(self):
+        session = str(uuid.uuid4())
+        out, forge, index = _run_tool(
+            "kb_write",
+            {"title": "Shopping", "type": "learning", "content": "Bring apples."},
+            files={},
+            index_rows=[],
+            session_id=session,
+            kg=True,
+        )
+        assert forge.commits == [
+            (
+                "create",
+                "knowledge/shopping.md",
+                f"kb: shopping\n\nSRW-Via: agent\nSRW-Session: {session}",
+            )
+        ], out
+        assert session not in forge.files["knowledge/shopping.md"]
+        assert index.rows["knowledge/shopping.md"]["job_id"] == uuid.UUID(session)
+
+    @pytest.mark.parametrize("session", [False, True])
+    def test_a_change_names_the_writing_run(self, session):
+        run = str(uuid.uuid4())
+        out, forge, index = _run_tool(
+            "kb_update",
+            {"note": "foo", "append": "Bring apples."},
+            files={NESTED: NESTED_TEXT},
+            index_rows=NESTED_INDEX,
+            row=_row(NESTED_SHA),
+            job_id=None if session else run,
+            session_id=run if session else None,
+        )
+        message = (
+            f"kb: foo\n\nSRW-Via: agent\nSRW-Session: {run}"
+            if session
+            else f"kb: foo (job {run[:8]})\n\nSRW-Via: agent\nSRW-Job: {run}"
+        )
+        assert forge.commits == [("update", NESTED, message)], out
+        assert index.rows[NESTED]["job_id"] == uuid.UUID(run)
+
     @pytest.mark.parametrize("blob", [NESTED_SHA, None])
     @pytest.mark.parametrize("kg", [False, True])
     def test_update_lands_in_the_notes_own_file(self, blob, kg):
@@ -310,6 +364,7 @@ class TestAgentUpdatesANestedNote:
         assert list(index.rows) == [NESTED]  # inline index kept the same row
 
     def test_retire_lands_in_the_notes_own_file(self):
+        session = str(uuid.uuid4())
         with patch(AGE_GUARD, return_value=None):
             out, forge, _ = _run_tool(
                 "kb_delete",
@@ -317,24 +372,42 @@ class TestAgentUpdatesANestedNote:
                 files={NESTED: NESTED_TEXT},
                 index_rows=NESTED_INDEX,
                 row=_row(NESTED_SHA),
+                session_id=session,
             )
 
+        assert (
+            forge.commits[0][2] == f"kb: foo\n\nSRW-Via: agent\nSRW-Session: {session}"
+        )
         assert sorted(forge.files) == [NESTED], out
         assert "status: archived" in forge.files[NESTED]
 
-    def test_a_changed_note_is_still_refused(self):
+    def test_a_line_added_to_a_changed_note_keeps_both(self):
+        """The index still has the older text; the file is what counts."""
         out, forge, _ = _run_tool(
             "kb_update",
             {"note": "foo", "append": "More."},
             files={NESTED: NESTED_TEXT + "edited by a human\n"},
             index_rows=NESTED_INDEX,
+            row=_row(NESTED_SHA),
+        )
+
+        assert out.startswith("Updated **"), out
+        assert forge.files[NESTED] == NESTED_TEXT + "edited by a human\n\nMore.\n"
+
+    def test_a_new_text_over_a_changed_note_is_refused(self):
+        out, forge, _ = _run_tool(
+            "kb_update",
+            {"note": "foo", "content": "All new."},
+            files={NESTED: NESTED_TEXT + "edited by a human\n"},
+            index_rows=NESTED_INDEX,
             row=_row(NESTED_SHA),  # the agent read the older blob
+            read_first=True,
         )
 
         assert "changed (or was removed) since you read it" in out
         assert forge.commits == []
 
-    def test_note_whose_id_is_not_its_filename_is_found_by_its_blob(self):
+    def test_note_whose_id_is_not_its_filename_is_found_by_its_indexed_path(self):
         path = "knowledge/features/README.md"
         text = NESTED_TEXT.replace("id: foo", "id: features-readme")
         sha = blob_sha(text)
@@ -354,7 +427,7 @@ class TestAgentUpdatesANestedNote:
 @pytest.mark.usefixtures("orchestrator_seams")
 class TestGraphTierCreateNeverOverwrites:
     def test_kb_write_of_a_hand_written_title_does_not_clobber_it(self):
-        """The graph misses the note; the index has it -> fork, not overwrite."""
+        """The graph misses the note; the index has it -> refused by name."""
         out, forge, _ = _run_tool(
             "kb_write",
             {"title": "Foo", "type": "learning", "content": "Brand new text."},
@@ -364,9 +437,9 @@ class TestGraphTierCreateNeverOverwrites:
             kg=True,
         )
 
-        assert forge.files[FLAT] == NESTED_TEXT, out  # the human's note is intact
-        assert [c[0] for c in forge.commits] == ["create"]
-        assert forge.commits[0][1].startswith("knowledge/foo-")
+        assert forge.files == {FLAT: NESTED_TEXT}, out  # the human's note is intact
+        assert forge.commits == []
+        assert "'project:foo'" in out and "kb_update" in out
 
     def test_create_is_refused_when_the_index_has_not_seen_the_note(self):
         """Backstop: graph and index both miss (fresh push), the endpoint refuses."""
@@ -405,6 +478,35 @@ def _materialize(forge, *, slug="foo", content=None, **kw):
 
 @pytest.mark.usefixtures("orchestrator_seams")
 class TestMaterializeResolvesThePath:
+    def test_whole_file_write_cannot_replace_a_copy_under_the_old_name(self):
+        copy = NESTED_TEXT.replace("id: foo", "id: shopping")
+        forge = FakeForge({FLAT: copy})
+
+        result = _materialize(forge, expected_blob_sha=blob_sha(copy))
+
+        assert result["status"] == "failed"
+        assert forge.files == {FLAT: copy}
+        assert forge.commits == []
+
+    def test_a_stale_hint_and_a_matching_filename_lose_to_the_actual_id(self):
+        copy = NESTED_TEXT.replace("id: foo", "id: shopping")
+        forge = FakeForge({FLAT: copy, NESTED: NESTED_TEXT})
+
+        result = asyncio.run(
+            km.materialize_knowledge_metadata_update(
+                postgres_db=ledger_db(),
+                gitea_client=forge,
+                project_id=PROJECT,
+                slug="foo",
+                path_hint=FLAT,
+                status="resolved",
+            )
+        )
+
+        assert result["status"] == "committed"
+        assert "status: resolved" in forge.files[NESTED]
+        assert forge.files[FLAT] == copy
+
     def test_ambiguous_name_is_refused_not_guessed(self):
         forge = FakeForge(
             {"knowledge/a/foo.md": NESTED_TEXT, "knowledge/b/foo.md": NESTED_TEXT + "x"}
@@ -480,6 +582,37 @@ class TestMaterializeResolvesThePath:
 
 @pytest.mark.usefixtures("orchestrator_seams")
 class TestRestMutationsOnANestedNote:
+    def test_delete_leaves_a_restored_copy_and_its_row_alone(self):
+        path = "knowledge/shopping.md"
+        copy = "---\nid: newlist\n---\nApples\n"
+        forge = FakeForge({path: copy})
+        index = FakeIndex([{"path": path, "note_id": "newlist"}])
+        result = asyncio.run(
+            km.materialize_knowledge_note_delete(
+                postgres_db=ledger_db(),
+                gitea_client=forge,
+                project_id=PROJECT,
+                slug="shopping",
+                store=index,
+            )
+        )
+        assert result["status"] == "failed"
+        assert forge.files == {path: copy}
+        assert index.rows[path]["note_id"] == "newlist"
+
+    def test_a_broken_header_still_allows_delete_by_filename(self):
+        forge = FakeForge({NESTED: "---\nid: [\n---\nApples\n"})
+        result = asyncio.run(
+            km.materialize_knowledge_note_delete(
+                postgres_db=ledger_db(),
+                gitea_client=forge,
+                project_id=PROJECT,
+                slug="foo",
+            )
+        )
+        assert result["status"] == "committed"
+        assert forge.files == {}
+
     def test_metadata_update_changes_the_nested_file(self):
         forge = FakeForge({NESTED: NESTED_TEXT})
 

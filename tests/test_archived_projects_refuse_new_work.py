@@ -74,7 +74,6 @@ def _officer_post_request(request, db):
             ),
             kick_officer_event_drain=MagicMock(),
             deliver_officer_note=AsyncMock(),
-            create_thread=AsyncMock(),
             end_thread_flow=AsyncMock(),
         )
     )
@@ -134,7 +133,7 @@ class TestOfficerCannotBeCommissionedOntoAnArchive:
         fake_db.update_project_officer_post.assert_not_awaited()
 
     @pytest.mark.asyncio
-    async def test_commission_still_works_on_a_live_project(
+    async def test_legacy_commission_still_checks_grants_on_a_live_project(
         self, user_a, project_a, fake_db, fake_request
     ):
         """The refusal must be about the archive, not about the endpoint."""
@@ -396,6 +395,7 @@ class TestAutomationFireOnAnArchivedProject:
         db.get_project = AsyncMock(
             return_value={"id": PROJECT_ID, "status": "archived"}
         )
+        db.count_automation_fire = AsyncMock(return_value="counted")
         request = MagicMock()
         # The route takes its store on a dependency object; a ``sys.modules``
         # stub of ``orchestrator.main`` no longer reaches it.

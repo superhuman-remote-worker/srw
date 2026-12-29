@@ -16,6 +16,7 @@ Pure data: no I/O and no imports beyond the standard library.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any, Mapping, Optional, Union
@@ -62,6 +63,12 @@ JOURNAL_KINDS = frozenset(
 )
 
 
+#: The ``error`` code (and the engine's own close reason) of a talk that ended
+#: because its voice failed; browser_live_talk.md §4.11. Its message is
+#: ``<stage>: <status>``. Every other code is an error the talk outlived.
+VOICE_FAILED = "voice_failed"
+
+
 class Speaker(StrEnum):
     CALLER = "caller"
     ASSISTANT = "assistant"
@@ -90,6 +97,15 @@ class CloseReason(StrEnum):
     UNKNOWN = "unknown"
     # The pod could not re-attach the sideband for 30 s (404/409).
     RECORDER_LOST = "recorder_lost"
+    # The pod hung up after ``idle_hangup_s`` without a word.
+    IDLE = "idle"
+
+
+#: What an agent is told about :attr:`CloseReason.IDLE`.
+IDLE_END = (
+    "Nobody spoke any more, so the line ended the session. That is a normal end, "
+    "not a fault."
+)
 
 
 @dataclass(frozen=True)
@@ -216,6 +232,32 @@ def clip_append_content(text: str, limit: int = MAX_APPEND_CHARS) -> str:
     if space >= limit // 2:
         cut = cut[:space]
     return cut.rstrip() + " …"
+
+
+#: Whoever records that a session failed at its accept (the handoff, or the
+#: pod's own report) ends the reason with the engine's status and code.
+_BUSY = re.compile(r"\bHTTP 409 busy\b")
+
+
+def refused_as_busy(error: Optional[str]) -> bool:
+    """Whether a failed session's ``error`` says that every place at its voice
+    was taken: an ordinary refusal, nothing to repair."""
+
+    return bool(_BUSY.search(error or ""))
+
+
+_REFUSAL = re.compile(r",? HTTP \d{3} ([a-z_]+)(?=\. |$)")
+
+
+def split_refusal(error: Optional[str]) -> tuple[str, Optional[str]]:
+    """A failed session's ``error`` as ``(what happened, the engine's code)``; of
+    two failures the first one's code. What is said after it stays."""
+
+    error = error or ""
+    found = _REFUSAL.search(error)
+    if found is None:
+        return error, None
+    return error[: found.start()] + error[found.end() :], found.group(1)
 
 
 def _int(value: Any) -> Optional[int]:

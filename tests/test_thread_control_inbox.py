@@ -1779,7 +1779,9 @@ async def _admit_upgrade(conn, *, payload=None, workspace_upgrade=UPGRADE_RECORD
 async def test_workspace_upgrade_transitions_inside_the_admission_transaction():
     conn = _ControlConn(thread=_thread(), queue_state="done", baseline_input_seq=3)
     with _upgrade_patch(return_value={}) as begin:
-        result = await _admit_upgrade(conn)
+        result = await _admit_upgrade(
+            conn, workspace_upgrade={**UPGRADE_RECORD, "files": 55}
+        )
 
     assert result.verb == "upgrade-to-workspace"
     begin.assert_awaited_once()
@@ -1787,6 +1789,7 @@ async def test_workspace_upgrade_transitions_inside_the_admission_transaction():
     assert begin.await_args.kwargs == {
         "upgrade_config": UPGRADE_RECORD["upgrade_config"],
         "upgrade_sources": None,
+        "files": 55,
     }
     assert len(_calls(conn, "fetchval", "INSERT INTO thread_control_requests")) == 1
     assert _calls(conn, "fetchval", "control_input_seq = GREATEST")

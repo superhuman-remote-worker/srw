@@ -72,12 +72,15 @@
       "message_agent": "Message subagent",
       "stop_agent": "Stop subagent",
       "list_agents": "List subagents",
+      "list_peers": "List other agents",
+      "message_peer": "Message another agent",
       "job_complete": "Complete job",
       "mark_complete": "Mark complete",
       "set_canvas": "Present in Canvas",
       "get_canvas": "Inspect Canvas",
       "clear_canvas": "Clear Canvas",
-      "create_job": "Schedule job",
+      "create_job": "Start job",
+      "schedule_job": "Plan job",
       "notify_user": "Message the user",
       "compose_images": "Compose images",
       "rename_file": "Rename file",
@@ -586,6 +589,7 @@
     "projects": "Projects",
     "datasources": "Connectors",
     "contacts": "Contacts",
+    "voicePipelines": "Voice pipelines",
     "experts": "Experts",
     "workspaces": "Workspaces",
     "skills": "Skills",
@@ -725,7 +729,7 @@
   },
   "automations": {
     "title": "Automations",
-    "subtitle": "Run jobs on a schedule or when a live session arrives.",
+    "subtitle": "Run jobs on a schedule, on demand, or when a live session arrives.",
     "new": "New automation",
     "list": {
       "empty": "No automations yet",
@@ -737,6 +741,7 @@
       "lastFired": "Last fired",
       "lastStatus": "Last status",
       "openProject": "Open project",
+      "moreActions": "More actions",
       "runNow": "Run now",
       "view": "View",
       "toggleAria": "Enable or pause this automation",
@@ -747,7 +752,10 @@
         "fallbackName": "this project",
         "clear": "Show all"
       },
-      "live": "Live · {{name}}"
+      "live": "Live · {{name}}",
+      "onDemand": "On demand",
+      "officerWake": "Officer {{name}}: wake check",
+      "officerWorker": "Officer {{name}}: worker"
     },
     "editor": {
       "titleCreate": "New automation",
@@ -778,12 +786,30 @@
       "requiredMissing": "Name, expert, and prompt are required. Scheduled automations also need a valid cron expression.",
       "trigger": "Trigger",
       "schedule": "Schedule",
+      "onDemand": "On demand",
+      "connectors": "Connectors",
+      "defaultConnectors": "Use default connectors",
+      "model": "Model",
+      "expertDefault": "Use the expert’s model",
+      "voice": "Voice",
+      "voiceNotChosen": "Not chosen",
+      "voiceIfNone": "Not chosen: {{name}}",
+      "voiceInline": "Written in this automation",
+      "voiceUnavailable": "A voice that is not available to you",
+      "voicesFailed": "The voices couldn't be loaded.",
+      "voicesNone": "No voices yet. You make them under Customize → Voice pipelines.",
+      "savedWithWarnings": "Saved. The form stays open because of this:",
+      "voiceKnows": "What the voice should know",
+      "voiceKnowsInfo": "What the voice should know: its role, facts, opening hours, prices. How it speaks belongs to the voice pipeline.",
+      "voiceKnowsPlaceholder": "For example: “You answer for a small hotel. Breakfast is from 7 to 10:30. The pool closes at 9 pm.”",
+      "workspaceWait": "The voice speaks right away, but the agent can answer questions only after the workspace has started: 40 to 60 seconds in our tests, about 10 without a workspace.",
+      "onDemandNote": "No schedule. It runs when you choose Run now, or when another system starts it through the API.",
       "incomingLive": "Incoming live session",
       "liveConnectors": "Live connectors",
       "primaryConnector": "Primary connector",
       "additionalConnectors": "Additional connectors (optional)",
-      "noLiveConnectors": "No eligible live connectors. Add a phone line under Connectors.",
-      "noLiveConnectorsChooseProject": "No eligible live connectors. Phone lines that belong to a project appear once you choose that project above.",
+      "noLiveConnectors": "No eligible live connectors. Add a voice line under Connectors.",
+      "noLiveConnectorsChooseProject": "No eligible live connectors. Voice lines that belong to a project appear once you choose that project above.",
       "liveConnectorRequired": "Select a primary live connector.",
       "project": "Project",
       "noProject": "No project",
@@ -792,7 +818,7 @@
     },
     "preview": {
       "timezoneNote": "Times are shown in {{tz}}. The orchestrator stores schedules in UTC and applies DST automatically.",
-      "invalid": "That cron expression isn't valid."
+      "invalid": "Enter a valid five-field cron expression."
     },
     "escapeHatch": {
       "title": "Need more than schedules?",
@@ -818,14 +844,37 @@
     "emptyFilterActive": "No active sessions.",
     "emptyFilterEnded": "No ended sessions.",
     "endedTag": "ended",
+    "vmFilesNotSaved": "The files in its VM were not saved: this installation has no snapshot store.",
     "asleepTag": "asleep",
     "untitledSession": "Untitled Session",
     "ownerTooltip": "{{ name }}'s session",
     "ownerUnknown": "Unknown user",
     "confirmDelete": "Delete this session permanently?",
-    "confirmForceDelete": "The agent is still working on a turn in this session. Delete anyway? The in-flight turn will be lost.",
+    "confirmForceDelete": "The agent is still working on a turn in this session. Delete anyway? The in-flight turn will be lost. Files that are not uploaded to your cloud are lost, too.",
     "confirmEndMidTurn": "The agent is still working on a turn. End the session anyway? The in-flight turn and any queued input will be lost.",
     "confirmEndStatelessBusy": "The agent is still finishing its current turn. End the session anyway? The unfinished turn will be stopped.",
+    "confirmStorageGone": "The storage of this workspace is gone, and a message is still waiting for it. Continue anyway? The message will be discarded.",
+    "confirmStorageReplaced": "The storage of this workspace was replaced, and a message is still waiting for it. Ask an administrator before you delete it. Continue anyway? The message will be discarded.",
+    "confirmEndUploads": "These files are not uploaded to your cloud yet: {{files}}. End the session anyway? Files that are not uploaded may be lost. To keep them, cancel and end the session again in a moment.",
+    "confirmEndUploadsUnknown": "Files in your cloud folders may not be uploaded yet. End the session anyway? Files that are not uploaded may be lost. To keep them, cancel and end the session again in a moment.",
+    "confirmDeleteUploads": "These files are not uploaded to your cloud yet: {{files}}. Delete the session anyway? Files that are not uploaded are lost. To keep them, cancel and delete the session again in a moment.",
+    "confirmDeleteUploadsUnknown": "Files in your cloud folders may not be uploaded yet. Delete the session anyway? Files that are not uploaded are lost. To keep them, cancel and delete the session again in a moment.",
+    "confirmDeletePutAside": "These files were not uploaded to your cloud: {{files}}. They are in {{places}} in the session's home folder, where you can copy them.",
+    "confirmDeleteGivenUp": "These files were not uploaded to your cloud, and the session will not upload them any more: {{files}}.",
+    "confirmDeleteKeep": "A delete removes these files. To keep them, cancel, and resume the session if it has ended.",
+    "confirmDeleteKeepStopped": "A delete removes these files. To keep them, cancel, and resume the session.",
+    "confirmDeleteKeepRefused": "A delete removes these files. The cluster refused this session's workspace, so it can't be resumed. Ask an administrator before you delete it.",
+    "confirmDeleteStopped": "The session has been stopped for this.",
+    "confirmDeleteAnyway": "Delete the session anyway? A turn that is running by then is stopped, and files that are not uploaded are lost.",
+    "uploads": {
+      "lost": "Not uploaded to your cloud when the session stopped: {{files}}",
+      "later": "Not uploaded yet: {{files}}. They are uploaded after the next message to the session once the cloud answers again.",
+      "andMore": "{{list}} and {{count}} more",
+      "files": "{{count}} file(s)",
+      "unknownIn": "an unknown number of files in {{folder}}",
+      "keptIn": "Files from {{folder}} that were not uploaded are in {{place}} in the session's home folder. Resume the session to get them.",
+      "putAside": "Files from {{folder}} that were not uploaded are in {{place}} in the session's home folder."
+    },
     "turnsOne": "turn",
     "turnsMany": "turns",
     "filter": {
@@ -842,28 +891,15 @@
     },
     "create": {
       "title": "New Session",
-      "hint": "Creates a session through the orchestrator and connects through its WebSocket proxy. Needs a session agent pod that is registered and bound to the session.",
       "titleLabel": "Title",
       "titlePlaceholder": "Untitled Session",
-      "configLabel": "Config",
-      "configDefault": "Default",
-      "configDeveloper": "Developer",
-      "configScholar": "Scholar",
-      "modelLabel": "Model",
-      "modelConfigDefault": "Config default",
       "projectsLabel": "Project",
       "noProject": "No project",
-      "projectsEmpty": "No projects available",
       "projectArchived": "(archived)",
       "projectArchivedWarning": "An archived project is still selected — creating a session against it will be refused. Deselect it, or unarchive the project.",
       "projectsHint": "Choose the project this session works in.",
-      "permissionLabel": "Permission Mode",
-      "permissionReadOnly": "Read-only",
-      "permissionAutoAccept": "Auto-accept",
-      "permissionAutonomous": "Autonomous",
       "creating": "Creating...",
       "failed": "The session could not be created. Adjust the settings below and try again.",
-      "create": "Create",
       "cancel": "Cancel",
       "expertLabel": "Expert",
       "expertLoading": "Loading experts...",
@@ -907,12 +943,61 @@
     "pullDeadline": "Workspace needs attention: its image didn't finish pulling in time. Check the image reference and that the cluster can pull from its registry.",
     "readinessDeadline": "Workspace needs attention: it didn't become ready in time. If it uses your own image, check that the image keeps running SRW's SSH server: build it FROM an SRW base image and don't override its ENTRYPOINT or USER. The cluster may also have stopped it, for example when it ran out of memory: try a template with more memory.",
     "sshDeadline": "Workspace needs attention: SSH authentication grace expired.",
+    "retrying": "The workspace did not start in time. SRW starts it again by itself.",
     "containerExited": "Workspace needs attention: its container exited with code {{exitCode}} before it was ready. A workspace image must keep running SRW's SSH server: build it FROM an SRW base image and don't override its ENTRYPOINT or USER.",
     "networkPolicyUnenforced": "The workspace was not started: the cluster did not enforce its network policy in time. An administrator must turn on NetworkPolicy enforcement in the cluster, or set workspace.networkPolicy.startupGate.enabled to false to run workspaces without this check.",
     "networkGateUnreachable": "The workspace was not started: its network check could not reach the start-up probe on its node. An administrator should check that the srw-workspace-gate pods run on every node.",
     "legacyHeld": "Checking an older workspace creation; completion evidence is unavailable."
   },
   "jobs": {
+    "startLater": {
+      "open": "Start later",
+      "submit": "Plan job",
+      "date": "Date",
+      "time": "Time",
+      "timezone": "Time zone",
+      "words": "Starts once: {{time}}",
+      "incomplete": "Choose a date and a time.",
+      "past": "This time has passed. Choose a later one.",
+      "planned": "Planned: {{time}}"
+    },
+    "upcoming": {
+      "title": "Upcoming",
+      "starting": "starting now",
+      "failed": "Did not start.",
+      "delayed": "Not started yet; SRW tries again.",
+      "by": "Planned by {{name}}",
+      "byYou": "Planned by you",
+      "inSession": "in a session",
+      "inJob": "in a job",
+      "ofOfficer": "Run of the officer {{name}}",
+      "withMemory": "With the memory {{name}}",
+      "usualTask": "Its usual task",
+      "waits": {
+        "in_line": "Waits for its turn: the officer does one run at a time.",
+        "on_hold": "Waits: the officer is on hold.",
+        "daily_limit": "Waits: the officer has reached its daily limit."
+      },
+      "change": "Change",
+      "changeTitle": "Change planned job",
+      "planAgain": "Plan again",
+      "clear": "Clear away",
+      "cancel": "Cancel planned job",
+      "cancelTitle": "Cancel this planned job?",
+      "cancelHint": "It will not start.",
+      "keep": "Keep it",
+      "showAll": "Show all {{count}}",
+      "showFewer": "Show fewer",
+      "refused": {
+        "already_started": "It has already started. You find it in the list of jobs.",
+        "starting_now": "It is starting right now.",
+        "cancelled": "Somebody has already cancelled it."
+      }
+    },
+    "files": {
+      "empty": "No files here yet.",
+      "unavailable": "Files could not be loaded. Try again."
+    },
     "liveSessions": {
       "title": "Live sessions",
       "to": "to",
@@ -926,9 +1011,15 @@
       "backoffice": "Question for the back office",
       "steering": "Steering:",
       "followUps": "Follow-ups after the session",
+      "voice": "Voice: {{name}}",
+      "backup": {
+        "start": "The backup voice {{name}} spoke from the start, because the first one failed: {{reason}}",
+        "since": "The backup voice {{name}} spoke from {{time}}, because the first one failed: {{reason}}"
+      },
       "direction": {
         "inbound": "Incoming",
-        "outbound": "Outgoing"
+        "outbound": "Outgoing",
+        "page": "Started from a page"
       },
       "status": {
         "ringing": "Ringing",
@@ -956,7 +1047,9 @@
         "expired": "Call time limit reached",
         "content": "Call ended after the conversation",
         "connection_lost": "Connection lost",
-        "recorder_lost": "Call recorder disconnected"
+        "recorder_lost": "Call recorder disconnected",
+        "idle": "Ended because nobody spoke any more",
+        "voice_failed": "The voice failed"
       },
       "connector": "Connector",
       "usage": "Usage: {{seconds}} s"
@@ -983,6 +1076,8 @@
       "user": "Submitted by a person",
       "session": "Started from a session",
       "automation": "Automation",
+      "job": "Created by a job",
+      "wake_check": "Officer wake check",
       "telephony": "Phone call",
       "loop": "Loop",
       "officer": "Officer",
@@ -992,10 +1087,17 @@
     },
     "title": "Jobs",
     "confirmDelete": "Delete this job permanently? Any backlog-ticket claim remains and is not re-armed.",
+    "confirmDeleteHint": "What was said in the job's talks is deleted with it, and a talk that is still running ends. These stay: what the talks cost (without words), the copy in the audit store, database backups until they expire, and notes and memories the job wrote.",
     "confirmCancel": "Cancel this job?",
     "confirmCancelHint": "You can resume it later from a checkpoint.",
     "confirmCancelDismiss": "Keep running",
     "confirmCancelConfirm": "Cancel job",
+    "unsavedResume": {
+      "title": "The files of this job are not saved yet",
+      "message": "SRW keeps the job's workspace and is trying again now to save its files. Once they are saved, you can open them in the job's IDE. A resumed job always starts again from its Git repository, so copy what you need before you resume it. Or resume now without them: the workspace is deleted and its unsaved files are lost for good.",
+      "dismiss": "Wait",
+      "confirm": "Resume without these files"
+    },
     "loading": "Loading jobs...",
     "refresh": "Refresh",
     "newJob": "New Job",
@@ -1004,7 +1106,6 @@
     "noJobsHintFilter": "Try selecting a different filter",
     "noJobsHintEmpty": "Create a new job to get started",
     "snapshotsSummary": "{{count}} snapshots · {{size}}",
-    "phasesBadge": "Phases",
     "count": "{{start}}–{{end}} of {{total}} jobs",
     "colJob": "Job",
     "colProject": "Project",
@@ -1102,6 +1203,7 @@
       "resume": "Resume",
       "retryRecovery": "Retry recovery",
       "review": "Review",
+      "viewResult": "View result",
       "delete": "Delete",
       "confirmDelete": "Confirm?",
       "promote": "Promote",
@@ -1111,6 +1213,7 @@
       "resyncCloudFolder": "Re-sync cloud folder",
       "exported": "Exported",
       "approveRequest": "Approve request",
+      "openParent": "Open parent job",
       "downloadRunRecord": "Download run record"
     },
     "tooltip": {
@@ -1133,7 +1236,6 @@
       "moreActions": "More actions",
       "openCloudFolder": "Open this job's cloud folder in a new tab",
       "pauseJob": "Pause job",
-      "phasesBadge": "This job plans in phases",
       "promoteJob": "Promote to project",
       "retryRecovery": "Retry the paused workspace recovery",
       "resumeJob": "Resume from checkpoint",
@@ -1159,32 +1261,52 @@
         "waking": "Starting workspace…",
         "wake_held": "Workspace start needs attention",
         "ready": "Workspace ready",
-        "unsupported": "Workspace access unavailable"
+        "unsupported": "Workspace access unavailable",
+        "unsaved": "Files not saved"
       },
       "reason": {
         "identity": "Workspace identity could not be verified.",
         "capacity": "Waiting for workspace capacity.",
         "access": "Close active IDE or SSH access, then try again.",
-        "attention": "The workspace is waiting for a safe retry.",
-        "restoreFailed": "The saved workspace could not be restored. Continue the job to try again.",
+        "attention": "The workspace is waiting for a safe retry. If this stays, contact your administrator.",
+        "restoreFailed": "The saved workspace could not be restored. Continue, or send a message, to try again.",
         "storeUnavailable": "The snapshot store cannot be reached.",
-        "startFailed": "The workspace could not be started. Continue the job to try again.",
+        "startFailed": "The workspace could not be started. Continue, or send a message, to try again.",
+        "volumeMissing": "The storage of this workspace is gone.",
+        "volumeReplaced": "The storage of this workspace was replaced. Ask an administrator before you delete it.",
+        "volumeUnchecked": "SRW can't check yet whether the storage of this workspace is still there. It asks again until it can. If this stays, contact your administrator.",
+        "lastVolumeBusy": "The storage of the last run is still being released. The job starts by itself after that. If this stays, contact your administrator.",
+        "lastPodStopping": "The last workspace of this job has not stopped yet. The job goes on by itself after that. If this stays, contact your administrator.",
         "clusterRefused": "The cluster did not accept the workspace; SRW tries again by itself.",
         "releaseFailed": "Saving the workspace failed several times. An administrator may have to look at it; messages you send wait until it works.",
         "storeUnreachable": "The workspace could not be saved because the snapshot store cannot be reached. Please contact your administrator. Messages you send wait until the store is back.",
-        "startTimedOut": "The workspace did not start in time; SRW tries again by itself."
+        "startTimedOut": "The workspace did not start in time; SRW tries again by itself.",
+        "startOverdue": "The workspace has not started in time. SRW takes it as soon as it is up. If this stays, cancel the job or end the session.",
+        "diskMissing": "The disk of the workspace cannot be found, so the workspace cannot start. Cancel the job or end the session.",
+        "diskUnusable": "The disk of this VM can't be used. It may still hold files, so it was not replaced. An operator has to look at it before the VM can start.",
+        "diskGoesWithVm": "SRW keeps this workspace running, because its disk could be deleted together with it. Please contact your administrator. Messages you send wait until this is solved.",
+        "settingsChanged": "The settings of this job changed after it started, so its workspace cannot start again. Cancel the job and create a new one.",
+        "timeLimitPassed": "The time limit of this job has passed, so its workspace cannot start again. Cancel the job and create a new one.",
+        "snapshotFailed": "The files of the workspace could not be saved. SRW keeps the workspace and tries again by itself.",
+        "workspaceUnreachable": "The workspace does not answer, so its files could not be saved.",
+        "volumeBeingDeleted": "The volume of this job is being deleted before its files were saved."
       },
       "idleAt": "May pause at",
       "nextRetry": "Next retry",
+      "keptUntil": "The workspace is kept until {{time}} and is deleted then.",
+      "keptForGood": "The workspace is kept until you delete the job.",
       "since": "since {{time}}",
       "wakingTab": "Starting your workspace…",
       "popupBlocked": "Allow popups for this site, then open the IDE again.",
       "wakeTimedOut": "The workspace is taking longer to start. Open the IDE again to check its progress.",
       "ideUnavailable": "The workspace IDE is unavailable. Try opening it again shortly.",
-      "rebuiltFromGit": "Workspace rebuilt from Git on {{time}}. Files that were never committed were not kept."
+      "rebuiltFromGit": "Workspace rebuilt from Git on {{time}}. Files that were never pushed were not carried over.",
+      "rebuiltSavedCopy": "A saved copy of the old files is in the snapshot store. It was not put back."
     },
     "ide": {
-      "fromGit": "Opened from the Git repository. Files that were never committed are missing."
+      "fromGit": "Opened from the Git repository. Files that were never pushed are missing.",
+      "copyFromGit": "Changes here are not saved, and this copy is deleted by {{time}} at the latest. To keep something in the job's repository, commit it, run “git pull --rebase --autostash” and then “git push”; or download it.",
+      "copy": "This is a copy of the job's files: changes here are not saved, and the copy is deleted by {{time}} at the latest. To keep something in the job's repository, commit it, run “git pull --rebase --autostash” and then “git push”; or download it. Files in the folder “repos” can only be downloaded."
     },
     "delegationChildren": "{{count}} children",
     "promote": {
@@ -1235,13 +1357,25 @@
       "costPredatesLedger": "This job ran before usage metering started, so it has no figures.",
       "costUnknown": "Usage could not be loaded.",
       "costUnpriced": "Metered, but no rate card covers these models — tokens are exact, cost is unknown.",
+      "filesKeptUntil": "Files kept until",
+      "cancelledBy": "Cancelled by",
+      "cancelledByAgent": "An agent",
+      "cancelledByPerson": "A person",
       "duration": "Duration",
       "expert": "Expert",
       "phases": "Plans in phases",
       "phasesNo": "No",
       "phasesYes": "Yes",
+      "review": "Review",
+      "reviewSkipped": "Skipped",
+      "reviewSkippedLabel": "Review skipped",
+      "reviewSkippedHint": "This job was set to be reviewed by a critic before it finished. That review never ran.",
       "heldForReview": "Held for review",
       "pausedReason": "Why it is paused",
+      "projectArchived": "The project of this job is archived. Unarchive the project, then continue the job.",
+      "parentStopped": "The parent job is not running at the moment. This job goes on when the parent job does.",
+      "reportParked": "The server could not process the last report of this job. An administrator has to release it first.",
+      "waitingReason": "Why it is waiting",
       "loading": "Loading details…",
       "model": "Model",
       "modelSource": {
@@ -1298,6 +1432,12 @@
         "error": "Error",
         "cancelled": "Cancelled"
       },
+      "tasks": "Task list ({{done}} of {{total}} completed)",
+      "taskStatus": {
+        "pending": "Open",
+        "in_progress": "In progress",
+        "completed": "Completed"
+      },
       "tokens": "Tokens",
       "unknown": "Unknown",
       "usage": "Usage",
@@ -1311,6 +1451,7 @@
     "kind": {
       "resource": "Waiting for this workspace's resources",
       "count": "Waiting for the VM controller's count limit",
+      "previous_vm": "Waiting for the previous VM of this workspace to shut down",
       "controller": "Waiting for the VM controller to respond",
       "unknown": "Waiting; capacity source cannot be verified"
     },
@@ -1325,6 +1466,21 @@
       "decline": "Decline",
       "accept": "Accept",
       "saveFailed": "The default could not be saved. Try again.",
+      "lastChanged": "Last changed {{when}} by {{who}}",
+      "unknownAdmin": "unknown"
+    },
+    "snapshotRetention": {
+      "title": "How long saved workspaces are kept",
+      "hint": "The period starts when the workspace was last saved or the work ended, whichever is later. 0 keeps for ever. Removed files stay in the snapshot store for seven days.",
+      "endedJobDays": "Ended Jobs (days)",
+      "endedSessionDays": "Ended Sessions (days)",
+      "endedSessionDaysHint": "An ended Session without a volume needs these files to resume.",
+      "shortenJobs": "At the next cleanup, saved workspaces of ended Jobs that are older than {{days}} days are deleted.",
+      "shortenJobsOne": "At the next cleanup, saved workspaces of ended Jobs that are older than 1 day are deleted.",
+      "shortenSessions": "At the next cleanup, saved workspaces of ended Sessions that are older than {{days}} days are deleted.",
+      "shortenSessionsOne": "At the next cleanup, saved workspaces of ended Sessions that are older than 1 day are deleted.",
+      "invalid": "Enter a whole number from 0 to 3650.",
+      "saveFailed": "The period could not be saved. Try again.",
       "lastChanged": "Last changed {{when}} by {{who}}",
       "unknownAdmin": "unknown"
     },
@@ -1444,6 +1600,57 @@
       }
     },
     "usage": {
+      "title": "Usage & cost",
+      "refreshOff": "Off",
+      "allData": "All data",
+      "scopeAllHint": "Showing all usage. This page ignores your global view-as-me mode.",
+      "scopeOwnHint": "Showing only what you can see as a user on this page.",
+      "noPriceNote": "A dash under Cost means that no price is known, not that it was free. Totals count only what has a price.",
+      "v2Off": "Storage and virtual machine hours are not shown: the newer usage reading is switched off on this installation (infrastructureMetering.v2ReadsEnabled).",
+      "tokens": "Tokens",
+      "events": "Events",
+      "jobsCompleted": "Jobs completed",
+      "agentsInField": "Agents in-field",
+      "overTime": "Usage over time",
+      "noTimeseries": "No usage over time in this window.",
+      "byCategory": "By category",
+      "total": "Total",
+      "loading": "Loading…",
+      "meteringOff": "Usage metering is not enabled on this installation.",
+      "noUsage": "No usage recorded in this window.",
+      "category": "Category",
+      "unit": "Unit",
+      "quantity": "Quantity",
+      "cost": "Cost",
+      "user": "User",
+      "role": "Role",
+      "roleAdmin": "Admin",
+      "roleUser": "User",
+      "promptTokens": "Prompt tok.",
+      "completionTokens": "Compl. tok.",
+      "share": "Share",
+      "model": "Model",
+      "project": "Project",
+      "other": "Other ({{count}})",
+      "byUser": "Consumption by user",
+      "mine": "My consumption",
+      "byModel": "By model",
+      "byProject": "By project",
+      "throughput": "Job throughput",
+      "completedCount": "{{count}} completed",
+      "fleet": "Fleet status",
+      "inField": "In-field",
+      "idle": "Idle",
+      "standingBy": "Standing by",
+      "signalLost": "Signal lost",
+      "cat": {
+        "llm": "LLM",
+        "compute": "Compute"
+      },
+      "own": {
+        "title": "My usage",
+        "desc": "What your own sessions and jobs used: model tokens, workspace time and, where a price is known, the cost. What other people used in shared projects is not included. The cost of one session is in the line above its message box."
+      },
       "cacheHit": "Cache hit",
       "cachedTokens": "Cached tok.",
       "vcpuHours": "vCPU-hours",
@@ -1466,7 +1673,12 @@
     },
     "providers": {
       "title": "Providers",
-      "desc": "System-scoped LLM providers, custom endpoints, and default models. Changes apply to every user.",
+      "setup": {
+        "connect": "Connect an AI subscription",
+        "rest": "or add a provider key or endpoint. In Catalog, choose a model with tool calling for both chat and auxiliary. SRW uses the first model you add for each of those roles as the default.",
+        "noEmbedding": "Semantic search and memory recall are off. Add an embedding model for semantic search. Memory recall needs both embedding and rerank models.",
+        "noRerank": "Memory recall is off. Add a rerank model to enable it."
+      },
       "keys": {
         "title": "Provider API Keys",
         "desc": "The deployment's API keys: every model of a provider runs on its key, for every user. Stored encrypted at rest.",
@@ -1482,7 +1694,17 @@
         "labelPlaceholder": "Label (optional)",
         "keyPlaceholder": "API key (e.g. sk-...)",
         "saveButton": "Save Key",
-        "confirmDelete": "Remove this system-wide key? Users without their own key for this provider will lose access."
+        "confirmDelete": "Remove this system-wide key? Users without their own key for this provider will lose access.",
+        "providerDesc": {
+          "openai": "Leading AI lab behind GPT. A key from platform.openai.com runs OpenAI's own models.",
+          "anthropic": "Leading AI lab behind Claude. A key from console.anthropic.com runs Claude models directly.",
+          "google": "Google's Gemini and Gemma models, with a key from Google AI Studio.",
+          "groq": "Fast inference of open-weight models (Llama, Qwen, GPT-OSS and others) on Groq's own chips. Not xAI's Grok.",
+          "openrouter": "An AI router: one key reaches hundreds of models from many labs, each served by the companies that host it. One key can cover every model role SRW needs.",
+          "mistral": "European AI lab from France. A key from console.mistral.ai runs Mistral's own models (Mistral, Codestral, Pixtral and others).",
+          "cortecs": "The European alternative to OpenRouter, from Vienna: one key reaches many labs' models through GDPR-compliant providers that keep data in Europe. Billed in euros.",
+          "vision": "Legacy: a key for a separate image-reading service. Only needed when the vision model runs on none of the providers above; most installations leave it empty."
+        }
       },
       "endpoints": {
         "title": "System Endpoints",
@@ -1539,8 +1761,35 @@
         "removeKey": "Remove existing API key on save"
       },
       "defaults": {
+        "embedding": {
+          "title": "Search in notes and pictures",
+          "text": "Text only",
+          "textHint": "Search notes without sending pictures to a model.",
+          "two": "One model for text, one for pictures",
+          "twoHint": "Keep your text model and choose a second model to find pictures.",
+          "one": "One model for everything",
+          "oneHint": "One small model for everything finds notes less well than a large text model.",
+          "notes": "Text model",
+          "pictures": "Picture model",
+          "shared": "Model for text and pictures",
+          "choose": "Choose a model",
+          "add": "Add a picture search model in Admin → Models.",
+          "impact": "{{notes}} notes in {{bases}} knowledge bases get new vectors. Until then they are found by their words.",
+          "oneNote": "1 note",
+          "noteCount": "{{count}} notes",
+          "onePicture": "1 picture",
+          "pictureCount": "{{count}} pictures",
+          "waitingOne": "{{items}} is still waiting for a new vector.",
+          "waiting": "{{items}} are still waiting for new vectors.",
+          "unknownCount": "The number of notes that need new vectors is unavailable.",
+          "outside": "Every picture is sent to {{host}}, outside your network.",
+          "unknown": "Every picture is sent to {{host}}. Its network location is unknown.",
+          "save": "Save search settings",
+          "saved": "Search settings saved.",
+          "failed": "Could not load the search settings. Reload the page to try again."
+        },
         "title": "Default Models",
-        "desc": "Which model to use when a job or tool doesn't specify one. Each kind applies to a different workload.",
+        "desc": "Chat and auxiliary can share one model. Memory recall needs both an embedding model and a reranker.",
         "unset": "— not set —",
         "none": "None",
         "sameSearchWarning": "This matches the primary search provider, so runtime failover is suppressed.",
@@ -1554,8 +1803,39 @@
         },
         "autoPinned": "Picked automatically because no default was set. Choose another model to change it.",
         "saveFailed": "The default could not be saved.",
-        "emptyCatalog": "No models in the catalog yet. Add a provider key or endpoint above, then pick a default.",
+        "emptyCatalog": "Add a model in Catalog from a connected subscription, provider key or endpoint. SRW picks the first available default automatically.",
         "auxiliaryGroup": "Auxiliary (helper)",
+        "voices": {
+          "failed": "The voices couldn't be loaded.",
+          "hint": {
+            "live_voice": "Speaks where neither the job nor its expert has a voice. None: the voice of the line's own model.",
+            "live_voice_fallback": "Goes on when the voice of a talk fails, whoever chose that one. None: the talk ends and its job is marked as failed."
+          },
+          "group": {
+            "shared": "Put together here, shared with everybody",
+            "installed": "Installed in the voice gateway",
+            "gptLive": "GPT-Live",
+            "private": "Put together here, not shared: can't be chosen"
+          },
+          "cannot": "{{name}} (can't be chosen anymore)",
+          "problem": "It can't speak now: {{problem}}",
+          "helped": "Talks of the last 7 days in which the backup voice had to go on: {{talks}}. If there are many, one of the voices in use has a problem.",
+          "same": "This is the live voice too. When that one fails, it fails here as well.",
+          "duty": "SRW doesn't test the backup voice by itself. Check it or talk with it now and then, so that it works when it is needed.",
+          "lines": {
+            "title": "Where the backup voice can help",
+            "always": "At any time",
+            "start": "Before the greeting only",
+            "never": "Not at all",
+            "startWhy": "These talks run at OpenAI. Nobody can take over there once they have begun.",
+            "nowhere": "On no line, while it can't speak.",
+            "none": "There is no voice line yet."
+          },
+          "private": {
+            "title": "Voices that aren't shared: {{n}}",
+            "how": "Only a voice that everybody may use can stand here. Open one and switch on “Share with everybody”. Other people's private voices aren't listed."
+          }
+        },
         "kind": {
           "chat": "Chat (cluster-wide default)",
           "builder": "Builder (job authoring / UI helper)",
@@ -1571,6 +1851,7 @@
           "search_fallback": "Search fallback",
           "rerank": "Rerank (memory recall ordering)",
           "live_voice": "Live voice",
+          "live_voice_fallback": "Backup live voice",
           "image_generation": "Image generation (agent image tool)"
         }
       },
@@ -1586,6 +1867,31 @@
       }
     },
     "catalog": {
+      "tab": "Catalog",
+      "embedding": {
+        "onlyWithText": "Picture search can only be combined with embedding.",
+        "role": "Picture search",
+        "dimensions": "Vector length",
+        "dimensionsHint": "Test the model to measure the length, or enter 1 to 4,096.",
+        "recipe": "Text instructions",
+        "auto": "Model default",
+        "none": "None",
+        "gemma": "Gemma / Gemini",
+        "qwen": "Qwen3",
+        "qwenVl": "Qwen3-VL",
+        "form": "Request format",
+        "content": "content (llama.cpp, OpenRouter)",
+        "messages": "messages (vLLM)",
+        "score": "Lowest score",
+        "scoreHint": "Hide weaker picture matches in a search with notes. Enter 0 to 1 or leave blank for the model default.",
+        "all": "Show all scores"
+      },
+      "discover": {
+        "speaks": "speaks",
+        "hears": "recognises speech",
+        "voicesOnly": "only for voices",
+        "onRequest": "on request at ElevenLabs"
+      },
       "liveVoice": {
         "adapter": "Live voice adapter",
         "voice": "Voice (optional)",
@@ -1603,6 +1909,33 @@
         "modelMaximum": "Model maximum"
       },
       "deleteConfirm": "Delete \"{{label}}\" from the catalog?",
+      "requestFields": {
+        "label": "Request fields (JSON, optional)",
+        "hint": "Sent with every request to this model, on top of what SRW sends, e.g. {\"service_tier\": \"ultrafast\"}. They win over the settings of an expert or a job. Give the model its own price too.",
+        "notAnObject": "The request fields must be a JSON object, for example {\"service_tier\": \"ultrafast\"}.",
+        "mark": "Request fields",
+        "openLabel": "Request fields of {{label}}: {{fields}}. Edit.",
+        "added": "{{label}} was added. Good to know:",
+        "savedWithWarnings": "Saved. Please read the notes under the request fields.",
+        "warning": {
+          "overrides_temperature": "“{{field}}” sets the temperature. What an expert, a job or a voice sets for it has no effect with this model.",
+          "overrides_top_p": "“{{field}}” sets top_p. What an expert, a job or a voice sets for it has no effect with this model.",
+          "overrides_length": "“{{field}}” sets the longest reply. What an expert, a job or a voice sets for it has no effect with this model.",
+          "overrides_thinking": "“{{field}}” sets how much the model thinks. What an expert, a job or a voice sets for it has no effect with this model.",
+          "no_price": "The model has no price of its own, so its calls are shown without a price. Set one in the Pricing column."
+        }
+      },
+      "ownPrice": {
+        "option": "Its own price",
+        "input": "Input, USD per million tokens",
+        "output": "Output, USD per million tokens",
+        "cachedInput": "Cached input (optional)",
+        "cacheWrite": "Cache write (optional)",
+        "hint": "All four are in USD per million tokens. Without a price for cached input or cache writes, those tokens cost as much as input.",
+        "invalid": "Enter the input and the output price as numbers with a decimal point, e.g. 0.3.",
+        "cellHint": "The price set for this model, in USD per million tokens: input / output.",
+        "notFromId": "This model has request fields, which can change what a call costs. So it is not priced from its model ID: its calls are shown without a price until you set one."
+      },
       "edit": {
         "title": "Edit model",
         "openLabel": "Edit {{label}}",
@@ -1664,11 +1997,16 @@
   "emptyCatalog": {
     "bannerUser": "No models are available yet — ask an administrator to add one under Settings → Models.",
     "bannerNoneAllowed": "No models are available to you — ask an administrator.",
-    "bannerAdmin": "No LLMs configured yet — configure a provider in Settings → Models → Providers to use the app.",
+    "bannerAdmin": "Connect an AI subscription or add a provider key or endpoint, then choose a model in Catalog.",
     "pickerCta": "Configure a provider to enable this picker.",
     "dismiss": "Dismiss"
   },
   "settings": {
+    "timezone": {
+      "title": "Time zone",
+      "desc": "For the times you name, for example when a job should start later, and for the date your agents see.",
+      "label": "Your time zone"
+    },
     "title": "Settings",
     "nav": {
       "groupSettings": "Settings",
@@ -1679,6 +2017,7 @@
       "defaults": "Defaults",
       "notifications": "Notifications",
       "legion": "Legion",
+      "usage": "Usage",
       "connectorDrivers": "Connector drivers",
       "apiKeys": "API keys",
       "mcp": "MCP tokens",
@@ -1703,6 +2042,11 @@
       "desc": "How conversations look in sessions. Saved on this device and used in every session.",
       "reasoning": "Reasoning blocks",
       "toolCalls": "Tool calls",
+      "stopRingMotion": "Stop button animation",
+      "stopRingMotionHint": "“Always animate” lets the ring spin even when your device requests reduced motion.",
+      "motionSystem": "Follow system preference",
+      "motionAlways": "Always animate",
+      "motionNever": "Never animate",
       "collapsed": "Collapsed",
       "expanded": "Expanded",
       "readingWidth": "Reading width",
@@ -1797,15 +2141,26 @@
       "scopes": {
         "jobsRead": "List and inspect jobs, projects, audit trail; validate, preview and export manifests.",
         "jobsWrite": "Create, cancel, resume jobs; send messages; attach files.",
+        "liveStart": "Start a talk on a live automation you may run. Opens nothing else.",
         "chatRead": "Read sessions and their message history.",
         "chatWrite": "Create sessions, send messages, run slash commands.",
-        "knowledgeRead": "Search knowledge, list sources and citations.",
-        "knowledgeWrite": "Create, update, delete knowledge notes and citations.",
+        "knowledgeRead": "List, read and search knowledge notes; read sources and citations.",
+        "knowledgeWrite": "Create, change and delete knowledge notes; rebuild the index.",
         "resourcesWrite": "Apply and delete manifests: change the configuration of your account and of projects you can edit. This changes what later jobs run.",
         "projectsWrite": "With the scope above: create, change and delete your projects through manifests, including what a project's officer may spend.",
         "memoryRead": "Read your personal memory note and its history.",
         "memoryWrite": "Change, restore, pause and delete your personal memory note.",
         "admin": "Sudo approvals, user/project admin, connector admin."
+      },
+      "bases": {
+        "legend": "Knowledge bases",
+        "all": "All knowledge bases I can reach",
+        "chosen": "Only the ones I choose",
+        "readOnly": "Reading",
+        "readWrite": "Reading and writing",
+        "readOnlyRole": "Reading only: you may not change this one",
+        "none": "You are not a member of any knowledge base yet.",
+        "failed": "The knowledge bases could not be loaded. Reload the page to try again."
       },
       "expiryLabel": "Expiry",
       "expiryNever": "Never expires (with warning)",
@@ -1918,8 +2273,6 @@
       "whisperHint": "Speech-to-text for audio files in workspaces",
       "embeddingModel": "Embedding Model",
       "embeddingHint": "Vector embeddings for memory, knowledge, and citation search",
-      "embeddingProvider": "Embedding Provider",
-      "embeddingProviderHint": "Where embedding requests are routed",
       "noApiKey": "(no API key)",
       "autonomyFull": "Full",
       "autonomyReview": "Review",
@@ -1929,8 +2282,6 @@
       "reasoningLow": "Low",
       "reasoningMedium": "Medium",
       "reasoningHigh": "High",
-      "providerLocal": "Local",
-      "providerOpenrouter": "OpenRouter",
       "save": "Save Preferences",
       "unavailable": "unavailable",
       "modelUnavailable": "{{model}} is no longer available. New work uses the system default until you choose another model and save.",
@@ -1957,6 +2308,12 @@
       }
     },
     "persistent": {
+      "enterAction": "Enter while the agent is working",
+      "modelDefault": "Go with model default",
+      "alwaysSteer": "Enter always steers",
+      "alwaysQueue": "Enter always queues",
+      "enterHint": "Choose how Enter sends a follow-up. On a phone, Enter adds a new line.",
+      "steerWarning": "Steering can distract some models from earlier instructions. You can still choose Queue for a separate task.",
       "title": "Sessions",
       "desc": "Default settings for your sessions. You can override them in each session.",
       "model": "Model",
@@ -1981,7 +2338,7 @@
       "title": "Communication",
       "desc": "Configure how agent messages are delivered and when to suppress notifications.",
       "replyDelivery": "Reply Delivery",
-      "deliveryNextStrategic": "Next strategic phase (default)",
+      "deliveryNextStrategic": "After the current to-do (default)",
       "deliveryImmediate": "Immediate interrupt",
       "deliveryLlmTriage": "LLM triage (auto-decide)",
       "channels": "Notification Channels",
@@ -2183,6 +2540,295 @@
       "timeHoursAgo": "{{n}}h ago"
     }
   },
+  "memoryPick": {
+    "ownNotes": "Your notes go along",
+    "ownNotesOn": "This session knows your own notes (Settings → Memory) and can look into your earlier sessions.",
+    "ownNotesOff": "This session knows neither your own notes nor your earlier sessions.",
+    "ownNotesMaybe": "Your own notes go along if memory is on for you.",
+    "title": "Memory",
+    "hint": "Who the agent is: it knows what this memory holds and adds to it.",
+    "nobody": "Nobody in particular",
+    "named": "{{name}}",
+    "deleted": "{{name}} (deleted)",
+    "new": "New…",
+    "shared": "Everyone in this project can read what {{name}} remembers.",
+    "readOnly": "You can only read the memories of this project, so nothing new is saved there.",
+    "noneYet": "This project has no memories, and you cannot make one here.",
+    "failed": "The memories of this project could not be loaded.",
+    "unfinished": "Create the new memory first, or choose who the agent is.",
+    "summary": "Memory: {{name}}",
+    "summaryDeleted": "Memory: {{name}} (deleted)",
+    "wasDeleted": "This memory was deleted.",
+    "sessionFixed": "Stays the same for this session.",
+    "sessionDeleted": "This memory was deleted. The session goes on without one.",
+    "officer": "An officer has one memory for both of its automations. A change here counts for both."
+  },
+  "projectMemories": {
+    "title": "Memories",
+    "intro": "A memory is who an agent is. A session, a job, an automation or an officer that is started with one knows what is written there and adds to it.",
+    "whoReads": "Everyone in this project can read its memories.",
+    "onlyYou": "No other user can read the memories of your personal project.",
+    "loading": "Loading the memories…",
+    "loadingOne": "Loading this memory…",
+    "loadFailed": "The memories of this project could not be loaded.",
+    "changeFailed": "The memory could not be changed. Try again.",
+    "empty": "This project has no memories yet.",
+    "emptyOne": "Nothing is remembered here yet.",
+    "all": "All memories",
+    "lines": "Lines: {{n}}",
+    "changed": "Changed: {{date}}",
+    "officers": "Officers: {{names}}.",
+    "automations": "Automations: {{names}}.",
+    "inUse": "It can be deleted once nobody has it any more.",
+    "openRepository": "Open the repository",
+    "noteTitle": "What {{name}} remembers",
+    "writeBack": "Write the saved copy back to the repository",
+    "writeBackConfirm": "Write the copy SRW keeps back into the project's repository?",
+    "conflict": "This memory changed while you were editing. The current version is shown now; your text is kept below, so you can save it again.",
+    "saved": "Saved. This memory has {{used}} of {{max}} lines.",
+    "addPlaceholder": "Something to remember",
+    "restoreConfirm": "Make this version the current one? The present version stays in the history.",
+    "job": "Job",
+    "copy": "Copy",
+    "writer": {
+      "agent": "An agent",
+      "user": "A person"
+    },
+    "reasons": {
+      "no_vault": "the project's knowledge repository is still being created",
+      "legacy_vault": "the project's notes are in a legacy repository",
+      "foreign_vault": "the project's knowledge repository is on another Git server",
+      "file_missing": "its file is missing from the project's repository",
+      "file_unreadable": "its file in the project's repository cannot be read",
+      "deleted": "it was deleted",
+      "other": "the server gave no reason this page knows"
+    },
+    "new": {
+      "open": "New memory",
+      "name": "Name of the new memory",
+      "placeholder": "Name, for example Anna",
+      "create": "Create",
+      "copy": "Create copy",
+      "taken": "This project has a memory named “{{name}}” already.",
+      "useTaken": "Use that one",
+      "openTaken": "Open that one",
+      "failed": "The memory could not be created. Try again."
+    },
+    "delete": {
+      "title": "Delete this memory?",
+      "message": "What “{{name}}” remembers is removed at once. Sessions and jobs that were started with it go on without it. Earlier versions stay in the history of the project's repository."
+    }
+  },
+  "projectOfficers": {
+    "memory": "Memory:",
+    "noMemory": "No memory: every run starts from nothing.",
+    "removeOfficer": "Remove",
+    "removeTitle": "Remove this officer?",
+    "removeText": "Both automations of “{{name}}” are deleted. The jobs it ran stay.",
+    "keepMemory": "Keep its memory",
+    "keepMemoryHint": "Another officer or a session can go on with it.",
+    "deleteMemory": "Delete it",
+    "deleteMemoryHint": "What it remembers is removed, unless another automation has the same memory.",
+    "keptMemory": "The project already has a memory named “{{name}}”. The new officer can go on with it, or choose another name for the officer.",
+    "takeOver": "Go on with it",
+    "talk": "Talk",
+    "loading": "Loading officers…",
+    "retry": "Retry",
+    "title": "Officers",
+    "name": "Officer name",
+    "example": "night-shift",
+    "setup": "Set up officer",
+    "taken": "An officer already has this name.",
+    "defaults": "Use lowercase letters, digits and hyphens. The officer checks every 15 minutes and can start up to 48 worker jobs per day.",
+    "empty": "No officers in this project yet.",
+    "hold": "Hold",
+    "held": "On hold",
+    "release": "Release",
+    "wake": "Wake check",
+    "worker": "Worker",
+    "queued": "A run is waiting",
+    "woken": "Wake requested",
+    "noWake": "No wake needed",
+    "next": "Next check or run",
+    "last": "Last job",
+    "never": "No runs yet",
+    "missing": "Automation missing",
+    "failed": "The officer action failed. Try again.",
+    "loadFailed": "Could not load officers.",
+    "noKnowledge": "This officer cannot read the project’s notes or its charter: the worker’s connectors leave out “{{connector}}”. Edit the worker to add it."
+  },
+  "knowledge": {
+    "notes": "Notes",
+    "new": "New note",
+    "deleted": "Deleted notes",
+    "search": "Search",
+    "searchHint": "Search notes and files",
+    "searchFiles": "Search files by name or label",
+    "onlyFiles": "Search only pictures and files",
+    "searching": "Searching…",
+    "results": "Results",
+    "noResults": "No matches found.",
+    "files": "Files",
+    "showAll": "Show all",
+    "fileDetails": "File details",
+    "loadingFile": "Loading file…",
+    "fileMissing": "There is no file at {{path}}.",
+    "backNote": "Back to note",
+    "backKnowledge": "Back to Knowledge",
+    "size": "Size",
+    "shownIn": "Shown in",
+    "unknownValue": "Unknown",
+    "noLinks": "No notes show this file.",
+    "clear": "Clear",
+    "type": "Type",
+    "status": "Status",
+    "tags": "Tags",
+    "allTypes": "All types",
+    "allStatuses": "All statuses",
+    "allTags": "All tags",
+    "bestMatch": "Best match",
+    "connectedPictures": "Pictures in this knowledge base are not searched.",
+    "outsidePictures": "Pictures of this knowledge base are sent to {{model}}, outside your network.",
+    "waitingOne": "One picture is waiting to be searchable",
+    "waitingPictures": "{{count}} pictures are waiting to be searchable",
+    "alsoFailed": "{{count}} cannot be searched",
+    "failedOne": "One picture cannot be searched",
+    "failedPictures": "{{count}} pictures cannot be searched",
+    "pictureSearch": "Picture search",
+    "pictureState": {
+      "ready": "Searchable",
+      "pending": "Waiting to be searchable",
+      "failed": "Cannot be searched",
+      "off": "Off"
+    },
+    "skippedOne": "One file could not be read as a note",
+    "skipped": "{{count}} files could not be read as notes",
+    "targetsUnavailable": "This server cannot show note links or pictures.",
+    "unchanged": "{{count}} unchanged lines",
+    "indexPending": "Links and search will follow in a moment.",
+    "savedThenDeleted": "This note was saved and has since been deleted. You can save the text as a new note.",
+    "saveNew": "Save as new note",
+    "deleteOnly": "Delete \"{{title}}\"?",
+    "finalBreak": "Only the final line break differs.",
+    "listChanged": "The list has changed.",
+    "reload": "Reload",
+    "sameText": "No changes to the text.",
+    "sort": "Sort by",
+    "changed": "Last changed",
+    "title": "Title",
+    "types": {
+      "goal": "Goal",
+      "plan": "Plan",
+      "decision": "Decision",
+      "learning": "Learning",
+      "code": "Code",
+      "source": "Source",
+      "question": "Question",
+      "state": "State",
+      "retrospective": "Retrospective",
+      "feature": "Feature",
+      "issue": "Issue",
+      "idea": "Idea",
+      "charter": "Charter",
+      "report": "Report",
+      "datasource": "Data source"
+    },
+    "statuses": {
+      "active": "Active",
+      "resolved": "Resolved",
+      "superseded": "Superseded",
+      "archived": "Archived"
+    },
+    "retry": "Try again",
+    "loading": "Loading notes…",
+    "failed": "Could not complete the request. Please try again.",
+    "words": "Search by meaning is unavailable. Only words were compared.",
+    "pendingOne": "Search by meaning still misses one note.",
+    "pending": "Search by meaning still misses {{count}} notes.",
+    "pendingPicture": "1 picture is not ready yet.",
+    "pendingPictures": "{{count}} pictures are not ready yet.",
+    "noMatch": "No notes match these filters.",
+    "empty": "Use notes to share ideas, decisions and plans with everyone in this project.",
+    "page": "{{current}} of {{total}} notes",
+    "more": "Load more",
+    "back": "All notes",
+    "edit": "Edit",
+    "history": "History",
+    "actions": "More actions",
+    "move": "Move or rename",
+    "delete": "Delete",
+    "fields": "Other fields",
+    "incoming": "Linked from",
+    "outgoing": "Links to",
+    "missing": "There is no such note",
+    "deleteConfirm": "Delete \"{{title}}\"? You can bring it back under \"Deleted notes\".",
+    "removed": "Deleted \"{{title}}\".",
+    "undo": "Undo",
+    "restored": "Note restored.",
+    "editNote": "Edit note",
+    "cancel": "Cancel",
+    "save": "Save",
+    "tagHint": "Tags, separated by commas",
+    "text": "Text",
+    "write": "Write",
+    "preview": "Preview",
+    "description": "Description",
+    "details": "More",
+    "folder": "Folder",
+    "preserve": "All other fields stay as they are.",
+    "conflict": "This note changed while you were editing.",
+    "use": "Use the current version",
+    "force": "Save mine anyway",
+    "compare": "Compare",
+    "replace": "Discard your changes and use the current version?",
+    "uncertain": "Your note may have been saved. Try again to check.",
+    "continue": "Keep editing",
+    "discard": "Discard your unsaved changes?",
+    "broken": "Cannot open {{path}} as a note. Check the file header.",
+    "add": "Add picture or file",
+    "tooLarge": "{{name}} is too large. Choose a file of at most {{size}} bytes.",
+    "filesFailed": "Could not load folders and files for the preview.",
+    "changedAgain": "The note changed. Open it again before you try again.",
+    "close": "Close",
+    "path": "Folder and file name",
+    "changeLinks": "Change links to this note",
+    "apply": "Apply",
+    "taken": "That path is already in use.",
+    "uploadUnknown": "The file may have been saved. Save again to check.",
+    "movedOne": "Note moved. Links changed in one note.",
+    "moved": "Note moved. Links changed in {{count}} notes.",
+    "changes": {
+      "created": "Created",
+      "changed": "Changed",
+      "moved": "Moved",
+      "restored": "Restored",
+      "deleted": "Deleted"
+    },
+    "via": {
+      "cockpit": "Cockpit",
+      "api": "Application",
+      "mcp": "MCP",
+      "agent": "Agent",
+      "system": "System",
+      "git": "Git"
+    },
+    "job": "Job",
+    "session": "Session",
+    "unknown": "Unknown author",
+    "view": "View",
+    "compareNow": "Compare with now",
+    "restore": "Restore",
+    "restoreConfirm": "Restore this version of \"{{title}}\"? Later changes stay in the history.",
+    "restoreChanged": "The note changed. We loaded it again. Check it before restoring.",
+    "older": "Older changes",
+    "noHistory": "No changes found.",
+    "current": "Current version",
+    "earlier": "Earlier version",
+    "mine": "My version",
+    "diffLimit": "These texts are too long to highlight changes line by line.",
+    "otherPath": "New folder and file name",
+    "noDeleted": "There are no deleted notes."
+  },
   "projectDetail": {
     "loading": "Loading project...",
     "back": "Back to projects",
@@ -2213,6 +2859,7 @@
       "edit": "Edit",
       "archivedReadOnly": "This project is archived. Its description and goal are read-only — unarchive it to edit them.",
       "openFolder": "Open Project Folder",
+      "openMyCloud": "Open My cloud (only you)",
       "manageAutomations": "Manage automations",
       "save": "Save",
       "cancel": "Cancel"
@@ -2236,40 +2883,14 @@
       "attachSubmit": "Attach",
       "attachSubmitting": "Attaching…",
       "attachFailed": "Could not attach that connector.",
-      "totalLabel": "Total",
-      "searchPlaceholder": "Search knowledge...",
-      "search": "Search",
-      "filterAllTypes": "All types",
-      "filterAllStatuses": "All statuses",
-      "typeDecision": "Decision",
-      "typeLearning": "Learning",
-      "typeGoal": "Goal",
-      "typePlan": "Plan",
-      "typeCode": "Code",
-      "typeQuestion": "Question",
-      "typeState": "State",
-      "typeSource": "Source",
-      "typeRetrospective": "Retrospective",
-      "statusActive": "Active",
-      "statusResolved": "Resolved",
-      "statusSuperseded": "Superseded",
-      "statusArchived": "Archived",
-      "clear": "Clear",
-      "export": "Export",
-      "back": "Back",
-      "delete": "Delete",
-      "phaseLabel": "Phase {{phase}}",
-      "relationships": "Relationships",
-      "linkOutgoing": "links to",
-      "linkIncoming": "linked from",
-      "linkBoth": "both ways",
-      "relationshipsMore": "and {{count}} more",
-      "loading": "Loading notes...",
-      "empty": "No knowledge notes found",
-      "loadMore": "Load more",
-      "pagination": "{{current}} of {{total}} notes",
-      "deleteConfirm": "Delete note \"{{noteId}}\" permanently? This cannot be undone.",
-      "exportedAlert": "Exported {{count}} notes to:\n{{path}}"
+      "pictureLoading": "Loading picture…",
+      "pictureMissing": "This picture is not in the knowledge base",
+      "pictureFailed": "This picture could not be loaded",
+      "pictureUnsupported": "This file cannot be shown here",
+      "openPicture": "Open picture in a new tab",
+      "tryAgain": "Try again",
+      "download": "Download",
+      "downloadFailed": "This file could not be downloaded"
     },
     "datasources": {
       "searchPlaceholder": "Search connectors to link…",
@@ -2380,6 +3001,8 @@
       "cloudStorage": "Cloud Storage",
       "folder": "Folder",
       "cloudAccessHint": "Agents get this folder through its connector, at the level set under Connectors → Kept by SRW (or chosen for a session).",
+      "myCloud": "My cloud (only you)",
+      "myCloudHint": "Your own cloud, not a folder of this project. Nobody else gets access to it through this project.",
       "cloudUnavailable": "Cloud storage unavailable — not configured.",
       "cloudFolderFailed": {
         "nameTaken": "This project has no cloud folder: the cloud already has folders with its name and its fallback name. Rename the project; SRW retries when it is opened, at most once an hour.",
@@ -2561,12 +3184,25 @@
       "notFound": "Citation {{handle}} is not in this session"
     },
     "status": {
-      "agentQuiet": "Working — no output for {{seconds}}s",
+      "working": "Working",
+      "thinking": "Thinking",
+      "writing": "Writing reply",
+      "tool": "Running a tool",
+      "tools": "Running {{count}} tools",
+      "compacting": "Compacting context",
+      "approval": "Waiting for approval",
+      "question": "Waiting for your answer",
+      "reconnecting": "Reconnecting",
+      "stopping": "Stopping",
+      "hideTimer": "Hide timer and motion",
+      "showTimer": "Show timer and motion",
       "cloudSyncOff": "Cloud sync off",
       "cloudSyncOffTooltip": "Cloud sync could not start for this session. The workspace may be missing files from the cloud, and changes won't be saved back to it."
     },
     "cloudFolders": {
       "regionLabel": "Cloud folders",
+      "uploadsLost": "The session was ended before these files were uploaded:",
+      "moreFiles": "{{folder}}: {{count}} more file(s)",
       "title": "Some cloud folders of this session are not available",
       "notAttached": "A cloud folder was not attached",
       "kind": {
@@ -2729,6 +3365,7 @@
         "control_pending": "A session change is still being applied.",
         "pending_input_delivery": "New session input is still being settled.",
         "pending_scheduled_wake": "A scheduled update is still pending.",
+        "pending_peer_message": "A message from another agent is still on its way.",
         "pending_child": "A delegated task is still reporting back.",
         "pending_job_wake": "A job result is still being delivered.",
         "active_job": "A delegated job is still running.",
@@ -2788,6 +3425,8 @@
       "resumeSession": "Resume Session",
       "resuming": "Resuming...",
       "resumeFailed": "Failed to resume session",
+      "peerMessage": "Message from {{from}}",
+      "peerUnread": "{{from}} did not read this message",
       "subagentRecovery": {
         "resumed": "Resumed after the agent process was replaced",
         "finished": "{{done}} of {{total}} subagents finished",
@@ -2817,12 +3456,29 @@
       "ctx": "Ctx",
       "ctxHint": "Context fill toward the auto-compaction point — at 100% the agent summarizes older context to free room."
     },
+    "cost": {
+      "label": "Cost",
+      "covers": "What this session’s model calls have cost so far. New calls appear within about 3 minutes.",
+      "floor": "Some of them have no known price, so the real cost is higher.",
+      "workspaceUnpriced": "The time of its workspace has no price here and is not included.",
+      "noPrice": "The cost is unknown: no price is set for this session’s model.",
+      "nothingYet": "No use recorded yet. New calls appear within about 3 minutes.",
+      "meteringOff": "The cost is unknown: usage is not measured on this installation.",
+      "failed": "The cost could not be loaded.",
+      "allUsage": "All my usage"
+    },
     "empty": {
       "title": "What shall we conquer today?",
       "subtitle": "The agent is connected and listening. Issue a brief, or pick a starting point below."
     },
     "draft": {
       "title": "What shall we conquer today?",
+      "targetLabel": "What this chat will use",
+      "project": "Project",
+      "noProject": "No project",
+      "connectCloud": "Connect your cloud to use it in sessions",
+      "connectCloudPersonal": "Connect your cloud to use it in sessions of your personal project",
+      "connectCloudShort": "Connect cloud",
       "connectorsLabel": "Default connectors",
       "connectorsLoading": "Loading default connectors…",
       "connectorsFailed": "Default connectors could not be loaded.",
@@ -2974,7 +3630,9 @@
         "startingContainer": "Starting the Container",
         "startingVm": "Starting the VM (this can take a few minutes)",
         "startingWorkspace": "Starting the workspace",
-        "copying": "Copying your files"
+        "connecting": "Connecting to the new workspace and copying your files",
+        "connectingCount": "Connecting to the new workspace and copying {{count}} file(s)",
+        "connectingNoFiles": "Connecting to the new workspace"
       },
       "skippedFiles": "These files were over the 100 MB copy limit and weren't copied; they're still in the old storage: {{files}}",
       "ready": "Workspace ready — shell, git, and file tools are now available.",
@@ -3012,17 +3670,17 @@
       "connect": "Connect to start chatting...",
       "sessionStarting": "Type your message while the session starts...",
       "stopping": "Stopping...",
-      "working": "Agent is working...",
+      "working": "Agent is working…  / for commands",
       "queued": "Waiting for an available agent…",
       "parked": "This message needs a retry",
       "parkedBlocked": "Blocked until an administrator clears it",
       "parkedDecide": "Choose Continue or Stop here above to go on",
       "reconnecting": "Disconnected — reconnecting…",
       "uploading": "Uploading attachments…",
-      "default": "Type a message... (Enter to send, Shift+Enter for newline)",
-      "defaultMobile": "Type a message...",
-      "draft": "Just start typing — your session spins up when you send.",
-      "draftMobile": "Just start typing…",
+      "default": "Type a message or / for commands",
+      "defaultMobile": "Message or / for commands",
+      "draft": "Send a message to start a session, or type /help.",
+      "draftMobile": "Message or /help",
       "resuming": "Resuming session…",
       "ending": "Session is finishing safely…",
       "endedSendResumes": "Type a message — sending resumes the session",
@@ -3042,7 +3700,39 @@
       "tooManyFiles": "You can attach at most 20 files at once",
       "noWorkspace": "This session has no workspace, so files cannot be attached."
     },
+    "followUp": {
+      "editQueue": "Editing queued message",
+      "editSteer": "Editing steer",
+      "previous": "Previous prompt",
+      "addToDraft": "Add to draft",
+      "enterUnavailable": "Your Enter preference is unavailable. Choose Steer or Queue.",
+      "title": "Follow-ups",
+      "waiting": "Queued · {{count}}",
+      "paused": "Queue paused · {{count}}",
+      "resume": "Resume queue",
+      "resumeAsleep": "The workspace is asleep. Send a message to wake it.",
+      "starting": "Starting…",
+      "held": "Waiting for the next step",
+      "preparing": "Preparing the next step",
+      "dispatching": "Confirming delivery",
+      "review": "Not sent. Copy to draft before discarding to keep the text.",
+      "uncertain": "Delivery uncertain. Sending again could repeat work. Discard this entry to release the queue.",
+      "pending": "Check the pending follow-ups before sending a new message.",
+      "toDraft": "Copy to draft",
+      "promoted": "The turn finished. Added to the end of the queue.",
+      "included": "You steered this step",
+      "unavailable": "This turn can’t accept that follow-up. Review your draft before sending.",
+      "notAccepted": "Your message hasn’t been accepted yet. Retry when the session is ready.",
+      "unconfirmed": "Couldn’t confirm this change. Check the queue before retrying.",
+      "conflict": "This item changed or already started. Check the queue before sending again.",
+      "keepDraft": "Send or clear your current draft first.",
+      "queueHint": "Start a separate task after earlier tasks finish.",
+      "steerHint": "Steer applies at the next step. If this turn finishes first, the message goes to the end of the queue.",
+      "textOnly": "Steer accepts text only. Use Queue to include files."
+    },
     "composer": {
+      "queue": "Queue",
+      "steer": "Steer",
       "attach": "Attach",
       "chooseFile": "Choose file",
       "takePhoto": "Take photo",
@@ -3113,7 +3803,31 @@
       "expandHint": "Click to expand",
       "copyTooltip": "Copy to clipboard"
     },
+    "help": {
+      "title": "Session help",
+      "button": "Help",
+      "writing": "Writing messages",
+      "menu": "Show available commands",
+      "older": "Edit waiting messages first, then recall earlier prompts",
+      "newer": "Move forward to your draft",
+      "escape": "Restore your draft or close the command list",
+      "enter": "Send, save an edit or use the action marked ↵",
+      "newline": "Start a new line",
+      "running": "While the agent works",
+      "steer": "Guide the next step. If the turn ends first, your message joins the queue.",
+      "queue": "Start a new turn after earlier tasks finish.",
+      "stop": "Stop the current turn and pause the queue.",
+      "activity": "Activity",
+      "inspect": "Expand a group to inspect thoughts, tool calls and results.",
+      "commands": "Slash commands",
+      "keyboard": "Type / to filter. Use ↑ ↓ to choose, Tab to complete and Enter to run.",
+      "tap": "Start a message with / and tap a suggestion to insert it. Use the send button to run it.",
+      "compactExample": "/compact keep deadlines",
+      "localOnly": "You can use /help now. Type / once connected to see which commands this session supports.",
+      "unavailable": "Unavailable here"
+    },
     "slash": {
+      "help": "Open session help",
       "compact": "Compress conversation history to free up context",
       "done": "End session — extract memories and archive",
       "undo": "Undo file changes from the last turn",
@@ -3191,6 +3905,8 @@
       "message_agent": "Messaging subagent",
       "stop_agent": "Stopping subagent",
       "list_agents": "Listing subagents",
+      "list_peers": "Looking for other agents",
+      "message_peer": "Messaging another agent",
       "mark_complete": "Marking complete",
       "job_complete": "Completing job"
     },
@@ -3203,6 +3919,7 @@
       "browser_direct": "Browsing",
       "core": "Task management",
       "session_task": "Task management",
+      "tasks": "Task management",
       "knowledge": "Knowledge base",
       "citation": "Citations & sources",
       "sql": "Database queries",
@@ -3211,6 +3928,7 @@
       "cloud": "Cloud storage",
       "communication": "Communication",
       "delegation": "Delegating work",
+      "peers": "Other agents",
       "orchestrator": "Fleet management",
       "agent_catalog": "Looking up experts and skills",
       "catalog_authoring": "Authoring experts and automations",
@@ -3231,6 +3949,7 @@
       "communication": "messages",
       "core": "tasks",
       "delegation": "delegations",
+      "peers": "agent lookups",
       "email": "mail ops",
       "evaluation": "evals",
       "git": "git ops",
@@ -3250,6 +3969,7 @@
       "repo": "repo ops",
       "research": "searches",
       "session_task": "tasks",
+      "tasks": "tasks",
       "shell": "commands",
       "skills": "skills",
       "sql": "queries",
@@ -3268,6 +3988,7 @@
       "communication": "message",
       "core": "task",
       "delegation": "delegation",
+      "peers": "agent lookup",
       "email": "mail op",
       "evaluation": "eval",
       "git": "git op",
@@ -3287,6 +4008,7 @@
       "repo": "repo op",
       "research": "search",
       "session_task": "task",
+      "tasks": "task",
       "shell": "command",
       "skills": "skill",
       "sql": "query",
@@ -3582,7 +4304,7 @@
   },
   "workspaces": {
     "tier": {"container": "Container", "vm": "VM", "virtual": "Virtual (cloud files)"},
-    "scope": {"mine": "Mine", "shared": "Shared", "project": "Project: {{name}}"},
+    "scope": {"mine": "Mine", "someone": "Somebody else's", "shared": "Shared", "project": "Project: {{name}}"},
     "vm": {
       "notInstalled": "VMs aren't enabled on this installation.",
       "notAllowed": "Your account can't use VMs."
@@ -3661,6 +4383,612 @@
       "colSize": "Size",
       "colActions": "Actions",
       "moreActions": "More actions"
+    }
+  },
+  "voicePipelines": {
+    "title": "Voice pipelines",
+    "subtitle": "How an assistant hears, answers and speaks in a live talk.",
+    "new": "New voice",
+    "list": {
+      "empty": "No voices yet. Make one, then choose it under “Voice” in a live automation.",
+      "failed": "The voices couldn't be loaded.",
+      "colName": "Name",
+      "colEngine": "Made of",
+      "shared": "shared with everybody",
+      "colScope": "Saved to",
+      "colActions": "Actions"
+    },
+    "ask": "A voice pipeline, or a voice based on GPT-Live?",
+    "kind": {
+      "label": "What it is made of",
+      "pipeline": {
+        "title": "Voice pipeline",
+        "what": "One part recognises speech, one answers and one speaks, on servers you choose.",
+        "missing": "Not installed: no voice of a voice gateway is available to you. GPT-Live works without one.",
+        "source": {
+          "label": "What the pipeline is made of",
+          "stages": "Three models of your choice",
+          "installed": "An installed voice, unchanged",
+          "stagesWhat": "You choose who hears, who answers and who speaks, each with its own settings.",
+          "installedWhat": "The voice stays as the voice gateway has it, also when the operator changes it there."
+        }
+      },
+      "gpt-live": {
+        "title": "Voice based on GPT-Live",
+        "what": "One model of OpenAI hears, answers and speaks.",
+        "missing": "Not set up: no GPT-Live model is available to you. An admin adds one under Admin → Models."
+      }
+    },
+    "form": {
+      "name": "Name",
+      "description": "Description",
+      "optional": "optional",
+      "speaks": "How this voice speaks",
+      "speaksInfo": "How this voice speaks: tone, short or long sentences, how it says numbers. What it should know belongs to the live job. Then it stays when you change the voice.",
+      "speaksPlaceholder": "For example: “Speak warmly and in short sentences. Say times as words.”",
+      "installed": "Installed voice",
+      "model": "Model",
+      "choose": "Choose…",
+      "voice": "Voice",
+      "voiceHint": "The name of one of OpenAI's voices. Leave it empty for the model's default.",
+      "voiceLabel": "Voice label",
+      "voiceLabelHint": "What people read instead of the voice's name.",
+      "voiceLabelPlaceholder": "For example: Marin, calm",
+      "eagerness": "How soon it answers in a pause",
+      "eagernessOption": {
+        "default": "Not set: OpenAI decides",
+        "low": "Late: it lets people think",
+        "medium": "In between",
+        "high": "Soon"
+      }
+    },
+    "text": {
+      "about": "About “{{field}}”",
+      "count": "{{count}} of {{max}} characters. All texts of a talk share them.",
+      "tooLong": "{{count}} of {{max}} characters: {{over}} too many. All texts of a talk share them."
+    },
+    "uses": {
+      "title": "Used by",
+      "none": "Nothing uses this voice yet.",
+      "type": {
+        "automation": "Automation",
+        "expert": "Expert",
+        "default": "System default"
+      }
+    },
+    "sharing": {
+      "label": "Share with everybody",
+      "what": "When this is on, everybody in this installation can choose the voice and only admins can change it; it takes effect at once, without saving.",
+      "failed": "The sharing couldn't be changed."
+    },
+    "editor": {
+      "notEditable": "You can't edit this voice. Duplicate it to make your own.",
+      "sharedByMe": "This voice is shared with everybody, so only an admin can change it. Take the sharing back to change it yourself.",
+      "copyName": "{{name}} (copy)",
+      "tests": "Try it out",
+      "cannotSpeak": "Something in the settings is still missing or not possible. Until then this voice can't speak."
+    },
+    "delete": {
+      "title": "Delete voice",
+      "body": "Delete “{{name}}”? Talks that already started keep it.",
+      "inUse": "“{{name}}” is still used. Choose another voice there first, then you can delete it."
+    },
+    "errors": {
+      "name": "A name is required.",
+      "model": "Choose one.",
+      "nameTaken": "A voice or an expert with this name already exists here. Choose another name.",
+      "versionConflict": "This voice changed since you opened it.",
+      "loadFailed": "This voice couldn't be loaded.",
+      "saveFailed": "This voice couldn't be saved.",
+      "deleteFailed": "This voice couldn't be deleted."
+    },
+    "own": {
+      "no": "The voice gateway here can't speak with models of your choice yet. An admin can update it. Until then an installed voice works.",
+      "unknown": "The voice gateway isn't answering right now. You can fill in this form, but nobody knows yet whether the gateway can speak with it.",
+      "none": "No voice gateway is available to you, so nothing can speak with models of your choice.",
+      "failed": "What a voice can be made of couldn't be loaded.",
+      "retry": "Try again"
+    },
+    "from": {
+      "label": "Start from an installed voice",
+      "hint": "Copies its three models with all settings into this form. It is a copy: later changes to the installed voice don't reach yours.",
+      "choose": "Choose a voice to copy…",
+      "done": "Copied from “{{name}}”. From here on it is your own.",
+      "cannot": "{{label}} (can't be copied)",
+      "left": "Not in the copy: {{names}}."
+    },
+    "undo": "Undo",
+    "stage": {
+      "model": "Model",
+      "stt": {
+        "title": "Hears",
+        "what": "Turns what the person says into text.",
+        "outside": "Leaves the house: this server hears what the person says."
+      },
+      "llm": {
+        "title": "Answers",
+        "what": "Reads that text, answers, and hands over what it can't know.",
+        "outside": "Leaves the house: this server reads what is said and the texts of the voice and the live job."
+      },
+      "tts": {
+        "title": "Speaks",
+        "what": "Reads the answer aloud.",
+        "outside": "Leaves the house: this server reads everything the assistant says."
+      },
+      "nothing": "No model can be chosen here yet. An admin adds one under Admin → Models.",
+      "inside": "Its server stands in the house.",
+      "window": "Reads {{tokens}} tokens at once. That is its context window; an admin sets it under Admin → Models.",
+      "notTaken": "Can't be set for this model: {{names}}.",
+      "notSent": "Stored but not sent, because this model doesn't take it: {{names}}.",
+      "notTold": "Set for the whole talk, but this model isn't told: {{names}}.",
+      "unlisted": "This model is not available to you, or no longer exists. Its settings stay stored.",
+      "unchoosable": "{{count}} can't be chosen. Why?",
+      "cannotChoose": "{{label}} (can't be chosen)",
+      "resetOne": "1 setting of “{{model}}” was removed.",
+      "reset": "{{n}} settings of “{{model}}” were removed.",
+      "advanced": "Advanced",
+      "set": "{{n}} set",
+      "unset": "Where it says “Not set”, the value in brackets counts. Without one, nothing is sent and the server decides.",
+      "unsetVoice": "Where it says “Not set”, the value stored with the voice at ElevenLabs counts."
+    },
+    "voices": {
+      "label": "Voice",
+      "loading": "Loading the voices…",
+      "other": "Another voice, by its name…",
+      "unlisted": "{{name}} (not in the list)",
+      "failed": "No list of voices could be read. Type the voice's name as its server knows it.",
+      "typed": "The voice’s name as its server knows it.",
+      "missing": "Choose a voice. ElevenLabs has none of its own to fall back on.",
+      "cloned": "{{name}} (cloned)",
+      "consent": "This voice is cloned from a person. Use it only with that person's consent, and say that the voice is artificial.",
+      "sample": "Play a sample",
+      "sampleFailed": "The sample couldn't be played."
+    },
+    "room": "These texts leave no room for a talk: with SRW’s rules and the longest answer they need about {{needed}} tokens, and “{{model}}” reads {{window}} at once. Shorten “How this voice speaks”, or choose a model with a larger context window.",
+    "problem": {
+      "required": "Choose one.",
+      "pattern": "Contains a character or a form that isn't possible here.",
+      "too_long": "At most {{max}} characters.",
+      "not_a_number": "This is not a number.",
+      "not_whole": "A whole number.",
+      "out_of_range": "From {{min}} to {{max}}.",
+      "too_small": "{{min}} or more.",
+      "invalid_json": "This is not valid JSON.",
+      "too_few": "Add at least one entry.",
+      "too_many": "At most {{max}} entries.",
+      "line": "Line {{line}}: {{problem}}"
+    },
+    "setting": {
+      "notSet": "Not set",
+      "notSetCounts": "Not set ({{value}})",
+      "nothing": "Left out",
+      "leaveOut": "Leave out",
+      "reset": "Reset",
+      "none": "None",
+      "on": "On",
+      "off": "Off",
+      "stt": {
+        "prompt": {
+          "label": "Words to know",
+          "hint": "Names and words it should recognise, as a text."
+        },
+        "keywords": {
+          "label": "Word list",
+          "hint": "One per line: names and words it should recognise."
+        },
+        "keyterms": {
+          "label": "Word list",
+          "hint": "One per line, up to 5 words and 50 characters each. ElevenLabs charges 20 % more with them."
+        },
+        "no_verbatim": {
+          "label": "Leave out filler words",
+          "hint": "Leaves out “um” and false starts."
+        },
+        "temperature": {
+          "label": "Temperature",
+          "hint": "Higher values guess more freely."
+        }
+      },
+      "llm": {
+        "thinking": {
+          "label": "Thinking before the answer",
+          "hint": "With thinking the answer comes later. “As its server is set” sends nothing about it: right for a server that already has thinking off, such as llama.cpp with --reasoning-budget 0.",
+          "options": {
+            "off": "Off",
+            "on": "On",
+            "server": "As its server is set"
+          }
+        },
+        "temperature": {
+          "label": "Temperature",
+          "hint": "Low: steady. High: more varied."
+        },
+        "max_output_tokens": {
+          "label": "Longest answer",
+          "hint": "In tokens; 100 tokens are about 75 words."
+        },
+        "top_p": {
+          "label": "Top-p",
+          "hint": "Leaves out unlikely words."
+        },
+        "top_k": {
+          "label": "Top-k",
+          "hint": "Chooses among this many words."
+        }
+      },
+      "tts": {
+        "speed": {
+          "label": "Speed",
+          "hint": "1 is normal."
+        },
+        "instructions": {
+          "label": "How it should sound",
+          "hint": "In words, for servers that read them."
+        },
+        "stability": {
+          "label": "Stability",
+          "hint": "Low: livelier. High: more even."
+        },
+        "similarity_boost": {
+          "label": "Similarity",
+          "hint": "How close it stays to the original voice."
+        },
+        "style": {
+          "label": "Style",
+          "hint": "How strongly it overdoes the voice's manner."
+        },
+        "use_speaker_boost": {
+          "label": "Speaker boost",
+          "hint": "A little closer to the original voice, a little slower."
+        },
+        "clone_strength": {
+          "label": "Clone strength",
+          "hint": "How strongly the recording of a cloned voice counts."
+        },
+        "apply_text_normalization": {
+          "label": "Write out numbers and dates",
+          "hint": "Before they are spoken.",
+          "options": {
+            "auto": "Automatic",
+            "on": "On",
+            "off": "Off"
+          }
+        },
+        "seed": {
+          "label": "Seed",
+          "hint": "The same number gives nearly the same sound each time."
+        }
+      },
+      "talk": {
+        "language": {
+          "label": "Language",
+          "hint": "The language of the talk and of the fixed sentences.",
+          "options": {
+            "de": "German",
+            "en": "English"
+          }
+        },
+        "smart_turn_stop_secs": {
+          "label": "Longest wait at a pause",
+          "hint": "In seconds, when a sentence sounds unfinished."
+        },
+        "smart_turn": {
+          "label": "Hear whether a sentence is finished",
+          "hint": "Off: a fixed pause ends the turn."
+        },
+        "speech_timeout_secs": {
+          "label": "Fixed pause",
+          "hint": "In seconds, when “Hear whether a sentence is finished” is off."
+        },
+        "vad_confidence": {
+          "label": "How sure it must be that somebody speaks"
+        },
+        "vad_start_secs": {
+          "label": "Speech before a turn begins",
+          "hint": "In seconds."
+        },
+        "vad_stop_secs": {
+          "label": "Silence before it checks for the end",
+          "hint": "In seconds."
+        },
+        "vad_min_volume": {
+          "label": "Lowest volume that counts as speech"
+        },
+        "min_speech_secs": {
+          "label": "Speech that interrupts the voice",
+          "hint": "In seconds. Shorter sounds don’t stop it."
+        },
+        "min_words": {
+          "label": "Words that interrupt the voice",
+          "hint": "So many words stop it, even when they are quick."
+        },
+        "backchannels": {
+          "label": "Words that don't interrupt",
+          "hint": "One per line, such as “yes” and “mhm”."
+        },
+        "checking_phrases": {
+          "label": "When it looks something up",
+          "hint": "One per line, up to 5 with 80 characters each. The model picks one.",
+          "nothing": "In its own words"
+        },
+        "person_phrases": {
+          "label": "When somebody asks for a person",
+          "hint": "One per line, up to 5 with 80 characters each. Promise nothing: whether they are put through is decided afterwards.",
+          "nothing": "In its own words"
+        },
+        "filler": {
+          "label": "When it hands a question on without a word",
+          "hint": "Up to 80 characters."
+        },
+        "hold_after_secs": {
+          "label": "First sentence while waiting",
+          "hint": "After so many seconds of quiet. 0: none."
+        },
+        "hold_later_secs": {
+          "label": "Later sentences while waiting",
+          "hint": "After so many seconds of quiet."
+        },
+        "hold_max": {
+          "label": "Sentences per wait"
+        },
+        "hold_phrases": {
+          "label": "Sentences while waiting",
+          "hint": "One per line, up to 80 characters each."
+        },
+        "hold_longer": {
+          "label": "When it takes longer",
+          "hint": "Up to 80 characters."
+        },
+        "failed_turn": {
+          "label": "When it didn't understand"
+        },
+        "failed_talk": {
+          "label": "Before it ends because something failed"
+        }
+      }
+    },
+    "shared": {
+      "title": "The talk",
+      "turns": "Pauses and interruptions",
+      "sentences": "Fixed sentences",
+      "sentencesInfo": "What the voice says word for word."
+    },
+    "talk": {
+      "title": "Talk with it",
+      "hint": "Talk with the voice as it stands in this form, saved or not. No job starts: when the voice asks the agent, a prepared answer comes back. The seconds go on your account like those of any talk.",
+      "name": "Test of this voice",
+      "start": "Start the talk",
+      "again": "Talk again",
+      "notice": "You are talking to an AI assistant. This is a test: no job starts, and nothing that is said is kept.",
+      "changed": "The form has changed since this talk began. Start a new one to hear it.",
+      "empty": "Say something. How long an answer took stands under it.",
+      "first": "First sound after {{time}} s",
+      "answer": "Answer after {{time}} s, {{wait}} s of it are the test's wait",
+      "asked": "Asked the agent",
+      "alone": "Answered by itself",
+      "why": "Why?",
+      "stage": {
+        "turn": "Until it was clear that you had finished",
+        "hearing": "of it, recognising the words",
+        "model": "Talking model, to its first words",
+        "voice": "Speech model, to its first sound",
+        "page": "On top: this page and your loudspeaker"
+      },
+      "seconds": "{{time}} s",
+      "measuredHere": "GPT-Live does not say what an answer waited for. This page took the times itself, right to about a tenth of a second.",
+      "ended": {
+        "expired": "The test has reached its longest time. Start a new one to go on.",
+        "close_requested": "SRW ended the test.",
+        "test_ended": "The test has ended because a call needed the voice."
+      },
+      "failed": {
+        "not_accepted": "The voice gateway did not take the talk. Try again in a moment.",
+        "transport_unknown": "This voice connects in a way this Cockpit does not know. Reload the page and try again."
+      },
+      "refused": {
+        "test_running": "This voice gateway already runs a test. Try again when it is over; it takes five minutes at most.",
+        "no_voice_tests": "This voice gateway cannot try a voice out yet. An administrator has to update it.",
+        "no_pipeline": "No voice gateway here can speak with three models of your choice. An administrator has to update it.",
+        "no_live_voice_model": "The voice's model is missing, switched off or has no key. An administrator can check it under Admin → Models.",
+        "offer_required": "This voice needs a newer Cockpit. Reload the page and try again.",
+        "webrtc_unavailable": "This voice cannot be talked to from a page: its provider would let the page change its instructions."
+      }
+    },
+    "test": {
+      "stop": "Stop",
+      "starting": "Starting…",
+      "otherRuns": "Another test is running on this page. Stop it first.",
+      "talkOn": "You are talking with the voice. End the talk first.",
+      "changed": "The form has changed since this test. Run it again to see what that did.",
+      "seconds": "{{time}} s",
+      "quote": "“{{text}}”",
+      "notTested": "Not tested here: {{what}}.",
+      "part": {
+        "hearing": "whether it understands people",
+        "speed": "how fast it is",
+        "sound": "how it sounds",
+        "microphone": "your microphone",
+        "situations": "when it asks the agent"
+      },
+      "ended": {
+        "here": "You stopped the test.",
+        "call": "The test ended early because a call needed the voice.",
+        "time": "The test ended early because it reached its longest time.",
+        "voice_failed": "The test ended early because the voice failed.",
+        "stopped": "The test ended early because the voice gateway stopped answering. Try again in a moment."
+      },
+      "refused": {
+        "unknown": "The test could not be started. Try again in a moment.",
+        "marked": "Something below can't be used. It is marked there.",
+        "test_running": "A test is already running on this voice gateway. Try again when it is over; it takes five minutes at most.",
+        "busy": "The voice is busy with calls. Try again in a moment.",
+        "no_voice_tests": "This voice gateway can't try out a voice yet. An admin has to update it.",
+        "no_pipeline": "No voice gateway here can speak with three models of your choice. An admin has to update it.",
+        "no_live_voice_model": "The voice's model is missing, switched off, or has no key. An admin can check it under Admin → Models.",
+        "gateway_unreachable": "The voice gateway did not answer. Try again in a moment.",
+        "instructions_too_long": "The texts leave no room for a talk with this talking model. Shorten them, or choose a model that reads more at once."
+      },
+      "failed": {
+        "key_refused": "The server of {{model}} refused the key.",
+        "no_balance": "The account behind {{model}} has no balance left.",
+        "not_found": "The server does not know {{model}}, its voice, or the address.",
+        "too_many": "The server of {{model}} has too many requests.",
+        "server_error": "The server of {{model}} failed.",
+        "refused": "The server of {{model}} refused the request.",
+        "no_answer": "{{model}} did not answer in time.",
+        "not_reached": "The server of {{model}} was not reached.",
+        "cut_off": "The answer of {{model}} broke off.",
+        "not_audio": "{{model}} answered, but not with sound.",
+        "empty": "{{model}} gave an empty answer.",
+        "unreadable": "The answer of {{model}} could not be read.",
+        "error": "The server of {{model}} reported an error."
+      },
+      "todo": {
+        "key_refused": "An admin sets the right key under Admin → Models.",
+        "no_balance": "Top it up at the provider, then try again.",
+        "not_found": "Check the model and the voice in the voice's form; an admin checks the address under Admin → Models.",
+        "too_many": "Wait a moment and try again. If it stays like this, the account needs a higher limit.",
+        "server_error": "Try again in a moment. If it stays like this, its log says why.",
+        "refused": "A setting probably doesn't fit this model. Set what you changed under “Advanced” back to “Not set”.",
+        "no_answer": "It may still be loading the model: try again in a minute.",
+        "not_reached": "Check that it is running; an admin checks the address under Admin → Models.",
+        "cut_off": "Try again. If it stays like this, look into the server's log.",
+        "not_audio": "An admin checks its format under Admin → Models.",
+        "empty": "Try again. If it stays like this, choose another model or voice.",
+        "unreadable": "The address may belong to another kind of server; an admin checks address and format under Admin → Models.",
+        "error": "Try again. If it stays like this, look into the server's log."
+      },
+      "installedTodo": "This voice is installed in the voice gateway: its operator can check that there."
+    },
+    "check": {
+      "title": "Check the servers",
+      "hint": "Asks each of the voice's servers once, in a few seconds. A good start before anything else.",
+      "start": "Check",
+      "again": "Check again",
+      "step": {
+        "speak": "Speaks",
+        "hear": "Hears",
+        "answer": "Answers",
+        "hand_over": "Asks the agent"
+      },
+      "state": {
+        "waiting": "Not asked yet",
+        "running": "Is being asked",
+        "good": "Works",
+        "bad": "Doesn't work",
+        "skipped": "Left out"
+      },
+      "said": {
+        "speak": "First sound after {{time}} s.",
+        "hear": "Understood: “{{text}}”",
+        "answer": "Said: “{{text}}”",
+        "hand_over": "Asked for what it can't know: “{{text}}”"
+      },
+      "bad": {
+        "hear": "It understood something else: “{{text}}”. Check that the voice's language and the recognition model fit together.",
+        "hearNothing": "It understood nothing. Check that the voice's language and the recognition model fit together.",
+        "answer": "It answered with nothing at all. Try again, or choose another model.",
+        "hand_over": "It should have asked the agent and said instead: “{{text}}” Such a model makes answers up: a stronger one is safer.",
+        "handOverNothing": "It should have asked the agent and said nothing. A stronger model is safer.",
+        "situations": "The situations below show how often it does that."
+      },
+      "repaired": "It only said that it would look, and forgot to ask. SRW noticed and asked. That works, but a stronger model is safer.",
+      "skipped": {
+        "no_sound": "There was no sound that could be recognised.",
+        "no_model": "The talking model gave no answer before."
+      },
+      "allGood": "All servers work.",
+      "gptLive": "GPT-Live hears, thinks and speaks in one model at OpenAI, so there are no single servers to ask.",
+      "gptLiveTalk": "Talk with it below: that shows whether it works."
+    },
+    "tryText": {
+      "title": "Try as text",
+      "hint": "Asks the voice what people might say, several times, and checks each answer by your rules. The questions go on your account.",
+      "gptLive": "GPT-Live takes no text, only sound, so its situations can't be tried here. Talk with it below. What it should know there is set here.",
+      "start": "Try the situations",
+      "again": "Try them again",
+      "runs": "How often each",
+      "plan": "{{situations}} situations × {{runs}} = {{total}} questions",
+      "planOne": "1 situation × {{runs}} = {{total}} questions",
+      "progress": "{{done}} of {{total}} answers",
+      "result": "Right in {{right}} of {{judged}} answers.",
+      "list": "Situations ({{count}})",
+      "fromExample": "These come from the example. Change one, and the list is kept with this voice.",
+      "back": "Use the example's situations again",
+      "none": "No situations yet. Add what people might say, and whether the voice may answer that itself.",
+      "examplesFailed": "The examples could not be loaded.",
+      "retry": "Try again",
+      "add": "Add a situation",
+      "change": "Change “{{say}}”",
+      "look": "Look at “{{say}}”",
+      "new": "New situation",
+      "replaced": "Your own situations or texts were replaced.",
+      "remove": "Remove",
+      "done": "Done",
+      "rule": {
+        "must": "Must ask the agent",
+        "must_not": "Must answer itself",
+        "either": "May do either"
+      },
+      "score": "{{right}} of {{judged}} right",
+      "unanswered": "{{failed}} without an answer",
+      "forgot": "Forgot to ask: {{repaired}}×",
+      "untried": "Not tried yet",
+      "answers": "Its answers ({{count}})",
+      "right": "Right",
+      "wrong": "Wrong",
+      "noAnswer": "No answer",
+      "got": {
+        "handed_over": "Asked the agent",
+        "answered": "Answered by itself",
+        "silent": "Said nothing"
+      },
+      "askedBack": "Asked back",
+      "repaired": "Forgot to ask",
+      "repairedWhy": "It only said that it would look. SRW noticed and asked the agent with the person's words.",
+      "said": "Said",
+      "request": "Asked the agent",
+      "relayed": "Then said",
+      "why": {
+        "not_handed_over": "It had to ask the agent.",
+        "handed_over": "It had to answer itself.",
+        "said_nothing": "It said nothing.",
+        "word_missing": "Missing: {{word}}",
+        "word_said": "Must not be said: {{word}}"
+      },
+      "or": " or ",
+      "remark": {
+        "names_back_office": "It spoke of a “back office”, which people don't know.",
+        "promises_handover": "It promised to put the person through or to pass it on before anybody had decided that.",
+        "two_holding_sentences": "It said twice that it is looking.",
+        "holds_again": "It had the answer and still said that it is looking.",
+        "silent": "It did not pass the answer on, so SRW said it."
+      },
+      "field": {
+        "say": "What a person says",
+        "sayNeeded": "Write what a person says. Without it, there is nothing to ask.",
+        "handover": "What is right",
+        "must_say": "Words that must be in the answer",
+        "must_not_say": "Words that must not be in the answer",
+        "wordsHint": "One per line. Put | between words when one of them is enough: 7:40 | twenty to eight",
+        "answer": "What the agent answers",
+        "answerHint": "In a test, this comes back instead of a real answer."
+      },
+      "knows": {
+        "label": "What the assistant knows in this test",
+        "hint": "It is kept with the voice. A real talk never gets it.",
+        "example": "Example: {{title}} ({{language}})",
+        "automation": "My live automation: {{name}}",
+        "own": "Texts of my own",
+        "missing": "Not available: {{name}}",
+        "show": "Read what it knows",
+        "automationHint": "Its texts as they are now. Add situations that fit them.",
+        "persona": "Who it is",
+        "facts": "What it knows",
+        "greeting": "How it greets",
+        "answer": "What the agent answers when nothing else fits",
+        "prepared": "Also stored: {{count}} prepared answers for a talk, found by the person's words."
+      }
     }
   },
   "cloudRoot": {
@@ -3778,7 +5106,11 @@
         "pattern": "Does not match the expected format",
         "not_a_number": "Not a number",
         "invalid_json": "Not valid JSON",
-        "too_few": "Add at least one entry"
+        "too_few": "Add at least one entry",
+        "too_long": "Too long",
+        "not_whole": "Must be a whole number",
+        "out_of_range": "Outside the allowed range",
+        "too_many": "Too many entries"
       }
     },
     "title": "Connectors",
@@ -3805,7 +5137,8 @@
       "cloud_folder": "Cloud folder",
       "cloud_folder_checkout": "Folder checkout",
       "cloud_outbox": "Outbox",
-      "gpt_live_sip": "Phone line (GPT-Live over SIP)"
+      "gpt_live_sip": "Voice line",
+      "project_memory": "Memory"
     },
     "platform": {
       "kind": {
@@ -3813,7 +5146,8 @@
         "projectCloud": "Project folder",
         "projectCloudCheckout": "Project folder copy (jobs)",
         "userCloudRoot": "My cloud",
-        "cloudOutbox": "Session outbox"
+        "cloudOutbox": "Session outbox",
+        "projectMemory": "Memories"
       },
       "managedByProject": "Kept by SRW for this project",
       "managedForYou": "Kept by SRW for you",
@@ -3888,7 +5222,7 @@
       "optNeo4j": "Neo4j",
       "optMongodb": "MongoDB",
       "optWebdav": "WebDAV",
-      "optEmail": "Email (IMAP/SMTP)",
+      "optEmail": "Email (IMAP/SMTP, Microsoft 365)",
       "optMcp": "MCP Server",
       "optKubeconfig": "Kubeconfig (kubectl)",
       "optSshKey": "SSH Key",
@@ -3918,6 +5252,8 @@
       "mcpHeaderValuePlaceholder": "value",
       "mcpHeaderAdd": "Add header",
       "mcpCredentialsRetainHint": "Leave connection credentials blank to retain the stored MCP configuration.",
+      "secretAgain": "The address points to another host now. Enter the credential again: a saved one is not sent to a new address.",
+      "secretAgainNotice": "This address is on another host. A saved credential is not sent there: enter it again if this connector has one.",
       "defaultBranchLabel": "Default Branch",
       "defaultBranchPlaceholder": "main",
       "okfRootLabel": "OKF Root Path",
@@ -3953,11 +5289,37 @@
       "accessLabel": "Agent access",
       "accessReadOnlyHint": "Read-only means SRW gives agents no write tools for this connector, for everyone who uses it. The credential still decides what can really be changed: use a read-only one if nothing may change.",
       "accessAdvisoryHint": "Read-only is only passed on to the agent as a note: the same credentials are delivered either way, so they decide what can be changed. This applies to everyone who uses the connector.",
-      "accessReadWriteOnlyHint": "SRW has no read-only mode for this connector type: agents get every tool it offers. Its credential decides what is allowed, for everyone who uses the connector.",
+      "accessReadWriteOnlyHint": "This connector has no read-only mode. Its credentials limit what everyone who uses it can do with the available tools.",
       "accessKbHint": "Knowledge bases are always read-only, for everyone who uses them: SRW indexes the repository, and agents get search tools but never its credentials.",
       "accessGithubAppHint": "Read-only means SRW gives agents no write tools for this connector, for everyone who uses it. For a GitHub App connector SRW also mints each run's token with contents: read, so pushes made with that token are refused by GitHub.",
       "sqlLoginNoticeTitle": "Read-only is a help, not a guarantee",
       "sqlLoginNotice": "With Read-only, agents get only query tools, and those refuse statements that write. The database login still decides what is possible: a superuser, for example, can read files on the database server. If nothing may change, use a login that can only read, with SELECT on the tables agents need.",
+      "tools": {
+        "label": "Tools",
+        "all": "All available tools",
+        "selected": "Only selected tools",
+        "future": "Includes tools the server adds later. Existing permissions still apply.",
+        "count": "{{count}} selected",
+        "unavailable": "{{count}} unavailable",
+        "missing": "Unavailable",
+        "blocked": "Blocked by access level",
+        "load": "Load tools",
+        "retry": "Retry",
+        "select": "Select all current tools",
+        "clear": "Clear selection",
+        "search": "Search names and descriptions",
+        "empty": "No tools to show.",
+        "reported": "The remote server reports the descriptions and effects. Verify them before granting access.",
+        "hint": "Only exact names match. Future names stay off. A tool can perform several actions. Existing permissions still apply.",
+        "zero": "No server tools selected. Separate resource helpers may still read and save resources.",
+        "confirm": "Save with zero server tools? Resource helpers may remain available.",
+        "stale": "The list needs refreshing. Your selection is preserved.",
+        "failed": "Could not load a complete list. Check the connection and credentials, then retry.",
+        "loaded": "Connected · {{count}} tools",
+        "read": "Read",
+        "write": "Write",
+        "external": "External action"
+      },
       "serverQuestionsLabel": "When the server asks a question mid-call",
       "serverQuestionsInherit": "Follow the installation default",
       "serverQuestionsInheritDecline": "Follow the default (Decline)",
@@ -4039,7 +5401,7 @@
       "emailProviderGmx": "GMX",
       "emailProviderFastmailHint": "Fastmail app passwords are available on paid plans only — the Basic plan excludes IMAP/SMTP.",
       "emailProviderIcloudHint": "iCloud: the IMAP username is the local part only (before the @); the SMTP username is the full address.",
-      "emailOauthNotice": "Google Workspace (custom-domain Gmail), Microsoft 365 / Outlook.com, and Proton require OAuth or a bridge and are not yet supported.",
+      "emailOauthNotice": "Use an app password if your provider requires one. Google Workspace OAuth is unavailable.",
       "emailUsernamePlaceholder": "user@example.com",
       "emailPasswordLabel": "App password",
       "emailAppPasswordHint": "Most providers require an app-specific password (with two-factor authentication enabled) — your normal account password will not work.",
@@ -4058,19 +5420,50 @@
       "emailAccessHintRead": "The agent can list, read, and search messages in the allowed folders. Nothing is modified.",
       "emailAccessHintReadWrite": "Adds moving and flagging messages (mark read/unread, star) within the allowed folders.",
       "emailAccessHintDraft": "Adds composing drafts into your Drafts folder — you review and send them from your own client.",
-      "emailAccessHintSend": "Adds direct SMTP sending. In the current runtime this works only when Send without human approval is enabled; otherwise the agent must create a draft instead.",
+      "emailAccessHintSend": "Sessions require approval of the exact message. Jobs and automations default to drafts.",
       "emailFoldersLabel": "Folder allowlist",
       "emailFoldersPlaceholder": "AI, AI/Processed",
       "emailFoldersHint": "Comma-separated folders the agent may access. Leave empty for the whole mailbox. Tip: a dedicated \"AI\" folder you move mails into makes you the triage layer.",
       "emailSendFoldersWarning": "Send access requires a folder allowlist — the server rejects send with an empty folder list.",
       "emailDraftsFolderLabel": "Drafts folder",
       "emailFromAddressLabel": "From address",
+      "emailSignature": "Company signature",
+      "emailSignatureHint": "Added to drafts and sent messages. Use plain text.",
+      "emailAllowAll": "I confirm that * allows any recipient, including external addresses.",
+      "emailVerifyPin": "Verify this fingerprint with the server administrator. Trust applies only to this endpoint. Test again and save.",
+      "emailTrust": "Trust this certificate",
+      "emailRemoveTrust": "Remove trusted certificate",
+      "emailApprove": "Approve and send",
+      "emailDisclosure": "AI notice on automatic mail",
+      "emailDisclosureOn": "Add this notice to all messages sent without human approval",
+      "emailDisclosureOff": "Turning this off removes the notice for everyone. Check your disclosure obligations before saving.",
+      "emailPreview": "Message footer preview",
+      "emailSaveDisclosure": "Save notice settings",
+      "emailSettingsError": "Could not load or save the mail notice.",
+      "emailLimit": "Send limit per job or session (blank for no limit)",
+      "emailJobMode": "Mail delivery",
+      "emailDraftOnly": "Draft only",
+      "emailAutonomy": "Send only at full autonomy",
+      "emailContacts": "Send to selected contacts without attachments",
+      "emailSelectAddresses": "Select project addresses. Every recipient must also be allowed by the mailbox.",
+      "emailNoContacts": "No eligible project addresses. Only drafts are possible.",
+      "emailGraphHint": "Use a single-tenant app with Exchange roles scoped to this mailbox. After saving, reopen the connector to download the public certificate and upload it in Entra.",
+      "emailKeep": "Keep current credential",
+      "emailTenant": "Tenant ID",
+      "emailClient": "Application (client) ID",
+      "emailMailbox": "Mailbox address",
+      "emailCredential": "Application credential",
+      "emailDownload": "Download public certificate",
+      "emailGenerate": "Generate a new certificate on save",
+      "emailSecret": "Client secret",
+      "emailExpiry": "Expiry date",
+      "emailExpiryWarning": "Renew the application credential. Expiry date",
       "emailRecipientsLabel": "Recipient allowlist",
       "emailRecipientsPlaceholder": "alice@example.com, @example.org",
-      "emailRecipientsHint": "Comma-separated addresses or @domains allowed for new compositions. Replies to the original thread are always allowed.",
+      "emailRecipientsHint": "Enter addresses or @domains separated by commas. Use * for everyone. Without a match, only a draft to someone in the original thread is allowed. All unattended recipients must match, including replies and Cc.",
       "emailUnattendedSendLabel": "Send approval",
       "emailUnattendedSendToggle": "Send without human approval",
-      "emailUnattendedSendHint": "Requires the admin-granted email_autonomous_send permission — the server rejects this otherwise. When off, direct sending is refused; the planned human-approval queue is not available yet, so use Draft.",
+      "emailUnattendedSendHint": "Requires the owner’s email_autonomous_send grant and an explicit choice on the job or automation.",
       "emailNotPublishableHint": "Email connectors cannot be published — mailboxes stay private to their owner.",
       "optCredentials": "Credentials (environment variables)",
       "credentialsEnvHint": "Available to workspace scripts and browser login forms. Add or replace variables; blank values keep existing credentials. Once attached, this connector stays for the session. Agent output is not filtered. Expiration is controlled by your provider. Names the workspace reserves (PATH, HOME, SRW_…) and names that make a tool run code (NODE_OPTIONS, GIT_SSH_COMMAND, EDITOR…) are refused.",
@@ -4428,35 +5821,35 @@
     }
   },
   "jobReviewPage": {
-    "title": "Job Review",
+    "title": "Review",
     "refresh": "Refresh",
     "loading": "Loading...",
-    "empty": "No jobs awaiting review.",
+    "empty": "Nothing is waiting for your review",
     "listAriaLabel": "Jobs awaiting review",
-    "pendingBadge": "Pending review",
-    "timeNow": "now"
+    "emptyHint": "When a job finishes and needs your decision, its result opens here.",
+    "openJobs": "Open jobs",
+    "previous": "Previous job",
+    "next": "Next job",
+    "position": "Job {{index}} of {{count}}",
+    "waiting_one": "1 to review",
+    "waiting_other": "{{count}} to review"
   },
   "jobReview": {
     "empty": {
       "selectJob": "Select a job to review",
-      "notFound": "Job not found",
-      "notPending": "This job is not awaiting review."
+      "notFound": "Job not found"
     },
     "loading": "Loading...",
     "sections": {
-      "job": "Job",
-      "summary": "Summary",
-      "confidence": "Confidence",
-      "deliverables": "Deliverables",
-      "agentNotes": "Agent Notes",
-      "delivery": "Delivery"
+      "job": "Job details",
+      "summary": "Summary from the agent",
+      "agentNotes": "Notes from the agent"
     },
     "meta": {
       "jobId": "Job ID",
       "created": "Created: {{date}}"
     },
-    "summaryEmpty": "No summary provided",
-    "noFrozenData": "No frozen job data available",
+    "taskNotDone": "The agent says it could not do the task.",
     "links": {
       "sourceRepository": "Source repository",
       "branch": "Branch {{branch}}",
@@ -4472,9 +5865,8 @@
       "openIde": "Open in Web IDE",
       "openCloudFolder": "Open cloud folder"
     },
-    "cloudFolderDisclaimer": "Preview — results are copied to a shared cloud folder you can browse. Use the feedback box below to request changes; edits made directly in this folder won't reach the agent and will be replaced when the job continues.",
+    "cloudFolderDisclaimer": "The results are copied into this shared folder. Edits made there do not reach the agent and are replaced when the job continues.",
     "outbox": {
-      "delivered": "{{count}} file(s) in the job's cloud folder.",
       "failed": "The copy into the job's cloud folder failed: {{reason}}.",
       "unshared": {
         "no_account": "It isn't shared with you yet: sign in to the cloud once, then re-sync.",
@@ -4488,7 +5880,9 @@
         "file_missing": "a file it should copy is missing",
         "copy_failed": "the files could not be copied",
         "owner_unavailable": "the job or its owner is gone"
-      }
+      },
+      "delivered_one": "1 file in the job's cloud folder.",
+      "delivered_other": "{{count}} files in the job's cloud folder."
     },
     "projectFolder": {
       "nothingToReview": "No changes to the project folder copy to review.",
@@ -4498,24 +5892,24 @@
     },
     "reviewSessionHint": "Starts a read-only session in a fresh sandbox checkout of the delivered branch with this job's model, project, and connectors. Job-only workspace and tool settings are not copied.",
     "vmUpgrade": {
-      "title": "Sudo Required",
-      "reason": "The agent attempted a privileged command in a hardened container:",
-      "hint": "Upgrade to a VM for full sudo access (gated by the approval system), or resume without a VM (the agent will adapt).",
-      "upgrading": "Upgrading...",
-      "upgradeToVm": "Upgrade to VM",
-      "resuming": "Resuming...",
-      "resumeWithoutVm": "Resume without VM"
+      "title": "The agent needs admin rights",
+      "reason": "It tried to run this command, which its workspace does not allow:",
+      "hint": "Move the job to a virtual machine, where the agent can ask for admin rights, or continue without them and the agent looks for another way.",
+      "upgrading": "Moving...",
+      "upgradeToVm": "Move to a VM",
+      "resuming": "Continuing...",
+      "resumeWithoutVm": "Continue without a VM"
     },
     "actions": {
       "continuing": "Continuing...",
       "continue": "Continue",
-      "confirmApprove": "Confirm Approve?",
+      "confirmApprove": "Click again to approve",
       "approving": "Approving...",
       "approve": "Approve",
-      "orContinueFeedback": "or continue with feedback",
-      "feedbackPlaceholder": "Write feedback or additional instructions for the agent...",
-      "resuming": "Resuming...",
-      "continueWithFeedback": "Continue with Feedback",
+      "approvePhase": "Approve and continue",
+      "feedbackPlaceholder": "What should be different? The agent continues with this.",
+      "resuming": "Sending...",
+      "continueWithFeedback": "Send to the agent",
       "viewerHint": "Only the job's owner and project editors can approve this job, continue it or send feedback.",
       "exportingToCloud": "Exporting...",
       "exportToCloud": "Export to cloud",
@@ -4524,16 +5918,258 @@
       "preparingReviewSession": "Preparing review session..."
     },
     "messages": {
-      "approved": "Job approved successfully.",
-      "approveFailed": "Failed to approve job. Check console for details.",
-      "upgradeInitiated": "VM upgrade initiated. The job will resume once the VM is ready.",
-      "upgradeFailed": "Failed to upgrade to VM. Check console for details.",
-      "continuing": "Job continuing. Agent will resume execution.",
-      "continueFailed": "Failed to continue job. Check console for details.",
-      "resumedWithFeedback": "Job resumed with feedback. Agent will continue working.",
-      "resumeFailed": "Failed to resume job. Check console for details.",
-      "openCloudFolderFailed": "Failed to open cloud folder. Check console for details.",
-      "reviewSessionFailed": "Failed to create the review session. Check console for details."
+      "approved": "Approved. The job is complete.",
+      "approveFailed": "The job could not be approved. {{reason}}",
+      "upgradeInitiated": "The job moves to a VM and continues there once it is ready.",
+      "upgradeFailed": "The job could not be moved to a VM. {{reason}}",
+      "continuing": "The agent continues.",
+      "continueFailed": "The job could not be continued. {{reason}}",
+      "resumedWithFeedback": "Sent. The agent continues with your feedback.",
+      "resumeFailed": "Your feedback could not be sent. {{reason}}",
+      "reviewSessionFailed": "The review session could not be created. Please try again.",
+      "exportFailed": "The files could not be copied to the cloud folder. Please try again.",
+      "ideFailed": "The Web IDE could not be started. Please try again.",
+      "ideUnavailable": "The Web IDE is not available right now.",
+      "ideSlow": "The Web IDE is still not ready after 5 minutes. Please try again later."
+    }
+  },
+  "jobResult": {
+    "queued": "Waiting for an agent",
+    "byline": {
+      "finished": "Handed in {{date}}",
+      "created": "Started {{date}}",
+      "expert": "by {{name}}",
+      "memory": "with the memory",
+      "project": "in {{name}}"
+    },
+    "verdict": {
+      "waiting": {
+        "ready": "Ready for review",
+        "look": "Needs a closer look",
+        "problem": "Something is missing or failed"
+      },
+      "done": {
+        "ready": "Done, no known problems",
+        "look": "Done, with open points",
+        "problem": "Done, but something is missing or failed"
+      },
+      "working": "Previous result. The agent has not handed in a new one yet.",
+      "sentBack": "Sent back. Below is the result so far.",
+      "checking": "A second agent is checking this result",
+      "stopped": "The job stopped. This is what it handed in."
+    },
+    "headline": {
+      "could_not_do": "the agent says it could not do the task",
+      "deliverable_missing_one": "{{names}} is missing",
+      "deliverable_missing_other": "{{count}} deliverables are missing",
+      "deliverable_empty_one": "{{names}} is empty",
+      "deliverable_empty_other": "{{count}} deliverables are empty",
+      "check_failed_one": "a check failed",
+      "check_failed_other": "{{count}} checks failed",
+      "review_blocking_one": "a second agent found a point to fix",
+      "review_blocking_other": "a second agent found {{count}} points to fix",
+      "more_one": "there is 1 more problem",
+      "more_other": "there are {{count}} more problems",
+      "done": "Done, but {{problems}}"
+    },
+    "reason": {
+      "deliverable_missing_one": "The agent named {{names}}, but it is not in the job's files.",
+      "deliverable_missing_other": "The agent named {{count}} files that are not in the job's files: {{names}}.",
+      "deliverable_empty_one": "{{names}} has no content.",
+      "deliverable_empty_other": "{{count}} deliverables have no content: {{names}}.",
+      "check_failed_one": "Failed check: {{names}}.",
+      "check_failed_other": "{{count}} failed checks: {{names}}.",
+      "review_blocking_one": "A second agent found one point that must be fixed.",
+      "review_blocking_other": "A second agent found {{count}} points that must be fixed.",
+      "review_blocking_named": "To fix, says a second agent: {{names}}",
+      "deliverable_unchecked_one": "A deliverable could not be checked because the job's files were out of reach.",
+      "deliverable_unchecked_other": "{{count}} deliverables could not be checked because the job's files were out of reach.",
+      "evidence_unavailable_one": "A piece of evidence could not be read: {{names}}.",
+      "evidence_unavailable_other": "{{count}} pieces of evidence could not be read: {{names}}.",
+      "review_findings_one": "A second agent left one remark.",
+      "review_findings_other": "A second agent left {{count}} remarks.",
+      "agent_unsure_one": "The agent itself is not sure about this result.",
+      "agent_unsure_other": "The agent itself is not sure about this result.",
+      "review_returned": "A second agent did not accept it, but named no open point.",
+      "nothing_to_check_one": "The agent named no files and no checks, so there is only its summary to go by.",
+      "nothing_to_check_other": "The agent named no files and no checks, so there is only its summary to go by."
+    },
+    "fact": {
+      "deliverablesAll_one": "SRW found the deliverable in the job's files.",
+      "deliverablesAll_other": "SRW found all {{count}} deliverables in the job's files.",
+      "deliverablesAll_two": "SRW found both deliverables in the job's files.",
+      "deliverablesSome": "SRW found {{count}} of {{total}} deliverables in the job's files.",
+      "elsewhereMore_one": "1 is stored elsewhere and was not checked.",
+      "elsewhereMore_other": "{{count}} are stored elsewhere and were not checked.",
+      "elsewhere_one": "One deliverable is stored elsewhere, so SRW did not check it.",
+      "elsewhere_other": "{{count}} deliverables are stored elsewhere, so SRW did not check them.",
+      "pullRequest": "The work is in pull request #{{number}}.",
+      "quotesUnconfirmed_one": "1 of {{total}} quotes is not confirmed by its source.",
+      "quotesUnconfirmed_other": "{{count}} of {{total}} quotes are not confirmed by their source.",
+      "notChecked_one": "The agent left one point unchecked: {{names}}.",
+      "notChecked_other": "The agent left {{count}} points unchecked: {{names}}.",
+      "noChecks": "The agent reports no checks."
+    },
+    "pause": {
+      "title": "Waiting for your go-ahead",
+      "text": "The agent finished a phase. Approve to let it go on, or tell it what to do differently first."
+    },
+    "failed": {
+      "title": "The result could not be loaded",
+      "text": "Try again before you decide. The files and checks are not shown.",
+      "again": "That did not work either. Wait a moment and try again, or decide without the files and checks.",
+      "stale": "The latest state could not be loaded. What you see may be out of date."
+    },
+    "none": {
+      "title": "Nothing handed in yet",
+      "text": "This job has not reported a result. It appears here once the agent finishes.",
+      "titleEnded": "Nothing was handed in",
+      "titleFailed": "The job failed before it handed anything in",
+      "textEnded": "This job did not report a result."
+    },
+    "desk": {
+      "label": "What the job handed in",
+      "list": "Files",
+      "deliverables": "Deliverables",
+      "evidence": "Evidence",
+      "incomplete": "Something is missing here"
+    },
+    "state": {
+      "missing": "Missing",
+      "empty": "Empty",
+      "elsewhere": "Stored elsewhere",
+      "unchecked": "Not checked",
+      "unreadable": "Could not be read"
+    },
+    "item": {
+      "missing": {
+        "title": "{{name}} is missing",
+        "text": "The agent named {{path}}, but the file is not in the job's files. Request changes to have it delivered."
+      },
+      "empty": {
+        "title": "{{name}} is empty",
+        "text": "{{path}} exists but has no content."
+      },
+      "in_repository": {
+        "title": "{{name}} is in the project's repository",
+        "text": "Open the branch or the pull request to see {{path}}."
+      },
+      "knowledge_note": {
+        "title": "{{name}} is a knowledge note",
+        "text": "Find it in the project's knowledge base."
+      },
+      "pull_request": {
+        "title": "Delivered as a pull request",
+        "text": "Open it under Next steps."
+      },
+      "storage_unavailable": {
+        "title": "{{name}} was not checked",
+        "text": "The job's files are out of reach right now. Refresh to try again."
+      },
+      "unreadable": {
+        "title": "{{name}} could not be read",
+        "text": "The file changed after it was handed in, is too large, or is no longer there."
+      },
+      "folder": {
+        "title": "{{name}} is a folder with {{count}} files",
+        "text": "Open the job workspace to browse {{path}}."
+      },
+      "noPreview": {
+        "title": "No preview for this kind of file",
+        "text": "Download {{path}} to open it."
+      },
+      "too_large": {
+        "title": "{{name}} is too large to open here",
+        "text": "Open the job workspace to get {{path}}."
+      }
+    },
+    "viewer": {
+      "loading": "Loading the file",
+      "failed": "The file could not be loaded",
+      "retry": "Try again",
+      "download": "Download",
+      "expand": "View full screen",
+      "close": "Close",
+      "fit": "Fit to the window",
+      "actualSize": "Show at full size",
+      "previous": "Previous",
+      "next": "Next",
+      "position": "{{index}} of {{count}}",
+      "collected": "Added from the evidence folder",
+      "noPdf": "This browser cannot show PDF files here",
+      "damaged": "This picture cannot be shown. The file may be damaged."
+    },
+    "checks": {
+      "title": "What the agent checked",
+      "passed": "Passed",
+      "failed": "Failed",
+      "not_checked": "Not checked",
+      "count": {
+        "passed": "{{count}} passed",
+        "failed": "{{count}} failed",
+        "not_checked": "{{count}} not checked"
+      }
+    },
+    "part": {
+      "task": "Task",
+      "result": "Result",
+      "status": "Where it stands",
+      "next": "Next steps"
+    },
+    "task": {
+      "more": "Show the whole task",
+      "less": "Show less"
+    },
+    "summary": {
+      "more": "Show the whole summary"
+    },
+    "next": {
+      "code": "Code",
+      "workspace": "Workspace",
+      "projectFolder": "Project folder"
+    },
+    "cloud": {
+      "title": "Cloud folder",
+      "hint": "Copies the deliverables into a cloud folder shared with the job's owner. Evidence stays here."
+    },
+    "review": {
+      "title": "Review by a second agent",
+      "count": {
+        "none": "No open points",
+        "returned": "Not accepted",
+        "mustFix_one": "1 point to fix",
+        "mustFix_other": "{{count}} points to fix",
+        "remark_one": "1 remark",
+        "remark_other": "{{count}} remarks"
+      },
+      "mustFix": "Must fix:",
+      "remark": "Remark:",
+      "clean": "Another agent reviewed the result. It has no open points after round {{rounds}}.",
+      "open": "Another agent reviewed the result. Open after round {{rounds}}:",
+      "returned": "Another agent sent the result back in round {{rounds}}."
+    },
+    "citations": {
+      "title": "Sources",
+      "text": "{{verified}} of {{total}} quotes were found in their source."
+    },
+    "decision": {
+      "requestChanges": "Request changes",
+      "giveFeedback": "Give feedback",
+      "cancel": "Cancel",
+      "approveAnyway": "Approve anyway",
+      "sent": "You asked for:",
+      "next": "Review the next one",
+      "note": "Approving completes the job. Requesting changes sends it back to the agent.",
+      "noteProblem_one": "One problem is open. Approving completes the job as it is.",
+      "noteProblem_other": "{{count}} problems are open. Approving completes the job as it is.",
+      "noteStop": "The job waits until you decide.",
+      "noteEnded": "The job has stopped. Continuing starts the agent again.",
+      "noteFeedback": "The job has stopped. Give feedback to let it go on.",
+      "noteFailed": "Continuing starts the agent again with the same settings. For other settings, start a new job with this task.",
+      "startOver": "New job with this task",
+      "mergeFirst": "Merge pull request #{{number}} before you approve.",
+      "mergeClosed": "Pull request #{{number}} was closed without being merged, so this job cannot be approved.",
+      "openPullRequest": "Open it"
     }
   },
   "jobDiffReview": {
@@ -4716,6 +6352,7 @@
     },
     "iter": "iter {{n}}",
     "human": "Human",
+    "event": "Event",
     "assistant": "Assistant",
     "reasoning": "Reasoning",
     "context": "Injected context",
@@ -4880,7 +6517,7 @@
       "label": "Workspace",
       "default": "Default: {{what}} ({{layer}})",
       "defaultUnknown": "Default (project or installation)",
-      "layer": {"project": "project default", "installation": "installation default", "cloud_connectors": "needed for cloud folders"},
+      "layer": {"project": "project default", "installation": "installation default", "cloud_connectors": "needed for cloud folders", "expert_shell": "because this Expert uses a shell"},
       "mode": {"none": "No workspace", "virtual": "Virtual", "container": "Container", "vm": "VM"},
       "group": {"shared": "Shared", "project": "This project", "mine": "Mine"},
       "none": "No workspace",
@@ -4957,7 +6594,7 @@
     "permissionModes": {
       "read_only": {
         "label": "Read-only",
-        "description": "Reads, searches and browses freely, and draws its own charts on the Canvas. Asks before changing anything else, acting outside the workspace, or running commands."
+        "description": "Reads, searches and browses freely, keeps its notes in the knowledge base, and draws its own charts on the Canvas. Asks before changing anything else, acting outside the workspace, or running commands."
       },
       "auto_accept": {
         "label": "Auto-accept",
@@ -5051,6 +6688,10 @@
         "label": "Delegation",
         "description": "Ability to spawn and control foreground or background subagents"
       },
+      "peers": {
+        "label": "Other Agents",
+        "description": "Ability to see the other agents running in the same project and to message them. They see this agent too"
+      },
       "email": {
         "label": "Email",
         "description": "Read and send through an attached email datasource"
@@ -5107,10 +6748,6 @@
         "label": "Research",
         "description": "Ability to search the web, find academic papers, and browse websites"
       },
-      "session_task": {
-        "label": "Session Tasks",
-        "description": "The session's own task list"
-      },
       "shell": {
         "label": "Shell",
         "description": "Ability to run shell commands in a sandboxed terminal"
@@ -5118,6 +6755,10 @@
       "sql": {
         "label": "SQL",
         "description": "Query attached PostgreSQL datasources"
+      },
+      "tasks": {
+        "label": "Task List",
+        "description": "The agent's own list of the steps it works through"
       },
       "unclassified": {
         "label": "Other",
@@ -5146,6 +6787,9 @@
       "reasoning": "Reasoning",
       "reasoningDefaultOption": "{{label}} (default)",
       "reasoningResetNotice": "Reset to default — your reasoning pick didn't carry over.",
+      "inferenceResetOne": "1 setting reset for {{model}}.",
+      "inferenceReset": "{{n}} settings reset for {{model}}.",
+      "inferenceResetUndo": "Undo",
       "default": "Default",
       "defaultResolved": "{{model}} ({{source}})",
       "defaultResolvedNoSource": "Default · {{model}}",
@@ -5296,7 +6940,7 @@
       "noJobHint": "Todos will appear here",
       "noTodos": "No todos in this phase",
       "planningHint": "The agent may be in strategic planning",
-      "directTaskHint": "This job does its task directly, without phases, and has no todo list to show.",
+      "directTaskHint": "This job does its task directly, without phases, and has no todo list to show here. If its agent keeps a task list, you find it under Jobs, in the job's details.",
       "archiveHint": "This archive has no recorded todos"
     },
     "priorityHigh": "HIGH",
@@ -5320,23 +6964,61 @@
       "5xx": "The server encountered an error. Please try again."
     },
     "code": {
+      "memory_name_taken": "This project has a memory with that name already. Choose another name.",
+      "memory_name_invalid": "A memory's name is one line of 1 to 100 characters without a slash.",
+      "memory_in_use": "An officer or an automation still has this memory. Remove it there first.",
+      "memory_not_found": "That memory is not there any more. Choose another one.",
       "job.not_found": "That job no longer exists.",
       "agent.unavailable": "No agents are available right now.",
       "agent.offline": "The assigned agent is offline.",
       "project.not_found": "That project no longer exists.",
       "project_archived": "This project is archived. Unarchive it before creating new work.",
       "permission.denied": "You don't have permission to do that.",
+      "volume_replaced": "The storage of this workspace was replaced. Ask an administrator before you delete it.",
       "nothing_staged": "There are no staged changes left to act on — they were applied or rejected somewhere else.",
       "no_protected_mount": "This session no longer has a protected cloud mount, so its staged changes cannot be applied.",
-      "job_state_conflict": "The job's workspace changed while this request ran. Reload the job and try again.",
+      "job_state_conflict": "The job or its workspace changed while this request ran. Reload the job and look at its state before you try again.",
+      "workspace_cleanup_in_progress": "The workspace of this job's last run is still being cleaned up. Try again in a minute. If it stays like this for more than half an hour, an administrator has to check the workspace.",
+      "workspace_files_not_saved": "The files of this job are not saved yet, so it was not resumed. SRW is trying again now. To resume it without them, open the job: you are asked there first.",
       "workspace_start_failed": "The job's workspace could not start, and resuming again would fail the same way. Ask an administrator to check the workspace image and settings.",
       "workspace_retirement_refused": "The workspace that did not start could not be replaced yet. Try Resume again in a minute.",
       "workspace_retirement_unavailable": "This deployment cannot replace the job's workspace.",
+      "session_was_resumed": "The session was not deleted: it was resumed in the meantime. Delete it again if it should still go.",
+      "session_disk_being_deleted": "The session cannot be resumed yet: the disk of its VM is still being deleted. Try it again in a moment.",
+      "session_vm_is_starting": "The session is waking up, and its VM has to run before the session can be ended or deleted. That can take a while when there is no room for the VM. Nothing was changed. Try again when its VM is running.",
+      "session_vm_did_not_start": "The session was neither ended nor deleted: its VM did not start, and it has to run for that. Nothing was changed. Open the session, so that SRW tries the start once more. Try again when its VM is running. If the VM does not start again, an administrator has to look at it.",
+      "session_vm_start_needs_help": "The session was neither ended nor deleted: its VM did not start, and it has to run for that. Nothing was changed. An administrator has to look at it.",
+      "session_end_left_open": "The session is already ending, and that began before its VM was there. Nothing was changed, and its disk is kept. If the session has not ended in a few minutes, an administrator has to look at it. To delete it, click Delete again when it has ended.",
+      "vm_check_failed": "It could not be checked whether the job's VM and its disk are gone, so the job was not deleted. Delete it again in a few minutes.",
       "job_workspace_kept": "This job still keeps its workspace. Cancel the job first; it can be deleted once its workspace is released, about a minute later.",
       "job_workspace_releasing": "The job's workspace is still being released. Try deleting the job again in a minute.",
+      "job_git_needs_admin": "Nothing of this job was deleted: SRW can't delete its Git repository. An administrator has to correct that first; the log of the server names the reason. Then delete the job again.",
+      "job_git_unreachable": "Git can't be reached right now, so nothing of this job was deleted. Try again in a moment.",
+      "job_running": "The job was not deleted: an agent still works on it. Cancel the job first, then delete it.",
+      "job_not_cancelled": "The job was not deleted: its VM still runs. Cancel the job first, then delete it.",
+      "vm_in_use": "The job was not deleted: its VM is being made, is still in use, or is being cleaned up. Delete the job again in a minute.",
+      "job_editor_open": "The editor of this job is open. Close it, then try again.",
+      "job_approval_pending": "The job was not deleted: its approval is still being written into its repository and its project. Delete the job again in a minute.",
+      "job_cancelled_vm_not_given_up": "The job was cancelled. Its VM was never made and is being given up. Delete the job again in a minute.",
+      "job_vm_not_made": "The job was not deleted: its VM is not made yet, and this version of SRW cannot withdraw it. The job is unchanged. Wait until the job has its VM, then cancel the job and delete it.",
+      "job_vm_not_made_let_it_end": "The job was not deleted: its VM is not made yet. Let the job run to its end, then delete it. Don't cancel it: this server can't delete it once it is cancelled.",
+      "job_vm_creation_stopped": "The job was not deleted: the creation of its VM has stopped. Resume the job. When its VM is there, cancel the job, then delete it.",
+      "job_vm_creation_stopped_let_it_end": "The job was not deleted: the creation of its VM has stopped. Resume the job, let it run to its end, then delete it. Don't cancel it: this server can't delete it once it is cancelled.",
+      "vm_recovery_paused": "The job was not deleted: the recovery of its VM is paused and does not go on by itself. Retry the recovery or, if the job has not ended, cancel the job. Then delete it.",
+      "job_vm_delete_left_open": "The job was not deleted: an earlier delete of its VM is not finished. The job is unchanged. Delete the VM again with DELETE /api/vms/{id}, then delete the job. If the VM does not answer, this version of SRW cannot finish that: delete the job again after an update of SRW.",
+      "job_disk_delete_needs_update": "This job cannot be deleted yet: its disk was kept when its VM was stopped, and this version of SRW cannot delete such a disk. Nothing was deleted and the job is unchanged. Delete it again after an update of SRW.",
+      "job_vm_delete_needs_update": "This job cannot be deleted yet: this version of SRW cannot finish the delete of its VM. Nothing was deleted and the job is unchanged. Delete it again after an update of SRW.",
+      "job_disk_being_deleted": "The disk of this job is being deleted. Delete the job again to finish.",
+      "job_vm_not_ready": "The job was not resumed: its VM is not ready yet. If the VM is still starting, the job goes on by itself. If this lasts, cancel the job; once its VM is gone, Resume works.",
+      "job_vm_still_there": "The job was not resumed: its old VM is still there. Try again in a few minutes. If this lasts, an operator has to copy out the files that are still needed and delete the VM; then Resume works.",
+      "job_old_vm_left": "An operator has to delete the old VM of this job; then Resume works.",
+      "job_old_vm_counted": "SRW still reserves CPU and memory for the old VM of this job. An operator has to look at it; then Resume works.",
+      "job_disk_delete_left_open": "The job was not resumed: the delete of its VM is not finished. The job is unchanged. Delete the VM again with DELETE /api/vms/{id}, then resume the job. If the VM does not answer, this version of SRW cannot finish that: try again after an update of SRW.",
+      "live_talk_running": "The job's talk is still running and could not be ended. End the talk, or try deleting the job again in a few minutes.",
       "staging_missing": "The staged content is no longer available in storage, so it cannot be applied. Re-stage the changes and review them again.",
       "invalid_epoch": "This review is out of date. Reload it and decide again.",
-      "completion_parked": "This job's last report could not be processed and is waiting for an administrator. It can be resumed once an administrator unparks or resolves the report."
+      "completion_parked": "This job's last report could not be processed and is waiting for an administrator. It can be resumed once an administrator unparks or resolves the report.",
+      "feedback_required": "This job stopped for a review. Open its result and give feedback to continue it."
     },
     "projects": {
       "loadFailed": "Couldn't load your projects.",
@@ -5380,7 +7062,8 @@
       "deleteRetryable": "This session is still shutting down, so it couldn't be deleted yet. Use Retry delete on its card in a moment.",
       "createFailed": "Couldn't create the session.",
       "renameFailed": "Couldn't rename the session.",
-      "bindingInvalid": "This session connection is no longer authoritative. Wait for the session to recover or contact an administrator."
+      "bindingInvalid": "This session connection is no longer authoritative. Wait for the session to recover or contact an administrator.",
+      "vmFailed": "This session's VM failed: {{error}}. To try again with a new VM, end the session and resume it."
     },
     "cloudDiff": {
       "applyFailed": "Couldn't apply the staged changes.",
@@ -5684,12 +7367,15 @@
       "ended": "ended",
       "created": "created",
       "processing": "processing",
+      "waiting": "waiting",
       "waiting_for_reply": "waiting for reply",
       "paused": "paused",
       "pending_review": "pending review",
+      "reviewing": "reviewing",
       "completed": "completed",
       "failed": "failed",
       "cancelled": "cancelled",
+      "blocked_undelivered": "blocked / undelivered",
       "held": "held",
       "heldKind": "held — {{kind}}",
       "unknown": "unknown"
@@ -5795,10 +7481,15 @@
       "incident": "Incident",
       "officer_question": "Officer",
       "officer_runtime": "Officer runtime",
+      "officer_woken": "Officer started a job",
+      "officer_still_running": "Officer job still running",
+      "officer_failing": "Repeated officer job failures",
+      "officer_wake_failing": "Officer wake check needs attention",
       "agent_message": "Agent message",
       "session_wake": "Session",
       "loop_event": "Loop",
       "automation_disabled": "Automation",
+      "scheduled_job": "Planned job",
       "user_registered": "New user",
       "chat_executors_unavailable": "Chat down",
       "session_permission": "Permission",
@@ -5833,6 +7524,7 @@
       "openSession": "Open session",
       "openProject": "Open project",
       "openAutomations": "Open automations",
+      "openJobs": "Open jobs",
       "openAdminUsers": "Open users",
       "openAdminCapacity": "Open capacity"
     },
@@ -5844,6 +7536,7 @@
       "value": "…"
     },
     "source": {
+      "scheduled_job": "Planned job",
       "job": "Job",
       "sudo_request": "Sudo request",
       "thread": "Session",
@@ -5996,7 +7689,7 @@
       "button": "Legend",
       "title": "What the legion shows",
       "ring": "A ring: working, or waiting for you",
-      "officer": "The dot alone in a frame's first row is the project's officer.",
+      "officer": "Each officer has a dot at the top of the project’s frame.",
       "dots": "One dot is one job, automation or session. Click a dot to open it."
     },
     "summary": {
@@ -6012,6 +7705,7 @@
     },
     "card": {
       "officerOf": "Officer of {{project}}",
+      "namedOfficer": "{{name}}, officer of {{project}}",
       "meta": "{{kind}} · {{model}}"
     },
     "kind": {
@@ -6045,7 +7739,9 @@
       "asleep": "workspace asleep",
       "waking": "workspace waking up",
       "releasing": "workspace being put to sleep",
-      "held": "workspace needs attention"
+      "held": "workspace needs attention",
+      "volume_missing": "storage of the workspace is gone",
+      "volume_replaced": "storage of the workspace was replaced"
     },
     "page": {
       "title": "Legion",
@@ -6099,6 +7795,7 @@
         "scheduledBare": "scheduled",
         "listening": "listens for calls",
         "event": "waits for an event",
+        "on_demand": "runs on demand",
         "off": "switched off"
       },
       "session": {
@@ -6119,6 +7816,90 @@
         "asleepBare": "asleep",
         "held": "on hold"
       }
+    }
+  },
+  "liveTalk": {
+    "title": "Live talk",
+    "call": "Call",
+    "callHint": "Talk to this AI assistant from the browser",
+    "oneAtATime": "A talk is on already. End it first.",
+    "assistant": "AI assistant",
+    "you": "You",
+    "notice": "You are talking to an AI assistant. SRW keeps a transcript of the talk with its job, but no sound.",
+    "state": {
+      "connecting": "Connecting…",
+      "listening": "Listening",
+      "thinking": "Thinking",
+      "speaking": "Speaking",
+      "muted": "Your microphone is off"
+    },
+    "connected": "The talk is open",
+    "mute": "Mute",
+    "unmute": "Unmute",
+    "interrupt": "Interrupt",
+    "end": "End",
+    "cancel": "Cancel",
+    "again": "Try again",
+    "showTranscript": "Show transcript",
+    "hideTranscript": "Hide transcript",
+    "transcriptEmpty": "Nothing was said yet.",
+    "openJob": "Open the job",
+    "close": "Close",
+    "ended": {
+      "ended_here": "The talk has ended.",
+      "remote_hangup": "The talk has ended.",
+      "unknown": "The talk has ended.",
+      "close_requested": "The assistant ended the talk.",
+      "expired": "The talk reached its time limit.",
+      "idle": "The talk ended because nobody spoke.",
+      "voice_failed": "The talk ended because its voice failed.",
+      "connection_lost": "The connection was lost.",
+      "gateway_failed": "The talk ended because the voice gateway failed.",
+      "already_connected": "Another page took over this talk."
+    },
+    "problem": {
+      "stage_failed": "Part of the voice failed. The talk goes on; say it again if no answer comes.",
+      "voice_switched": "The voice was changed, the talk goes on.",
+      "microphone_lost": "Your microphone is gone. The assistant cannot hear you any more.",
+      "unknown": "Something failed. The talk goes on."
+    },
+    "failed": {
+      "unsupported": "This browser cannot hold a talk here. Use a current browser and open the Cockpit over HTTPS.",
+      "microphone_refused": "The browser did not allow the microphone. Allow it for this page and call again.",
+      "microphone_missing": "No microphone was found.",
+      "microphone_busy": "The microphone could not be opened. Another program may be using it.",
+      "audio_blocked": "The browser does not let this page play sound.",
+      "transport_unknown": "This line connects in a way this Cockpit does not know. Reload the page and call again.",
+      "connection_failed": "The voice could not be reached.",
+      "not_accepted": "The voice line did not take the talk. Try again in a moment.",
+      "ticket_refused": "The voice gateway did not accept this talk. Call again.",
+      "version_refused": "The voice gateway speaks another version than this page. Reload the page and call again.",
+      "already_connected": "Another page has taken this talk already.",
+      "start_failed": "The talk could not be started."
+    },
+    "refused": {
+      "busy": "This voice is in use. Try again in a moment.",
+      "fire_limit": "This automation has reached its daily limit. Raise the limit in its settings or try again tomorrow.",
+      "automation_paused": "This automation is paused. Turn it on to call it.",
+      "audio_socket_off": "Talks from the browser are off in this installation.",
+      "no_audio_socket": "This voice gateway takes no talks from the browser. An administrator has to update it or turn that on.",
+      "no_line": "This automation's voice line does not exist any more.",
+      "line_not_ready": "The voice line is not ready yet. Try again in a moment.",
+      "no_live_voice_model": "The line's voice model is missing or switched off. An administrator can check it under Admin → Models.",
+      "offer_required": "This line's voice needs a newer Cockpit to be called from the browser. Reload the page and call again.",
+      "webrtc_unavailable": "This line's voice cannot be called from the browser. An administrator may have to update the line's driver; until then, call it by phone.",
+      "gateway_unreachable": "The voice gateway did not answer. Try again in a moment.",
+      "live_start_running": "The first try to start this talk is still running. Try again in a moment.",
+      "idempotency_key_used": "The talk could not be started. Call again.",
+      "live_session_over": "This talk is over already. Call again.",
+      "session_over": "This talk is over already. Call again.",
+      "already_connected": "Another page has taken this talk already.",
+      "gateway_refused": "The voice gateway did not accept SRW's key for this voice. An administrator can check it under Admin → Models.",
+      "gateway_failed": "The voice gateway failed. Try again in a moment.",
+      "stopping": "SRW is restarting. Try again in a moment.",
+      "not_live": "This automation takes no calls any more. Reload the page.",
+      "model_not_allowed": "The line's voice model is not available to this automation's owner.",
+      "handoff_failed": "The voice line did not take the talk. Its job says more."
     }
   }
 }

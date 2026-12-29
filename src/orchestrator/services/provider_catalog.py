@@ -7,10 +7,11 @@ retain persistence, credentials, provider I/O and candidate import ownership.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Collection, Mapping
+from collections.abc import Collection, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Protocol, TYPE_CHECKING
+from urllib.parse import urlsplit
 
 from fastapi import HTTPException
 
@@ -25,6 +26,7 @@ from shared.helm_provenance import (
 from orchestrator.schemas.provider_catalog import (
     DEFAULT_PIN_CAPABILITY_BY_KIND,
     AdminDefaultModelSet,
+    EmbeddingChoice,
     ApiKeySet,
     LlmEndpointCreate,
     LlmEndpointTlsPinSet,
@@ -34,9 +36,17 @@ from orchestrator.schemas.provider_catalog import (
     VALID_SYSTEM_API_KEY_PROVIDERS,
 )
 from shared.subscription_routing import is_subscription_endpoint
+from shared.hidden_credentials import (
+    HIDDEN_VALUE,
+    hide_transport_credentials,
+    take_out_hidden_values,
+)
+from orchestrator.security.config_redaction import restore_hidden_config_values
+from orchestrator.services.llm_endpoint_probe import embedding_pin_problem
 from orchestrator.services.readiness import try_auto_pin_required_defaults
 
 if TYPE_CHECKING:
+    from orchestrator.services.knowledge_index import KnowledgeIndexDependencies
     from orchestrator.services.llm_endpoint_probe import ProbeResult
     from orchestrator.services.subscription_discovery import (
         DiscoveryResult,
@@ -47,6 +57,10 @@ if TYPE_CHECKING:
 
 
 class ProviderCatalogStore(Protocol):
+    async def find_model_by_model_id(self, model_id: str) -> dict[str, Any] | None: ...
+    async def set_embedding_dimensions(
+        self, row: dict[str, Any], dimensions: int, *, endpoint: dict[str, Any] | None
+    ) -> None: ...
     async def list_system_api_keys(self) -> list[dict[str, Any]]: ...
     async def get_system_api_key(self, provider: str) -> str | None: ...
     async def upsert_system_api_key(
@@ -108,9 +122,24 @@ class ProviderCatalogStore(Protocol):
         method: str | None,
         path: str | None,
     ) -> dict[str, Any] | None: ...
+    def transaction_scope(self) -> Any: ...
+    async def embedding_defaults(self) -> tuple[str | None, str | None]: ...
     async def get_default_llm_model(self, kind: str) -> str | None: ...
     async def set_default_llm_model(
-        self, kind: str, model: str | None, *, updated_by: str | None = None
+        self,
+        kind: str,
+        model: str | None,
+        *,
+        updated_by: str | None = None,
+        source: str | None = None,
+    ) -> None: ...
+    async def set_default_voice(
+        self,
+        kind: str,
+        expert_id: str,
+        *,
+        updated_by: str | None = None,
+        source: str | None = None,
     ) -> None: ...
     async def list_models(
         self,
@@ -156,6 +185,14 @@ class ProviderDiscovery(Protocol):
     async def discover_models(
         self, provider: str, api_key: str
     ) -> list[dict[str, Any]]: ...
+    async def discover_elevenlabs_models(
+        self,
+        *,
+        base_url: str,
+        api_key: str | None,
+        catalog_rows: list[dict[str, Any]],
+        tls_pin: TlsPin | None = None,
+    ) -> DiscoveryResult: ...
     def build_cache_payload(
         self, provider: str, candidates: list[dict[str, Any]]
     ) -> dict[str, Any]: ...
@@ -174,6 +211,8 @@ class SubscriptionDiscovery(Protocol):
         candidates: list[ModelCandidate],
         requested_ids: list[str] | None,
         include_review: bool,
+        context_window_cap: int | None = None,
+        seeded_from: str = ...,
     ) -> ImportOutcome: ...
 
 
@@ -226,6 +265,27 @@ def _service_adapter(row: Mapping[str, Any]) -> str | None:
     return provider
 
 
+def endpoint_service_adapter(rows: Iterable[Mapping[str, Any]]) -> str | None:
+    """The adapter(s) serving every catalog row of an endpoint, or ``None``.
+
+    Such an endpoint is a service, not a model server: it has no ``/models``.
+    ``None`` when any row is a plain model or the endpoint has no rows yet.
+    """
+    adapters = [_service_adapter(row) for row in rows]
+    if not adapters or not all(adapters):
+        return None
+    return ", ".join(sorted({a for a in adapters if a}))
+
+
+def _is_elevenlabs(base_url: Any, adapter: str | None) -> bool:
+    """Whether an endpoint is ElevenLabs', the one service with a list of
+    models: its rows name the adapter or, while none does, its host is theirs."""
+    if adapter:
+        return adapter.lower() == "elevenlabs"
+    host = (urlsplit(str(base_url)).hostname or "").lower()
+    return host == "elevenlabs.io" or host.endswith(".elevenlabs.io")
+
+
 def _pin_public(row: Mapping[str, Any]) -> dict[str, Any] | None:
     from orchestrator.services.endpoint_tls import pin_public
 
@@ -233,23 +293,33 @@ def _pin_public(row: Mapping[str, Any]) -> dict[str, Any] | None:
 
 
 def _serialize_endpoint(
-    row: dict[str, Any], *, manifest: dict[str, Any] | None = None
+    row: dict[str, Any],
+    *,
+    manifest: dict[str, Any] | None = None,
+    catalog_rows: Iterable[Mapping[str, Any]] = (),
 ) -> dict[str, Any]:
     """Shape an endpoint row for the API response (key_prefix only, no full key).
 
     The ``models`` key is kept on the response shape for Cockpit
     compatibility but is always empty after the catalog flip — model
     offerings live in the admin-curated ``models`` table now. ``manifest``
-    (the ``helm.reconcile`` row) drives the Helm-managed annotation.
+    (the ``helm.reconcile`` row) drives the Helm-managed annotation, and
+    ``catalog_rows`` (rows of other endpoints are ignored) ``service_adapter``
+    and ``discoverable``: whether Discover has something to list.
     """
+    adapter = endpoint_service_adapter(
+        r for r in catalog_rows if str(r.get("provider_ref")) == str(row["id"])
+    )
     out = {
         "id": str(row["id"]),
         "label": row["label"],
-        "base_url": row["base_url"],
+        "base_url": hide_transport_credentials(row["base_url"]),
         "key_prefix": row.get("key_prefix"),
         # Stable routing marker. The cockpit branches on this, never on the
         # label — renaming an endpoint must not change how it is treated.
         "transport_kind": row.get("transport_kind"),
+        "service_adapter": adapter,
+        "discoverable": not adapter or _is_elevenlabs(row["base_url"], adapter),
         "created_at": row["created_at"].isoformat() if row.get("created_at") else None,
         "updated_at": row["updated_at"].isoformat() if row.get("updated_at") else None,
         "models": [],
@@ -299,8 +369,8 @@ def _endpoint_is_subscription_proxy(endpoint: Mapping[str, Any]) -> bool:
 
 def _capability_probe_target(
     rows: list[dict[str, Any]],
-) -> tuple[str, str] | None:
-    """The (capability, upstream model) an endpoint without a model list is
+) -> tuple[str, dict[str, Any]] | None:
+    """The (capability, model row) an endpoint without a model list is
     tested by: its first embedding or rerank row, enabled rows first. ``None``
     when it has neither, so chat endpoints never spend a completion."""
     from orchestrator.services.llm_endpoint_probe import capability_to_probe
@@ -308,7 +378,7 @@ def _capability_probe_target(
     for row in sorted(rows, key=lambda row: not row.get("enabled", True)):
         capability = capability_to_probe(row.get("capabilities"))
         if capability and not _service_adapter(row):
-            return capability, row.get("served_model_id") or row["model_id"]
+            return capability, row
     return None
 
 
@@ -318,6 +388,9 @@ class ProviderCatalogService:
     discovery: ProviderDiscovery
     probe: EndpointProbe
     subscriptions: SubscriptionDiscovery
+    #: Whether the voice gateway takes talks from a page.
+    page_talks: bool = False
+    knowledge_index: KnowledgeIndexDependencies | None = None
 
     async def _reconcile_manifest(self) -> dict[str, Any] | None:
         return _manifest_value(
@@ -423,7 +496,7 @@ class ProviderCatalogService:
                 status_code=400,
                 detail=(
                     f"Provider '{provider}' has no discovery source. "
-                    "Add models manually via Admin → Models."
+                    "Add models manually via Settings → Models."
                 ),
             )
         if not await self._discovery_enabled():
@@ -486,7 +559,11 @@ class ProviderCatalogService:
         """List system-scoped LLM endpoints with their models."""
         manifest = await self._reconcile_manifest()
         rows = await self.store.list_system_llm_endpoints()
-        return [_serialize_endpoint(r, manifest=manifest) for r in rows]
+        catalog_rows = await self.store.list_models(provider_kind="endpoint")
+        return [
+            _serialize_endpoint(r, manifest=manifest, catalog_rows=catalog_rows)
+            for r in rows
+        ]
 
     async def create_provider_endpoint(self, body: LlmEndpointCreate) -> dict[str, Any]:
         """Create a new system-scoped LLM endpoint (visible to every user)."""
@@ -510,12 +587,35 @@ class ProviderCatalogService:
         row["models"] = []
         return _serialize_endpoint(row, manifest=await self._reconcile_manifest())
 
+    async def _with_hidden_url_parts(self, endpoint_id: str, base_url: str) -> str:
+        """``base_url`` as it is to be stored. The edit form sends back what the
+        read showed, which hides a login or a key in the URL: the unchanged URL
+        is the stored one, and any other one needs them entered again."""
+        sent = {"base_url": base_url.strip()}
+        if take_out_hidden_values(sent)[1]:
+            row = await self.store.get_system_llm_endpoint(endpoint_id)
+            if row is not None:
+                stored = {"base_url": row["base_url"]}
+                sent = restore_hidden_config_values(sent, stored)
+            if take_out_hidden_values(sent)[1]:
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        f"base_url holds {HIDDEN_VALUE!r} where its login or key "
+                        "belongs. Enter it again for the new URL."
+                    ),
+                )
+        return sent["base_url"]
+
     async def update_provider_endpoint(
         self, endpoint_id: str, body: LlmEndpointUpdate
     ) -> dict[str, Any]:
         base_url = None
         if body.base_url is not None:
-            base_url = _validate_llm_endpoint_url(body.base_url, body.allow_insecure)
+            base_url = _validate_llm_endpoint_url(
+                await self._with_hidden_url_parts(endpoint_id, body.base_url),
+                body.allow_insecure,
+            )
         key_prefix = body.api_key[:8] if body.api_key else None
 
         row = await self.store.update_system_llm_endpoint(
@@ -530,7 +630,13 @@ class ProviderCatalogService:
         if row is None:
             raise HTTPException(status_code=404, detail="System endpoint not found")
         row["models"] = []
-        return _serialize_endpoint(row, manifest=await self._reconcile_manifest())
+        return _serialize_endpoint(
+            row,
+            manifest=await self._reconcile_manifest(),
+            catalog_rows=await self.store.list_models(
+                provider_kind="endpoint", provider_ref=str(row["id"])
+            ),
+        )
 
     async def delete_provider_endpoint(self, endpoint_id: str) -> dict[str, str]:
         deleted = await self.store.delete_system_llm_endpoint(endpoint_id)
@@ -609,7 +715,9 @@ class ProviderCatalogService:
         if row is None:
             raise HTTPException(status_code=404, detail="System endpoint not found")
         row["models"] = []
-        return _serialize_endpoint(row, manifest=await self._reconcile_manifest())
+        return _serialize_endpoint(
+            row, manifest=await self._reconcile_manifest(), catalog_rows=rows
+        )
 
     async def remove_endpoint_certificate_pin(
         self,
@@ -631,7 +739,13 @@ class ProviderCatalogService:
                 status_code=404, detail="This endpoint has no pinned certificate."
             )
         row["models"] = []
-        return _serialize_endpoint(row, manifest=await self._reconcile_manifest())
+        return _serialize_endpoint(
+            row,
+            manifest=await self._reconcile_manifest(),
+            catalog_rows=await self.store.list_models(
+                provider_kind="endpoint", provider_ref=str(row["id"])
+            ),
+        )
 
     async def test_provider_endpoint(self, endpoint_id: str) -> dict[str, Any]:
         """Probe a system endpoint server-side.
@@ -641,7 +755,8 @@ class ProviderCatalogService:
         sent. Then ``GET {base_url}/models``, through the pin when there is
         one. A 404 there only means the server has no model list (TEI): an
         endpoint with an embedding or rerank row is then judged by one minimal
-        call of that capability instead.
+        call of that capability instead. A search, fetch or speech service has
+        none either; it is judged by its health route when it has one.
         """
         from orchestrator.services import endpoint_tls
 
@@ -661,6 +776,23 @@ class ProviderCatalogService:
         if not may_probe:
             return endpoint_tls.blocked_test_response(endpoint, tls or {})
         pin = endpoint_tls.probe_pin(endpoint)
+        adapter = endpoint_service_adapter(rows)
+        # An image provider names an adapter too, but it does list its models.
+        if adapter and not any(
+            "image_generation" in (row.get("capabilities") or ()) for row in rows
+        ):
+            from orchestrator.services.llm_endpoint_probe import probe_service_health
+
+            result = await probe_service_health(
+                label=endpoint["label"], base_url=endpoint["base_url"], adapter=adapter
+            )
+            return {
+                "ok": result.ok,
+                "status": result.status,
+                "error": result.error,
+                "probe_url": result.probe_url,
+                "tls": tls,
+            }
         result = await self.probe(
             base_url=endpoint["base_url"],
             api_key=endpoint.get("api_key"),
@@ -673,12 +805,13 @@ class ProviderCatalogService:
                     probe_endpoint_capability,
                 )
 
-                capability, model = target
+                capability, row = target
                 result = await probe_endpoint_capability(
                     base_url=endpoint["base_url"],
                     api_key=endpoint.get("api_key"),
                     capability=capability,
-                    model=model,
+                    model=row.get("served_model_id") or row["model_id"],
+                    embedding=(row.get("params_json") or {}).get("embedding"),
                     tls_pin=pin,
                 )
         return {
@@ -716,6 +849,10 @@ class ProviderCatalogService:
         already registered, and which are advertised but unsupported (image/video
         generation) or need review. ``subscription: false`` marks the plain
         endpoint shape, which is unchanged.
+
+        ElevenLabs lists its models in a format of its own. Its answer has
+        ``importable: true``: like the proxy's models, they can be added all or
+        some (:meth:`import_provider_endpoint_models`).
         """
         endpoint = await self.store.get_system_llm_endpoint(endpoint_id)
         if endpoint is None:
@@ -731,9 +868,19 @@ class ProviderCatalogService:
         catalog_rows = await self.store.list_models(
             provider_kind="endpoint", provider_ref=str(endpoint["id"])
         )
-        adapters = [_service_adapter(row) for row in catalog_rows]
-        if adapters and all(adapters):
-            names = ", ".join(sorted({a for a in adapters if a}))
+        names = endpoint_service_adapter(catalog_rows)
+        if _is_elevenlabs(endpoint["base_url"], names):
+            found = await self._elevenlabs_discovery(endpoint, catalog_rows)
+            return {
+                "subscription": False,
+                "importable": True,
+                "ok": found.ok,
+                "status": found.status,
+                "error": found.error,
+                "probe_url": found.probe_url,
+                "models": [candidate.to_public() for candidate in found.candidates],
+            }
+        if names:
             return {
                 "subscription": False,
                 "ok": False,
@@ -776,10 +923,33 @@ class ProviderCatalogService:
             "models": result.models,
         }
 
+    async def _elevenlabs_discovery(
+        self, endpoint: Mapping[str, Any], catalog_rows: list[dict[str, Any]]
+    ) -> DiscoveryResult:
+        """The models of an ElevenLabs endpoint, its certificate first: a server
+        that fails it gets no key."""
+        from orchestrator.services import endpoint_tls
+        from orchestrator.services.subscription_discovery import DiscoveryResult
+
+        tls, may_probe = await endpoint_tls.preflight(endpoint, trustable=False)
+        if not may_probe:
+            return DiscoveryResult(
+                ok=False,
+                probe_url=endpoint_tls.models_url(endpoint),
+                error=endpoint_tls.blocked_discover_error(tls or {}),
+            )
+        return await self.discovery.discover_elevenlabs_models(
+            base_url=endpoint["base_url"],
+            api_key=endpoint.get("api_key"),
+            catalog_rows=catalog_rows,
+            tls_pin=endpoint_tls.probe_pin(endpoint),
+        )
+
     async def import_provider_endpoint_models(
         self, endpoint_id: str, body: SubscriptionModelImport
     ) -> dict[str, Any]:
-        """Register discovered subscription models as catalog rows (admin).
+        """Register discovered models as catalog rows (admin): those of the
+        subscription proxy or of ElevenLabs.
 
         ``model_ids`` selects specific candidates; omitting it means "add all
         supported models". Idempotent in both directions: an already-registered
@@ -791,19 +961,29 @@ class ProviderCatalogService:
         endpoint = await self.store.get_system_llm_endpoint(endpoint_id)
         if endpoint is None:
             raise HTTPException(status_code=404, detail="System endpoint not found")
-        if not _endpoint_is_subscription_proxy(endpoint):
-            raise HTTPException(
-                status_code=400,
-                detail="Bulk import is only available for the subscription proxy.",
+        origin: dict[str, str] = {}
+        if _endpoint_is_subscription_proxy(endpoint):
+            result = await self._subscription_discovery(endpoint)
+        else:
+            rows = await self.store.list_models(
+                provider_kind="endpoint", provider_ref=str(endpoint["id"])
             )
-
-        result = await self._subscription_discovery(endpoint)
+            if not _is_elevenlabs(endpoint["base_url"], endpoint_service_adapter(rows)):
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        "Bulk import is only available for the subscription proxy "
+                        "and ElevenLabs."
+                    ),
+                )
+            result = await self._elevenlabs_discovery(endpoint, rows)
+            origin = {"seeded_from": "elevenlabs:discover"}
         if not result.ok:
             # A failed discovery is not an authoritative empty inventory — refuse
             # rather than "import zero models" and report success.
             raise HTTPException(
                 status_code=502,
-                detail=result.error or "Could not read the subscription inventory.",
+                detail=result.error or "Could not read the list of models.",
             )
         outcome = await self.subscriptions.import_candidates(
             db=self.store,
@@ -812,9 +992,13 @@ class ProviderCatalogService:
             requested_ids=body.model_ids,
             include_review=body.include_needs_review,
             context_window_cap=body.context_window_cap,
+            **origin,
         )
         if outcome.created:
-            await try_auto_pin_required_defaults(self.store)
+            await try_auto_pin_required_defaults(
+                self.store,
+                usage_ledger=getattr(self.knowledge_index, "usage_ledger", None),
+            )
         return outcome.to_public()
 
     async def list_provider_defaults(self) -> dict[str, str | None]:
@@ -832,7 +1016,8 @@ class ProviderCatalogService:
         A model is refused (400, naming it) when it is not in the catalog, is
         disabled, lacks the kind's capability, or is restricted: a restricted
         model can never be a system default (restricted_models.md decision 6).
-        Clearing is always allowed.
+        Clearing is always allowed. The two live voices may name a stored voice
+        (``expert``) instead, under the same rules; ``model`` is null then.
         """
         if kind not in VALID_DEFAULT_MODEL_KINDS:
             raise HTTPException(
@@ -841,14 +1026,52 @@ class ProviderCatalogService:
                     f"Invalid kind '{kind}'. Valid: {sorted(VALID_DEFAULT_MODEL_KINDS)}"
                 ),
             )
+        if body.expert is not None:
+            await self._refuse_an_unusable_voice(kind, body.expert)
+            await self.store.set_default_voice(
+                kind, body.expert, updated_by=str(admin.get("id")), source=SOURCE_UI
+            )
+            return {"kind": kind, "model": None, "expert": body.expert}
         if body.model:
-            await self._refuse_an_unusable_default(kind, body.model)
+            row = await self._refuse_an_unusable_default(kind, body.model)
+            if kind in ("embedding", "media_embedding") and (
+                await self.store.get_default_llm_model(kind) != body.model
+            ):
+                await self._test_embedding_pin(kind, row)
         await self.store.set_default_llm_model(
             kind, body.model or None, updated_by=str(admin.get("id")), source=SOURCE_UI
         )
+        if kind == "media_embedding" and self.knowledge_index:
+            self.knowledge_index.wake_picture_embedder()
         return {"kind": kind, "model": await self.store.get_default_llm_model(kind)}
 
-    async def _refuse_an_unusable_default(self, kind: str, model_id: str) -> None:
+    async def _refuse_an_unusable_voice(self, kind: str, expert_id: str) -> None:
+        # Local: the live services import this module through endpoint_tls.
+        from orchestrator.services.live.line_voices import DEFAULT_KINDS, open_voice
+        from orchestrator.services.live.voices import VoiceRefused
+
+        if kind not in DEFAULT_KINDS:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"The {kind} default is a model; only {' and '.join(DEFAULT_KINDS)} "
+                    "can name a voice (expert)"
+                ),
+            )
+        try:
+            await open_voice(self.store, {"expert": expert_id})
+        except VoiceRefused as refusal:
+            raise HTTPException(status_code=400, detail=str(refusal)) from None
+
+    async def default_voices(self) -> dict[str, Any]:
+        """The primary and the backup voice as Admin → Defaults shows them."""
+        from orchestrator.services.live.line_voices import default_voices
+
+        return await default_voices(self.store, page_talks=self.page_talks)
+
+    async def _refuse_an_unusable_default(
+        self, kind: str, model_id: str
+    ) -> dict[str, Any]:
         row = await self.store.find_model_by_model_id(model_id)
         if row is None:
             raise HTTPException(
@@ -879,6 +1102,127 @@ class ProviderCatalogService:
                 ),
             )
 
+        return row
+
+    async def _test_embedding_pin(self, kind: str, row: dict[str, Any]) -> None:
+        problem = await embedding_pin_problem(
+            self.store,
+            row,
+            kind=kind,
+            usage_ledger=getattr(self.knowledge_index, "usage_ledger", None),
+        )
+        if problem:
+            raise HTTPException(status_code=400, detail=problem)
+
+    async def set_embedding_choice(
+        self, body: EmbeddingChoice, *, admin: dict[str, Any]
+    ) -> dict[str, Any]:
+        old_text, old_pictures = await self.store.embedding_defaults()
+        pictures = None
+        if body.pictures and body.pictures != old_pictures:
+            pictures = await self._refuse_an_unusable_default(
+                "media_embedding", body.pictures
+            )
+        if body.text != old_text:
+            text = await self._refuse_an_unusable_default("embedding", body.text)
+            # The picture test already checks text when both roles change to one row.
+            if not pictures or body.text != body.pictures:
+                await self._test_embedding_pin("embedding", text)
+        if pictures:
+            await self._test_embedding_pin("media_embedding", pictures)
+
+        async with self.store.transaction_scope():
+            for kind, model in (
+                ("embedding", body.text),
+                ("media_embedding", body.pictures),
+            ):
+                await self.store.set_default_llm_model(
+                    kind, model, updated_by=str(admin["id"]), source=SOURCE_UI
+                )
+        if self.knowledge_index:
+            self.knowledge_index.wake_picture_embedder()
+        return await self.embedding_choice()
+
+    async def embedding_choice(
+        self, text: str | None = None, pictures: str | None = None
+    ) -> dict[str, Any]:
+        """Read the pair or preview a proposed choice without calling either model."""
+        from shared.runtime.core.transport_resolution import provider_base_url
+        from shared.url_safety import is_outside
+
+        pictures_waiting = None
+        if text is None:
+            text, pictures = await self.store.embedding_defaults()
+            index = self.knowledge_index
+            if pictures and index and index.vector_db is not None:
+                from orchestrator.services import kb_pictures, knowledge_index
+
+                service = await knowledge_index.build_kb_picture_service(index)
+                if service and service.catalog_model == pictures:
+                    counts = await kb_pictures.counts(index.vector_db, None, service)
+                    pictures_waiting = counts["pending"]
+        outside = None
+        if pictures:
+            row = await self.store.find_model_by_model_id(pictures)
+            if row:
+                if row["provider_kind"] == "endpoint":
+                    endpoint = await self.store.get_system_llm_endpoint(
+                        row["provider_ref"]
+                    )
+                    address = endpoint and endpoint["base_url"]
+                else:
+                    address = provider_base_url(row["provider_ref"])
+                if address:
+                    outside = await is_outside(address)
+
+        notes = None
+        if text:
+            try:
+                notes = await self.embedding_impact(text)
+            except HTTPException as exc:
+                # A missing model or index must not hide the pins an admin can repair.
+                if exc.status_code not in (400, 503):
+                    raise
+        return {
+            "text": text,
+            "pictures": pictures,
+            "mode": "text" if not pictures else "one" if text == pictures else "two",
+            "pictures_outside": outside,
+            "pictures_waiting": pictures_waiting if pictures else 0,
+            "notes": notes,
+        }
+
+    async def embedding_impact(self, model_id: str) -> dict[str, int]:
+        """Count work for a prospective pin without changing it or calling the model."""
+        from orchestrator.services.knowledge_index import build_kb_embedding_service
+        from shared.runtime.knowledge.chunker import embedding_version_for_service
+
+        await self._refuse_an_unusable_default("embedding", model_id)
+        index = self.knowledge_index
+        if index is None or index.vector_db is None:
+            raise HTTPException(
+                status_code=503, detail="The knowledge index is unavailable."
+            )
+        service = await build_kb_embedding_service(
+            dependencies=index, model_id=model_id
+        )
+        if service is None:
+            raise HTTPException(
+                status_code=400,
+                detail="Check the embedding endpoint and its key in Admin → Models.",
+            )
+        counts = await index.vector_db.fetchrow(
+            """
+            SELECT count(*) FILTER (WHERE embedding_version <> $1) AS notes,
+                   count(DISTINCT kb_id) FILTER (WHERE embedding_version <> $1) AS knowledge_bases,
+                   count(*) FILTER (WHERE embedding_version IS NULL) AS waiting
+              FROM knowledge_index
+             WHERE path IS NOT NULL AND blob_sha IS NOT NULL
+            """,
+            embedding_version_for_service(service),
+        )
+        return dict(counts)
+
     async def helm_managed_overview(self) -> dict[str, Any]:
         """Everything Admin → Models needs to badge Helm-managed rows.
 
@@ -893,10 +1237,14 @@ class ProviderCatalogService:
             for r in await self.store.list_system_api_keys()
         ]
         endpoint_rows = await self.store.list_system_llm_endpoints()
-        endpoints = [_serialize_endpoint(r, manifest=manifest) for r in endpoint_rows]
+        catalog_rows = await self.store.list_models()
+        endpoints = [
+            _serialize_endpoint(r, manifest=manifest, catalog_rows=catalog_rows)
+            for r in endpoint_rows
+        ]
         label_by_id = {str(r["id"]): r["label"] for r in endpoint_rows}
         models = []
-        for row in await self.store.list_models():
+        for row in catalog_rows:
             anchor = (
                 label_by_id.get(str(row["provider_ref"]), str(row["provider_ref"]))
                 if row.get("provider_kind") == "endpoint"

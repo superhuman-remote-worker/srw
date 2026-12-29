@@ -432,6 +432,7 @@ async def test_first_probe_success_promotes_once_with_cas(successful_ssh):
     entity_type, _, generation, prepared, cas = provisioner.writes[-1]
     assert (entity_type, generation, cas) == ("job", GENERATION, True)
     assert prepared["status"] == "ssh_pending"
+    assert prepared["ssh_verified_at"] and prepared["rootdisk_found"] is None
     promoted_type, _, registration_id, updates = db.promotions[-1]
     assert promoted_type == "job"
     assert updates["status"] == "ready"
@@ -883,6 +884,36 @@ async def test_concurrency_cap(successful_ssh):
     )
     await service.run_cycle()
     assert peak == 3
+
+
+@pytest.mark.asyncio
+async def test_a_cancelled_loop_stops_its_probes(successful_ssh):
+    # Losing leadership cancels the loop; its probes must not outlive it.
+    probing = asyncio.Event()
+    stopped = asyncio.Event()
+
+    async def status(_entity_id, _entity_type):
+        probing.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            stopped.set()
+
+    service = VMReadinessService(
+        FakeDB(jobs=[candidate()]),
+        FakeProvisioner(status),
+        trigger_dispatch=lambda: None,
+    )
+    loop = asyncio.create_task(service.run(asyncio.Event()))
+    await asyncio.wait_for(probing.wait(), timeout=2)
+
+    loop.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await loop
+
+    assert stopped.is_set()
+    assert service._tasks == set()
+    assert service._inflight == set()
 
 
 @pytest.mark.asyncio

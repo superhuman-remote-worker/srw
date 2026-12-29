@@ -20,9 +20,16 @@ from dataclasses import dataclass
 from typing import Any
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse, StreamingResponse
 
+from orchestrator.schemas.session_submissions import (
+    EditSubmission,
+    NewSubmission,
+    RemoveSubmission,
+    SubmissionMutation,
+)
+from orchestrator.services.session_submissions import mutate_submission, submissions
 from orchestrator.schemas.thread_transport import (
     ThreadInputRequest,
     ThreadInterruptRequest,
@@ -43,6 +50,9 @@ from orchestrator.services.thread_interrupt_inbox import (
     admit_thread_interrupt,
     find_existing_thread_interrupt,
 )
+from orchestrator.services.thread_project_authorization import (
+    require_session_in_token_project,
+)
 from orchestrator.services.thread_turn_locks import ThreadTurnLocks
 
 logger = logging.getLogger(__name__)
@@ -62,6 +72,7 @@ class ThreadTransportDependencies:
     forwarding: pinned_forwarding.PinnedForwardingDependencies
     stateless_input: StatelessInputDependencies
     turn_locks: ThreadTurnLocks
+    composer: str = "off"
 
 
 def get_thread_transport_dependencies(request: Request) -> ThreadTransportDependencies:
@@ -98,6 +109,7 @@ async def thread_event_stream(
         dependencies=ThreadEventStreamDependencies(
             store=dependencies.store,
             require_thread_owner=dependencies.require_thread_owner,
+            follow_up_hints=dependencies.composer in ("queue", "steer"),
         ),
     )
 
@@ -126,6 +138,7 @@ async def thread_input(
     lane_thread = await pinned_forwarding.load_thread_for_owner(
         thread_id, user, store=store
     )
+    await require_session_in_token_project(request, store, user, lane_thread)
     if lane_thread.get("execution_lane") == LANE_STATELESS:
         if not body.content or not isinstance(body.content, str):
             raise HTTPException(
@@ -589,6 +602,100 @@ async def thread_interrupt(
         binding, "/api/interrupt", payload, store=store
     )
     return {"accepted": True, "agent": result}
+
+
+@router.get("/api/persistent/threads/{thread_id}/submissions")
+async def read_submissions(
+    thread_id: UUID,
+    request: Request,
+    response: Response,
+    after: int | None = Query(default=None, ge=0, le=9223372036854775807),
+    *,
+    dependencies: ThreadTransportDependencies = Depends(
+        get_thread_transport_dependencies
+    ),
+):
+    user, _ = await dependencies.require_thread_owner(
+        request, dependencies.store, str(thread_id)
+    )
+    response.headers["Cache-Control"] = "private, no-store"
+    return await submissions(
+        dependencies.store, thread_id, user, dependencies.composer, after
+    )
+
+
+@router.post("/api/persistent/threads/{thread_id}/submissions")
+async def submit_follow_up(
+    thread_id: UUID,
+    body: NewSubmission,
+    request: Request,
+    *,
+    dependencies: ThreadTransportDependencies = Depends(
+        get_thread_transport_dependencies
+    ),
+):
+    user, _ = await dependencies.require_thread_owner(
+        request, dependencies.store, str(thread_id)
+    )
+    return await mutate_submission(
+        dependencies.store, thread_id, user, dependencies.composer, body
+    )
+
+
+@router.post("/api/persistent/threads/{thread_id}/submissions/resume")
+async def resume_submissions(
+    thread_id: UUID,
+    body: SubmissionMutation,
+    request: Request,
+    *,
+    dependencies: ThreadTransportDependencies = Depends(
+        get_thread_transport_dependencies
+    ),
+):
+    user, _ = await dependencies.require_thread_owner(
+        request, dependencies.store, str(thread_id)
+    )
+    return await mutate_submission(
+        dependencies.store, thread_id, user, dependencies.composer, body
+    )
+
+
+@router.patch("/api/persistent/threads/{thread_id}/submissions/{item_id}")
+async def edit_submission(
+    thread_id: UUID,
+    body: EditSubmission,
+    request: Request,
+    item_id: UUID,
+    *,
+    dependencies: ThreadTransportDependencies = Depends(
+        get_thread_transport_dependencies
+    ),
+):
+    user, _ = await dependencies.require_thread_owner(
+        request, dependencies.store, str(thread_id)
+    )
+    return await mutate_submission(
+        dependencies.store, thread_id, user, dependencies.composer, body, item_id
+    )
+
+
+@router.delete("/api/persistent/threads/{thread_id}/submissions/{item_id}")
+async def remove_submission(
+    thread_id: UUID,
+    body: RemoveSubmission,
+    request: Request,
+    item_id: UUID,
+    *,
+    dependencies: ThreadTransportDependencies = Depends(
+        get_thread_transport_dependencies
+    ),
+):
+    user, _ = await dependencies.require_thread_owner(
+        request, dependencies.store, str(thread_id)
+    )
+    return await mutate_submission(
+        dependencies.store, thread_id, user, dependencies.composer, body, item_id
+    )
 
 
 __all__ = [

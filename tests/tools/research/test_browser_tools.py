@@ -1,5 +1,6 @@
 """Tests for browser tools and network utilities."""
 
+import base64
 import re
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -797,3 +798,115 @@ class TestBrowserDirectDispatch:
         assert images[0].mime_type == "image/png"
         assert "iVBORw0KGgoAAAANSUhEUg==" not in cleaned
         assert "[image attached: image/png]" in cleaned
+
+
+class TestBrowserScreenshotSaved:
+    """``browser_screenshot(save_as=...)`` hands the image in as a file."""
+
+    PNG = b"\x89PNG\r\n\x1a\nnot-really-a-png"
+
+    def _screenshot(self, tmp_path, **result):
+        from agent.core.workspace import WorkspaceManager
+        from agent.tools.context import ToolContext
+        from agent.tools.research.browser_direct import create_browser_direct_tools
+        from tests._fs_backend import FilesystemTestBackend
+
+        workspace = WorkspaceManager(
+            job_id="job-shot",
+            base_path=tmp_path,
+            backend=FilesystemTestBackend(tmp_path),
+        )
+        ctx = ToolContext(workspace_manager=workspace, config={})
+        ctx.browser_exec = AsyncMock(
+            return_value={
+                "url": "https://e.com",
+                "title": "E",
+                "screenshot": base64.b64encode(self.PNG).decode(),
+                **result,
+            }
+        )
+        tools = {t.name: t for t in create_browser_direct_tools(ctx)}
+        return tools["browser_screenshot"], ctx
+
+    @pytest.mark.asyncio
+    async def test_without_save_as_nothing_changes(self, tmp_path):
+        from agent.tools.research.browser_direct import _page_state_to_text
+
+        tool, ctx = self._screenshot(tmp_path)
+
+        result = await tool.ainvoke({})
+
+        ctx.browser_exec.assert_awaited_once_with("screenshot")
+        assert result == _page_state_to_text(ctx.browser_exec.return_value)
+        assert list(tmp_path.iterdir()) == []
+
+    @pytest.mark.asyncio
+    async def test_saved_and_still_shown(self, tmp_path):
+        from agent.services.image_content import extract_image_tags
+
+        tool, _ = self._screenshot(tmp_path)
+
+        result = await tool.ainvoke({"save_as": "evidence/pricing-dark.png"})
+
+        saved = tmp_path / "evidence" / "pricing-dark.png"
+        assert saved.read_bytes() == self.PNG
+        assert result.startswith(f"Saved: {saved}")
+        _, images = extract_image_tags(result)
+        assert len(images) == 1
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "save_as,name",
+        [("a.jpg", "a.png"), ("v1.2-dark", "v1.2-dark.png"), ("b.PNG", "b.PNG")],
+    )
+    async def test_the_name_says_png(self, tmp_path, save_as, name):
+        tool, _ = self._screenshot(tmp_path)
+
+        await tool.ainvoke({"save_as": f"evidence/{save_as}"})
+
+        assert [p.name for p in (tmp_path / "evidence").iterdir()] == [name]
+
+    @pytest.mark.asyncio
+    async def test_a_path_outside_the_workspace_is_refused(self, tmp_path):
+        root = tmp_path / "ws"
+        root.mkdir()
+        tool, _ = self._screenshot(root)
+
+        result = await tool.ainvoke({"save_as": "../escaped.png"})
+
+        assert result.startswith("Error:")
+        assert not (tmp_path / "escaped.png").exists()
+        # The image itself was taken, so the model still sees it.
+        assert "<image_data" in result
+
+    @pytest.mark.asyncio
+    async def test_an_existing_file_needs_overwrite(self, tmp_path):
+        tool, _ = self._screenshot(tmp_path)
+        (tmp_path / "logo.png").write_bytes(b"theirs")
+
+        refused = await tool.ainvoke({"save_as": "logo.png"})
+        assert refused.startswith("Error:") and "already exists" in refused
+        assert (tmp_path / "logo.png").read_bytes() == b"theirs"
+
+        await tool.ainvoke({"save_as": "logo.png", "overwrite": True})
+        assert (tmp_path / "logo.png").read_bytes() == self.PNG
+
+    @pytest.mark.asyncio
+    async def test_a_failed_screenshot_saves_nothing(self, tmp_path):
+        tool, ctx = self._screenshot(tmp_path)
+        ctx.browser_exec.return_value = {"error": "no page"}
+
+        result = await tool.ainvoke({"save_as": "evidence/a.png"})
+
+        assert result == "Browser error: no page"
+        assert list(tmp_path.iterdir()) == []
+
+    @pytest.mark.asyncio
+    async def test_full_page_and_an_image_that_does_not_know_it(self, tmp_path):
+        tool, ctx = self._screenshot(tmp_path, full_page=True)
+        result = await tool.ainvoke({"full_page": True})
+        ctx.browser_exec.assert_awaited_once_with("screenshot", full_page=True)
+        assert "only the visible part" not in result
+
+        tool, _ = self._screenshot(tmp_path)
+        assert "only the visible part" in await tool.ainvoke({"full_page": True})

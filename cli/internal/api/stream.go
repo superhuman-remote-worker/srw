@@ -72,7 +72,7 @@ func (c *Client) Stream(ctx context.Context, request Request, idle time.Duration
 			// Interrupted by the caller.
 			return nil, cause
 		}
-		return nil, c.transportError(request.Method, false, err)
+		return nil, c.transportError(request, false, err)
 	}
 	timer.Reset(idle)
 	stream := &Stream{

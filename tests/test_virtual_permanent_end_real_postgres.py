@@ -73,7 +73,7 @@ async def _soft_ended_virtual(database, actor, monkeypatch, *, failure=None):
     values = {field.name: None for field in fields(ThreadRetirementDependencies)}
     values.update(
         store=database,
-        container_provisioner=Mock(),
+        container_provisioner=Mock(another_claim=AsyncMock(return_value=None)),
         pinned_retirement=Mock(),
         require_stateless_end_workspace=require_stateless_end_workspace,
         conclude_conference_if_any=AsyncMock(),

@@ -266,13 +266,13 @@ describe('WorkspacePickerComponent', () => {
     expect(missing.c.summary()).toBe('agentSettings.workspacePicker.mode.container (agentSettings.workspacePicker.layer.installation)');
   });
 
-  it('labels a default its cloud connectors took up to a Container', () => {
+  it.each(['cloud_connectors', 'expert_shell'])('labels a default its %s took up to a Container', (tier) => {
     const {c} = create({projectId: 'p-1', role: 'session'});
     expect(c.defaultLabel()).toContain('agentSettings.workspacePicker.mode.virtual');
     c.lastDefaultPreview.set({backend: 'sandbox', source: 'default', binding: null, template_name: 'container-full',
-      sources: {tier: 'cloud_connectors', template: 'builtin'}});
+      sources: {tier, template: 'builtin'}});
     expect(c.defaultLabel()).toContain('agentSettings.workspacePicker.mode.container · container-full');
-    expect(c.defaultLabel()).toContain('agentSettings.workspacePicker.layer.cloud_connectors');
+    expect(c.defaultLabel()).toContain(`agentSettings.workspacePicker.layer.${tier}`);
     expect(c.summary()).toContain('container-full:1');
   });
 

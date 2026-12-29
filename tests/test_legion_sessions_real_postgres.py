@@ -1208,6 +1208,9 @@ async def test_only_the_callers_own_sessions_are_units_on_every_admin_setting(db
             metadata={"config_override": {"officer": {"enabled": False}}},
         )
         not_units["past incarnation"] = past
+        not_units["former officer after the post is gone"] = await _session(
+            conn, user=me, project=project, metadata={"former_officer": True}
+        )
         for thread in not_units.values():
             await _frame(conn, thread, "turn.started", age=MINUTE)
         other_project = await _project(conn, "Other")

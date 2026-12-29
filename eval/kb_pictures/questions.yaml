@@ -1,0 +1,840 @@
+- id: short-de-01
+  language: de
+  form: short
+  query: Himbeeren
+  answers:
+  - IMG_3104.jpg
+  - fresh-raspberries.jpg
+  - berry-bowl.jpg
+
+- id: short-de-02
+  language: de
+  form: short
+  query: Kaktusfoto
+  answers:
+  - IMG_3110.jpg
+  - tall-cactus.jpg
+
+- id: short-de-03
+  language: de
+  form: short
+  query: Spitzzange
+  answers:
+  - IMG_3130.jpg
+
+- id: short-de-04
+  language: de
+  form: short
+  query: kaputte Brücke
+  answers:
+  - broken-bridge.jpg
+
+- id: short-de-05
+  language: de
+  form: short
+  query: Windmühlen
+  answers:
+  - windmill-entrance.jpg
+  - IMG_3151.jpg
+  - canal-windmills.jpg
+  - mill-reflection.jpg
+
+- id: short-de-06
+  language: de
+  form: short
+  query: Kassenbons Gartencenter
+  answers:
+  - garden-centre.png
+  - IMG_2041.png
+
+- id: short-de-07
+  language: de
+  form: short
+  query: Beleg vom Bäcker
+  answers:
+  - bread-rolls.png
+  - IMG_2076.png
+
+- id: short-de-08
+  language: de
+  form: short
+  query: Passwort vergessen Ablauf
+  answers:
+  - Screenshot_20260413.png
+
+- id: short-de-09
+  language: de
+  form: short
+  query: Rechnungsfreigabe Flussdiagramm
+  answers:
+  - Screenshot_20260414.png
+
+- id: short-de-10
+  language: de
+  form: short
+  query: Wasserverbrauch Garten Grafik
+  answers:
+  - water-usage.png
+
+- id: short-de-11
+  language: de
+  form: short
+  query: Retourenstatistik
+  answers:
+  - ruecksendungen.png
+
+- id: short-de-12
+  language: de
+  form: short
+  query: Gewächshaus App
+  answers:
+  - Screenshot_20260602.png
+
+- id: short-de-13
+  language: de
+  form: short
+  query: Zugverspätung Screenshot
+  answers:
+  - train-delay.png
+
+- id: short-de-14
+  language: de
+  form: short
+  query: Küchenskizze
+  answers:
+  - kitchen-sketch.png
+
+- id: short-de-15
+  language: de
+  form: short
+  query: Anleitung Papierstau
+  answers:
+  - IMG_2120.png
+
+- id: short-en-01
+  language: en
+  form: short
+  query: mango fruit bowl
+  answers:
+  - fruit-and-water.jpg
+  - IMG_3102.jpg
+
+- id: short-en-02
+  language: en
+  form: short
+  query: blueberries
+  answers:
+  - melon-salad.jpg
+  - IMG_3107.jpg
+
+- id: short-en-03
+  language: en
+  form: short
+  query: snake plant
+  answers:
+  - snake-plant.jpg
+
+- id: short-en-04
+  language: en
+  form: short
+  query: bent nails
+  answers:
+  - bent-nails.jpg
+
+- id: short-en-05
+  language: en
+  form: short
+  query: windmills by water
+  answers:
+  - canal-windmills.jpg
+  - mill-reflection.jpg
+
+- id: short-en-06
+  language: en
+  form: short
+  query: hardware store receipts
+  answers:
+  - paint-shop.png
+  - IMG_2090.png
+
+- id: short-en-07
+  language: en
+  form: short
+  query: login flow
+  answers:
+  - login-flow.png
+
+- id: short-en-08
+  language: en
+  form: short
+  query: backup flowchart
+  answers:
+  - backup-check.png
+
+- id: short-en-09
+  language: en
+  form: short
+  query: solar output graph
+  answers:
+  - solar-output.png
+
+- id: short-en-10
+  language: en
+  form: short
+  query: monthly orders chart
+  answers:
+  - Screenshot_20260505.png
+
+- id: short-en-11
+  language: en
+  form: short
+  query: thermostat screenshots
+  answers:
+  - Screenshot_20260601.png
+  - bedroom-temp.png
+  - Screenshot_20260602.png
+
+- id: short-en-12
+  language: en
+  form: short
+  query: ferry screenshot
+  answers:
+  - ferry-pass.png
+
+- id: short-en-13
+  language: en
+  form: short
+  query: moving day whiteboard
+  answers:
+  - IMG_2102.png
+
+- id: short-en-14
+  language: en
+  form: short
+  query: folding instructions for thirds
+  answers:
+  - IMG_2121.png
+
+- id: short-en-15
+  language: en
+  form: short
+  query: sheet counter manual
+  answers:
+  - IMG_2122.png
+
+- id: sentence-de-01
+  language: de
+  form: sentence
+  query: Wo ist das Foto vom Obstsalat?
+  answers:
+  - melon-salad.jpg
+
+- id: sentence-de-02
+  language: de
+  form: sentence
+  query: Ich suche das Bild von der Schale voller Blaubeeren.
+  answers:
+  - IMG_3107.jpg
+
+- id: sentence-de-03
+  language: de
+  form: sentence
+  query: Zeig mir noch mal, wie der Bogenhanf aussah.
+  answers:
+  - snake-plant.jpg
+
+- id: sentence-de-04
+  language: de
+  form: sentence
+  query: Hast du das Foto von den alten Werkzeugen in der Vitrine?
+  answers:
+  - IMG_3132.jpg
+
+- id: sentence-de-05
+  language: de
+  form: sentence
+  query: Wo war das Bild von dem nassen Holzsteg?
+  answers:
+  - wet-wooden-bridge.jpg
+
+- id: sentence-de-06
+  language: de
+  form: sentence
+  query: Ich suche das Foto mit der ganzen Reihe Windmühlen.
+  answers:
+  - canal-windmills.jpg
+
+- id: sentence-de-07
+  language: de
+  form: sentence
+  query: Auf welchem Bon stand die Farbe für den Anstrich?
+  answers:
+  - paint-shop.png
+
+- id: sentence-de-08
+  language: de
+  form: sentence
+  query: Gibt es noch das Schaubild zum Versand einer Bestellung?
+  answers:
+  - Screenshot_20260412.png
+
+- id: sentence-de-09
+  language: de
+  form: sentence
+  query: Wie lief laut Diagramm die nächtliche Datensicherung ab?
+  answers:
+  - backup-check.png
+
+- id: sentence-de-10
+  language: de
+  form: sentence
+  query: Zeig mir die Kurve für den Heizverbrauch.
+  answers:
+  - Screenshot_20260504.png
+
+- id: sentence-de-11
+  language: de
+  form: sentence
+  query: Wir hatten doch eine Grafik zu den offenen Kundenanfragen?
+  answers:
+  - Screenshot_20260506.png
+
+- id: sentence-de-12
+  language: de
+  form: sentence
+  query: Wo ist der Screenshot von der Temperatur im Schlafzimmer?
+  answers:
+  - bedroom-temp.png
+
+- id: sentence-de-13
+  language: de
+  form: sentence
+  query: Ich brauche den aufgezeichneten Grundriss der Werkstatt.
+  answers:
+  - IMG_2101.png
+
+- id: sentence-de-14
+  language: de
+  form: sentence
+  query: Wo ist das Whiteboard zum Start der Frühjahrskollektion?
+  answers:
+  - launch-timeline.png
+
+- id: sentence-de-15
+  language: de
+  form: sentence
+  query: Auf welcher Seite stand, wie man die Walzen sauber macht?
+  answers:
+  - walzen-reinigen.png
+
+- id: sentence-en-01
+  language: en
+  form: sentence
+  query: Can I see the photos of the whole fruit in the kitchen bowl?
+  answers:
+  - fruit-and-water.jpg
+  - IMG_3102.jpg
+
+- id: sentence-en-02
+  language: en
+  form: sentence
+  query: Where's that picture of the plant that looked like a little stone?
+  answers:
+  - IMG_3112.jpg
+
+- id: sentence-en-03
+  language: en
+  form: sentence
+  query: Didn't I take a close-up of the succulent with the pointy fleshy leaves?
+  answers:
+  - IMG_3114.jpg
+
+- id: sentence-en-04
+  language: en
+  form: sentence
+  query: Can you find the photo looking downhill at the little bridge?
+  answers:
+  - IMG_3141.jpg
+
+- id: sentence-en-05
+  language: en
+  form: sentence
+  query: I want the one of the long boardwalk through the firs.
+  answers:
+  - IMG_3143.jpg
+
+- id: sentence-en-06
+  language: en
+  form: sentence
+  query: Where's the photo of the mill reflected in the water?
+  answers:
+  - mill-reflection.jpg
+
+- id: sentence-en-07
+  language: en
+  form: sentence
+  query: Which receipt had my gardening gloves on it?
+  answers:
+  - IMG_2041.png
+
+- id: sentence-en-08
+  language: en
+  form: sentence
+  query: Can you pull up the slip for the new hinges?
+  answers:
+  - IMG_2090.png
+
+- id: sentence-en-09
+  language: en
+  form: sentence
+  query: How did we draw out the steps for handling returns?
+  answers:
+  - retouren.png
+
+- id: sentence-en-10
+  language: en
+  form: sentence
+  query: Where is that diagram for processing incoming bills?
+  answers:
+  - Screenshot_20260414.png
+
+- id: sentence-en-11
+  language: en
+  form: sentence
+  query: Can I see the chart of how many parcels came back?
+  answers:
+  - ruecksendungen.png
+
+- id: sentence-en-12
+  language: en
+  form: sentence
+  query: Find the screen where we checked the living room heating.
+  answers:
+  - Screenshot_20260601.png
+
+- id: sentence-en-13
+  language: en
+  form: sentence
+  query: Where are the screenshots for getting to Clay Bay?
+  answers:
+  - Screenshot_20260603.png
+  - ferry-pass.png
+
+- id: sentence-en-14
+  language: en
+  form: sentence
+  query: I'd like the board where we planned the market stall.
+  answers:
+  - IMG_2103.png
+
+- id: sentence-en-15
+  language: en
+  form: sentence
+  query: Which manual page tells me how to load the tray?
+  answers:
+  - papier-einlegen.png
+
+- id: detail-de-01
+  language: de
+  form: detail
+  query: Bei welchem Obstfoto stand noch das Wasserglas daneben?
+  answers:
+  - fruit-and-water.jpg
+
+- id: detail-de-02
+  language: de
+  form: detail
+  query: Ich meine die Himbeeren auf den dunklen Steinen in dem geschwungenen Schälchen.
+  answers:
+  - IMG_3104.jpg
+
+- id: detail-de-03
+  language: de
+  form: detail
+  query: Die Kakteen im gelben Behälter, einer liegt fast flach.
+  answers:
+  - IMG_3110.jpg
+
+- id: detail-de-04
+  language: de
+  form: detail
+  query: Wo ist der lange dünne Kaktus mit den weißen Steinen auf dem Rasen?
+  answers:
+  - tall-cactus.jpg
+
+- id: detail-de-05
+  language: de
+  form: detail
+  query: Auf dem Foto vom Bach hängt ein schiefer Baum über dem Steg.
+  answers:
+  - creek-crossing.jpg
+
+- id: detail-de-06
+  language: de
+  form: detail
+  query: Ich suche die Mühle, bei der unten das Tor offen steht.
+  answers:
+  - windmill-entrance.jpg
+
+- id: detail-de-07
+  language: de
+  form: detail
+  query: Es war der Bon vom Gartenladen mit dem Basilikum für 2,10.
+  answers:
+  - garden-centre.png
+
+- id: detail-de-08
+  language: de
+  form: detail
+  query: Wo ist der Bäckerbon von dem Tag, als ich noch einen Espresso nahm?
+  answers:
+  - IMG_2076.png
+
+- id: detail-de-09
+  language: de
+  form: detail
+  query: Beim Anmelden kam im Schaubild nach dem richtigen Code direkt der Posteingang.
+  answers:
+  - login-flow.png
+
+- id: detail-de-10
+  language: de
+  form: detail
+  query: Welche Energiekurve endet im Dezember bei zwölf?
+  answers:
+  - solar-output.png
+
+- id: detail-de-11
+  language: de
+  form: detail
+  query: Das Balkendiagramm mit den Paketen, wo der Dezemberbalken bis 72 geht.
+  answers:
+  - Screenshot_20260505.png
+
+- id: detail-de-12
+  language: de
+  form: detail
+  query: Auf welchem roten Handybild konnte man das Dach öffnen?
+  answers:
+  - Screenshot_20260602.png
+
+- id: detail-de-13
+  language: de
+  form: detail
+  query: Wir sind damals über Tor C aufs Schiff, hast du den Screenshot noch?
+  answers:
+  - ferry-pass.png
+
+- id: detail-de-14
+  language: de
+  form: detail
+  query: Ich suche den Zeitstrahl mit der roten Frage nach dem Transporter.
+  answers:
+  - IMG_2102.png
+
+- id: detail-de-15
+  language: de
+  form: detail
+  query: Wo stand noch mal, wie man mit der Mondtaste die 15 Minuten einstellt?
+  answers:
+  - sleep-timer.png
+
+- id: detail-en-01
+  language: en
+  form: detail
+  query: I mean the fruit photo with the flower pattern on a jar in the background.
+  answers:
+  - IMG_3102.jpg
+
+- id: detail-en-02
+  language: en
+  form: detail
+  query: Can you find the big heap of raspberries in the plain white bowl?
+  answers:
+  - fresh-raspberries.jpg
+
+- id: detail-en-03
+  language: en
+  form: detail
+  query: Which berry shot had just six in a red dish?
+  answers:
+  - berry-bowl.jpg
+
+- id: detail-en-04
+  language: en
+  form: detail
+  query: The tiny yellow bloom on the grey ball in the pot of gravel.
+  answers:
+  - IMG_3112.jpg
+
+- id: detail-en-05
+  language: en
+  form: detail
+  query: The short crossing with ferns on the right and a patch of sun on the trail.
+  answers:
+  - IMG_3145.jpg
+
+- id: detail-en-06
+  language: en
+  form: detail
+  query: I remember purple flowers below the mill and no clouds at all.
+  answers:
+  - IMG_3151.jpg
+
+- id: detail-en-07
+  language: en
+  form: detail
+  query: Which bakery slip had the six rolls we paid for in cash?
+  answers:
+  - bread-rolls.png
+
+- id: detail-en-08
+  language: en
+  form: detail
+  query: I need that garden receipt for 17.50, the one paid by card.
+  answers:
+  - IMG_2041.png
+
+- id: detail-en-09
+  language: en
+  form: detail
+  query: Which flowchart had a link that could expire and stop the reset?
+  answers:
+  - Screenshot_20260413.png
+
+- id: detail-en-10
+  language: en
+  form: detail
+  query: Find the blue bars that disappeared altogether by December.
+  answers:
+  - water-usage.png
+
+- id: detail-en-11
+  language: en
+  form: detail
+  query: The chart where the blue line shoots up in November then falls to 18.
+  answers:
+  - Screenshot_20260506.png
+
+- id: detail-en-12
+  language: en
+  form: detail
+  query: Do we still have the screen showing an 18 minute delay at platform 7B?
+  answers:
+  - train-delay.png
+
+- id: detail-en-13
+  language: en
+  form: detail
+  query: The green one for Clay Bay on platform 2, when we were on time.
+  answers:
+  - Screenshot_20260603.png
+
+- id: detail-en-14
+  language: en
+  form: detail
+  query: Which board had the saw circled next to a reminder about dust extraction?
+  answers:
+  - IMG_2101.png
+
+- id: detail-en-15
+  language: en
+  form: detail
+  query: I remember a yellow guide and a blue one on the page about setting up the fold.
+  answers:
+  - IMG_2121.png
+
+- id: note-de-01
+  language: de
+  form: note
+  query: Wo hängt der Schuppenschlüssel?
+  answers: []
+  note: pic-pflanztag.md
+
+- id: note-de-02
+  language: de
+  form: note
+  query: Um wie viel Uhr fängt unser Sonntagsbrunch an?
+  answers: []
+  note: pic-fruehstueck.md
+
+- id: note-de-03
+  language: de
+  form: note
+  query: Wo haben wir die Ersatzbatterien für die Raumfühler verstaut?
+  answers: []
+  note: pic-wohnklima.md
+
+- id: note-de-04
+  language: de
+  form: note
+  query: An welchem Tag wird die neue Werkbank geliefert?
+  answers: []
+  note: pic-werkbank.md
+
+- id: note-de-05
+  language: de
+  form: note
+  query: Welche Farbe bekommen die Umzugskartons der Buchhaltung?
+  answers: []
+  note: pic-umzug.md
+
+- id: note-de-06
+  language: de
+  form: note
+  query: Wann werden bei uns die Pakete abgeholt?
+  answers: []
+  note: pic-versand.md
+
+- id: note-de-07
+  language: de
+  form: note
+  query: Wo steht der Ordner mit dem vollständigen Handbuch?
+  answers: []
+  note: pic-falzmaschine.md
+
+- id: note-en-01
+  language: en
+  form: note
+  query: How often do we get a fruit box?
+  answers: []
+  note: pic-breakfast.md
+
+- id: note-en-02
+  language: en
+  form: note
+  query: Where are we meeting for the Sunday walk?
+  answers: []
+  note: pic-trails.md
+
+- id: note-en-03
+  language: en
+  form: note
+  query: Where do we keep the brass watering can?
+  answers: []
+  note: pic-plants.md
+
+- id: note-en-04
+  language: en
+  form: note
+  query: When is the deadline for sending in our meter reading?
+  answers: []
+  note: pic-power.md
+
+- id: note-en-05
+  language: en
+  form: note
+  query: Who gives new starters their desk keys?
+  answers: []
+  note: pic-access.md
+
+- id: note-en-06
+  language: en
+  form: note
+  query: When do I have to hand in travel receipts for the print fair?
+  answers: []
+  note: pic-commute.md
+
+- id: note-en-07
+  language: en
+  form: note
+  query: What's the spending limit for petty cash purchases?
+  answers: []
+  note: pic-repairs.md
+
+- id: note-en-08
+  language: en
+  form: note
+  query: How many samples go in each pack for the shops?
+  answers: []
+  note: pic-spring.md
+
+- id: missing-de-01
+  language: de
+  form: missing
+  query: Foto vom roten Lastenrad
+  answers: []
+
+- id: missing-de-02
+  language: de
+  form: missing
+  query: Wo ist der Bon aus der Apotheke für die Pflaster?
+  answers: []
+
+- id: missing-de-03
+  language: de
+  form: missing
+  query: Ich suche das Bild vom blühenden Lavendel auf dem Balkon.
+  answers: []
+
+- id: missing-de-04
+  language: de
+  form: missing
+  query: Screenshot mit dem QR-Code fürs WLAN
+  answers: []
+
+- id: missing-de-05
+  language: de
+  form: missing
+  query: Hatten wir nicht eine Zeichnung vom neuen Bad mit Eckwanne?
+  answers: []
+
+- id: missing-de-06
+  language: de
+  form: missing
+  query: Wo ist das Tortendiagramm zu unseren Mietkosten?
+  answers: []
+
+- id: missing-de-07
+  language: de
+  form: missing
+  query: Die Seite aus der Anleitung zum Wechseln der Tintenpatrone.
+  answers: []
+
+- id: missing-de-08
+  language: de
+  form: missing
+  query: Welches Foto zeigt die Hängebrücke aus Seilen?
+  answers: []
+
+- id: missing-en-01
+  language: en
+  form: missing
+  query: Where did I save the picture of the pear tree in snow?
+  answers: []
+
+- id: missing-en-02
+  language: en
+  form: missing
+  query: supermarket receipt for oat milk
+  answers: []
+
+- id: missing-en-03
+  language: en
+  form: missing
+  query: The bus ticket screenshot with the QR code.
+  answers: []
+
+- id: missing-en-04
+  language: en
+  form: missing
+  query: Can you find the diagram for approving annual leave?
+  answers: []
+
+- id: missing-en-05
+  language: en
+  form: missing
+  query: I want the chart of our quarterly payroll costs.
+  answers: []
+
+- id: missing-en-06
+  language: en
+  form: missing
+  query: Workshop photo with a cordless drill charging.
+  answers: []
+
+- id: missing-en-07
+  language: en
+  form: missing
+  query: Where's the whiteboard drawing of the fire escape route?
+  answers: []

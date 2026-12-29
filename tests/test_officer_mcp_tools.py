@@ -141,53 +141,11 @@ async def test_newest_first_reads_the_end_of_a_long_log_in_one_call():
 
 
 # ---------------------------------------------------------------------------
-# Lifecycle: an MCP-driven supervisor can start and stop the officer itself.
-# On dev (2026-11-06) a GPT supervisor had no commission tool, created a
-# "centurion" chat session instead and got a plain stateless chat.
-# ---------------------------------------------------------------------------
+# Only controls on existing posts remain during the transition.
 
 
-@pytest.mark.asyncio
-async def test_commission_sends_only_the_kit_fields_given():
-    client = AsyncMock()
-    client.commission_officer.return_value = {
-        "status": "commissioned",
-        "thread_id": THREAD_ID,
-        "title": "Centurion — Better Resavio",
-        "state_restored": True,
-        "while_vacant": 2,
-    }
-
-    with patch.object(_mcp_server_mod, "_get_client", return_value=client):
-        text = await _mcp_server_mod.commission_officer(
-            PROJECT_ID,
-            model="gpt-6.1-sol",
-            slots={"build": {"count": 1}},
-            auto_pull=False,
-        )
-
-    client.commission_officer.assert_awaited_once_with(
-        PROJECT_ID,
-        {
-            "brain": {"model": "gpt-6.1-sol"},
-            "slots": {"build": {"count": 1}},
-            "auto_pull": False,
-        },
-    )
-    assert "commissioned" in text.lower()
-    assert "restored" in text
-    assert "send_officer_note" in text
-
-
-@pytest.mark.asyncio
-async def test_commission_with_no_kit_keeps_the_saved_post():
-    client = AsyncMock()
-    client.commission_officer.return_value = {"thread_id": THREAD_ID}
-
-    with patch.object(_mcp_server_mod, "_get_client", return_value=client):
-        await _mcp_server_mod.commission_officer(PROJECT_ID)
-
-    client.commission_officer.assert_awaited_once_with(PROJECT_ID, {})
+def test_mcp_cannot_commission_a_standing_officer():
+    assert not hasattr(_mcp_server_mod, "commission_officer")
 
 
 @pytest.mark.asyncio
@@ -251,16 +209,20 @@ async def test_hold_and_release_say_whether_he_was_told():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("config_name", ["centurion", "Centurion", "experts/centurion"])
-async def test_a_centurion_session_points_at_commission(config_name):
+async def test_a_centurion_session_is_an_ordinary_session(config_name):
     client = AsyncMock()
+    client.create_persistent_thread.return_value = {"thread_id": THREAD_ID}
 
     with patch.object(_mcp_server_mod, "_get_client", return_value=client):
         text = await _mcp_server_mod.create_persistent_thread(
             title="Centurion test", config_name=config_name, project_id=PROJECT_ID
         )
 
-    client.create_persistent_thread.assert_not_awaited()
-    assert "commission_officer" in text
+    client.create_persistent_thread.assert_awaited_once()
+    assert (
+        client.create_persistent_thread.await_args.kwargs["config_name"] == config_name
+    )
+    assert THREAD_ID in text
 
 
 @pytest.mark.asyncio
@@ -281,3 +243,45 @@ async def test_an_officer_tool_error_names_the_project_not_a_job():
 
     assert f"failed for project {PROJECT_ID}" in text
     assert "turn_in_flight" in text
+
+
+@pytest.mark.asyncio
+async def test_named_officer_tools_show_both_automations_and_never_target_the_old_post():
+    officer = {
+        "name": "assistant",
+        "state": "Held",
+        "wake": {
+            "automation_id": "wake-1",
+            "enabled": False,
+            "schedule": {"cron": "* * * * *", "timezone": "UTC"},
+        },
+        "worker": {"automation_id": "worker-1", "enabled": False},
+        "waiting_run": True,
+        "warnings": [{"code": "x", "message": "It cannot read its charter."}],
+    }
+    client = AsyncMock()
+    client.list_project_officers.return_value = [officer]
+    client.get_officer.return_value = client.set_officer_hold.return_value = officer
+    with patch.object(_mcp_server_mod, "_get_client", return_value=client):
+        for result in (
+            await _mcp_server_mod.list_officers(PROJECT_ID),
+            await _mcp_server_mod.get_officer(PROJECT_ID, "assistant"),
+            await _mcp_server_mod.hold_officer(PROJECT_ID, name="assistant"),
+            await _mcp_server_mod.release_officer(PROJECT_ID, name="assistant"),
+        ):
+            assert all(
+                value in result
+                for value in (
+                    "assistant",
+                    "Held",
+                    "wake-1",
+                    "worker-1",
+                    "A run is waiting",
+                    "Warning: It cannot read its charter.",
+                )
+            )
+    client.hold_officer.assert_not_awaited()
+    client.release_officer.assert_not_awaited()
+    assert [
+        call.kwargs["held"] for call in client.set_officer_hold.await_args_list
+    ] == [True, False]

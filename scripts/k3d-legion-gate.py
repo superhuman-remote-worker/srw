@@ -17,10 +17,9 @@ Proves the read and the screen against the running orchestrator and Cockpit:
             run; automations by SQL (an enabled cron with its next run a week
             away, one switched off, one with a live run held paused); one
             session mid-turn on --model, a second with one short turn, and two
-            by SQL whose last turn ended 23 h and 25 h ago; one officer awake
-            (commissioned on S, during his first wake) and one held
-            (commissioned on U's project, then held through the public Hold
-            route). The 1,000-queued case stays in the real-PostgreSQL test,
+            by SQL whose last turn ended 23 h and 25 h ago; two named
+            officers by SQL, one with an unfinished worker job on S and
+            one held on U's project. The 1,000-queued case stays in PostgreSQL,
             never on k3d;
 * reads     ``GET /api/me/legion`` as U, as V, and as the admin on "All data"
             and with ``X-Admin-View-As: user``, compared with the per-kind
@@ -46,8 +45,8 @@ Proves the read and the screen against the running orchestrator and Cockpit:
 
 Without ``--run --confirm LOCAL-K3D-DISPOSABLE`` it prints this plan and
 touches nothing. Everything it makes is named with the gate id and removed at
-the end (``finally``): jobs cancelled and deleted, sessions deleted, officers
-decommissioned, the tokens revoked, the users suspended, automations and SQL
+the end (``finally``): jobs cancelled and deleted, sessions deleted, officer pairs
+removed, the tokens revoked, the users suspended, automations and SQL
 rows deleted (each statement on its own, so one failure skips nothing else),
 the admin's membership removed and, when the gate read them, the admin's
 preferences put back. Run it
@@ -84,7 +83,7 @@ LOCAL_NAMESPACE = "srw"
 BASE_URL = "https://localhost"
 _GATE_ID = re.compile(r"^lvg-[0-9a-f]{8}$")
 _MODEL = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,120}$")
-DEFAULT_MODEL = "openrouter/deepseek/deepseek-v4.1-flash"
+DEFAULT_MODEL = "DeepSeek-V4.1-Flash"
 PAT_SCOPES = (
     "jobs:read",
     "jobs:write",
@@ -118,8 +117,7 @@ TURN_LIFECYCLE_KINDS = (
 )
 TURN_END_KINDS = ("turn.completed", "turn.error", "turn.interrupted", "turn.parked")
 
-#: How long a unit that only exists while a model runs (the processing job,
-#: the session's open turn, the officer's first wake) is watched for.
+#: How long to watch for a processing job and an open session turn.
 OBSERVE_SECONDS = 240
 #: A long, cheap task, so the turn stays open long enough to be seen.
 SLOW_TASK = (
@@ -133,6 +131,20 @@ SHORT_TASK = "Reply with the single word READY. Do not use any tools."
 #: What the keyboard pass reads for a focused element inside the legion's
 #: grid that is no cell of it (a second tab stop would show as this).
 IN_GRID_NO_CELL = "<in the grid, on no cell>"
+
+#: Waits until the fade-in and the router's view transition are over, as
+#: ``settle`` in cockpit/e2e/legion/harness.ts does: the rings' two breaths
+#: and what never ends are not waited for. Five seconds at most.
+SETTLE = """async () => {
+  const moving = document.getAnimations()
+    .filter(a => a.animationName !== 'legion-breathe')
+    .filter(a => a.effect && a.effect.getComputedTiming().endTime !== Infinity);
+  await Promise.race([
+    Promise.all(moving.map(a => a.finished.catch(() => undefined))),
+    new Promise(done => setTimeout(done, 5000)),
+  ]);
+  await new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)));
+}"""
 
 #: The browser sizes: (label, width, height, touch).
 SIZES = (
@@ -151,9 +163,8 @@ Legion gate (local k3d only). With --run --confirm {confirm} it will:
      pending_review job (review autonomy, U's project); automations by SQL in
      S (enabled cron a week away, one off, one with a held live run); a
      session mid-turn (U, S), a second session (U, S) with one short turn,
-     and two by SQL ended 23 h and 25 h ago; an officer commissioned on S
-     (awake during his first wake) and one on U's project held through
-     POST /api/projects/<id>/officer/hold;
+     and two by SQL ended 23 h and 25 h ago; a named officer on S with an
+     unfinished worker job and one held on U's project (SQL);
   3. watch U's legion for up to {observe} s until the processing job, the
      open turn and the awake officer show, then read GET /api/me/legion as U,
      V, the admin on "All data" and with X-Admin-View-As: user, and compare
@@ -167,7 +178,7 @@ Legion gate (local k3d only). With --run --confirm {confirm} it will:
      and both themes at 1440x900, 1280x700 and 390x844 (touch), a keyboard
      pass and reduced motion; screenshots into {shots};
   6. clean up, each step on its own so one failure skips nothing (every
-     failure is reported): decommission the officers, delete the sessions,
+     failure is reported): remove the officer pairs, delete the sessions,
      cancel and delete the jobs, revoke the tokens, suspend the users,
      delete the automations and SQL rows, remove the admin's membership,
      and restore the admin's preferences if step 1 read them.
@@ -221,6 +232,23 @@ def refusal(args: argparse.Namespace) -> str | None:
     return None
 
 
+#: The enabled chat models, by the id a job and a session take (not the label).
+ENABLED_MODELS_SQL = (
+    "SELECT model_id FROM models WHERE enabled AND 'chat' = ANY(capabilities) "
+    "ORDER BY model_id;\n"
+)
+
+
+def model_refusal(model: str, enabled: list[str]) -> str | None:
+    """Why the run cannot use this model; every job of it would fail."""
+    if model in enabled:
+        return None
+    return (
+        f"--model {model} is not an enabled chat model of this cluster. "
+        f"Enabled: {', '.join(enabled) or 'none'}"
+    )
+
+
 def legion_units(read: Any, projects: set[str]) -> dict[str, dict[str, dict]]:
     """The read's units by kind and id, in the gate's projects only."""
     units: dict[str, dict[str, dict]] = {"job": {}, "automation": {}, "session": {}}
@@ -233,11 +261,13 @@ def legion_units(read: Any, projects: set[str]) -> dict[str, dict[str, dict]]:
 
 
 def legion_officers(read: Any, projects: set[str]) -> dict[str, dict]:
-    """The read's officers by project id, in the gate's projects only."""
+    """One named pair in each fixture project. Exclude old session posts."""
     return {
-        century["project_id"]: century["officer"]
-        for century in (read or {}).get("centuries") or []
-        if century.get("project_id") in projects and century.get("officer")
+        century["project_id"]: officer
+        for century in read.get("centuries") or []
+        if century.get("project_id") in projects
+        for officer in century.get("officers") or []
+        if officer["name"] == "legion-gate"
     }
 
 
@@ -260,7 +290,6 @@ class Gate:
         self.people: dict[str, dict[str, str]] = {}
         self.shared: str = ""
         self.admin: str = ""
-        self.granted = False
         # Every admin token minted in this run: a caller may hold an older one.
         self.admin_tokens: set[str] = set()
         self.admin_id: str = ""
@@ -272,7 +301,6 @@ class Gate:
         self.automations: dict[str, str] = {}
         self.sessions: dict[str, str] = {}
         self.sql_threads: list[str] = []
-        self.officers: dict[str, str] = {}
         self.seen: dict[str, dict] = {}
 
     # -- plumbing ---------------------------------------------------------
@@ -382,13 +410,8 @@ class Gate:
             "project": str(uuid.uuid4()),
             "name": f"{self.gate_id}-{tag}",
             "token": "ak_" + secrets.token_urlsafe(32),
-            # The officer routes take a token only with the ``admin`` scope
-            # (pat=admin in the endpoint inventory). A second token keeps it
-            # off the one whose reads are under test.
-            "officer_token": "ak_" + secrets.token_urlsafe(32),
         }
         digest = hashlib.sha256(person["token"].encode()).hexdigest()
-        officer_digest = hashlib.sha256(person["officer_token"].encode()).hexdigest()
         scopes = "ARRAY[" + ",".join(sql_literal(s) for s in PAT_SCOPES) + "]::text[]"
         lit = sql_literal
         self.psql(
@@ -399,8 +422,7 @@ class Gate:
             f"INSERT INTO project_members (project_id, user_id, role) VALUES ({lit(person['project'])}, {lit(person['id'])}, 'owner');\n"
             f"INSERT INTO project_officers (project_id) VALUES ({lit(person['project'])}) ON CONFLICT (project_id) DO NOTHING;\n"
             "INSERT INTO auth_tokens (user_id, name, token_hash, token_prefix, kind, scope, scopes, expires_at) VALUES "
-            f"({lit(person['id'])}, {lit(person['name'])}, {lit(digest)}, 'ak_gate', 'api', 'user', {scopes}, now() + interval '3 hours'),\n"
-            f"({lit(person['id'])}, {lit(person['name'] + '-officer')}, {lit(officer_digest)}, 'ak_gate', 'api', 'user', ARRAY['admin']::text[], now() + interval '3 hours');\n"
+            f"({lit(person['id'])}, {lit(person['name'])}, {lit(digest)}, 'ak_gate', 'api', 'user', {scopes}, now() + interval '3 hours');\n"
             "COMMIT;\n"
         )
         return person
@@ -448,6 +470,11 @@ class Gate:
 
     # -- the run ----------------------------------------------------------
     def run(self) -> int:
+        enabled = self.psql(ENABLED_MODELS_SQL).splitlines()
+        problem = model_refusal(self.args.model, enabled)
+        if problem:
+            print(f"refused: {problem}", file=sys.stderr)
+            return 2
         print(f"gate {self.gate_id}; screenshots in {self.shots}")
         self.admin = self.admin_token()
         try:
@@ -589,44 +616,43 @@ class Gate:
             self.sql_threads.append(thread)
             self.sessions[label] = thread
 
-        # Officers: commissioned on S (awake during his first wake) and on
-        # U's project, then held. Commissioning asks for the
-        # unattended_operations grant; the admin gives it to U for the run.
-        status, body = self.call(
-            self.admin,
-            "PUT",
-            f"/api/admin/grants/user/{U['id']}/unattended_operations",
-            {"value_json": True},
-        )
-        self.granted = status == 200
-        self.check(
-            "seed: U is granted unattended_operations", self.granted, f"{status} {body}"
-        )
-        for label, project in (("awake", self.shared), ("held", U["project"])):
-            status, body = self.call(
-                U["officer_token"],
-                "POST",
-                f"/api/projects/{project}/officer/commission",
-                {"brain": {"model": self.args.model}},
-            )
-            self.check(
-                f"seed: the {label} officer is commissioned",
-                status == 200,
-                f"{status} {body}",
-            )
-            self.officers[label] = project
-        status, body = self.call(
-            U["officer_token"],
-            "POST",
-            f"/api/projects/{U['project']}/officer/hold",
-            {"note": self.gate_id},
-        )
-        self.check(
-            "seed: the officer on U's project is held",
-            status == 200,
-            f"{status} {body}",
-        )
+        self.seed_officers()
         print(f"seeded: processing {processing}, review {review}", flush=True)
+
+    def seed_officers(self) -> None:
+        """Seed two pairs without a vault. Keep one unfinished worker paused."""
+        lit = sql_literal
+        U = self.people["U"]
+        for label, project in (("awake", self.shared), ("held", U["project"])):
+            wake, worker = str(uuid.uuid4()), str(uuid.uuid4())
+            enabled = "true" if label == "awake" else "false"
+            self.psql(
+                "INSERT INTO automations (id,owner_id,project_id,name,officer,officer_role,"
+                "trigger_type,cron_expr,enabled,expert,prompt,next_run_at) VALUES "
+                f"({lit(wake)},{lit(U['id'])},{lit(project)},'Wake','legion-gate','wake',"
+                f"'cron','0 6 * * 1',{enabled},'centurion-wake','Check.',"
+                f"CASE WHEN {enabled} THEN now() + interval '7 days' END),"
+                f"({lit(worker)},{lit(U['id'])},{lit(project)},'Worker','legion-gate','worker',"
+                f"'manual',NULL,{enabled},'general-worker','Work.',NULL);"
+            )
+            self.automations[f"{label}-wake"] = wake
+            self.automations[f"{label}-worker"] = worker
+        job = str(uuid.uuid4())
+        worker = self.automations["awake-worker"]
+        context = json.dumps(
+            {
+                "automation_id": worker,
+                "_operator_pause_hold": {"version": 1, "source": self.gate_id},
+            }
+        )
+        self.psql(
+            "INSERT INTO jobs (id,description,status,origin,user_id,project_id,context,"
+            "automation_id,officer_role) VALUES "
+            f"({lit(job)},'Officer worker','paused','automation',{lit(U['id'])},"
+            f"{lit(self.shared)},{lit(context)}::jsonb,{lit(worker)},'worker');"
+        )
+        self.sql_jobs.append(job)
+        self.jobs["officer-run"] = job
 
     def start_session(self, label: str, content: str) -> str:
         """U's real session in S, given one message."""
@@ -747,7 +773,7 @@ class Gate:
         if all_data:
             rows = self.psql(
                 "SELECT a.id FROM automations a JOIN projects p ON p.id = a.project_id "
-                "WHERE p.status = 'active' AND a.project_id IN ("
+                "WHERE p.status = 'active' AND a.officer IS NULL AND a.project_id IN ("
                 + ",".join(sql_literal(p) for p in sorted(self.projects()))
                 + ")"
             )
@@ -761,7 +787,11 @@ class Gate:
                 token, "GET", f"/api/automations?project_id={project}", headers=headers
             )
             if status == 200 and isinstance(rows, list):
-                ids |= {str(r["id"]) for r in rows if r.get("project_id") == project}
+                ids |= {
+                    str(r["id"])
+                    for r in rows
+                    if r.get("project_id") == project and not r.get("officer")
+                }
         return ids
 
     def oracle_sessions(
@@ -1054,6 +1084,11 @@ class Gate:
         )
         return context.new_page()
 
+    def shoot(self, page: Any, name: str) -> None:
+        """A picture of the page at rest, not in the middle of a fade."""
+        page.evaluate(SETTLE)
+        page.screenshot(path=str(self.shots / f"{name}.png"))
+
     def landing(self, page: Any, label: str) -> None:
         page.goto(f"{BASE_URL}/", wait_until="domcontentloaded")
         page.locator("app-legion [role=grid]").wait_for(timeout=60_000)
@@ -1092,7 +1127,7 @@ class Gate:
             0 < layout["frames"] <= 9 and layout["stops"] == 1,
             layout,
         )
-        page.screenshot(path=str(self.shots / f"{label}.png"))
+        self.shoot(page, label)
 
     def browser(self) -> None:
         try:
@@ -1133,9 +1168,7 @@ class Gate:
                                         timeout=15_000
                                     )
                                 except Exception:  # noqa: BLE001 - a miss is the FAIL below
-                                    page.screenshot(
-                                        path=str(self.shots / f"{label}-list-miss.png")
-                                    )
+                                    self.shoot(page, f"{label}-list-miss")
                                 self.check(
                                     f"browser {label}: /legion?project=S opens S's list",
                                     frame.locator(".list-row").count() > 0,
@@ -1146,9 +1179,7 @@ class Gate:
                                         "lists": page.locator(".frame-list").count(),
                                     },
                                 )
-                                page.screenshot(
-                                    path=str(self.shots / f"{label}-full.png")
-                                )
+                                self.shoot(page, f"{label}-full")
                             except Exception as exc:  # noqa: BLE001 - one pass's trouble is a FAIL
                                 self.check(
                                     f"browser {label}: ran", False, str(exc)[:300]
@@ -1176,7 +1207,7 @@ class Gate:
             box is not None and box["y"] < height and box["y"] + box["height"] > 0,
             box,
         )
-        page.screenshot(path=str(self.shots / f"{label}-tapped.png"))
+        self.shoot(page, f"{label}-tapped")
 
     def keyboard(self, browser: Any, state: Any) -> None:
         page = self.new_page(browser, state, "travertine", SIZES[0])
@@ -1216,7 +1247,7 @@ class Gate:
                 page.url.rstrip("/") != BASE_URL,
                 page.url,
             )
-            page.screenshot(path=str(self.shots / "keyboard-opened.png"))
+            self.shoot(page, "keyboard-opened")
         except Exception as exc:  # noqa: BLE001
             self.check("keyboard: ran", False, str(exc)[:300])
         finally:
@@ -1236,7 +1267,7 @@ class Gate:
             self.check(
                 "reduced motion: nothing in the legion animates", running == 0, running
             )
-            page.screenshot(path=str(self.shots / "reduced-motion.png"))
+            self.shoot(page, "reduced-motion")
         except Exception as exc:  # noqa: BLE001
             self.check("reduced motion: ran", False, str(exc)[:300])
         finally:
@@ -1261,27 +1292,16 @@ class Gate:
             if status >= 400:
                 raise RuntimeError(f"{status} {answer}")
 
-        for project in self.officers.values():
-            quietly(
-                f"decommission the officer of {project}",
-                lambda p=project: answered(
-                    U["officer_token"],
-                    "POST",
-                    f"/api/projects/{p}/officer/decommission",
-                    {"force": True},
-                ),
-            )
-
         def delete_session(thread: str) -> None:
             # A permanent delete waits for the session's final-memory
-            # extraction: the server answers 409 until it has settled.
+            # extraction: the server answers 503 until it has settled.
             path = f"/api/persistent/threads/{thread}?force=true&permanent=true"
             deadline = time.time() + 180
             while True:
                 status, answer = self.call(U["token"], "DELETE", path)
                 if status < 400:
                     return
-                pending = status == 409 and "still pending" in str(answer)
+                pending = status == 503 and "still pending" in str(answer)
                 if not pending or time.time() > deadline:
                     raise RuntimeError(f"{status} {answer}")
                 time.sleep(5)
@@ -1290,15 +1310,6 @@ class Gate:
             thread = self.sessions.get(label)
             if thread and U:
                 quietly(f"delete session {thread}", lambda t=thread: delete_session(t))
-        if self.granted and U:
-            quietly(
-                "take back U's unattended_operations grant",
-                lambda: answered(
-                    self.admin,
-                    "DELETE",
-                    f"/api/admin/grants/user/{U['id']}/unattended_operations",
-                ),
-            )
         for job in self.jobs.values():
             # A job that has finished refuses its cancel; the delete that
             # follows is the step that counts.

@@ -1,4 +1,4 @@
-"""Inspect committed todo state and revision-pinned job evidence.
+"""Inspect committed todo state, revision-pinned job evidence and the result.
 
 Authorization is completed by the HTTP adapter. Evidence authority/redaction
 and todo parsing remain with their existing dedicated services.
@@ -68,12 +68,68 @@ class JobEvidenceOperations(Protocol):
     ) -> dict[str, Any]: ...
 
 
+@dataclass(frozen=True, slots=True)
+class ItemContent:
+    """One item of a job's result, ready to be sent. ``inline`` is
+    false for a plain download."""
+
+    data: bytes
+    media_type: str
+    filename: str
+    inline: bool
+    redacted_count: int = 0
+
+
+class ItemUnavailable(Exception):
+    """An item that cannot be sent, with the HTTP status that says why."""
+
+    def __init__(self, status_code: int, detail: str) -> None:
+        super().__init__(detail)
+        self.status_code = status_code
+        self.detail = detail
+
+
+class JobResultOperations(Protocol):
+    """What the job handed in (``services.job_result``), supplied by
+    application composition for the same reason as the evidence authority."""
+
+    async def build_job_result(
+        self, job: dict[str, Any], *, store: ArtifactStore, forge: ArtifactForge
+    ) -> dict[str, Any] | None: ...
+    async def open_result_item(
+        self,
+        job: dict[str, Any],
+        item_id: str,
+        *,
+        store: ArtifactStore,
+        forge: ArtifactForge,
+    ) -> ItemContent: ...
+
+
 @dataclass(frozen=True)
 class JobArtifactDependencies:
     store: ArtifactStore
     forge: ArtifactForge
     resolve_job_repo: Callable[[str], Awaitable[tuple[str, str | None]]]
     evidence: JobEvidenceOperations
+    results: JobResultOperations
+
+
+async def get_job_result(
+    *,
+    job_id: str,
+    authorized_job: dict[str, Any],
+    dependencies: JobArtifactDependencies,
+) -> dict[str, Any]:
+    """The already-authorized job's result (404 before its first completion)."""
+    result = await dependencies.results.build_job_result(
+        authorized_job, store=dependencies.store, forge=dependencies.forge
+    )
+    if result is None:
+        raise HTTPException(
+            status_code=404, detail=f"Job '{job_id}' has not reported a result"
+        )
+    return result
 
 
 async def list_job_evidence_route(

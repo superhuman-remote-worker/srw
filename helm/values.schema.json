@@ -831,6 +831,9 @@
         "create": {
           "type": "boolean"
         },
+        "generateMissing": {
+          "type": "boolean"
+        },
         "existingSecret": {
           "type": "string"
         }
@@ -1496,6 +1499,36 @@
     },
     "orchestratorId": {
       "type": "string"
+    },
+    "checkpointer": {
+      "type": "object",
+      "properties": {
+        "retention": {
+          "type": "object",
+          "properties": {
+            "keep": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "intervalSeconds": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "passBudgetSeconds": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "batchBytes": {
+              "type": "integer",
+              "minimum": 1048576
+            },
+            "walRateBytesPerSecond": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        }
+      }
     },
     "connectors": {
       "type": "object",
@@ -2223,6 +2256,17 @@
         "manifestContractCutoverEnabled": {
           "type": "boolean"
         },
+        "knowledgeFileMaxMb": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100,
+          "default": 25
+        },
+        "sessionComposer": {
+          "type": "string",
+          "enum": ["off", "queue", "steer"],
+          "description": "Allow regular session follow-ups with compatible runtime openings."
+        },
         "sessionSubagentFanoutLanes": {
           "type": "string",
           "enum": ["", "stateless", "stateless,pinned"],
@@ -2230,6 +2274,10 @@
         },
         "workspaceCleanupReconciliationEnabled": {
           "type": "boolean"
+        },
+        "uploadRetentionDays": {
+          "type": "integer",
+          "minimum": 0
         },
         "workspaceSshKnownHosts": {
           "type": "string",
@@ -2540,6 +2588,13 @@
                     "xz",
                     "zstd"
                   ]
+                },
+                "maxParallel": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ],
+                  "minimum": 1
                 }
               }
             },
@@ -3117,6 +3172,17 @@
         }
       }
     },
+    "email": {
+      "type": "object",
+      "properties": {
+        "smtp": {
+          "type": "object",
+          "properties": {
+            "timeoutSeconds": {"type": "integer", "minimum": 0}
+          }
+        }
+      }
+    },
     "workspace": {
       "type": "object",
       "additionalProperties": true,
@@ -3195,6 +3261,7 @@
           "additionalProperties": false,
           "properties": {
             "enabled": {"type": "boolean"},
+            "pullPolicy": {"enum": ["", "IfNotPresent", "Always", "Never"]},
             "containerResources": {
               "type": "object",
               "additionalProperties": false,
@@ -3241,6 +3308,8 @@
           }
         },
         "imagePullTimeoutSeconds": {"type": "integer", "minimum": 60, "maximum": 3600},
+        "startRetries": {"type": "integer", "minimum": 0},
+        "unsavedKeepDays": {"type": "integer", "minimum": 0},
         "networkPolicy": {
           "type": "object",
           "properties": {

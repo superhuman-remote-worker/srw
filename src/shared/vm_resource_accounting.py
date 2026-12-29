@@ -99,8 +99,8 @@ class InventoryAccounting:
     pending_external: ResourceVector
 
 
-def _exact_launcher(reservation, pod, vmis, vms):
-    if pod is None or pod["terminal"]:
+def _exact_launcher(reservation, pod, vmis, vms, *, namespace):
+    if pod is None or pod["terminal"] or pod["namespace"] != namespace:
         return False
     vmi, vm = vmis.get(reservation.vmi_uid), vms.get(reservation.vm_uid)
     return bool(
@@ -195,7 +195,9 @@ def account_inventory(snapshot, reservations, *, headroom):
         if node["name"] != reservation.node_name:
             raise ResourceAdmissionError("reservation_node_identity")
         pod = pods.get(reservation.launcher_uid)
-        if _exact_launcher(reservation, pod, vmis, vms):
+        if _exact_launcher(
+            reservation, pod, vmis, vms, namespace=snapshot["namespace"]
+        ):
             charge = charge.maximum(ResourceVector(**pod["requests"]))
             excluded.add(pod["uid"])
         category = reservation_category(
@@ -251,20 +253,26 @@ def account_inventory(snapshot, reservations, *, headroom):
                 raise ResourceAdmissionError("legacy_occupancy_unclassified")
             attributable_vmis[vmi["uid"]] = reservation
         for pod in snapshot["pods"]:
-            if pod["terminal"]:
+            if pod["terminal"] or pod["namespace"] != snapshot["namespace"]:
+                # Other installations have independent logical budgets. Their
+                # Pods still consume external node demand in the loop below.
                 continue
             reservation = attributable_vmis.get(pod["vmi_uid"])
             if reservation is not None:
-                if _exact_launcher(reservation, pod, vmis, vms):
+                if _exact_launcher(
+                    reservation, pod, vmis, vms, namespace=snapshot["namespace"]
+                ):
                     continue
                 raise ResourceAdmissionError("legacy_occupancy_unclassified")
-            if (
+            if pod["namespace"] == snapshot["namespace"] and (
                 pod["reservation_id"] is not None
                 or pod["provision_generation"] is not None
             ):
                 # These are SRW-specific launcher markers. A missing VMI/VM
                 # owner link cannot turn marked occupancy into external-only
-                # node charge while logical budgets are enforced.
+                # node charge while logical budgets are enforced. In another
+                # namespace they mark another installation's launcher, whose
+                # budgets are its own: here it is external demand.
                 raise ResourceAdmissionError("legacy_occupancy_unclassified")
     pending = ZERO
     for pod in snapshot["pods"]:

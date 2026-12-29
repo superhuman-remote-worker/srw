@@ -4,7 +4,7 @@ import asyncio
 import json
 from pathlib import Path
 from types import SimpleNamespace as NS
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
 
 import asyncpg
@@ -231,7 +231,13 @@ async def scenario(
         )
         return VMTeardownResult("completed", True)
 
-    vm_provider = NS(lifecycle_available=True, release_vm_captured=release_vm)
+    vm_provider = NS(
+        lifecycle_available=True,
+        release_vm_captured=release_vm,
+        # Its disk outlives it, so its End saves nothing.
+        vm_takes_its_disk=AsyncMock(return_value=False),
+        rootdisk_went_with_vm=AsyncMock(return_value=False),
+    )
     monkeypatch.setattr(vm_provider_module, "vm_provisioner", vm_provider)
     return ids, retirement, request, events, k8s, vm_provider
 
@@ -924,7 +930,6 @@ async def test_permanent_end_refuses_marker_upgrade_without_stranding_soft_end(
 async def test_acceptance_and_unknown_pod_keep_real_resource_charge(db, monkeypatch):
     from orchestrator.services import pinned_retirement
     from tests._asyncio_clock import accelerate_owner
-    from unittest.mock import AsyncMock
     from orchestrator.services.vm_provisioning_phases import VMProvisioningPhaseStore
     from tests.test_pinned_vm_initial_binding_real_postgres import _bind_protected_agent
     from tests.test_vm_resource_thread_source_real_postgres import _ready_charged_thread
@@ -993,7 +998,11 @@ async def test_acceptance_and_unknown_pod_keep_real_resource_charge(db, monkeypa
     monkeypatch.setattr(
         vm_provider_module,
         "vm_provisioner",
-        NS(lifecycle_available=True, release_vm_captured=vm_stop),
+        NS(
+            lifecycle_available=True,
+            release_vm_captured=vm_stop,
+            rootdisk_went_with_vm=AsyncMock(return_value=False),
+        ),
     )
     monkeypatch.setattr(main.app.state.resources, "postgres_db", db)
     candidate = (await db.list_retryable_pinned_retirements())[0]

@@ -130,16 +130,6 @@ async def agent_release_job(
     )
 
 
-async def create_vm(request: Any, body: Any) -> Any:
-    return await job_controls.create_vm(
-        request,
-        body,
-        dependencies=controls_composition.job_control_route_dependencies(
-            main.app.state.resources
-        ),
-    )
-
-
 async def list_vms(request: Any) -> Any:
     return await job_controls.list_vms(
         request,
@@ -543,22 +533,6 @@ async def archive_and_cleanup_workspace(*args: Any, **kwargs: Any) -> Any:
     return await controls_composition.thread_retirement_operations(
         main.app.state.resources
     ).archive_and_cleanup_workspace(*args, **kwargs)
-
-
-async def detach_agent_session(*args: Any, **kwargs: Any) -> Any:
-    return await thread_retirement_module.detach_agent_session(
-        *args,
-        **kwargs,
-        dependencies=controls_composition.thread_retirement_operations(
-            main.app.state.resources
-        ).dependencies,
-    )
-
-
-async def release_thread_resources(*args: Any, **kwargs: Any) -> Any:
-    return await controls_composition.thread_retirement_operations(
-        main.app.state.resources
-    ).release_thread_resources(*args, **kwargs)
 
 
 async def suspend_thread_resources(*args: Any, **kwargs: Any) -> Any:

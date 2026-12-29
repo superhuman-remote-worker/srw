@@ -1,0 +1,3 @@
+{
+  "refused": "LiveEntryError: subagents.roster.voice.live: requires driver: live — the resolved entry is not a live voice entry. Set driver: live on it, or override only the live keys of an entry that already is one"
+}

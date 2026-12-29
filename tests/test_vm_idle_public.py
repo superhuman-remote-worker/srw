@@ -89,6 +89,107 @@ def test_owner_projection_covers_warm_release_wake_and_safe_holds():
 
 
 @pytest.mark.parametrize(
+    "reason,shown",
+    [
+        ("workspace_start_failed", "workspace_start_failed"),
+        ("restore_failed", "restore_failed"),
+        ("disk_missing", "disk_missing"),
+        ("disk_unusable", "disk_unusable"),
+        ("execution_manifest_changed", "execution_manifest_changed"),
+        ("job_admission_expired", "job_admission_expired"),
+        # Held, SRW waits for this one VM: it does not promise another start.
+        ("start_timed_out", "start_overdue"),
+    ],
+)
+def test_a_held_wake_names_why_the_vm_did_not_start(reason, shown):
+    row = _owner()
+    row["idle_phase"], row["idle_reason"] = "wake_held", reason
+    assert project_vm_idle_state(row) == {"state": "wake_held", "reason_code": shown}
+
+
+@pytest.mark.parametrize("owner_kind", ["job", "thread"])
+def test_a_start_that_was_refused_because_of_its_disk_says_so(owner_kind):
+    row = _owner()
+    vm = {"status": "failed", "error_code": "disk_unusable", "error": "secret-host"}
+    row |= {"owner_kind": owner_kind, "execution_lane": "pinned"}
+    row |= {"context": {"vm": vm}, "metadata": {"vm": vm}}
+    assert project_vm_idle_state(row) == {
+        "state": "wake_held",
+        "reason_code": "disk_unusable",
+    }
+
+    # Not after a later start, whatever became of it.
+    vm["status"] = "provisioning"
+    assert project_vm_idle_state(row)["reason_code"] != "disk_unusable"
+
+    # A durable creation keeps its record: its request is what stopped.
+    row["vm_creation_stopped"] = "disk_unusable"
+    assert project_vm_idle_state(row) == {
+        "state": "wake_held",
+        "reason_code": "disk_unusable",
+    }
+    row["vm_creation_stopped"] = "vm_creation_retry_blocked"
+    assert project_vm_idle_state(row)["reason_code"] != "disk_unusable"
+
+
+@pytest.mark.parametrize(
+    "reason,shown",
+    [
+        ("disk_goes_with_vm", "disk_goes_with_vm"),
+        # Nobody answered: the general words are the true ones.
+        ("disk_unconfirmed", "workspace_attention"),
+    ],
+)
+def test_a_held_release_says_when_the_disk_would_go_with_the_vm(reason, shown):
+    row = _owner()
+    row["idle_phase"], row["idle_reason"] = "release_held", reason
+    assert project_vm_idle_state(row) == {
+        "state": "release_held",
+        "reason_code": shown,
+    }
+
+
+@pytest.mark.parametrize(
+    "reason,shown",
+    [
+        ("resource_reservation_unavailable", "resource_reservation_unavailable"),
+        ("start_timed_out", "start_timed_out"),
+        # A start that is on its way needs no words, and no private ones.
+        ("vm_start_pending", None),
+        ("private-controller-error", None),
+        (None, None),
+    ],
+)
+def test_a_wake_that_goes_on_says_what_it_waits_for(reason, shown):
+    row = _owner()
+    row["idle_phase"], row["idle_reason"] = "waking", reason
+    row["idle_retry_after"] = datetime.now(timezone.utc)
+    assert project_vm_idle_state(row) == {
+        "state": "waking",
+        **({"reason_code": shown} if shown else {}),
+    }
+
+
+@pytest.mark.parametrize(
+    "reason,state",
+    [
+        ("workspace_start_failed", "wake_held"),
+        ("restore_failed", "wake_held"),
+        ("start_timed_out", "suspended"),
+        ("physical_stop_unproven", "suspended"),
+        (None, "suspended"),
+    ],
+)
+def test_asleep_after_a_failed_start_is_shown_as_a_held_wake(reason, state):
+    row = _owner()
+    row["idle_phase"], row["idle_reason"] = "suspended", reason
+    assert project_vm_idle_state(row) == {
+        "state": state,
+        **({"reason_code": reason} if state == "wake_held" else {}),
+    }
+
+
+@pytest.mark.parametrize(
     "status", ["pending", "provisioning", "created", "ssh_pending"]
 )
 @pytest.mark.parametrize("owner_kind", ["job", "thread"])

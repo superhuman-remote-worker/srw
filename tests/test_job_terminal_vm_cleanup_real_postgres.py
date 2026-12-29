@@ -129,7 +129,7 @@ async def test_shared_cancel_reconciler_retries_archive_before_clearing_marker(d
 
 @pytest.mark.asyncio
 async def test_pinned_cancel_marks_intent_without_purging_historical_terminal_vm(db):
-    historical, cancelled, generation, pvc_uid = (uuid4() for _ in range(4))
+    historical, cancelled, recorded, generation, pvc_uid = (uuid4() for _ in range(5))
     vm = {
         "status": "ready",
         "provision_generation": str(generation),
@@ -138,25 +138,27 @@ async def test_pinned_cancel_marks_intent_without_purging_historical_terminal_vm
     await db.execute(
         "INSERT INTO jobs(id,description,status,execution_lane,context) "
         "VALUES($1,'historical retained','completed','pinned',$3::jsonb),"
-        "($2,'new cancel','paused','pinned',$3::jsonb)",
+        "($2,'new cancel','paused','pinned',$3::jsonb),"
+        "($4,'half a charge','paused','pinned',$3::jsonb)",
         historical,
         cancelled,
         json.dumps({"vm": vm}),
+        recorded,
     )
 
     # A terminal status alone is not a new instruction to purge a disk.
     assert await db.list_terminal_vm_cleanup_jobs(limit=4) == []
-    # This legacy fixture has no exact Ready creation/reservation proof. It
-    # must remain untouched until its VM is known to be non-Ready.
+    # Its creation is on record, and no reservation proves the charge. It must
+    # remain untouched while its VM is Ready.
+    await db.execute(
+        "INSERT INTO vm_job_creation_owners(job_id,live_job_id) VALUES($1,$1)",
+        recorded,
+    )
     assert not await db.linearize_pinned_cancel(
-        str(cancelled), expected_status="paused", completion_commands_enabled=True
+        str(recorded), expected_status="paused", completion_commands_enabled=True
     )
     assert await db.list_terminal_vm_cleanup_jobs(limit=4) == []
-    await db.execute(
-        "UPDATE jobs SET context=jsonb_set(context,'{vm,status}',"
-        "'\"failed\"'::jsonb) WHERE id=$1",
-        cancelled,
-    )
+    # A Job whose VM never had a charge can always be cancelled.
     assert await db.linearize_pinned_cancel(
         str(cancelled),
         expected_status="paused",

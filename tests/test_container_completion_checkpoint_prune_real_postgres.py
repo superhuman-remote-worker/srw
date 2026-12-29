@@ -39,6 +39,7 @@ from orchestrator.services.vm_workspace_recovery_store import (
 )
 from orchestrator.services.workspace_lifecycle import WorkspaceOwner
 from tests import test_non_pinned_workspace_lifecycle_real_postgres as lifecycle
+from tests._pg_majors import pg_dsn_on_both_majors
 from tests.test_job_terminal_vm_cleanup import controls
 from tests.test_vm_workspace_recovery_real_postgres import (
     checkpoint_row_counts,
@@ -52,7 +53,7 @@ from tests.test_workspace_cleanup_retry_real_postgres import (
     _lingering_claim_provisioner,
 )
 
-pg_dsn = lifecycle.pg_dsn
+pg_dsn = pg_dsn_on_both_majors
 db = lifecycle.db
 
 
@@ -125,7 +126,7 @@ async def _stranded_terminal_completion_parent(
     provisioner, physical = _absent_pod_provisioner(db, owner, intent)
     calls = []
 
-    async def archive(job_id):
+    async def archive(job_id, **_kwargs):
         assert job_id == str(job)
         calls.append(job_id)
         result = await provisioner.reconcile_workspace_cleanup_intent(
@@ -592,13 +593,17 @@ async def _change_proof(db, job, parent, change):
                 "'aborted',clock_timestamp(),'aborted')",
                 job,
             )
-        elif change == "access":
+        elif change in {"tab_without_connection", "connected_editor"}:
+            # A tab of the IDE holds a row of its own. Its connection and every write
+            # hold another one, an operation.
+            operation = "operation:" if change == "connected_editor" else ""
             await conn.execute(
                 "INSERT INTO vm_idle_access_leases(owner_kind,owner_id,provision_generation,vm_uid,kind,claimed_by,expires_at,max_expires_at) "
-                "VALUES('job',$1,$2,$3,'ide','owner',clock_timestamp()+interval '1 minute',clock_timestamp()+interval '1 hour')",
+                "VALUES('job',$1,$2,$3,'ide',$4,clock_timestamp()+interval '1 minute',clock_timestamp()+interval '1 hour')",
                 job,
                 uuid4(),
                 uuid4(),
+                f"owner:{operation}{uuid4()}",
             )
         elif change == "recovery":
             pass
@@ -648,7 +653,7 @@ async def _change_proof(db, job, parent, change):
         "cleanup_superseded",
         "creation_capture_mismatch",
         "successor_creation",
-        "access",
+        "tab_without_connection",
         "recovery",
     ],
 )
@@ -922,11 +927,8 @@ async def test_a_finished_job_whose_delete_was_refused_before_the_repair_is_dele
             await control.delete(
                 str(job), caller=caller, job=await db.get_job(str(job))
             )
-    assert refused.value.status_code == 500
-    assert (
-        refused.value.detail
-        == "strict checkpoint prune blocked by workspace recovery authority"
-    )
+    assert refused.value.status_code == 503
+    assert refused.value.detail["code"] == "job_workspace_releasing"
     async with db.acquire() as conn:
         marks = await conn.fetchrow(
             "SELECT j.status::text AS status, j.assigned_agent_id,"
@@ -996,6 +998,9 @@ _CLEARED_BY_THE_STATELESS_DELETE_FENCE = {
     "assignment",
     "queue_leased",
     "queue_leftover_holder",
+    # A person's Delete drops the row of a tab that is not connected. An editor that
+    # is connected is not in this list: it refuses the Delete.
+    "tab_without_connection",
     # Delete's fence writes ``cancelled`` over a status that is not finished.
     "unfinished",
 }
@@ -1026,7 +1031,8 @@ _REFUSAL = {"inherited": "Canonical workspace ownership changed"}
         "digest",
         "pvc",
         "extra_admission",
-        "access",
+        "tab_without_connection",
+        "connected_editor",
         "recovery",
         "receipt_missing",
         "snapshot_capturing",
@@ -1064,8 +1070,13 @@ async def test_a_leftover_completion_admission_stays_while_the_workspace_is_not_
         prune = partial(db.delete_checkpoint_thread, str(job), strict=True)
     else:
         prune = partial(db.prepare_stateless_job_for_delete, str(job))
-    with pytest.raises(RuntimeError, match=_REFUSAL.get(change, _BLOCKED)):
-        await prune()
+    if change == "vm_nonempty":
+        # Delete releases the VM first, which settles this admission or refuses,
+        # and prunes after that.
+        assert await prune() is True
+    else:
+        with pytest.raises(RuntimeError, match=_REFUSAL.get(change, _BLOCKED)):
+            await prune()
 
     async with db.acquire() as conn:
         assert (
@@ -1379,7 +1390,7 @@ async def test_the_repair_takes_no_lock_when_the_refusing_admission_cannot_be_th
     db, monkeypatch, case
 ):
     if case == "vm_job":
-        # A VM Delete: the refusing admission is the legacy row, the job a VM.
+        # A VM Job: the refusing admission is the legacy row.
         (
             job,
             parent,
@@ -1388,7 +1399,7 @@ async def test_the_repair_takes_no_lock_when_the_refusing_admission_cannot_be_th
             _provisioner,
         ) = await _stranded_terminal_completion_parent(db, "completed")
         await _change_proof(db, job, parent, "vm_nonempty")
-        prune = partial(db.prepare_stateless_job_for_delete, str(job))
+        prune = partial(db.delete_checkpoint_thread, str(job), strict=True)
     else:
         # The cancel settle loop's prune while the cancel replay owns the row.
         (

@@ -10,6 +10,7 @@ from uuid import uuid4
 
 import pytest
 
+from orchestrator.schemas.job_controls import JobResumeRequest
 from orchestrator.services.completion_control import (
     CompletionControl,
     completion_control_claim_active,
@@ -277,7 +278,8 @@ async def test_public_control_endpoints_return_exact_409_before_mutation(
     ):
         with pytest.raises(HTTPException) as exc:
             if endpoint is _resume_endpoint:
-                await endpoint(MagicMock(), job_id, None)
+                feedback = JobResumeRequest(feedback="Use a shorter text.")
+                await endpoint(MagicMock(), job_id, feedback)
             elif endpoint is _approve_endpoint:
                 await endpoint(MagicMock(), job_id, None)
             else:

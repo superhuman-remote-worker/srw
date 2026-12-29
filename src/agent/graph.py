@@ -74,7 +74,7 @@ from agent.core.archiver import (
     get_archiver,
     inflight_tool_calls,
 )
-from agent.core.bound_tools import binds_phase_tool, binds_todo_tool
+from agent.core.bound_tools import binds_file_reader, binds_phase_tool, binds_todo_tool
 from agent.core.brief_pointer import brief_pointer_after_compaction
 from shared.runtime.llm.reasoning_chat import record_wire_attempts
 from agent.core.context import (
@@ -94,6 +94,11 @@ from agent.core.context_injection import (
     Planned,
     max_memories_per_entry,
     plan_context_entries,
+)
+from agent.core.image_budget import (
+    ImageRetry,
+    request_image_limits,
+    request_within_budget,
 )
 from agent.core.memory_summary import conversation_memory_summary
 from shared.runtime.core.context_entries import (
@@ -131,6 +136,8 @@ from shared.runtime.core.llm_retry import (  # noqa: F401
     _has_api_error_body,
     _infra_edge_status,
     _summarize_llm_error,
+    _unreachable_endpoint,
+    _describe_billing_refusal,
     _describe_llm_rejection,
     _TEXT_INPUT_REJECTION_STATUS,
     _api_rejection,
@@ -154,6 +161,7 @@ from agent.core.phase import (
     get_live_tactical_todos,
     get_transition_strategic_todos,
     get_resume_strategic_todos,
+    live_failure_stop,
     live_session_end_for_boundary,
     live_session_replan_reason,
 )
@@ -170,7 +178,9 @@ from agent.core.toolcall_recovery import (
 from agent.core.workspace import WorkspaceManager
 from shared.runtime.core.workspace_backend import WorkspaceUnavailableError
 from shared.runtime.llm.exceptions import ContextOverflowError
+from shared import peer_messages
 from shared.job_steering import queued_reply_key
+from shared.task_status import could_not_do
 from shared.tool_arg_coercion import coerce_tool_args
 from agent.llm.response_guards import is_degenerate_response
 from agent.managers import TodoManager, TodoStatus, PlanManager, MemoryManager
@@ -888,8 +898,12 @@ def create_init_strategic_todos_node(
             # A job without next_phase_todos does its task in this one phase
             # and ends it with job_complete: no planning, no phases.
             content_parts.append(
-                "Do the task in the brief now. When it is done, call `job_complete`.\n\n"
-                "Your task brief is saved to `task_brief.md` in your workspace for reference."
+                "Do the task in the brief now. When it is done, call `job_complete`."
+                + (
+                    "\n\nYour task brief is saved to `task_brief.md` in your workspace for reference."
+                    if binds_file_reader(tool_names)
+                    else ""
+                )
             )
         else:
             content_parts.append(
@@ -1024,6 +1038,25 @@ def create_execute_node(
 
     async def execute(state: UniversalAgentState) -> Dict[str, Any]:
         """Execute current todo using ReAct pattern."""
+        nonlocal llm_with_tools, tool_schemas, model_kwargs
+        from agent.tools.mcp.binding import LiveBinding
+
+        from shared.mcp_selection import provider_selection_guard
+
+        live = getattr(tool_context, "mcp_binding", None)
+        if not isinstance(live, LiveBinding):
+            provider_selection_guard.set(None)
+
+        async def refresh_tools():
+            nonlocal llm_with_tools, tool_schemas, model_kwargs
+            if isinstance(live, LiveBinding):
+                llm_with_tools, current = await live.refresh(context_mgr)
+                if tool_names is not None:
+                    tool_names[:] = [t.name for t in current]
+                tool_schemas = bound_tool_schemas(llm_with_tools)
+                model_kwargs = bound_model_kwargs(llm_with_tools)
+
+        await refresh_tools()
         job_id = state.get("job_id", "unknown")
         iteration = state.get("iteration", 0)
         messages = state.get("messages", [])
@@ -1084,6 +1117,18 @@ def create_execute_node(
             model=phase_llm_config.model,
             tool_names=tool_names,
         )
+        # The memory this job was started with (memory_connector.md §4.4),
+        # read on every step from the orchestrator's mirror: an unchanged one
+        # adds nothing to the request.
+        from agent.tools.run_memory import read_run_memories
+        from shared.runtime.core.loader import agent_memory_system_floor
+
+        agent_memory, _ = await read_run_memories(tool_context, own=False)
+        if agent_memory is not None:
+            full_system += "\n\n" + agent_memory_system_floor(
+                writes=getattr(tool_context, "picked_memory", None) == "write",
+                job=True,
+            )
         phase_key = phase_key_for(phase_number, phase_name)
         context_mgr.set_current_phase(phase_name, phase_key=phase_key)
         logger.debug(
@@ -1665,6 +1710,7 @@ def create_execute_node(
             delivered_guidance_ids=_delivered_guidance_ids,
             phased=binds_phase_tool(tool_names),
             subagents=_subagents_state,
+            agent_memory=agent_memory,
         )
         _max_memories = max_memories_per_entry(config)
 
@@ -1699,7 +1745,8 @@ def create_execute_node(
         # The unfolded request: the archiver's chat delta reads it (§D 7c).
         prepared_history = list(prepared_messages)
         # Typed context entries in the history ride their carriers (D27).
-        prepared_messages = fold_context_entries(prepared_messages)
+        full_request = fold_context_entries(prepared_messages)
+        prepared_messages = request_within_budget(context_mgr, full_request)
 
         # Todo reminders are injected post-LLM-response (see below) so they
         # persist in conversation history and survive context compaction.
@@ -1759,7 +1806,8 @@ def create_execute_node(
             appended_entries = list(planned.entries)
             prepared_messages.extend(appended_entries)
             prepared_history = list(prepared_messages)
-            prepared_messages = fold_context_entries(prepared_messages)
+            full_request = fold_context_entries(prepared_messages)
+            prepared_messages = request_within_budget(context_mgr, full_request)
             logger.debug(
                 f"[{job_id}] Re-planned context entries after safety compaction"
             )
@@ -1842,6 +1890,7 @@ def create_execute_node(
         import asyncio
 
         llm_timeout = phase_llm_config.timeout or 600.0
+        image_retry = ImageRetry(context_mgr)
 
         while True:
             try:
@@ -1851,6 +1900,7 @@ def create_execute_node(
                 # list, so a try that times out or raises still has them.
                 wire_attempts: List[Dict[str, Any]] = []
                 try:
+                    await refresh_tools()
                     with record_wire_attempts() as wire_attempts:
                         response = await asyncio.wait_for(
                             llm_with_tools.ainvoke(prepared_messages),
@@ -1876,6 +1926,17 @@ def create_execute_node(
                             attempt=attempt + 1,
                             wire_attempts=wire_attempts,
                         )
+                    # Refused over the size or number of its images, or the
+                    # connection dropped twice: the same request with fewer
+                    # images. A refusal goes out again at once; a dropped
+                    # connection takes the ladder's wait and attempt below.
+                    fewer_images = image_retry.after(invoke_error, prepared_messages)
+                    if fewer_images:
+                        prepared_messages = request_within_budget(
+                            context_mgr, full_request
+                        )
+                    if fewer_images == ImageRetry.REFUSED:
+                        continue
                     # A 413 "request too big" is deterministic: hand it to
                     # the emergency compaction below, not the retry ladder.
                     overflow = _as_context_overflow(invoke_error)
@@ -1942,6 +2003,7 @@ def create_execute_node(
                     )
                     if _ack_ids:
                         _ack_supervisor_guidance(job_id, guidance_ids=_ack_ids)
+                _confirm_peer_messages(job_id, tool_context)
 
                 # Repair/scrub malformed tool-call arguments BEFORE anything
                 # else reads the response — an unparseable call otherwise
@@ -2619,7 +2681,8 @@ def create_execute_node(
                     appended_entries = list(planned.entries)
                     prepared_messages.extend(appended_entries)
                     prepared_history = list(prepared_messages)
-                    prepared_messages = fold_context_entries(prepared_messages)
+                    full_request = fold_context_entries(prepared_messages)
+                    prepared_messages = request_within_budget(context_mgr, full_request)
 
                     # Merge remove markers
                     if emergency_remove_markers:
@@ -2820,19 +2883,14 @@ def create_execute_node(
                     }
 
                 if classification == "quota_exhausted":
-                    # An OpenAI insufficient_quota billing wall (a 429 that no
-                    # wait fixes). Fail fast with an actionable reason instead of
+                    # A billing wall (HTTP 402, an OpenAI insufficient_quota 429)
+                    # no wait fixes. Fail fast with an actionable reason instead of
                     # pausing the job for hours on the outage backoff path — a
                     # spend cap needs an operator, not a retry.
                     # llm_outage_pause_and_backoff_redispatch.md §Error taxonomy.
-                    qe_msg = (
-                        f"Model '{phase_model}' returned insufficient_quota — the "
-                        f"provider account/key is out of quota or over its spend "
-                        f"cap. Failed fast rather than retry-looping; top up "
-                        f"billing or switch to a different provider/key, then re-run."
-                    )
+                    qe_msg = _describe_billing_refusal(e, phase_model)
                     logger.error(
-                        f"[{job_id}] LLM quota exhausted (insufficient_quota) — "
+                        f"[{job_id}] LLM provider refused for billing — "
                         f"failing job without retry: {e}"
                     )
                     if auditor:
@@ -3010,7 +3068,7 @@ def create_execute_node(
                 auth_hint = (
                     " [Codex/LLM OAuth token unavailable after retries — the "
                     "proxy token is invalidated or stuck mid-refresh. "
-                    "Re-authenticate the Codex proxy (Admin → Models), then "
+                    "Re-authenticate the Codex proxy (Settings → Subscriptions), then "
                     "resume this job from its checkpoint.]"
                     if classification == "auth_unavailable"
                     else ""
@@ -3055,6 +3113,10 @@ def create_execute_node(
                         # the job rides the outage ceilings like a 5xx outage
                         # instead of failing after two identical pause cycles.
                         outage_freeze["deterministic_exempt"] = True
+                    if _unreachable_endpoint(e) is not None:
+                        # The endpoint never saw the request, so a give-up must
+                        # blame the network, not the conversation.
+                        outage_freeze["endpoint_unreachable"] = True
                     retry_after = _extract_rate_limit_delay(e)
                     if retry_after is not None:
                         outage_freeze["retry_after_seconds"] = retry_after
@@ -3217,10 +3279,15 @@ def create_check_todos_node(
             if messages:
                 result["messages"] = messages + list(result.get("messages") or [])
             result.update(live_updates)
-            logger.info(
-                f"[{job_id}] Live session ended: "
-                f"{live_updates['live_session_ended']['reason']}"
-            )
+            ended = live_updates["live_session_ended"]
+            logger.info(f"[{job_id}] Live session ended: {ended['reason']}")
+            if state.get("is_strategic_phase", True):
+                # A tactical phase stops behind its boundary, which loads the
+                # after-talk step first (``on_tactical_phase_complete``).
+                stop = live_failure_stop(ended, config)
+                if stop:
+                    # Not a rotation of the stateless batch, which goes on.
+                    result.update({"freeze_data": None, **stop})
         return result
 
     def _check_todos(
@@ -3393,7 +3460,8 @@ def _take_live_session_end(
     in the end: in a tactical phase the end closes that phase, and its
     boundary loads the post-session todos (``on_tactical_phase_complete``).
     A strategic phase (the job left the session's phase early) only learns
-    the news; its own todos go on.
+    the news; its own todos go on. A session that failed instead of ending
+    leaves its ``failure`` in the flag, which ends the job (``live_failure_stop``).
     """
     consume = getattr(tool_context, "consume_live_session_end", None)
     if not callable(consume):
@@ -3407,11 +3475,16 @@ def _take_live_session_end(
             "phase_number": state.get("phase_number", 0),
         }
     }
+    failure = getattr(tool_context, "live_session_failure", None)
+    why = ""
+    if isinstance(failure, str) and failure:
+        updates["live_session_ended"]["failure"] = failure
+        why = f"{failure} "
     if state.get("is_strategic_phase", True):
         updates["messages"] = [
             HumanMessage(
                 content=(
-                    f"[LIVE SESSION ENDED: {reason}] The live session is over. "
+                    f"[LIVE SESSION ENDED: {reason}] {why}The live session is over. "
                     "The voice subagent's final report reaches you as subagent "
                     "evidence; take its follow-ups into this phase's work."
                 ),
@@ -3672,6 +3745,11 @@ def create_archive_phase_node(
                         auxiliary_llm=auxiliary_llm,
                         tool_context=tool_context,
                         knowledge_assembler_prompt=knowledge_assembler_prompt,
+                        # The loop's job count when it started this job; None
+                        # for a job outside a loop.
+                        current_cycle=(state.get("metadata") or {}).get(
+                            "loop_iteration"
+                        ),
                     )
                 )
             except Exception as e:
@@ -3941,6 +4019,11 @@ def _is_subagent_reply(reply: Dict[str, Any]) -> bool:
     return str(reply.get("source") or "").strip().lower() == "subagent"
 
 
+def _is_peer_message(reply: Dict[str, Any]) -> bool:
+    """Whether an entry is a message of another running agent."""
+    return reply.get("source") == peer_messages.SOURCE
+
+
 def _format_subagent_replies(replies: List[Dict[str, Any]]) -> str:
     """Render child completions as events containing untrusted evidence."""
     lines = [
@@ -3980,6 +4063,8 @@ def _drained_reply_messages(
     Human mail remains a normal human message. Contiguous child reports share
     a ``role=event`` carrier — the portable provider representation for a
     system event — so persistence and UI surfaces never call them user input.
+    A message of another agent is an event too, each on its own: the server
+    wrote its whole text, with who sent it and what it may not do.
     """
     messages: List[HumanMessage] = []
     group: List[Dict[str, Any]] = []
@@ -4003,6 +4088,15 @@ def _drained_reply_messages(
         group = []
 
     for reply in replies:
+        if _is_peer_message(reply):
+            flush()
+            messages.append(
+                HumanMessage(
+                    content=str(reply.get("message", "")),
+                    additional_kwargs={PERSIST_ROLE_KEY: PERSIST_ROLE_EVENT},
+                )
+            )
+            continue
         is_subagent = _is_subagent_reply(reply)
         if group and is_subagent != group_is_subagent:
             flush()
@@ -4186,6 +4280,11 @@ def _deliver_queued_replies(
     Entries are persistent rather than transient. Human mail uses an ordinary
     ``HumanMessage``. Child reports use the provider-portable HumanMessage
     carrier marked ``role=event`` and explicitly framed as evidence.
+
+    A message of another agent goes in on the next tool pass like a child's
+    report, but not in the step that ends the job: nobody would read it, and
+    its sender would be told that it was read. It is confirmed when the step
+    that holds it is saved, see :func:`_confirm_peer_messages`.
     """
     inbox = _merge_local_subagent_deliveries(_get_queued_replies(job_id), tool_context)
 
@@ -4197,6 +4296,23 @@ def _deliver_queued_replies(
     # persistent, so a duplicate would sit in history forever.
     delivered = tool_context._delivered_reply_keys
     pending = [r for r in inbox if _reply_key(r) not in delivered]
+    if tool_context._restored_reply_keys:
+        again = tool_context._restored_reply_keys & {
+            _reply_key(r) for r in inbox if not _is_peer_message(r)
+        }
+        if again:
+            tool_context._restored_reply_keys -= again
+            _ack_supervisor_guidance(job_id, reply_keys=sorted(again))
+    if any(map(_is_peer_message, inbox)):
+        # Read already, but the server still offers it: its confirmation was
+        # lost, or came from a Pod that died.
+        tool_context._unconfirmed_peer_keys.update(
+            _reply_key(r)
+            for r in inbox
+            if _is_peer_message(r) and _reply_key(r) in delivered
+        )
+        if _decision_state_mirror(job_id):
+            pending = [r for r in pending if not _is_peer_message(r)]
 
     if not pending:
         # Clear any stale break flag so it can't fire against later mail.
@@ -4205,18 +4321,26 @@ def _deliver_queued_replies(
 
     at_break = tool_context.consume_reply_drain()
     max_wait = float(getattr(config.limits, "queued_reply_max_wait_seconds", 300) or 0)
-    human_replies = [reply for reply in pending if not _is_subagent_reply(reply)]
+    human_replies = [
+        reply
+        for reply in pending
+        if not _is_subagent_reply(reply) and not _is_peer_message(reply)
+    ]
     deliver_human = (
         at_break or not todo_tool_bound or _replies_overdue(human_replies, max_wait)
     )
-    replies = [reply for reply in pending if _is_subagent_reply(reply) or deliver_human]
+    replies = [
+        reply for reply in pending if reply not in human_replies or deliver_human
+    ]
     if not replies:
         return
+    from_peers = {_reply_key(reply) for reply in replies if _is_peer_message(reply)}
 
     workspace = getattr(tool_context, "workspace_manager", None)
-    if workspace is not None:
+    archived = [reply for reply in replies if not _is_peer_message(reply)]
+    if workspace is not None and archived:
         try:
-            _write_reply_files(job_id, workspace, replies)
+            _write_reply_files(job_id, workspace, archived)
         except Exception as e:
             # The archive is best-effort; the conversation delivery below is
             # the part that actually makes the agent act.
@@ -4233,13 +4357,17 @@ def _deliver_queued_replies(
     result["delivered_reply_keys"] = sorted(delivered)
 
     if not tool_context._stateless_worker:
-        _ack_supervisor_guidance(
-            job_id,
-            reply_keys=sorted({_reply_key(reply) for reply in replies}),
-        )
+        tool_context._unconfirmed_peer_keys.update(from_peers)
+        if archived:
+            _ack_supervisor_guidance(
+                job_id,
+                reply_keys=sorted({_reply_key(reply) for reply in archived}),
+            )
     immediate = sum(1 for reply in replies if _is_subagent_reply(reply))
-    human = len(replies) - immediate
+    human = len(replies) - immediate - len(from_peers)
     cadence = []
+    if from_peers:
+        cadence.append(f"{len(from_peers)} message(s) of other agents immediately")
     if immediate:
         cadence.append(f"{immediate} child event(s) immediately")
     if human:
@@ -4253,6 +4381,19 @@ def _deliver_queued_replies(
     logger.info(
         f"[{job_id}] Delivered {len(replies)} queued reply(ies): {', '.join(cadence)}"
     )
+
+
+def _confirm_peer_messages(job_id: str, tool_context: Optional["ToolContext"]) -> None:
+    """Confirm the messages of other agents that the model has answered with
+    in view. Its answer took long enough for the step that holds them to be
+    saved, so a Pod that dies now neither loses nor repeats one. A stateless
+    job confirms from its checkpoint instead (``CheckpointSteeringAcker``)."""
+    if tool_context is None or tool_context._stateless_worker:
+        return
+    keys = sorted(tool_context._unconfirmed_peer_keys)
+    if keys:
+        tool_context._unconfirmed_peer_keys.clear()
+        _ack_supervisor_guidance(job_id, reply_keys=keys)
 
 
 def _ack_supervisor_guidance(
@@ -4466,8 +4607,24 @@ def create_handle_transition_node(
         # ``version_upgrade`` and let the orchestrator pause and
         # re-dispatch the same job context onto a fresh-version pod.
         # The check fires regardless of transition success — even a
-        # rejected transition is a fine point to hand off.
-        if _is_drain_requested():
+        # rejected transition is a fine point to hand off. A transition that
+        # froze the job itself keeps its freeze: it stops the job as well, and
+        # replacing it would lose a verdict or the approval the job waits for.
+        drain_requested = _is_drain_requested()
+        own_freeze = updates.get("freeze_data")
+        if drain_requested and own_freeze is not None:
+            logger.info(
+                f"[{job_id}] Drain intent at phase boundary — the job already "
+                f"stops with a {own_freeze.get('freeze_type')} freeze, which is kept"
+            )
+            # As below: a stale mid-phase error must not turn this into a failure.
+            updates["error"] = None
+        elif drain_requested and updates.get("error"):
+            logger.info(
+                f"[{job_id}] Drain intent at phase boundary — the transition "
+                f"itself ended the job ({updates['error'].get('type')}), which is kept"
+            )
+        elif drain_requested:
             upgrade_freeze = {
                 "freeze_type": "version_upgrade",
                 "phase": phase_str,
@@ -4551,6 +4708,14 @@ def create_check_goal_node(
             goal_achieved = state.get("goal_achieved", False)
             decision = "goal_achieved" if goal_achieved else "frozen"
             reason = "job_completed" if goal_achieved else "job_frozen_for_review"
+            stop_report = state.get("freeze_data")
+            if (
+                isinstance(stop_report, dict)
+                and stop_report.get("status") == "failed"
+                and could_not_do(stop_report)
+            ):
+                # Full autonomy: nobody reviews it, the job ends as failed.
+                reason = "job_could_not_do_its_task"
 
             logger.info(
                 f"[{job_id}] Stop signal detected (goal_achieved={goal_achieved}) "
@@ -4880,15 +5045,21 @@ def create_restore_todo_state_node(
         # instead of re-entering strategic planning.
         if todo_manager.has_staged_todos() and not todo_manager.list_all():
             todo_manager.apply_staged_todos()
+            # The same transition on_strategic_phase_complete makes. Without
+            # the increment the next strategic phase counts as the job's
+            # first, and ``partial`` stops it for a second review.
+            phase_number = state.get("phase_number", 0) + 1
             todo_manager.is_strategic_phase = False
+            todo_manager.phase_number = phase_number
             logger.info(
                 f"[{job_id}] Applied staged todos on resume "
-                f"— continuing to tactical phase"
+                f"— continuing to tactical phase {phase_number}"
             )
 
             todo_state = todo_manager.export_state()
             updates: Dict[str, Any] = {
                 "is_strategic_phase": False,
+                "phase_number": phase_number,
                 "should_stop": False,
                 "goal_achieved": False,
                 "todos": todo_state["todos"],
@@ -4908,6 +5079,22 @@ def create_restore_todo_state_node(
         return updates
 
     return restore_todo_state
+
+
+def route_after_restore(
+    state: UniversalAgentState,
+) -> Literal["execute", "handle_transition"]:
+    """Finish the transition of an approved tactical phase, else execute.
+
+    The approved phase has no todos left, so there is nothing to execute.
+    """
+    if (
+        not state.get("is_strategic_phase", True)
+        and state.get("approved_tactical_phase") == state.get("phase_number", 0)
+        and not state.get("todos")
+    ):
+        return "handle_transition"
+    return "execute"
 
 
 def _todo_list_restatement_update(
@@ -5099,10 +5286,29 @@ def create_restore_from_feedback_node(
                 f"[{job_id}] Wrote received message to {msg_dir}/{seq:03d}_received.md"
             )
 
+        checkpoint_todos = state.get("todos") or []
+        # A live session that failed stopped the job in front of its
+        # after-talk step: that step is what the resume is for, so its todos
+        # stay instead of the resume template.
+        ended = state.get("live_session_ended") or {}
+        after_talk_open = bool(
+            ended.get("failure")
+            and state.get("is_strategic_phase", True)
+            and live_session_end_for_boundary(
+                {**state, "phase_number": state.get("phase_number", 0) - 1}
+            )
+            and any(todo.get("status") != "completed" for todo in checkpoint_todos)
+        )
+
         # Step 3: Create HumanMessage with formatted feedback. The banner
         # states the ACTUAL cause (see resume_reason above), never a blanket
         # "previously frozen for human review".
-        if binds_phase_tool(tool_names):
+        if after_talk_open:
+            next_step = (
+                "The follow-up of the live session is still to do. Work through "
+                "the todos below and take the feedback into account."
+            )
+        elif binds_phase_tool(tool_names):
             next_step = (
                 "Process the feedback using the strategic todos below, then create "
                 "corrective tactical todos to address each feedback item."
@@ -5117,8 +5323,12 @@ def create_restore_from_feedback_node(
         feedback_text = (
             f"[FEEDBACK_RESUME] {resume_reason}\n\n"
             f"## Feedback\n\n{feedback}\n\n"
-            f"The feedback has been saved to feedback.md for reference. "
-            f"{next_step}"
+            + (
+                "The feedback has been saved to feedback.md for reference. "
+                if binds_file_reader(tool_names)
+                else ""
+            )
+            + f"{next_step}"
         )
 
         # Step 4a: Archive any in-flight todos from the checkpoint before the
@@ -5129,7 +5339,6 @@ def create_restore_from_feedback_node(
         # work it was demanding. Archive with a preemption note instead
         # (staged-but-unapplied todos are not in flight and are dropped as
         # before).
-        checkpoint_todos = state.get("todos") or []
         if checkpoint_todos:
             todo_manager.restore_state(
                 {
@@ -5140,7 +5349,7 @@ def create_restore_from_feedback_node(
                     "is_strategic_phase": state.get("is_strategic_phase", True),
                 }
             )
-            if todo_manager.list_all():
+            if todo_manager.list_all() and not after_talk_open:
                 try:
                     archive_path = todo_manager.archive_with_failure_note(
                         "A feedback resume preempted this phase before it "
@@ -5161,9 +5370,12 @@ def create_restore_from_feedback_node(
                     )
 
         # Step 4b: Load resume-specific strategic todos
-        resume_todos = get_resume_strategic_todos(config, tool_names=tool_names)
-        todo_list = [todo.to_dict() for todo in resume_todos]
-        todo_manager.set_todos_from_list(todo_list)
+        if after_talk_open:
+            resume_todos = todo_manager.list_all()
+        else:
+            resume_todos = get_resume_strategic_todos(config, tool_names=tool_names)
+            todo_list = [todo.to_dict() for todo in resume_todos]
+            todo_manager.set_todos_from_list(todo_list)
         todo_manager.is_strategic_phase = True
         todo_manager.phase_number = state.get("phase_number", 0)
 
@@ -5190,7 +5402,7 @@ def create_restore_from_feedback_node(
                 data={
                     "feedback_length": len(feedback),
                     "resume_reason": resume_reason,
-                    "preempted_todos": len(checkpoint_todos),
+                    "preempted_todos": 0 if after_talk_open else len(checkpoint_todos),
                     "resume_todos": len(resume_todos),
                     "messages_before": len(messages),
                     "messages_after": len(actual_messages),
@@ -5232,10 +5444,11 @@ def create_restore_from_feedback_node(
             "staged_todos": todo_state["staged_todos"],
             "todo_next_id": todo_state["next_id"],
             # A resume with feedback is a new round of work: the optional
-            # model-call cap counts from here, and the plain-reply streak
-            # starts over.
+            # model-call and tool-call caps count from here, and the
+            # plain-reply streak starts over.
             "llm_call_baseline": state.get("iteration", 0) or 0,
             "plain_reply_streak": 0,
+            "job_tool_call_count": 0,
         }
         updates.update(_clear_completion_report_updates(state))
         return updates
@@ -5379,7 +5592,6 @@ def create_audited_tool_node(
     _calls_since_progress = [0]
     _reflection_injected = [False]
     _phase_tool_call_count = [0]
-    _job_tool_call_count = [0]  # never reset at a phase boundary
     _last_phase_number = [-1]
 
     # Loop warning state: signatures that have triggered warnings
@@ -5391,7 +5603,8 @@ def create_audited_tool_node(
     # Per-phase ceiling, now OFF by default (0). See LimitsConfig.
     _PHASE_CAP = config.limits.max_tool_calls_per_phase
     # Job ceiling, OFF by default (0) like the per-phase one. When an expert
-    # sets it, it is counted across phases and never reset at a boundary.
+    # sets it, it is counted across phases on checkpointed state
+    # (job_tool_call_count), so a rebuilt graph continues the count.
     _JOB_CAP = getattr(config.limits, "max_tool_calls_per_job", 0)
 
     # Act-ratio tripwire: N consecutive executed tool actions touching ONLY
@@ -5576,6 +5789,19 @@ def create_audited_tool_node(
             "turn — delegation runs in a turn of its own"
         )
 
+    def _only_speaks(tc: dict) -> bool:
+        """A message to the job's live voice: it starts no child and waits for
+        nothing, so ordinary calls may run beside it. One with ``then_wait``
+        may wait for minutes and keeps its own turn."""
+        if tc["name"] != "message_agent" or (tc["args"] or {}).get("then_wait"):
+            return False
+        runtime = getattr(tool_context, "subagent_runtime", None)
+        is_live_voice = getattr(runtime, "is_live_voice", None)
+        return (
+            callable(is_live_voice)
+            and is_live_voice((tc["args"] or {}).get("handle")) is True
+        )
+
     def _stamp_delegation_batch(
         state: UniversalAgentState, messages: List[Any], n_delegation_calls: int
     ) -> None:
@@ -5612,6 +5838,17 @@ def create_audited_tool_node(
 
     async def audited_tools(state: UniversalAgentState) -> Dict[str, Any]:
         """Execute tools with audit logging and stuck detection."""
+        nonlocal tool_node, _tools_by_name
+        from agent.tools.mcp.binding import LiveBinding
+
+        live = getattr(tool_context, "mcp_binding", None)
+        if isinstance(live, LiveBinding):
+            # Execute only through wrappers belonging to this model request.
+            current = live.current[1]
+            tool_node = ToolNode(
+                current, handle_tool_errors=_handle_tool_errors_reraise_workspace
+            )
+            _tools_by_name = {t.name: t for t in current}
         job_id = state.get("job_id", "unknown")
         iteration = state.get("iteration", 0)
         messages = state.get("messages", [])
@@ -5684,14 +5921,28 @@ def create_audited_tool_node(
         # budgets, so the batch runs without the SSH-wedge watchdog — and a
         # co-batched workspace call must not ride along unbounded. Those
         # calls are rejected per call (same merge as the phase gate) and
-        # re-issued by the model in the next turn.
+        # re-issued by the model in the next turn. A call to another agent
+        # rides along: it touches no workspace and has a deadline of its own,
+        # and behind a ``then_wait`` it would leave minutes after the caller
+        # heard that it was passed on.
         delegation_idx = {
             i
             for i, tc in enumerate(tool_calls_info)
             if i not in rejected_idx and _get_tool_category(tc["name"]) == "delegation"
         }
+        if len(legal_calls) > len(delegation_idx) and all(
+            _only_speaks(tool_calls_info[i]) for i in delegation_idx
+        ):
+            # The line that bridges a person's wait and the lookup it
+            # announces are one step: an ordinary batch.
+            delegation_idx = set()
         cobatched_idx: set = set()
         delegation_batch = bool(delegation_idx)
+        delegation_run_idx = delegation_idx | {
+            i
+            for i, tc in enumerate(tool_calls_info)
+            if i not in rejected_idx and _get_tool_category(tc["name"]) == "peers"
+        }
         delegation_spawn_count = sum(
             1 for i in delegation_idx if tool_calls_info[i]["name"] == "delegate_agent"
         )
@@ -5699,10 +5950,10 @@ def create_audited_tool_node(
             cobatched_idx = {
                 i
                 for i in range(len(tool_calls_info))
-                if i not in rejected_idx and i not in delegation_idx
+                if i not in rejected_idx and i not in delegation_run_idx
             }
             legal_calls = [
-                tc for i, tc in enumerate(tool_calls_info) if i in delegation_idx
+                tc for i, tc in enumerate(tool_calls_info) if i in delegation_run_idx
             ]
         rejected_idx_all = rejected_idx | cobatched_idx
         cobatched_calls = {id(tool_calls_info[i]) for i in cobatched_idx}
@@ -5739,8 +5990,10 @@ def create_audited_tool_node(
         # Budget check. Both ceilings are opt-in (0 = off) and neither fires
         # by default.
         _phase_tool_call_count[0] += len(tool_calls_info)
-        _job_tool_call_count[0] += len(tool_calls_info)
-        _over_job_cap = _JOB_CAP > 0 and _job_tool_call_count[0] > _JOB_CAP
+        job_tool_calls = int(state.get("job_tool_call_count") or 0) + len(
+            tool_calls_info
+        )
+        _over_job_cap = _JOB_CAP > 0 and job_tool_calls > _JOB_CAP
         _over_phase_cap = _PHASE_CAP > 0 and _phase_tool_call_count[0] > _PHASE_CAP
         if _over_job_cap or _over_phase_cap:
             # Always freeze — never the old destructive tactical rewind, which
@@ -5753,9 +6006,7 @@ def create_audited_tool_node(
             # workspace is committed and pushed.
             _scope = "job" if _over_job_cap else "phase"
             _cap = _JOB_CAP if _over_job_cap else _PHASE_CAP
-            _used = (
-                _job_tool_call_count[0] if _over_job_cap else _phase_tool_call_count[0]
-            )
+            _used = job_tool_calls if _over_job_cap else _phase_tool_call_count[0]
             logger.error(
                 f"[{job_id}] Tool-call budget exceeded ({_scope}): "
                 f"{_used} > {_cap} (phase {phase_number} {phase_str})"
@@ -5770,7 +6021,7 @@ def create_audited_tool_node(
                 ),
                 "budget_scope": _scope,
                 "tool_calls_this_phase": _phase_tool_call_count[0],
-                "tool_calls_this_job": _job_tool_call_count[0],
+                "tool_calls_this_job": job_tool_calls,
                 "warned_signatures": len(_warned_signatures),
             }
             if tool_context and tool_context.workspace_manager:
@@ -5801,6 +6052,9 @@ def create_audited_tool_node(
                 "should_stop": True,
                 "freeze_data": freeze_data,
                 "messages": freeze_msgs,
+                # A resume after the job's stop starts a fresh budget instead
+                # of stopping again at once.
+                "job_tool_call_count": 0 if _over_job_cap else job_tool_calls,
             }
 
         # Fingerprint-based loop detection -> track signatures for warnings
@@ -6088,7 +6342,7 @@ def create_audited_tool_node(
                 # unbounded job must not be told it has "0 calls remaining".
                 if _JOB_CAP > 0:
                     budget_line = (
-                        f" Job budget: {_JOB_CAP - _job_tool_call_count[0]}/"
+                        f" Job budget: {_JOB_CAP - job_tool_calls}/"
                         f"{_JOB_CAP} calls remaining."
                     )
                 else:
@@ -6260,6 +6514,7 @@ def create_audited_tool_node(
         # the state mirror too.
         result.update(_decision_state_mirror(job_id))
 
+        result["job_tool_call_count"] = job_tool_calls
         return result
 
     return audited_tools
@@ -6357,6 +6612,8 @@ def build_phase_alternation_graph(
         image_tokens=config.limits.image_tokens,
         # Native compaction where the family uses it (WP6).
         compaction=config.llm.compaction,
+        # What the images of one request may add up to.
+        **request_image_limits(config.llm),
     )
     # One model for every phase (U1): the default token counter serves both
     # phases — ContextManager.set_current_phase falls back to it.
@@ -6606,8 +6863,16 @@ def build_phase_alternation_graph(
     workflow.add_edge("init_workspace", "init_strategic_todos")
     workflow.add_edge("init_strategic_todos", "execute")
 
-    # Wire resume path: restore_todo_state -> execute
-    workflow.add_edge("restore_todo_state", "execute")
+    # Wire resume path: restore_todo_state -> execute, or straight to the
+    # transition a person approved
+    workflow.add_conditional_edges(
+        "restore_todo_state",
+        route_after_restore,
+        {
+            "execute": "execute",
+            "handle_transition": "handle_transition",
+        },
+    )
 
     # Wire feedback resume path: restore_from_feedback -> execute
     workflow.add_edge("restore_from_feedback", "execute")

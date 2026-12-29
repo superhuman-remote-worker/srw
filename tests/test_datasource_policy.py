@@ -430,11 +430,47 @@ async def test_a_users_own_connector_is_its_users_alone():
     assert verdicts == [ItemVerdict(DS_NATIVE, True, "revoked")]
 
 
+CONNECTED = {"account_id": "uid-ann", "grant": {"state": "connected"}}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("config", "attached"),
+    [
+        ({}, False),
+        (CONNECTED, True),
+        # A fault its user can repair keeps the folder, and its warning.
+        ({"connect_failure": {"reason": "expired", "at": "2026-12-01"}}, True),
+        ({"grant": {"state": "revoked", "reason": "rejected_by_cloud"}}, True),
+    ],
+    ids=["never-connected", "connected", "failed", "revoked"],
+)
+async def test_a_cloud_nobody_connected_is_no_default(config, attached):
+    root = _user_root(scope="projects", projects=(PROJECT_A,))
+    root["config"] = config
+    root["project_default"] = True
+    for native_only in (False, True):
+        selected = await default_datasource_ids(
+            _db([root]),
+            OWNER,
+            [PROJECT_A],
+            "sandbox",
+            execution_kind="session",
+            native_only=native_only,
+        )
+        assert selected == ([DS_NATIVE] if attached else [])
+    # Its user may still attach it by hand.
+    assert await authorize_datasource_ids(
+        _db([root]), {"id": OWNER}, OWNER, [DS_NATIVE], [PROJECT_A], "sandbox"
+    ) == [DS_NATIVE]
+
+
 @pytest.mark.asyncio
 async def test_a_users_own_connector_defaults_only_for_its_user():
     # Even a project's chosen default (were it linked) never reaches another
     # user's work, and a key naming one user on another's row reaches nobody.
     root = _user_root(scope="projects", projects=(PROJECT_A,))
+    root["config"] = CONNECTED
     root["project_default"] = True
     db = _db([root])
     assert await default_datasource_ids(
@@ -447,6 +483,7 @@ async def test_a_users_own_connector_defaults_only_for_its_user():
         == []
     )
     mismatched = _user_root()
+    mismatched["config"] = CONNECTED
     mismatched["created_by"] = OTHER
     assert (
         await default_datasource_ids(

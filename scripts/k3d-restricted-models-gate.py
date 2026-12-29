@@ -456,7 +456,7 @@ class Gate:
             self.admin, "PUT", "/api/admin/providers/defaults/chat", {"model": x}
         )
         self.check(
-            "A12: Admin → Defaults refuses it",
+            "A12: Settings → Models → Defaults refuses it",
             status == 400 and "restricted" in json.dumps(body),
             status,
         )

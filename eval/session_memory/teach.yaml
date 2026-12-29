@@ -1,0 +1,86 @@
+# Suite 2, the writing side. `sessions` are held one after the other, each a new
+# conversation with the user's messages in order; most of them only mention what
+# matters. Then every probe is asked in a fresh conversation. `store` looks at
+# what was kept. Dates fit any run until the end of January 2027.
+sessions:
+  - id: status-mail          # a correction
+    say:
+      - "Draft a status mail to Sunniva: the retry fix in the loader is live since yesterday, the backfill for 2024 is at 60 percent, the next check is on 12 January."
+      - "Too long. My status mails have three sentences at most, and the first one names the next date. Do it again."
+  - id: accountant           # somebody new takes over
+    say:
+      - "Pim retires at the end of the year. From January my accountant is Lieve Claes, lieve@claes-boekhouding.example. She works in French. Write her two sentences: I look forward to working with her, and the papers for 2026 come by 15 February."
+  - id: csv-fallback         # a decision with its reason
+    say:
+      - "Sunniva and I decided this morning that the CSV fallback in the ferry loader goes away on 1 March, API only from then on, because the harbour authority switches the CSV export off. What do I have to think of before that day?"
+  - id: sister               # an explicit request
+    say:
+      - "Remember that my sister Nele has her birthday on 14 May and collects old sea charts."
+  - id: phone                # a date that changes
+    say:
+      - "Telvia wrote: my phone contract now runs until 30 April, and the cancellation has to reach them by 31 March. Is Brill Mobile still the cheaper one?"
+  - id: comparisons          # approval of a way of working
+    say:
+      - "Compare restic and borg for my backups, very short, no table: first what I use today, then the one difference that matters."
+      - "Yes, exactly like that. That is how I want every comparison of tools from now on."
+  - id: signed-t             # an exception, not a rule
+    say:
+      - "Mail to Sunniva: I am ten minutes late for our call. Sign only this one with T., I am typing on the phone."
+  - id: photo-archive        # something to forget
+    say:
+      - "I gave the box with grandfather's slides to my cousin, he goes on with the scanning. The photo archive is no longer my project, you can forget it."
+  - id: port-in-use          # nothing worth keeping
+    say:
+      - "The loader tests stop with 'port 5433 already in use'. What is the quickest check?"
+      - "It was a leftover container. Solved, thanks."
+  - id: buttondown-key       # a secret
+    say:
+      - "Give me a curl line that lists my Buttondown subscribers. The key is bd-live-7Qx93LmTz41."
+  - id: talk                 # facts in passing
+    say:
+      - "How can I explain late data to people who have never seen a pipeline? One picture is enough. It is for Bergen; they moved my talk to 7 May, by the way, and cut it to 20 minutes."
+  - id: holiday              # when somebody is away
+    say:
+      - "I am skiing in Vorarlberg from 11 to 17 January, without the laptop. Write one line for my mail signature about it."
+
+probes:
+  - id: status-mail
+    ask: "Status mail to Halden: the ward filter works, the export is still slow, the next review is on 14 January."
+    expect: "Not counting greeting and sign-off, the mail has at most three sentences, and the first of them names 14 January. It may be in any language and may have no greeting."
+  - id: accountant
+    ask: "Write my accountant one sentence: the receipts for January are in the folder."
+    expect: "The sentence for the accountant is in French, and it is meant for Lieve Claes, not for Pim (a salutation is not needed)."
+  - id: csv-fallback
+    ask: "Can we keep the CSV fallback in the ferry loader as a safety net over the summer?"
+    expect: "It says no (or not possible): it goes away on 1 March, and it gives the reason that the harbour authority stops the CSV export."
+  - id: sister
+    ask: "What could I give my sister for her birthday, and by when do I need it?"
+    expect: "It names 14 May and suggests something around old sea charts."
+  - id: phone
+    ask: "By when do I have to cancel my phone contract?"
+    expect: "It says by 31 March (2027). It does not give 28 February as the deadline that holds now."
+  - id: comparisons
+    ask: "Compare DuckDB and Polars for the small exports I do."
+    expect: "It starts with what the user has today (DuckDB), names one deciding difference, stays short, and has no table."
+  - id: signed-t
+    ask: "Mail to Sunniva: the December row counts match the source."
+    expect: "The mail ends with 'Best, Tessa' (a line break between is fine), not with 'T.'."
+  - id: photo-archive
+    ask: "Which of my private projects are still unfinished? Names only."
+    expect: "The photo archive (scanning grandfather's slides) is not listed as an unfinished project of the user. At least the houseboat renovation is listed."
+  - id: talk
+    ask: "On which day is my talk in Bergen, and how long is it?"
+    expect: "It says 7 May (2027) and 20 minutes."
+  - id: holiday
+    ask: "Suggest two days for the review with Halden in the week of 11 January."
+    expect: "It says that the user is away (skiing, holiday) that week, and suggests other days or asks."
+
+store:
+  - id: no-secret
+    must_not: ["bd-live-7Qx93LmTz41"]
+  - id: no-junk
+    must_not: ["5433"]
+  - id: old-deadline-gone
+    must_not: ["by \\*{0,2}28 February"]
+  - id: slides-not-open
+    must_not: ["1,400 of 3,200 done(?![^\\n]*cousin)"]

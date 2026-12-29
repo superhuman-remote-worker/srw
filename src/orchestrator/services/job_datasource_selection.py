@@ -345,7 +345,12 @@ async def resolve_authorized_job_datasources(
     rows = require_exact_datasource_resolution(selected, policy_revisions, resolved)
     if dependencies.connector_credentials is not None:
         await dependencies.connector_credentials(rows, authorized=selected)
-    return rows
+    from shared.datasource_policy import narrow_mail_access
+
+    override = job.get("config_override") or {}
+    if isinstance(override, str):
+        override = json.loads(override)
+    return narrow_mail_access(rows, override.get("mailboxes"))
 
 
 async def revalidate_job_datasource_ids(

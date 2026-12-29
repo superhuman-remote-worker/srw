@@ -123,7 +123,7 @@ class DescriptionManager:
             "",
         ]
 
-        # Category order (matches src/tools/ packages)
+        # These first, then every other category alphabetically.
         category_order = [
             "workspace",
             "core",
@@ -139,6 +139,7 @@ class DescriptionManager:
             "communication",
             "other",
         ]
+        category_order += sorted(set(categories) - set(category_order))
 
         for category in category_order:
             if category not in categories:
@@ -342,14 +343,26 @@ def apply_job_complete_description(
     like the phase prefixes; returns copies, every other tool unchanged, and
     the full list unchanged for every other job.
     """
-    from agent.tools.core.job import job_complete_description
+    from agent.tools.core.job import OUTCOMES_METADATA_KEY, job_complete_description
 
-    description = job_complete_description(list(loaded_tool_names))
-    if description is None:
+    names = list(loaded_tool_names)
+    if job_complete_description(names) is None:
         return list(tools)
     manager = _get_manager()
+
+    def _outcomes(tool: Any) -> tuple:
+        # The tool built for an expert with declared outcomes names them in
+        # its metadata; its replacement text keeps the argument's line.
+        metadata = getattr(tool, "metadata", None)
+        declared = (
+            metadata.get(OUTCOMES_METADATA_KEY) if isinstance(metadata, dict) else None
+        )
+        return tuple(declared) if isinstance(declared, (list, tuple)) else ()
+
     return [
-        manager._copy_with_description(tool, description)
+        manager._copy_with_description(
+            tool, job_complete_description(names, _outcomes(tool))
+        )
         if getattr(tool, "name", "") == "job_complete"
         else tool
         for tool in tools

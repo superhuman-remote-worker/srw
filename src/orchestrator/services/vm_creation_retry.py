@@ -14,6 +14,7 @@ from orchestrator.services.vm_creation_transport import (
     replay_vm_creation,
     resolve_vm_creation_configuration,
 )
+from shared.vm_disk_unusable import DISK_UNUSABLE
 
 logger = logging.getLogger(__name__)
 
@@ -101,7 +102,9 @@ class VMCreationRetryService:
                             request_id=str(claim["request_id"]),
                             claim_token=str(claim["claim_token"]),
                             expected_revision=claim["revision"],
-                            observation={
+                            observation={"outcome": "blocked", "reason": DISK_UNUSABLE}
+                            if admission["action"] == DISK_UNUSABLE
+                            else {
                                 "outcome": "capacity_wait",
                                 "source": "resource_admission",
                                 "reason": (

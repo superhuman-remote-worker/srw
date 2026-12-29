@@ -45,6 +45,17 @@ connector does not mean that every note is searchable yet.
 OKF connectors also work with shell-less session tiers because agents query
 the central index instead of cloning the Git repository.
 
+## Note types
+
+Search results and the type filter use a note's `type:` front matter (`issue`,
+`feature`, `plan`, `decision`, and so on). Without a valid one, a note takes its
+type from its tags, then from its folder: `issues/` gives `issue`, `research/`
+gives `report`. Everything else is a `learning`. Such a type is marked
+`derived`. It is only for finding and reading notes, also in a project's own
+knowledge base: a derived issue, feature or idea is not in the project's
+backlog, and a derived plan never expires. To make a note a backlog ticket,
+write `type: issue`, `type: feature` or `type: idea` into its front matter.
+
 ## Readiness and refresh
 
 Cockpit shows **Pending**, **Indexing**, **Ready**, **Partial**, or **Failed**

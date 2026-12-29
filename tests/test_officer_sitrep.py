@@ -219,6 +219,41 @@ class TestSitrepBuild:
         assert "held:" not in line_b
 
     @pytest.mark.asyncio
+    async def test_a_job_held_for_its_workspace_says_why(self):
+        """It waits for a person; nothing wakes the officer for it."""
+        prior = {
+            "watermark": datetime.now(timezone.utc).isoformat(),
+            "fingerprints": {
+                JOB_A: {"status": "processing", "steps": 12},
+                JOB_B: {"status": "processing", "steps": 4},
+            },
+        }
+        jobs = [
+            {
+                "id": JOB_A,
+                "status": "paused",
+                "description": "probe the stack",
+                "error_message": "workspace transport lost; interrupted command "
+                "outcome is unknown; explicit Resume required.",
+            },
+            # A person's pause writes no text.
+            {"id": JOB_B, "status": "paused", "description": "plain"},
+        ]
+        text, _patch = await sitrep.build_wake_message(
+            _fake_db(jobs=jobs),
+            _officer_thread(prior_sitrep=prior),
+            [TIMER_ROW],
+            audit_reader=_audit(),
+            usage_ledger=None,
+        )
+        line_a = next(ln for ln in text.splitlines() if JOB_A[:8] in ln)
+        line_b = next(ln for ln in text.splitlines() if JOB_B[:8] in ln)
+        assert "processing → paused" in line_a
+        assert "error: workspace transport lost" in line_a
+        assert "explicit Resume required" in line_a
+        assert "error:" not in line_b
+
+    @pytest.mark.asyncio
     async def test_jobs_failure_preserves_baseline_and_degrades(self):
         prior = {
             "watermark": datetime.now(timezone.utc).isoformat(),

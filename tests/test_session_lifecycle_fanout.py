@@ -118,6 +118,51 @@ async def test_two_replicas_deliver_one_generation_hint_only_to_its_owner(monkey
 
 
 @pytest.mark.asyncio
+async def test_a_staged_cloud_change_reaches_its_owner_on_the_other_replica(
+    monkeypatch,
+):
+    from orchestrator.services import cloud_stage_authority
+    from orchestrator.services import notification_feed as module
+
+    bus = _Bus()
+    first, second = NotificationFeedService(), NotificationFeedService()
+    starts = await asyncio.gather(_started(first, _DB(bus)), _started(second, _DB(bus)))
+    owner, stranger, thread, generation, mount = (str(uuid4()) for _ in range(5))
+    local = first.subscribe_sse(owner)
+    remote = second.subscribe_sse(owner)
+    wrong_owner = second.subscribe_sse(stranger)
+    event = {
+        "thread_id": thread,
+        "session_runtime_generation": generation,
+        "staged_epoch": 3,
+        "file_count": 1,
+        "counts": {"added": 1, "modified": 0, "deleted": 0},
+        "mount_id": mount,
+    }
+    try:
+        monkeypatch.setattr(module, "notification_feed", first)
+        cloud_stage_authority._broadcast_cloud_stage_result(
+            {"event": event, "publication": {"user_id": owner}}
+        )
+        assert await asyncio.wait_for(local.get(), 1) == {
+            "type": "cloud.diff_staged",
+            **event,
+        }
+        # The Cockpit re-reads the summary, so the hint carries ids only.
+        assert await asyncio.wait_for(remote.get(), 1) == {
+            "type": "cloud.diff_staged",
+            "thread_id": thread,
+            "session_runtime_generation": generation,
+            "staged_epoch": 3,
+            "mount_id": mount,
+        }
+        assert local.empty()
+        assert wrong_owner.empty()
+    finally:
+        await _stopped(*starts)
+
+
+@pytest.mark.asyncio
 async def test_lost_listener_closes_sse_and_reconnected_replica_gets_next_hint(
     monkeypatch,
 ):
@@ -253,6 +298,34 @@ async def test_malformed_wire_payload_is_ignored_without_interrupting_next_hint(
     assert stream.empty()
     feed._receive_lifecycle_wire(json.dumps(valid))
     assert (await asyncio.wait_for(stream.get(), 1))["state"] == "ready"
+
+
+@pytest.mark.asyncio
+async def test_malformed_staged_change_hint_is_ignored():
+    feed = NotificationFeedService()
+    owner = str(uuid4())
+    stream = feed.subscribe_sse(owner)
+    valid = {
+        "v": 1,
+        "origin": str(uuid4()),
+        "kind": "cloud_diff_staged",
+        "user_id": owner,
+        "thread_id": str(uuid4()),
+        "session_runtime_generation": str(uuid4()),
+        "staged_epoch": 2,
+        "mount_id": str(uuid4()),
+    }
+    for malformed in (
+        {**valid, "thread_id": "not-a-uuid"},
+        {**valid, "session_runtime_generation": None},
+        {**valid, "staged_epoch": "2"},
+        {**valid, "staged_epoch": True},
+        {**valid, "mount_id": {}},
+    ):
+        feed._receive_lifecycle_wire(json.dumps(malformed))
+    assert stream.empty()
+    feed._receive_lifecycle_wire(json.dumps(valid))
+    assert (await asyncio.wait_for(stream.get(), 1))["staged_epoch"] == 2
 
 
 @pytest.mark.asyncio

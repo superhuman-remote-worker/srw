@@ -177,3 +177,29 @@ async def test_context_rows_count_toward_the_turn_count_fallback(db):
 
     assert snapshot is not None
     assert snapshot["turn_count"] == 2
+
+
+@pytest.mark.asyncio
+async def test_elapsed_anchor_uses_opening_only_and_survives_reload(db):
+    tid = await _thread_with_journal(
+        db, [("turn.started", {"turn_id": 1}), _started("slow", "wait")]
+    )
+    async with db.acquire() as conn:
+        opening = await conn.fetchval(
+            "UPDATE thread_events SET created_at = now() - interval '215 seconds' "
+            "WHERE thread_id=$1 AND seq=1 RETURNING created_at",
+            tid,
+        )
+    for _ in range(2):
+        state = await build_session_state_snapshot(db, str(tid))
+        assert state["turn_started_at"] == opening.isoformat()
+        assert state["server_time"] > state["turn_started_at"]
+    async with db.acquire() as conn:
+        await conn.execute(
+            "INSERT INTO thread_events (thread_id, epoch, seq, kind, payload) "
+            "VALUES ($1, 0, 3, 'turn.completed', $2::jsonb)",
+            tid,
+            json.dumps({"turn_id": 1}),
+        )
+    state = await build_session_state_snapshot(db, str(tid))
+    assert state["turn_started_at"] is None

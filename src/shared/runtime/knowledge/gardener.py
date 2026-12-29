@@ -15,33 +15,17 @@ import re
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
 
-import yaml
+from shared.runtime.knowledge.note_header import as_list, parse_note
+from shared.runtime.knowledge.note_links import (
+    Named,
+    Names,
+    body_links,
+    external_urls,
+    link_targets,
+)
 
-# Leading '---' line, YAML, closing '---' line, then the body (mirrors
-# src/core/skill_format.py — the established frontmatter-parse convention).
-_FRONTMATTER_RE = re.compile(r"^---\n(.*?)\n---\n?(.*)$", re.DOTALL)
 # OKF/slug id shape — lowercase, digits, hyphens; the shape kb_write generates.
 _ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
-# Standard markdown link: [text](target). Images ![...] are excluded by the
-# negative lookbehind.
-# Stop at the next opener, except for one bracketed IPv6 authority. Both this
-# scanner and the wikilink scanner run on every body; either can otherwise
-# reintroduce quadratic work on the same repeated "[[" input.
-_MD_LINK_RE = re.compile(
-    r"(?<!\!)\[[^\[\]]*\]\(("
-    r"https?://(?:[^/@\s\[\]()]+@)?\[[^\[\]\s()]+\][^)\[]*"
-    r"|[^)\[]+)\)",
-    re.IGNORECASE,
-)
-# Obsidian wikilink: [[target]], [[target|alias]], [[target#anchor]]. The
-# negative lookbehind drops ![[...]] embeds (images/transclusions), mirroring
-# the markdown rule above. This vault is an Obsidian vault — wikilinks are the
-# dominant link syntax, so a parser that only knew _MD_LINK_RE saw a small
-# fraction of the real graph.
-# "[" is excluded from the target as well as "]": a body full of unclosed "[["
-# openers otherwise made every one of them rescan the rest of the text for a
-# closing "]]", which is quadratic. No wikilink target contains a bracket.
-_WIKILINK_RE = re.compile(r"(?<!\!)\[\[([^\]\[]+)\]\]")
 # ATX heading anywhere in the body.
 _HEADING_RE = re.compile(r"^#{1,6}\s", re.MULTILINE)
 
@@ -68,17 +52,9 @@ def parse_note_md(text: str) -> Tuple[Optional[Dict[str, Any]], str]:
     Returns ``(None, text)`` when there is no frontmatter block. Raises
     ``ValueError`` when a frontmatter block is present but is not valid YAML or
     does not parse to a mapping (callers that lint turn this into a finding).
+    Values follow YAML 1.2: a date or ``18:30`` is text (``note_header``).
     """
-    m = _FRONTMATTER_RE.match(text)
-    if not m:
-        return None, text
-    try:
-        fm = yaml.safe_load(m.group(1))
-    except yaml.YAMLError as e:
-        raise ValueError(f"invalid frontmatter YAML: {e}") from e
-    if not isinstance(fm, dict):
-        raise ValueError("frontmatter must be a mapping")
-    return fm, m.group(2)
+    return parse_note(text)
 
 
 @dataclass
@@ -137,67 +113,29 @@ def is_reserved(path: str) -> bool:
     return _basename(path) in _RESERVED
 
 
-def _wikilink_target(raw: str) -> Optional[str]:
-    """Slug for one ``[[...]]`` inner text, or None if it names nothing.
-
-    Handles the three Obsidian decorations: ``|alias`` display text,
-    ``#anchor`` section refs, and folder-qualified paths. Unlike markdown
-    links, wikilinks conventionally omit the ``.md`` extension, so no suffix
-    is required — ``_basename`` still strips one when present.
-    """
-    target = raw.split("|", 1)[0].split("#", 1)[0].strip()
-    if not target or "://" in target:
-        return None
-    return _basename(target)
-
-
 def _internal_link_targets(body: str) -> List[str]:
-    """Resolvable-or-not internal note slugs referenced by body links.
-
-    Two syntaxes count: ``[...](something.md)`` markdown links and ``[[target]]``
-    Obsidian wikilinks (including ``[[target|alias]]`` and ``[[target#anchor]]``).
-    External URLs, mailto, bare anchors and ``![[embeds]]`` are ignored. Returns
-    target slugs (basename minus ``.md``), markdown links first.
-    """
-    targets: List[str] = []
-    for raw in _MD_LINK_RE.findall(body):
-        target = raw.strip()
-        if "://" in target or target.startswith(("#", "mailto:")):
-            continue
-        # Drop any in-file anchor (foo.md#section).
-        target = target.split("#", 1)[0]
-        if target.endswith(".md"):
-            targets.append(_basename(target))
-    for raw in _WIKILINK_RE.findall(body):
-        target = _wikilink_target(raw)
-        if target:
-            targets.append(target)
-    return targets
+    """Slugs for the agent's reconstruction of a note, Markdown first."""
+    links = body_links(body)
+    return [
+        link.slug
+        for markdown in (True, False)
+        for link in links
+        if link.markdown == markdown and link.looks_like_note
+    ]
 
 
 def frontmatter_link_targets(fm: Optional[Dict[str, Any]]) -> List[str]:
-    """Note slugs declared in a note's ``related:`` frontmatter.
-
-    ``related:`` is a relationship declaration, so it is part of the link graph
-    even though it lives outside the body — and in an Obsidian vault it carries
-    a large share of the edges. Accepts a list or a bare scalar, and the same
-    ``[[...]]`` decorations as body wikilinks; bare slugs pass through.
-    """
-    if not fm:
-        return []
-    raw_related = fm.get("related")
-    if raw_related is None:
-        return []
-    items = raw_related if isinstance(raw_related, list) else [raw_related]
-    targets: List[str] = []
-    for item in items:
-        if not isinstance(item, str):
-            continue
-        inner = item.strip()
-        m = _WIKILINK_RE.search(inner)
-        target = _wikilink_target(m.group(1) if m else inner)
-        if target:
-            targets.append(target)
+    """Accept bare names as well as links in the related field."""
+    targets = []
+    for item in as_list((fm or {}).get("related")):
+        if isinstance(item, list) and len(item) == 1:
+            item = item[0]
+        if isinstance(item, str):
+            targets.extend(
+                link.slug
+                for link in body_links(item, related=True)
+                if link.looks_like_note
+            )
     return targets
 
 
@@ -209,10 +147,9 @@ def lint_kb(notes: List[Dict[str, str]]) -> LintReport:
     embedding-backed near-duplicate rule and the network dead-external-URL
     sweep are deferred to PR2 (they need `find_similar` / network access).
 
-    A note's links are its body links and the targets in its ``related:``
-    front matter, the same links the indexer stores; they count for dead
-    links and orphans alike. ``index.md`` / ``log.md`` contribute body links
-    only.
+    Header and body links both count for dead links and orphans. The reserved
+    files contribute body links only. Code can name real notes, but when nothing
+    matches we treat the link as an example.
     """
     report = LintReport()
 
@@ -220,6 +157,7 @@ def lint_kb(notes: List[Dict[str, str]]) -> LintReport:
     parsed: List[Dict[str, Any]] = []
     id_to_paths: Dict[str, List[str]] = {}
     known_slugs: set[str] = set()
+    named = []
 
     for note in notes:
         path = note["path"]
@@ -237,19 +175,9 @@ def lint_kb(notes: List[Dict[str, str]]) -> LintReport:
         if note_id:
             id_to_paths.setdefault(str(note_id), []).append(path)
             known_slugs.add(str(note_id))
-        out_links = _internal_link_targets(body)
-        # `related:` targets the body does not already name, so one target is
-        # reported once per note. Empty when the front matter is missing or
-        # does not parse; reserved files keep body links only.
-        related_links = (
-            []
-            if reserved
-            else [
-                t
-                for t in dict.fromkeys(frontmatter_link_targets(fm))
-                if t not in out_links
-            ]
-        )
+        aliases = tuple(str(a) for a in as_list((fm or {}).get("aliases")))
+        named.append(Named(path, str(note_id or slug), aliases))
+        links = body_links(body) if reserved else link_targets(note["text"])
         parsed.append(
             {
                 "path": path,
@@ -259,32 +187,34 @@ def lint_kb(notes: List[Dict[str, str]]) -> LintReport:
                 "body": body,
                 "parse_error": parse_error,
                 "id": note_id,
-                "out_links": out_links,
-                "related_links": related_links,
+                "links": [link for link in links if link.inside(path)],
             }
         )
 
-    # Inbound-link index (resolvable links only) for orphan detection.
-    inbound: Dict[str, int] = {}
+    names = Names((n.path for n in named), named)
+    inbound = set()
     for p in parsed:
-        for target in p["out_links"] + p["related_links"]:
-            if target in known_slugs:
-                inbound[target] = inbound.get(target, 0) + 1
+        p["out"] = False
+        p["dead"] = []
+        for link in p["links"]:
+            target = names.path_of(link.ref, at=p["path"], markdown=link.markdown)
+            if target:
+                inbound.add(target)
+                p["out"] = True
+            elif not link.code and link.looks_like_note:
+                p["dead"].append(link)
 
-    # Second pass: per-note rules.
     for p in parsed:
         path, fm, reserved = p["path"], p["fm"], p["reserved"]
-
-        # Dead links apply to every file (a stale index is a real signal).
-        for target in p["out_links"]:
-            if target not in known_slugs:
-                report.findings.append(
-                    Finding(
-                        "dead-link", ERROR, path, f"link target '{target}' not found"
-                    )
-                )
-        for target in p["related_links"]:
-            if target not in known_slugs:
+        # A description derived from the body can repeat its links.
+        prose = dict.fromkeys(link.slug for link in p["dead"] if not link.related)
+        related = dict.fromkeys(link.slug for link in p["dead"] if link.related)
+        for target in prose:
+            report.findings.append(
+                Finding("dead-link", ERROR, path, f"link target '{target}' not found")
+            )
+        for target in related:
+            if target not in prose:
                 report.findings.append(
                     Finding(
                         "dead-link",
@@ -373,17 +303,12 @@ def lint_kb(notes: List[Dict[str, str]]) -> LintReport:
         # Orphan: no resolvable outbound and no inbound links. Navigational
         # notes (index/moc) are never orphans.
         note_type = str(fm.get("type", "")).lower()
-        if note_type not in _INDEX_TYPES:
-            has_out = any(t in known_slugs for t in p["out_links"] + p["related_links"])
-            has_in = inbound.get(p["slug"], 0) > 0 or (
-                note_id and inbound.get(str(note_id), 0) > 0
-            )
-            if not has_out and not has_in:
-                report.findings.append(
-                    Finding(
-                        "orphan", WARNING, path, "note has no inbound or outbound links"
-                    )
+        if note_type not in _INDEX_TYPES and not p["out"] and path not in inbound:
+            report.findings.append(
+                Finding(
+                    "orphan", WARNING, path, "note has no inbound or outbound links"
                 )
+            )
 
     # Slug-forked twins (global): a hash-suffixed sibling next to its base
     # slug, both active — the bare-agent collision signature (§11.1 item 1;
@@ -445,12 +370,10 @@ def external_url_map(notes: List[Dict[str, str]]) -> Dict[str, List[str]]:
             _, body = parse_note_md(note["text"])
         except ValueError:
             body = note["text"]
-        for raw in _MD_LINK_RE.findall(body):
-            target = raw.strip()
-            if target.startswith(("http://", "https://")):
-                paths = url_map.setdefault(target, [])
-                if path not in paths:
-                    paths.append(path)
+        for target in external_urls(body):
+            paths = url_map.setdefault(target, [])
+            if path not in paths:
+                paths.append(path)
     return {url: sorted(paths) for url, paths in url_map.items()}
 
 

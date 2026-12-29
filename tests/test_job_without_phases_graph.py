@@ -26,7 +26,7 @@ from datetime import datetime, timezone
 
 import pytest
 
-from agent.tools.core.job import _final_phase_data, _missing_deliverable_refused
+from agent.tools.core.job import _final_phase_data, _deliverable_problem_refused
 from shared.runtime.services.guardrails import format_nudge
 from tests._job_without_phases_harness import (
     PHASE_SKILL,
@@ -45,10 +45,10 @@ from tests._job_without_phases_harness import (
 @pytest.fixture(autouse=True)
 def _clean_process_caches():
     _final_phase_data.clear()
-    _missing_deliverable_refused.clear()
+    _deliverable_problem_refused.clear()
     yield
     _final_phase_data.clear()
-    _missing_deliverable_refused.clear()
+    _deliverable_problem_refused.clear()
 
 
 def _assert_ended_out_of_phase_zero(out) -> None:
@@ -66,6 +66,50 @@ def _assert_no_phase_words(requests) -> None:
         text = request_text(request)
         for word in PHASE_WORDS:
             assert word not in text, f"request {number} names {word!r}"
+
+
+class TestDeclaredOutcome:
+    """An expert that declares outcomes: the value the model gives to
+    ``job_complete`` is in the freeze the agent reports, under both ends."""
+
+    OUTCOMES = {"completion": {"outcomes": ["wake", "no_wake"]}}
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("autonomy", ["full", "review"])
+    async def test_the_outcome_reaches_the_reported_freeze(self, tmp_path, autonomy):
+        job = build_job(
+            tmp_path,
+            [job_complete_call(outcome="no_wake")],
+            autonomy=autonomy,
+            tool_config=self.OUTCOMES,
+        )
+
+        out = await job.start()
+
+        assert len(job.requests) == 1
+        _assert_ended_out_of_phase_zero(out)
+        assert out["freeze_data"]["outcome"] == "no_wake"
+        assert out["completion_report_payload"]["freeze_data"]["outcome"] == "no_wake"
+
+    @pytest.mark.asyncio
+    async def test_the_bound_tool_asks_for_the_outcome(self, tmp_path):
+        job = build_job(
+            tmp_path,
+            [job_complete_call(outcome="wake")],
+            tool_config=self.OUTCOMES,
+        )
+        (tool,) = [t for t in job.tools if t.name == "job_complete"]
+        schema = tool.tool_call_schema.model_json_schema()
+        assert schema["properties"]["outcome"]["enum"] == ["wake", "no_wake"]
+        assert "outcome" in schema["required"]
+
+    @pytest.mark.asyncio
+    async def test_a_job_without_a_declaration_reports_no_outcome(self, tmp_path):
+        job = build_job(tmp_path, [job_complete_call()], autonomy="full")
+
+        out = await job.start()
+
+        assert "outcome" not in out["freeze_data"]
 
 
 class TestEndsOnOneJobComplete:
@@ -114,13 +158,8 @@ class TestEndsOnOneJobComplete:
         assert len(job.requests) == 2
         _assert_ended_out_of_phase_zero(out)
         assert job.workspace.read_file("hello.txt").startswith("Hello")
-        # A short file does not refuse a job without todo_complete: the
-        # warning travels with the completion instead.
-        completion = out["freeze_data"]
-        size = len(job.workspace.read_file("hello.txt"))
-        assert completion["deliverable_warnings"] == [
-            f"Deliverable 'hello.txt' appears empty or trivial ({size} bytes)"
-        ]
+        # A one-line file is a result like any other.
+        assert "deliverable_warnings" not in out["freeze_data"]
 
 
 class TestRequestTexts:
