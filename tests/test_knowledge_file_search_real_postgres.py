@@ -126,7 +126,9 @@ async def test_large_base(api):
             times.append(1000 * (time.perf_counter() - start))
             assert result["files"][0]["path"] == f"knowledge/pics/garden-{first}.jpg"
         print(mode, query, "ms", [round(t, 1) for t in times])
-        assert statistics.median(times) < 100
+        # About 40 ms, 110 ms on a slow CI runner. A plan that compares every
+        # file with every link takes many seconds.
+        assert statistics.median(times) < 500
 
     # Searches also have to work right after the first sweep, before ANALYZE.
     await measure("words", "garden yellow roses", 42)

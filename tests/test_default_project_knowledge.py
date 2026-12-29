@@ -756,7 +756,8 @@ class TestBackfillLoop:
             await asyncio.sleep(0.05)
             passes.assert_not_awaited()  # not without leadership
             leader_election.is_leader.set()
-            await asyncio.sleep(0.25)
+            await _until(lambda: passes.await_count)
+            await asyncio.sleep(0.1)
             assert passes.await_count == 1
         finally:
             failure = await asyncio.wait_for(

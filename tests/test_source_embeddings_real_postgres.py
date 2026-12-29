@@ -235,6 +235,9 @@ async def test_the_end_stops_what_is_not_done_and_the_backfill_finds_it(
     child._source_registry = {}
     ids = [await _register(context, f"https://a.example/{n}") for n in range(3)]
     ids += [await _register(child, f"https://b.example/{n}") for n in range(3)]
+    async with asyncio.timeout(10):
+        while service.calls < MAX_PARALLEL:
+            await asyncio.sleep(0.005)
     await asyncio.sleep(0.05)
     assert service.calls == MAX_PARALLEL
 
