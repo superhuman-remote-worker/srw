@@ -187,6 +187,31 @@ async def test_pending_filters_and_model_change(api, model):
     assert not found["files"] and found["pending_files"] == 6
 
 
+async def test_a_loose_name_does_not_beat_what_a_picture_shows(api, model):
+    server, pictures = model
+    api.forge.push(
+        REPO,
+        {
+            "knowledge/1.jpg": square("blue"),
+            "knowledge/2.jpg": square("red"),
+            "knowledge/lake report.pdf": b"paper",
+            "knowledge/trip.md": "# Trip\n\n![Picture](2.jpg)\n",
+        },
+    )
+    await api.sweep()
+    for colour in ("blue", "red"):
+        await store(api, pictures, square(colour))
+    query = "Which picture shows the blue lake at noon?"
+    found = paths(await api.search(query=query, kind="file"))
+    assert found.index("1.jpg") < found.index("2.jpg")
+    # A PDF has nothing but its name.
+    assert "lake report.pdf" in found
+    assert "lake report.pdf" not in paths(await api.search(query=query))
+    # Without the model's answer one word is better than nothing.
+    server.failure = "500"
+    assert "2.jpg" in paths(await api.search(query=query, kind="file"))
+
+
 async def test_threshold_ranks_and_agent_marker(api, model):
     _, pictures = model
     api.forge.push(

@@ -689,6 +689,9 @@ async def search_file_index(
                 wanted,
                 regex=mode == "regex",
                 files_only=files_only,
+                pictures_seen=mode == "hybrid"
+                and picture is not None
+                and not isinstance(picture.result, Exception),
                 limit=depth,
             )
     except asyncpg.UndefinedTableError:

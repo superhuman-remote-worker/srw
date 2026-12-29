@@ -27,7 +27,7 @@ def recipe_for_model(model: str) -> str:
 def min_score_for_model(model: str) -> float | None:
     name = model.lower()
     if "embeddinggemma-2" in name:
-        return 0.66
+        return 0.65
     if "qwen3-vl-embedding-2b" in name:
         return 0.36
     return None

@@ -584,11 +584,13 @@ async def search_lines(
 # Files
 # =============================================================================
 
+_PICTURE = r"\.(jpe?g|png|gif|webp)$"
+
 # UNION counts a word only once per file, however many labels repeat it.
 # Count frequencies only in the bases the caller can read. Here array_position
 # lets PostgreSQL use the word indexes even just after a large import, when an
 # index scan by kb_id alone would stem every name and label again.
-_FILE_WORDS = """
+_FILE_WORDS = rf"""
     WITH question AS MATERIALIZED (
         SELECT ix, knowledge_file_terms(word) AS terms
         FROM unnest($2::text[]) WITH ORDINALITY AS q(word, ix)
@@ -609,7 +611,8 @@ _FILE_WORDS = """
         SELECT kb_id, path COLLATE "default", count(*) AS matched,
                sum(1::float8 / frequency) AS rarity
         FROM frequencies GROUP BY kb_id, path
-        HAVING $7::boolean OR count(*) * 2 >= (SELECT count(*) FROM question)
+        HAVING count(*) * 2 >= (SELECT count(*) FROM question)
+            OR ($7::boolean AND NOT ($8::boolean AND path ~* '{_PICTURE}'))
     )
 """
 
@@ -630,9 +633,15 @@ async def find_files(
     *,
     regex: bool = False,
     files_only: bool = False,
+    pictures_seen: bool = False,
     limit: int = 5,
 ) -> list:
-    """Rank by question words or match one literal or pattern below the root."""
+    """Rank by question words or match one literal or pattern below the root.
+
+    A file needs half of the question's words. If only files are wanted, one is
+    enough, except for pictures when their content is compared too: a label
+    like "picture" would beat the picture that shows what is asked for.
+    """
     words = isinstance(query, list)
     params = [
         list(kb_ids),
@@ -643,7 +652,7 @@ async def find_files(
         wanted.modified_before,
     ]
     if words:
-        params.append(files_only)
+        params += [files_only, pictures_seen]
         source = "JOIN ranked USING (kb_id, path)"
         order = "matched DESC, rarity DESC,"
         condition = ""
@@ -688,7 +697,7 @@ _PICTURES = rf"""
           ON v.kb_id = f.kb_id AND v.blob_sha = f.blob_sha
          AND v.kb_id = ANY($1::uuid[]) AND v.part = 0 AND v.stamp = $2
         WHERE {_FILE_FILTER}
-          AND f.path ~* '\.(jpe?g|png|gif|webp)$'
+          AND f.path ~* '{_PICTURE}'
     )
     SELECT *, count(distance) OVER () AS compared,
            count(*) FILTER (WHERE pending) OVER () AS pending_files

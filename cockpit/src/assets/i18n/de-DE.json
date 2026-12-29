@@ -2651,6 +2651,7 @@
     "search": "Suchen",
     "searchHint": "Notizen und Dateien durchsuchen",
     "searchFiles": "Dateien nach Name oder Beschriftung suchen",
+    "onlyFiles": "Nur Bilder und Dateien durchsuchen",
     "searching": "Suche läuft…",
     "results": "Treffer",
     "noResults": "Keine Treffer gefunden.",

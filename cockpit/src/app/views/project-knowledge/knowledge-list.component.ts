@@ -169,6 +169,16 @@ import {KnowledgeFileResultsComponent} from './knowledge-file-results.component'
           <app-knowledge-file-results [project]="base().id" [hits]="files()" [expanded]="expansion() === 'done'" />
         </section>
       }
+      @if (canLookCloser) {
+        <div class="row">
+          <app-button size="sm" variant="secondary" [disabled]="expansion() === 'busy'" (clicked)="showAll()">
+            {{ (expansion() === 'busy' ? 'knowledge.searching' : 'knowledge.onlyFiles') | transloco }}
+          </app-button>
+          @if (expansion() === 'error' && !files().length) {
+            <span class="error" role="alert">{{ 'knowledge.failed' | transloco }}</span>
+          }
+        </div>
+      }
       <div class="stack cards">
         @if (files().length && notes().length) { <h3>{{ 'knowledge.notes' | transloco }} ({{ notes().length }})</h3> }
         @for (note of notes(); track note.id) {
@@ -236,6 +246,15 @@ export class KnowledgeListComponent implements OnChanges {
   private searchTerm = '';
 
   get searching() { return !!this.searchTerm; }
+
+  /** An ordinary search leaves out pictures that fit only roughly. */
+  get canLookCloser() {
+    const index = this.base().index.files;
+    const {type, tag, status} = this.filters;
+    return this.searching && !this.busy() && !this.error() && this.expansion() !== 'done'
+      && this.files().length < 5 && index?.embedding === 'on' && !!index.pictures
+      && !type && !tag && (!status || status === 'active');
+  }
 
   changeSort(sort: string | null) {
     if (this.searching) this.hitSort.set(sort || 'relevance');

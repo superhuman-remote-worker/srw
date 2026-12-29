@@ -148,6 +148,29 @@ describe('Knowledge files', () => {
     expect(host.textContent).toContain(en.knowledge.failed);
   });
 
+  it('offers a search of only pictures and files when few or none match', () => {
+    const {component, run, render, host} = list();
+    const button = () => [...host.querySelectorAll('button')].find(b => b.textContent?.includes(en.knowledge.onlyFiles));
+    run('tea').flush({hits: [], files: []});
+    render();
+    expect(button()).toBeUndefined();
+    Object.assign(component, {base: signal({...component.base(), index: {skipped: [], files: {pictures: 7, embedding: 'on'}}})});
+    component.filters = {type: 'plan'};
+    run('tea').flush({hits: [], files: []});
+    render();
+    expect(button()).toBeUndefined();
+    component.filters = {};
+    run('tea').flush({hits: [], files: []});
+    render();
+    button()!.click();
+    const request = http.expectOne(search);
+    expect(request.request.body.kind).toEqual(['file']);
+    request.flush({hits: [], files: pictures});
+    render();
+    expect(host.querySelectorAll('.tile')).toHaveLength(7);
+    expect(button()).toBeUndefined();
+  });
+
   it('expands a full batch with the submitted filters, retaining notes on failure and cancelling on a new search', () => {
     const {component, run, render, host} = list();
     component.filters = {status: 'active'};

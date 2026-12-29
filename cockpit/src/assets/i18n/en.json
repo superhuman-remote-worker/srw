@@ -2651,6 +2651,7 @@
     "search": "Search",
     "searchHint": "Search notes and files",
     "searchFiles": "Search files by name or label",
+    "onlyFiles": "Search only pictures and files",
     "searching": "Searching…",
     "results": "Results",
     "noResults": "No matches found.",

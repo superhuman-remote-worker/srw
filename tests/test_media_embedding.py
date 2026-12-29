@@ -105,7 +105,7 @@ def test_role_and_score_defaults():
         and MEDIA in PIN_ONLY_CAPABILITIES
         and MEDIA in PIN_ONLY_KINDS
     )
-    assert min_score_for_model("org/EmbeddingGemma-2") == 0.66
+    assert min_score_for_model("org/EmbeddingGemma-2") == 0.65
     assert min_score_for_model("Qwen/Qwen3-VL-Embedding-2B") == 0.36
     assert min_score_for_model("qwen3-embedding-8b") is None
     assert embedding_row_problem({"api": "messages"}, [MEDIA])
@@ -201,7 +201,7 @@ def test_picture_identity_tracks_the_vector_space_but_ignores_keys_and_scores():
 
     original = service()
     rotated = service(api_key="different", picture_settings={"min_score": 0.1})
-    assert original.min_score == 0.66 and rotated.min_score == 0.1
+    assert original.min_score == 0.65 and rotated.min_score == 0.1
     assert original.same_model(rotated)
     assert kb.picture_stamp(original) == kb.picture_stamp(rotated)
     for changed in (
