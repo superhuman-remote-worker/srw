@@ -2592,8 +2592,14 @@ class TestCapturedVmTeardown:
         parent_cleanup,
         expected_stop,
     ):
+        from orchestrator.services import job_vm_final_save
         from orchestrator.services.vm_provisioner import VMTeardownResult
 
+        monkeypatch.setattr(
+            job_vm_final_save,
+            "nothing_is_lost_without_the_guest",
+            AsyncMock(return_value=False),
+        )
         monkeypatch.setenv("VM_MODE", "same-cluster")
         identity = self._identity()
         present = self._probe(

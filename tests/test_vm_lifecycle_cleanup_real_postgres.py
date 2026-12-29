@@ -1444,7 +1444,10 @@ async def test_a_stop_that_holds_the_launcher_is_left_to_finish(db, monkeypatch)
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("marked", [False, True])
-async def test_only_a_person_purges_a_running_vm_from_outside(db, monkeypatch, marked):
+async def test_a_purge_that_names_no_clean_up_does_not_stop_a_running_vm(
+    db, monkeypatch, marked
+):
+    """A person's does, and the clean-up of a Job's end once nothing is lost."""
     owner, _route, identity, controller, _manager, reconciler = await _unreachable(
         db, monkeypatch
     )

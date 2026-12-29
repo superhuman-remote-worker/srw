@@ -52,12 +52,12 @@ from orchestrator.services.job_vm_final_save import (
     failed_whole_save,
     goes_with_a_found_disk,
     job_disk_decision,
-    job_vm_is_saved,
     save_is_there,
     save_job_vm,
     save_retry_at,
     save_tries,
     save_under_way,
+    take_back_impossible_keep,
     unsaved_reported,
     unsaved_was_reported,
     waiting_save_state,
@@ -469,18 +469,14 @@ class VMInstanceManager:
         and torn down, so there is nothing left to lose — treat as clean.
         Never reads ``last_activity`` (contaminated by context merges).
 
-        An ended Job is clean when its disk may go (``job_vm_final_save``). One
-        with nothing to save still goes the long way when it does not answer:
-        a purge needs a guest that stops, ``give_up`` does not.
+        An ended Job is clean when its disk may go (``job_vm_final_save``), also
+        when it does not answer: its guest gets some minutes to stop
+        (``nothing_is_lost_without_the_guest``).
         """
         if inst.metadata.get("vm_status") == "suspended":
             return False
         if self._is_ended_job(inst):
-            if inst.metadata.get("disk_decision") != "purge":
-                return True
-            return not inst.metadata.get("disk_saved") and not (
-                await self.is_reachable(inst)
-            )
+            return inst.metadata.get("disk_decision") != "purge"
         if inst.metadata.get("open_vm_delete"):
             return True
         thread_status = inst.metadata.get("thread_status")
@@ -588,9 +584,7 @@ class VMInstanceManager:
                 return "save"
             return self._save_later(inst)
         if await self.attempts_exhausted(inst):
-            takes_disk = False
-            if inst.metadata.get("disk_decision") != "purge":
-                takes_disk = await self._takes_its_disk(inst)
+            takes_disk = await self._takes_its_disk(inst)
             if takes_disk is False:
                 return "give_up"
             inst.metadata["disk_may_go_with_vm"] = True
@@ -1629,6 +1623,17 @@ class VMInstanceManager:
             if not retiring:
                 # The owner still waits or has ended: the reaper repeats it.
                 return False
+            if owner_kind == "job" and row["owner_status"] in _TERMINAL_JOB_STATUSES:
+                async with asyncio.timeout(LIFECYCLE_EXTERNAL_TIMEOUT_SECONDS):
+                    if await take_back_impossible_keep(
+                        store,
+                        self._provisioner,
+                        job_id=owner_id,
+                        identity=identity,
+                        store_configured=self._store_configured(),
+                    ):
+                        # The reaper admits the purge.
+                        return True
         else:
             async with asyncio.timeout(LIFECYCLE_EXTERNAL_TIMEOUT_SECONDS):
                 gone = await self._provisioner.captured_vm_and_disk_are_gone(
@@ -2600,7 +2605,6 @@ class VMInstanceManager:
             "disk_decision": job_disk_decision(
                 context, store_configured=self._store_configured(), others=others
             ),
-            "disk_saved": job_vm_is_saved(context, others),
             "found_disk": vm.get("rootdisk_pvc_uid") if was_only_found(vm) else None,
             "snapshot_attempts": save_tries(context),
             "save_retry_at": save_retry_at(context),

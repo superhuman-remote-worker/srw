@@ -1583,18 +1583,16 @@ class TestIsDirty:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        ("decision", "saved", "reachable", "dirty"),
+        ("decision", "reachable", "dirty"),
         [
-            ("purge", True, False, False),
-            ("purge", False, True, False),
-            # Nothing to save, but only give_up frees a VM that does not answer.
-            ("purge", False, False, True),
-            ("save", False, True, True),
-            (None, None, True, True),
+            ("purge", True, False),
+            ("purge", False, False),
+            ("save", True, True),
+            (None, True, True),
         ],
     )
     async def test_ended_job_is_clean_when_its_disk_may_go(
-        self, decision, saved, reachable, dirty
+        self, decision, reachable, dirty
     ):
         mgr, *_ = _make_manager()
         mgr._tcp_probe = AsyncMock(return_value=reachable)
@@ -1607,7 +1605,6 @@ class TestIsDirty:
                 "job_status": "completed",
                 "ssh_host": "10.0.0.5",
                 "disk_decision": decision,
-                "disk_saved": saved,
             },
         )
         assert await mgr.is_dirty(inst) is dirty

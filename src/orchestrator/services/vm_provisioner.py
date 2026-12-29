@@ -3349,6 +3349,9 @@ class VMProvisioner:
         A VM that owns its disk is deleted, together with it, only when a person
         deletes the owner for good. Only in this cluster.
 
+        The purge at the end of a Job does both without that argument, once
+        ``nothing_is_lost_without_the_guest``. It is no Delete by a person.
+
         ``when_silent``: in place of it, for a VM that its owner worked in. Its
         guest may only be silent for a moment, so this is asked, right before the
         stop from outside, whether it was silent for long enough. A guest that
@@ -3414,6 +3417,19 @@ class VMProvisioner:
             else None
         )
         by_person = cleanup_id if deleted_for_good else None
+
+        async def nothing_is_lost() -> bool:
+            if not same_cluster or cleanup_id is None or self._db is None:
+                return False
+            from orchestrator.services.job_vm_final_save import (
+                nothing_is_lost_without_the_guest,
+            )
+
+            return await nothing_is_lost_without_the_guest(
+                self._db, self.snapshot_service, cleanup_id
+            )
+
+        at_own_end = not (kept or deleted_for_good) and await nothing_is_lost()
         asked = (
             self._outside_stop_marker(
                 await self._current_vm_context(entity_type, job_id), identity
@@ -3640,7 +3656,9 @@ class VMProvisioner:
             answer: str = "guest_not_asked",
             not_asked: str | None = "no address or host key of it is on record",
         ) -> VMTeardownResult:
-            running_too = stop_without_guest or (kept and noted is not None)
+            # Asked again: the Job could be resumed until its VM was claimed for this.
+            ends = at_own_end and await nothing_is_lost()
+            running_too = stop_without_guest or ends or (kept and noted is not None)
             if (
                 when_silent is not None
                 and same_cluster
@@ -3680,6 +3698,7 @@ class VMProvisioner:
                 purge_disk=purge_disk,
                 running_too=running_too,
                 deleted_for_good=deleted_for_good,
+                disk_may_go=deleted_for_good or (ends and binding is None),
                 by_person=by_person,
             )
 
@@ -4258,15 +4277,16 @@ class VMProvisioner:
         purge_disk: bool,
         running_too: bool,
         deleted_for_good: bool,
+        disk_may_go: bool,
         by_person: str | None,
     ) -> VMTeardownResult:
         """Delete a VM whose guest did not answer.
 
         The node is written to the marker before anything is sent, and nothing is
         sent while it is unknown. The delete keeps the disk. A VM that owns its
-        disk takes it along: it is deleted only when its owner is deleted for
-        good, and then the delete says so. For a VM that somebody deleted by hand
-        only the wait starts.
+        disk takes it along: it is deleted only when that disk may go
+        (``disk_may_go``), as when its owner is deleted for good, and then the delete
+        says so. For a VM that somebody deleted by hand only the wait starts.
 
         ``running_too``: also for a VM that still has a machine. ``asked``: the
         node of the marker, if there was one.
@@ -4293,7 +4313,7 @@ class VMProvisioner:
         if not off and not running_too:
             return unproven
         owns_disk = False if deleted else self._owns_disk(probe)
-        if owns_disk is None or (owns_disk and not deleted_for_good):
+        if owns_disk is None or (owns_disk and not disk_may_go):
             self._report_owned_disk(
                 entity_type, entity_id, generation, known=owns_disk is not None
             )

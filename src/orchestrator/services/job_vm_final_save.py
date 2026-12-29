@@ -531,6 +531,93 @@ async def save_is_there(
     return False
 
 
+async def take_back_impossible_keep(
+    recovery_store: Any,
+    provisioner: Any,
+    *,
+    job_id: str,
+    identity: Any,
+    store_configured: bool,
+) -> bool:
+    """Take back the open keep of an ended Job's VM that takes its disk along.
+
+    No controller carries that out. An older version planned it for a VM that did not
+    answer. When the disk may go (``take_back_job_vm_keep``), a purge frees the VM;
+    else it runs on.
+    """
+    if await provisioner.vm_takes_its_disk(job_id, identity) is not True:
+        return False
+    if not await recovery_store.take_back_job_vm_keep(
+        job_id, identity, store_configured=store_configured
+    ):
+        return False
+    logger.info(
+        "VM clean-up of ended job %s no longer keeps the disk: the VM owns it", job_id
+    )
+    return True
+
+
+async def nothing_is_lost_without_the_guest(
+    db: Any, snapshots: Any, admission_id: str
+) -> bool:
+    """Whether the VM of this clean-up may be stopped from outside, with its disk.
+
+    The clean-up is that of the end of a Job, and its guest had as long to stop as a
+    silent node may take to be noticed. One that stops would lose the disk too: nobody
+    used it, its files are saved, or no store is configured. A store that does not
+    answer is configured. Not while a child of the Job works in it, and not for a
+    Cancel that keeps the disk for the Resume of its owner.
+
+    Counted from the admission. It comes after the end of the Job, and ``completed_at``
+    is of the first one.
+    """
+    from orchestrator.services.vm_provisioner import STOP_WITHOUT_GUEST_SETTLE_S
+
+    async with db.acquire() as conn:
+        job = await conn.fetchrow(
+            f"""
+            SELECT jobs.id::text AS id, jobs.context, {OTHER_WRITERS_SQL} AS others
+            FROM vm_workspace_cleanup_admissions own
+            JOIN jobs ON jobs.id=own.owner_id
+            WHERE own.id=$1 AND own.owner_kind='job' AND own.completed_at IS NULL
+              AND own.source IN ('job_terminal_vm_release','lifecycle_vm_delete')
+              AND own.admitted_at
+                  <= clock_timestamp()-make_interval(secs => $2::float8)
+              AND jobs.status IN ('completed','failed','cancelled')
+              AND NOT EXISTS (
+                  SELECT 1 FROM vm_job_cancel_retention_authorities kept
+                  WHERE kept.cleanup_admission_id=own.id)
+            """,
+            UUID(admission_id),
+            STOP_WITHOUT_GUEST_SETTLE_S,
+        )
+    if job is None or _object(job["others"]).get("running"):
+        return False
+    context, configured = _object(job["context"]), store_is_configured(snapshots)
+    if (
+        job_disk_decision(context, store_configured=configured, others=job["others"])
+        != "purge"
+    ):
+        return False
+    if not configured or not job_vm_is_saved(context, job["others"]):
+        return True
+    try:
+        return await save_is_there(
+            db,
+            snapshots,
+            job_id=job["id"],
+            generation=_object(context.get("vm")).get("provision_generation"),
+        )
+    except Exception as exc:
+        logger.info(
+            "VM of ended job %s waits for its guest: the store does not say whether "
+            "it has the save: %r",
+            job["id"],
+            exc,
+        )
+        return False
+
+
 async def admit_job_disk_purge(
     recovery_store: Any,
     *,
@@ -965,6 +1052,14 @@ async def free_ended_job_vm(
     keep = await recovery_store.open_job_terminal_keep(job_id, identity) is True
     found = None if by_person else end.found_disk(context)
     keep_disk = bool(found or keep_disk and store_is_configured(end.snapshots))
+    if keep and not (by_person or keep_disk):
+        keep = not await take_back_impossible_keep(
+            recovery_store,
+            provisioner,
+            job_id=job_id,
+            identity=identity,
+            store_configured=store_is_configured(end.snapshots),
+        )
     if not keep and not by_person:
         await recovery_store.withdraw_unsent_job_terminal_purge(
             job_id,

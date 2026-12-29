@@ -194,6 +194,23 @@ async def _ticks(db, owner, reconciler, count):
         await reconciler.tick()
 
 
+async def _goes_without_its_guest(db, owner, reconciler):
+    """The reaper purges it, its guest has had its minutes, and then the VM has."""
+    await _ticks(db, owner, reconciler, 1)
+    async with db.acquire() as conn, conn.transaction():
+        await conn.execute("SET LOCAL session_replication_role=replica")
+        await conn.execute(
+            "UPDATE vm_workspace_cleanup_admissions "
+            "SET admitted_at=admitted_at-make_interval(secs => $2::float8) "
+            "WHERE owner_id=$1 AND completed_at IS NULL",
+            owner,
+            STOP_WITHOUT_GUEST_SETTLE_S,
+        )
+    await _ticks(db, owner, reconciler, 2)
+    await _time_passes(db, owner, STOP_WITHOUT_GUEST_SETTLE_S)
+    await _ticks(db, owner, reconciler, 3)
+
+
 async def _all_admissions(db, owner):
     """Every clean-up of the VM. Those of its creation are the fixture's."""
     return [
@@ -700,7 +717,14 @@ async def test_no_store_and_never_claimed_go_as_today(db, why):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("why", ["no_store", "never_claimed"])
-async def test_a_vm_with_nothing_to_save_that_does_not_answer_is_freed(db, why):
+async def test_a_vm_with_nothing_to_save_that_does_not_answer_is_freed(
+    db, monkeypatch, why
+):
+    monkeypatch.setattr(
+        vm_provisioner_module,
+        "retire_managed_repository_processes",
+        AsyncMock(return_value=False),
+    )
     owner, _identity, controller = await _ended_job(db, "cancelled")
     _manager, reconciler, store = _start(db, controller, reachable=False)
     if why == "no_store":
@@ -712,11 +736,11 @@ async def test_a_vm_with_nothing_to_save_that_does_not_answer_is_freed(db, why):
             WORKSPACE_DISPATCH_AUTHORITY_CONTEXT_KEY,
         )
 
-    await _ticks(db, owner, reconciler, 7)
+    await _goes_without_its_guest(db, owner, reconciler)
 
-    assert controller.deletes[0] == {"purge_disk": False}
+    assert controller.deletes == [{"purge_disk": False}, {"purge_disk": True}]
     assert (await _vm(db, owner))["status"] == "deleted"
-    assert controller.disk_present is (why == "never_claimed")
+    assert not controller.disk_present
 
 
 @pytest.mark.asyncio
@@ -1908,6 +1932,48 @@ async def test_a_delete_finishes_a_silent_vm_that_the_reaper_had_begun(
     assert not controller.disk_present
     assert not await db.fetchval("SELECT EXISTS(SELECT 1 FROM jobs WHERE id=$1)", owner)
     assert await db.fetchval("SELECT state FROM vm_resource_reservations") == "released"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("was", ["saved", "to_be_kept"])
+async def test_a_silent_vm_of_an_ended_job_gives_its_charge_back(
+    charged_db, monkeypatch, was
+):
+    """Nobody deletes the Job. ``to_be_kept``: an older version left that open for a
+    VM that owns its disk, and nobody worked in it."""
+    db = charged_db
+    if was == "saved":
+        owner, controller, reconciler, store = await _charged_job(db, monkeypatch)
+        store.works = True
+        del controller.attest_vm_cleanup_stop
+        await controller.query_status(str(owner))
+        controller.owns_disk = True
+        monkeypatch.setattr(
+            vm_provisioner_module,
+            "retire_managed_repository_processes",
+            AsyncMock(return_value=False),
+        )
+    else:
+        owner, controller, reconciler = await _silent_vm_given_up(
+            db, monkeypatch, "while_it_waited", owns_disk=True
+        )
+        await db.execute(
+            "UPDATE jobs SET context=context-$2::text WHERE id=$1",
+            owner,
+            WORKSPACE_DISPATCH_AUTHORITY_CONTEXT_KEY,
+        )
+        await _ticks(db, owner, reconciler, 1)
+        assert await _all_admissions(db, owner) == []
+
+    await _goes_without_its_guest(db, owner, reconciler)
+
+    assert controller.deletes == [{"purge_disk": True}]
+    assert (await _vm(db, owner))["status"] == "deleted"
+    assert not controller.disk_present
+    [(_source, outcome)] = await _all_admissions(db, owner)
+    assert outcome == "completed"
+    assert await db.fetchval("SELECT state FROM vm_resource_reservations") == "released"
+    assert (await _delete_by_person(db, controller, owner))["status"] == "deleted"
 
 
 @pytest.mark.asyncio

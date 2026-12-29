@@ -1121,6 +1121,25 @@ branch in a shared one, so copy out first what is still needed. If Delete answer
 `409` with `job_disk_delete_needs_update`, this version of SRW can't delete that disk,
 and nothing was deleted.
 
+## The VM of an ended Job stays
+
+**Symptom.** A Job on a VM ended more than 15 minutes ago, and its VM
+`agent-vm-<id of the Job>` still runs. The orchestrator's log names it in a warning,
+once: `VM of ended job … stays`, `VM or disk of ended job … stays`, or
+`VM of job … does not answer. It is not deleted from outside`. When the snapshot store
+stopped answering after it had the files, the warning comes only after an hour.
+
+**Cause.** `vmController.persistentRootdisk` is off, so the disk is deleted with the VM,
+and it is not certain that the snapshot store has the files. A VM that does not answer
+is stopped from outside, about 6 minutes after its clean-up began, but only when nothing
+is lost with it: the store has its files, nobody worked in it, or no snapshot store is
+configured. Without a snapshot store, a VM whose clean-up version 0.6 left open stays:
+delete the Job.
+
+**Fix.** Check that the snapshot store answers from the orchestrator and that its key may
+write. A VM that answers is then saved and deleted by itself. If nobody needs the files,
+delete the Job, which stops the VM without saving it.
+
 ## A Job or session can't be deleted: its VM was made late
 
 **Symptom.** Resume or Delete of a Job, or End or Delete of a session, answers:

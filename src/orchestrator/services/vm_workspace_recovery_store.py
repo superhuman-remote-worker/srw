@@ -2695,6 +2695,101 @@ class VMWorkspaceRecoveryStore:
             # A child or a proof refers to it.
             return False
 
+    async def take_back_job_vm_keep(
+        self, job_id: str, identity: Any, *, store_configured: bool
+    ) -> bool:
+        """Take back the keep that SRW itself planned for exactly this VM and disk of
+        an ended Job, also when it has begun, once the disk may go.
+
+        Whether it may is read here, under the lock of the Job's row. Under the source
+        of the reaper a keep can be from when the Job still waited. So that one is
+        only taken back when the files are saved or nobody ever worked in the VM, and
+        not because no store is configured.
+
+        Never for a Job that a person deletes, or that is held for its disk, and never
+        the keep of a sleep or of a Cancel that keeps the disk for a Resume.
+        """
+        from orchestrator.services.job_vm_final_save import given_up_by_person
+        from orchestrator.services.job_workspace_restore_record import vm_disk_hold
+
+        owner_id, pvc_uid, reapers, reapers_intent = lifecycle_vm_cleanup_identity(
+            owner_kind="job",
+            owner_id=str(job_id),
+            identity=identity,
+            source="delete",
+            purge_disk=False,
+        )
+        _owner, _pvc_uid, ends, ends_digest, _intent = vm_cleanup_request_identity(
+            owner_kind="job",
+            owner_id=job_id,
+            identity=identity,
+            source="job_terminal_vm_release",
+            purge_disk=False,
+        )
+        try:
+            async with self.db.acquire() as conn, conn.transaction():
+                # The lock order of admission: owner, disk, owner row, admission.
+                for lock_key in (
+                    f"workspace-recovery:job:{owner_id}",
+                    f"workspace-recovery-pvc:{pvc_uid}",
+                ):
+                    await conn.execute(
+                        "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
+                        lock_key,
+                    )
+                context = _json(
+                    await conn.fetchval(
+                        "SELECT context FROM jobs WHERE id=$1 "
+                        "AND context #>> '{vm,provision_generation}'=$2 "
+                        "AND context #>> '{vm,vm_uid}'=$3 "
+                        "AND context #>> '{vm,rootdisk_pvc_uid}'=$4 FOR UPDATE",
+                        owner_id,
+                        identity.provision_generation,
+                        identity.vm_uid,
+                        identity.rootdisk_pvc_uid,
+                    )
+                )
+                if not context or given_up_by_person(context) or vm_disk_hold(context):
+                    return False
+                keep = await conn.fetchrow(
+                    "SELECT a.id,a.source FROM vm_workspace_cleanup_admissions a "
+                    "WHERE a.owner_kind='job' AND a.owner_id=$1 AND a.pvc_uid=$2 "
+                    "AND ((a.request_id=$3 AND a.intent_digest=$4) "
+                    "OR (a.request_id=$5 AND a.intent_digest=$6)) "
+                    "AND a.parent_admission_id IS NULL AND a.completed_at IS NULL "
+                    "AND NOT EXISTS(SELECT 1 FROM vm_job_cancel_retention_authorities "
+                    "WHERE cleanup_admission_id=a.id) FOR UPDATE OF a",
+                    owner_id,
+                    pvc_uid,
+                    reapers,
+                    cleanup_intent_digest(reapers_intent),
+                    ends,
+                    ends_digest,
+                )
+                if keep is None or await self._unsaved_job_disk(
+                    conn,
+                    owner_id,
+                    store_configured=store_configured
+                    or keep["source"] == "lifecycle_vm_delete",
+                ):
+                    return False
+                # The purge is bound to the marker anew.
+                await conn.execute(
+                    "UPDATE jobs SET context=context "
+                    "#- '{_job_terminal_vm_cleanup,admission_id}' WHERE id=$1 AND "
+                    "context->'_job_terminal_vm_cleanup'->>'admission_id'=$2",
+                    owner_id,
+                    str(keep["id"]),
+                )
+                await conn.execute(
+                    "DELETE FROM vm_workspace_cleanup_admissions WHERE id=$1",
+                    keep["id"],
+                )
+                return True
+        except asyncpg.IntegrityConstraintViolationError:
+            # A child or a proof refers to it.
+            return False
+
     async def open_lifecycle_vm_delete(
         self, *, owner_kind: str, owner_id: UUID, identity: Any, purge_disk: bool
     ) -> CleanupPermit | None:
