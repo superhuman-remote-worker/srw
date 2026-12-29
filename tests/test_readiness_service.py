@@ -399,7 +399,13 @@ class _AutoPinDb:
         self, capability: str
     ) -> list[dict[str, Any]]:
         self.listed.append(capability)
-        return [{"model_id": m} for m in self._rows.get(capability, [])]
+        return [
+            {"model_id": m, "provider_kind": "endpoint", "provider_ref": "server"}
+            for m in self._rows.get(capability, [])
+        ]
+
+    async def get_system_llm_endpoint(self, endpoint_id):
+        return None
 
     async def pin_default_llm_model_if_unset(
         self, kind: str, model: str, *, updated_by: str, source: str

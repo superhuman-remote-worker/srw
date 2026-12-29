@@ -140,7 +140,7 @@ class KbEmbedder:
     ) -> None:
         """Embed until shutdown.
 
-        The embedding service is resolved anew for every busy spell, so a model
+        The embedding service is resolved anew before every round, so a model
         chosen in Admin → Models counts without a restart. Without one the
         notes wait; reading and searching by words go on.
         """
@@ -152,16 +152,17 @@ class KbEmbedder:
                 pause = POLL_SECONDS
                 try:
                     if await store.has_notes_to_embed():
-                        service = await embedding_service_factory()
-                        while service is not None and not shutdown.is_set():
+                        while not shutdown.is_set():
+                            service = await embedding_service_factory()
+                            if service is None:
+                                pause = 4 * POLL_SECONDS
+                                break
                             claimed, down = await embed_due_notes(store, service)
                             if down or not claimed:
                                 # The next write must not start the same wait
                                 # for a dead server at once.
                                 pause = 2 * POLL_SECONDS if down else pause
                                 break
-                        if service is None:
-                            pause = 4 * POLL_SECONDS
                 except Exception:
                     logger.exception("kb_embedder: round failed")
                 await self._rest(shutdown, pause, wakeable=pause == POLL_SECONDS)

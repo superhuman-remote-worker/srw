@@ -64675,6 +64675,31 @@ class PostgresDB:
             )
         return self._row_to_model(row) if row else None
 
+    async def set_embedding_dimensions(
+        self, row: Dict[str, Any], dimensions: int
+    ) -> None:
+        """Keep concurrent settings edits and ignore probes of a replaced model."""
+        async with self.acquire() as conn:
+            await conn.execute(
+                """
+                UPDATE models
+                   SET params_json = jsonb_set(COALESCE(params_json, '{}'::jsonb),
+                           '{embedding}', COALESCE(params_json->'embedding', '{}'::jsonb)
+                               || jsonb_build_object('dimensions', $6::int)),
+                       updated_at = CURRENT_TIMESTAMP
+                 WHERE id = $1 AND model_id = $2 AND provider_kind = $3 AND provider_ref = $4
+                   AND served_model_id IS NOT DISTINCT FROM $5
+                   AND 'embedding' = ANY(capabilities)
+                   AND params_json #> '{embedding,dimensions}' IS DISTINCT FROM to_jsonb($6::int)
+                """,
+                row["id"],
+                row["model_id"],
+                row["provider_kind"],
+                row["provider_ref"],
+                row.get("served_model_id"),
+                dimensions,
+            )
+
     async def delete_model(self, model_id: str) -> bool:
         """Hard-delete a catalog row. Callers warn on referenced rows."""
         async with self.acquire() as conn:

@@ -29,7 +29,7 @@ class _Search:
         self.db.fetch.return_value = []
         self.svc = AsyncMock() if service else None
         if service:
-            self.svc.embed.return_value = [0.1] * 8
+            self.svc.embed_query.return_value = [0.1] * 8
         self.store = KnowledgeStore(db=self.db, embedding_service=self.svc)
 
     def finds(self, *hits, rows=None):
@@ -97,7 +97,7 @@ async def test_nothing_to_search_for_or_in(search):
     assert await search.store.search_chunks([], "auth", exact=["x"]) == []
     assert await search.store.search_chunks([KB], "  ") == []
     search.run.assert_not_awaited()
-    search.svc.embed.assert_not_awaited()
+    search.svc.embed_query.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -106,7 +106,7 @@ async def test_exact_or_tags_alone_need_no_embedding(search):
     query, vector, options = search.asked
     assert (query, vector, options["exact"]) == ("", None, [r"sales\_page"])
     assert found.lexical_fallback is False
-    search.svc.embed.assert_not_awaited()
+    search.svc.embed_query.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -160,7 +160,9 @@ def test_matched_arms_is_no_column():
 @pytest.mark.parametrize("failure", [ConnectionError, TimeoutError, RuntimeError])
 @pytest.mark.parametrize("angles", [{}, {"exact": ["known_id"]}, {"tags": ["hot"]}])
 async def test_a_failed_embedding_leaves_the_words(search, failure, angles, caplog):
-    search.svc.embed.side_effect = failure("provider details stay out of the notice")
+    search.svc.embed_query.side_effect = failure(
+        "provider details stay out of the notice"
+    )
     search.finds(("first", ["sparse", "recency"]), ("new", ["recency"]))
     found = await search.store.search_chunks([KB], "auth", **angles)
     # A note that is only new is no answer to a question.
@@ -168,7 +170,7 @@ async def test_a_failed_embedding_leaves_the_words(search, failure, angles, capl
     assert found.lexical_fallback is True
     assert "lexical fallback" in found.notice
     assert "provider details" not in found.notice + caplog.text
-    search.svc.embed.assert_awaited_once_with("auth")
+    search.svc.embed_query.assert_awaited_once_with("auth")
     query, vector, options = search.asked
     assert (query, vector) == ("auth", None)
     assert options["exact"] == (
@@ -191,7 +193,7 @@ async def test_the_query_as_a_literal_text_is_escaped_and_not_doubled(without_se
 
 @pytest.mark.asyncio
 async def test_a_cancelled_search_starts_nothing_more(search):
-    search.svc.embed.side_effect = asyncio.CancelledError()
+    search.svc.embed_query.side_effect = asyncio.CancelledError()
     with pytest.raises(asyncio.CancelledError):
         await search.store.search_chunks([KB], "auth")
     search.run.assert_not_awaited()
@@ -201,7 +203,7 @@ async def test_a_cancelled_search_starts_nothing_more(search):
 @pytest.mark.parametrize("embed_fails", [False, True])
 async def test_a_database_error_is_no_reason_to_search_by_words(search, embed_fails):
     if embed_fails:
-        search.svc.embed.side_effect = ConnectionError("offline")
+        search.svc.embed_query.side_effect = ConnectionError("offline")
     search.run.side_effect = RuntimeError("database unavailable")
     with pytest.raises(RuntimeError, match="database unavailable"):
         await search.store.search_chunks([KB], "auth")
@@ -210,7 +212,7 @@ async def test_a_database_error_is_no_reason_to_search_by_words(search, embed_fa
 
 @pytest.mark.asyncio
 async def test_the_notice_belongs_to_one_search(search):
-    search.svc.embed.side_effect = [ConnectionError("offline"), [0.1] * 8]
+    search.svc.embed_query.side_effect = [ConnectionError("offline"), [0.1] * 8]
     first = await search.store.search_chunks([KB], "auth")
     second = await search.store.search_chunks([KB], "auth")
     assert (first.lexical_fallback, second.lexical_fallback) == (True, False)

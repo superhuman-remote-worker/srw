@@ -99,7 +99,9 @@ class FakeStore:
     def __init__(self, records: List[MemoryRecord], by_handle=None) -> None:
         self.records = list(records)
         self.by_handle = dict(by_handle or {})
-        self.embedding_service = SimpleNamespace(embed=AsyncMock(return_value=[0.1]))
+        self.embedding_service = SimpleNamespace(
+            embed_query=AsyncMock(return_value=[0.1])
+        )
         self.searches: List[str] = []
         self.fetches: List[str] = []
 
@@ -330,7 +332,9 @@ class TestProjectScoping:
         db = self._DB(rows)
         store = RecallStore(
             db=db,
-            embedding_service=SimpleNamespace(embed=AsyncMock(return_value=[0.1])),
+            embedding_service=SimpleNamespace(
+                embed_query=AsyncMock(return_value=[0.1])
+            ),
             job_id=uuid.uuid4(),
             config=SimpleNamespace(project_scoped=True),
             project_id=PROJECT,

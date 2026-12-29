@@ -268,9 +268,13 @@ def embedding_version_for_service(
     fingerprint = getattr(embedding_service, "profile_fingerprint", None)
     if not isinstance(fingerprint, str):
         fingerprint = None
-    return embedding_version(
+    stamp = embedding_version(
         embedding_service.model,
         embedding_service.expected_dimensions,
         chunker_version,
         fingerprint,
     )
+    # Query-only instructions leave every stored vector usable.
+    if getattr(embedding_service, "recipe", None) == "gemma":
+        stamp += ":gemma-v1"
+    return stamp

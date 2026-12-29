@@ -51,8 +51,7 @@ logger = logging.getLogger(__name__)
 
 # Sweeper cadence. Coarse by design: the post-merge trigger covers the loop's
 # hot write path instantly; the sweep only catches out-of-band edits (human
-# pushes, recovered partial reindexes), and the up-to-date short-circuit makes
-# a no-op check one HEAD fetch + one watermark row per KB.
+# pushes, recovered partial reindexes). An unchanged HEAD needs no tree read.
 SWEEP_TICK_SECONDS = int(os.getenv("KB_REINDEX_SWEEP_SECONDS", "900"))
 
 # Delay before the sweeper's FIRST pass, which doubles as crash recovery: an
@@ -1142,6 +1141,18 @@ async def _reindex_kb_unlocked(
         embedding_version_for_service(embedding_service) if embedding_service else None
     )
     current_version = reindex_pipeline_version(embedding_stamp, root_path)
+    # A worker can finish with the previous model after the watermark
+    # advanced. Check the notes even when the repository is up to date.
+    if embedding_stamp is not None:
+        due = await store.mark_notes_for_embedding(kb_id, embedding_stamp)
+        if due:
+            logger.info(
+                "kb_reindex[%s]: %d note(s) were embedded by another model and get "
+                "new vectors",
+                kb_id,
+                due,
+            )
+
     # The mark says that every header was read once. Notes stored since then by
     # a version that did not know `body_line` lack it and are read again.
     headers_read = (
@@ -1196,16 +1207,6 @@ async def _reindex_kb_unlocked(
             status="indexing",
             last_error=None,
         )
-    if embedding_stamp is not None:
-        due = await store.mark_notes_for_embedding(kb_id, embedding_stamp)
-        if due:
-            logger.info(
-                "kb_reindex[%s]: %d note(s) were embedded by another model and get "
-                "new vectors",
-                kb_id,
-                due,
-            )
-
     await _set_reindex_status(
         store,
         kb_id,

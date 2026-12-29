@@ -409,9 +409,9 @@ class _TimedEmbeddings:
     def __init__(self, service: Any):
         self._service = service
 
-    async def embed(self, text: str) -> list[float]:
+    async def embed_query(self, text: str) -> list[float]:
         return await asyncio.wait_for(
-            self._service.embed(text), QUERY_EMBEDDING_TIMEOUT_SECONDS
+            self._service.embed_query(text), QUERY_EMBEDDING_TIMEOUT_SECONDS
         )
 
 

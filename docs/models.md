@@ -1,6 +1,6 @@
 ---
 title: Models
-description: The four model roles SRW needs before jobs and sessions can start, why embeddings must be 4096-dimensional, the one-key OpenRouter setup and a fully self-hosted one.
+description: The four model roles SRW needs before jobs and sessions can start, how to choose an embedding model, the one-key OpenRouter setup and a fully self-hosted one.
 ---
 
 # Models
@@ -25,7 +25,7 @@ key.
 | --- | --- | --- |
 | `chat` | The model an expert works with in jobs and sessions: the conversation, tool calls and code. | Any chat model with tool calling. |
 | `auxiliary` | Background work on its own budget: extracting memories, curating knowledge, naming sessions, and summarizing a conversation that has grown too long. If a separate auxiliary model is unreachable, SRW falls back to the main model. | Any chat model. The same row can serve `chat` and `auxiliary`. |
-| `embedding` | Vectors for memory recall, knowledge-base search and citations. | Return exactly 4096-dimensional vectors (see below). |
+| `embedding` | Vectors for memory recall, knowledge-base search and citations. | Return vectors with 1 to 4,096 numbers (see below). |
 | `rerank` | Reorders recalled memories by relevance before they reach the model. | Serve a Cohere-shaped `POST <base_url>/rerank` that takes `{model, query, documents}` and returns `results[].index` and `results[].relevance_score`. |
 
 Rerank is required for the same reason embedding is. The memory pipeline always
@@ -36,8 +36,8 @@ both at startup.
 
 Other roles are optional:
 
-- `vision` describes images. Without a vision model, SRW uses the chat model
-  (the `llm.fallback_optional_capabilities_to_chat` setting, on by default).
+- `vision` describes images. Configure this role for tools that need a separate
+  vision model. A chat model that can see images can also read them directly.
 - `whisper` (speech to text) and `tts` (read aloud). The audio features stay off
   until these exist. At an ElevenLabs endpoint, **Discover available models**
   lists the account's models that speak, plus their speech recognition, and adds
@@ -75,26 +75,41 @@ Other roles are optional:
   image's provenance file records the model that drew it. Use a key-based image
   model when exact sizes or many images matter.
 
-## Why embeddings must be 4096-dimensional
+## Choosing an embedding model
 
-Every vector column in SRW's vector database is `vector(4096)`. This covers
-memories, knowledge-base chunks and citation sources. A model that returns any
-other size cannot be stored or searched. When SRW sees the first wrong-sized
-vector, it logs `EMBEDDING DIMENSION MISMATCH` and switches dense search off.
-This keeps every write from failing on its own.
+Choose a model that returns **1 to 4,096 numbers** per text without a
+`dimensions` parameter. For example, Qwen3 Embedding 8B returns 4,096 and
+OpenAI's `text-embedding-3-large` returns 3,072. SRW fills shorter vectors
+with zeros. This preserves cosine similarity and uses the same storage space.
+A small model generally finds relevant notes less well than a large one.
 
-SRW does not send a `dimensions` parameter. The model must return 4096 values
-by default. An installation cannot change the column size today.
+In **Admin → Models**, use **Test** on the model row. Testing it or setting it
+as the default sends one short text to the provider and saves the vector
+length. SRW refuses more than 4,096 numbers. If the server is offline, you can
+still set the default. SRW keeps the saved length or assumes 4,096 if the row
+has none. Test again when the server is ready. A Helm seed can give the length
+in advance with `params: {embedding: {dimensions: 768}}` on the model row.
 
-- `qwen/qwen3-embedding-8b` (Qwen3 Embedding 8B) returns 4096 dimensions. It is
-  the model SRW is configured and tested with.
-- OpenAI's `text-embedding-3-large` returns at most 3072. It cannot be used,
-  either directly or through OpenRouter.
+SRW recognizes Qwen3 Embedding, EmbeddingGemma and Gemini Embedding 2 by
+name. It adds their instructions to questions and, for the Gemma recipe, to
+stored text. For an alias, set `params_json.embedding.recipe` to `qwen3`,
+`gemma` or `none`. Omit it for automatic selection.
 
-Choose the embedding model before you store data. SRW stamps each vector with
-the embedding profile (model and endpoint) that produced it. Vectors from
-different models are not comparable, so switching models later means
-re-embedding what is already stored.
+**Update SRW first. Change the model only after all agents run the new
+version.** Only knowledge-base notes and citation sources carry an embedding
+stamp. A change of model, endpoint, length or stored-text recipe makes the
+knowledge worker build new vectors in the background. Until then, notes can
+still be found by their words. A change to the question alone costs no new
+vectors, so existing Qwen3 installations keep their index.
+
+To estimate the work before switching, admins can call
+`GET /api/admin/providers/embedding/impact?model_id=…`. The response counts
+notes with a different stamp (`notes`), the number of knowledge bases they
+belong to (`knowledge_bases`) and notes already queued (`waiting`).
+
+Register a citation source again to update its vectors for that job. Older
+citation vectors without a stamp are searchable only with models that return
+4,096 numbers before padding.
 
 ## One OpenRouter key
 
@@ -415,15 +430,15 @@ the legion.
 
 ## What other providers can supply
 
-| Source | `chat` and `auxiliary` | 4096-dim `embedding` | `rerank` |
+| Source | `chat` and `auxiliary` | `embedding` (up to 4,096 numbers) | `rerank` |
 | --- | --- | --- | --- |
 | OpenRouter | Yes | Yes: `qwen/qwen3-embedding-8b` | Yes: `qwen/qwen3-reranker-8b` |
-| OpenAI key | Yes | No. Its largest embedding model returns 3072 dimensions. | No `/rerank` route |
+| OpenAI key | Yes | Yes, including `text-embedding-3-large`. | No `/rerank` route |
 | Anthropic key | Yes | No embedding API | No |
 | Groq key | Yes | No | No |
-| Cortecs key | Yes | Not checked. Cortecs lists embedding models, but none has been confirmed to return 4096 dimensions. | No `/rerank` route |
+| Cortecs key | Yes | Test the chosen model in Admin → Models. | No `/rerank` route |
 | AI subscriptions (the subscription proxy) | Yes | No. SRW imports only chat and image-generation models from it. | No |
-| Self-hosted OpenAI-compatible server | Whatever it serves | If it serves a 4096-dim model | If it serves a Cohere-shaped `/rerank` |
+| Self-hosted OpenAI-compatible server | Whatever it serves | If it serves a model with up to 4,096 dimensions | If it serves a Cohere-shaped `/rerank` |
 
 [Cortecs](https://cortecs.ai) is a European router in the OpenRouter mould,
 based in Vienna: one key reaches many labs' models through GDPR-compliant
@@ -435,7 +450,7 @@ for example `cortecs/glm-5.4`, and removes the prefix before it calls
 Providers can be mixed. For example, chat can come from an Anthropic key or an
 AI subscription while embedding and rerank come from OpenRouter or a
 self-hosted server. Before you use any other provider's embedding model,
-confirm that it returns 4096 dimensions without a `dimensions` parameter.
+confirm that it returns 1 to 4,096 numbers without a `dimensions` parameter.
 
 ## Prompt caching
 
@@ -517,7 +532,7 @@ without being merged. SRW has not tested the setting.
 ## Self-hosted embedding and rerank
 
 Any server that speaks the OpenAI embeddings API can serve the embedding role,
-if its model returns 4096 dimensions. The rerank role needs the Cohere-shaped
+if its model returns 1 to 4,096 numbers. The rerank role needs the Cohere-shaped
 `/rerank` route described above. One example is vLLM serving Qwen3 Embedding 8B
 and Qwen3 Reranker 8B:
 

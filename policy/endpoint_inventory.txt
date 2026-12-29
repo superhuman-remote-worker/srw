@@ -50,6 +50,7 @@ GET    /api/admin/providers/codex/availability                                  
 GET    /api/admin/providers/defaults                                                    pat=admin           admin:_require_admin
 GET    /api/admin/providers/defaults/live-voices                                        pat=admin           admin:_require_admin
 PUT    /api/admin/providers/defaults/{kind}                                             pat=admin           admin:_require_admin
+GET    /api/admin/providers/embedding/impact                                            pat=admin           admin:_require_admin
 GET    /api/admin/providers/endpoints                                                   pat=admin           admin:_require_admin
 POST   /api/admin/providers/endpoints                                                   pat=admin           admin:_require_admin
 DELETE /api/admin/providers/endpoints/{endpoint_id}                                     pat=admin           admin:_require_admin

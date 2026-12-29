@@ -29,9 +29,9 @@ from orchestrator.database.migrate import run_migrations
 
 ROOT = Path(__file__).resolve().parents[1]
 VECTOR_MIGRATIONS = ROOT / "src/orchestrator/database/migrations/vector"
-CANDIDATES_SQL = runpy.run_path(
+BACKFILL = runpy.run_path(
     str(ROOT / "scripts/backfill_source_embeddings.py"), run_name="backfill"
-)["CANDIDATES_SQL"]
+)
 
 
 @pytest.fixture(scope="module")
@@ -67,6 +67,9 @@ async def vector_db(vector_dsn):
 class _EmbeddingService:
     """Answers only when ``open`` is set; counts what runs at the same time."""
 
+    model = "original"
+    expected_dimensions = 4096
+
     def __init__(self):
         self.open = asyncio.Event()
         self.running = self.most = self.calls = 0
@@ -84,7 +87,7 @@ class _EmbeddingService:
         finally:
             self.running -= 1
 
-    async def embed(self, _text):
+    async def embed_query(self, _text):
         return [0.1] * 4096
 
 
@@ -130,7 +133,7 @@ async def _state(vector_db, source_id) -> dict:
 
 
 async def _backfill_finds(vector_db, context) -> list[int]:
-    rows = await vector_db.fetch(CANDIDATES_SQL)
+    rows = await vector_db.fetch(BACKFILL["CANDIDATES_SQL"], "original:4096:c1")
     return [r["source_id"] for r in rows if str(r["job_id"]) == context.job_id]
 
 
@@ -258,3 +261,72 @@ async def test_an_embedding_stopped_while_writing_leaves_no_half_of_it(
 
     assert await _rows(vector_db, context) == 0
     assert (await _state(vector_db, source_id))["status"] == "failed"
+
+
+@pytest.mark.asyncio
+async def test_citation_search_and_registration_use_the_current_stamp(
+    vector_db, service
+):
+    context = _context(vector_db)
+    engine = context.get_citation_engine()
+    service.open.set()
+    text = f"An old source {uuid.uuid4()}"
+    old = await engine.add_custom_source("Old", text)
+    legacy = await _register(context)
+    await context.source_embeddings.settle(5)
+    await vector_db.execute(
+        "UPDATE source_embeddings SET embedding_version = NULL WHERE source_id = $1",
+        legacy,
+    )
+
+    async def found():
+        answer = await engine.search_library("retention", mode="semantic")
+        return {hit.source_id for hit in answer.results}
+
+    assert await found() == {old.id, legacy}
+    assert await _backfill_finds(vector_db, context) == [legacy]
+    service.expected_dimensions = 768
+    new = await _register(context, "https://new.example/")
+    await context.source_embeddings.settle(5)
+    assert await found() == {new}
+    assert set(await _backfill_finds(vector_db, context)) == {legacy, new}
+    assert (await engine.add_custom_source("Old", text)).id == old.id
+    await context.source_embeddings.settle(5)
+    assert await found() == {old.id, new}
+    assert service.calls == 4
+    await engine.add_custom_source("Old", text)
+    await context.source_embeddings.settle(5)
+    assert service.calls == 4
+    service.expected_dimensions = 4096
+    assert await found() == {legacy}
+
+
+@pytest.mark.asyncio
+async def test_backfill_replaces_an_old_stamp_once(
+    vector_db, vector_dsn, service, monkeypatch
+):
+    context = _context(vector_db)
+    service.open.set()
+    source_id = await _register(context)
+    await context.source_embeddings.settle(5)
+    service.expected_dimensions = 768
+    monkeypatch.setattr(
+        "shared.runtime.services.embedding_service.EmbeddingService", lambda: service
+    )
+    monkeypatch.setenv("VECTOR_DB_URL", vector_dsn)
+    monkeypatch.setattr("sys.argv", ["backfill"])
+    assert await BACKFILL["main"]() == 0
+    assert service.calls == 1
+    monkeypatch.setattr("sys.argv", ["backfill", "--apply"])
+    assert await BACKFILL["main"]() == 0
+    assert (
+        await vector_db.fetchval(
+            "SELECT embedding_version FROM source_embeddings WHERE job_id = $1 AND source_id = $2",
+            uuid.UUID(context.job_id),
+            source_id,
+        )
+        == "original:768:c1"
+    )
+    calls = service.calls
+    assert await BACKFILL["main"]() == 0
+    assert service.calls == calls

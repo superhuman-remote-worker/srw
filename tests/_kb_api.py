@@ -101,7 +101,7 @@ class Embeddings:
             found.append([*lead, *([0.0] * 4094)])
         return found
 
-    async def embed(self, text):
+    async def embed_query(self, text):
         return (await self.embed_batch([text]))[0]
 
 
