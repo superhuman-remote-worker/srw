@@ -603,6 +603,8 @@ POST   /api/scheduled-jobs                                                      
 DELETE /api/scheduled-jobs/{scheduled_id}                                               pat=jobs:write      gated:require_scheduled_job_control
 GET    /api/scheduled-jobs/{scheduled_id}                                               pat=jobs:read       gated:require_scheduled_job_access
 PATCH  /api/scheduled-jobs/{scheduled_id}                                               pat=jobs:write      gated:require_scheduled_job_control
+GET    /api/session-runtime/knowledge/file                                              pat=refused         internal:require_internal_service
+POST   /api/session-runtime/knowledge/search-files                                      pat=refused         internal:require_internal_service
 GET    /api/session-runtime/memories                                                    pat=refused         internal:require_internal_service
 POST   /api/session-runtime/memories/edits                                              pat=refused         internal:require_internal_service
 GET    /api/session-runtime/officer-memory                                              pat=refused         internal:require_internal_service

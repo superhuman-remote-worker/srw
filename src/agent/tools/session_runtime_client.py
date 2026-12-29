@@ -51,6 +51,21 @@ def runtime_actor_post(
     """POST ``body`` to ``path`` as ``actor``, a job's or a session's, renewing
     its access credential first when that is about to expire. None when the
     renewal was refused. A transport failure raises."""
+    return runtime_actor_request(
+        actor, path, body=body, timeout=timeout, trust_env=trust_env
+    )
+
+
+def runtime_actor_request(
+    actor: RuntimeActorContext,
+    path: str,
+    *,
+    body: dict[str, Any] | None = None,
+    params: dict[str, str] | None = None,
+    timeout: float,
+    trust_env: bool = False,
+) -> Optional[httpx.Response]:
+    """Get a resource or post a JSON body with this run's current credential."""
     base = orchestrator_url()
     headers: dict[str, str] = {}
     internal_key = os.getenv("MCP_INTERNAL_KEY", "")
@@ -66,11 +81,10 @@ def runtime_actor_post(
                 (refreshed.json() or {}).get("runtime_actor")
             ):
                 return None
-        return client.post(
-            f"{base}{path}",
-            headers={RUNTIME_ACTOR_HEADER: str(actor.access_credential)},
-            json=body,
-        )
+        auth = {RUNTIME_ACTOR_HEADER: str(actor.access_credential)}
+        if body is None:
+            return client.get(f"{base}{path}", headers=auth, params=params)
+        return client.post(f"{base}{path}", headers=auth, json=body)
 
 
 def answer_of(response: Optional[httpx.Response]) -> Optional[dict[str, Any]]:

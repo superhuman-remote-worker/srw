@@ -66,6 +66,7 @@ from agent.core.redaction_write_guard import (
 )
 from agent.services.knowledge.bindings import KnowledgeBinding, split_note_handle
 from agent.tools.context import ToolContext
+from agent.tools.knowledge import files as kb_files
 from agent.tools.network_access import offline_network, runs_on
 from agent.tools.vocabulary import KEEP_ORDER
 from shared.runtime.knowledge.chunker import embedding_version_for_service
@@ -94,6 +95,8 @@ from shared.runtime.knowledge.note_header import HeaderError, edit_header
 
 from shared.tool_catalog.definitions import (
     KNOWLEDGE_TOOLS_METADATA as KNOWLEDGE_TOOLS_METADATA,
+    READ_FILE_SENTENCE,
+    SEARCH_FILES_SENTENCE,
 )
 
 logger = logging.getLogger(__name__)
@@ -2891,6 +2894,8 @@ def create_kb_tools(
             Full note content with metadata, tags, and relationships
         """
         bindings, note_slug, _scoped, error = _resolve_note_scope(context, note, kb)
+        if note_slug.startswith("knowledge/") and not note_slug.lower().endswith(".md"):
+            return kb_files.read(context, bindings, note_slug)
         if error:
             return error
 
@@ -3193,6 +3198,9 @@ def create_kb_tools(
             if tag_terms:
                 search_kwargs["tags"] = tag_terms
 
+            file_results = kb_files.start_search(
+                context, bindings, query, exact_terms, tag_terms
+            )
             results = _run_async(ks.search_chunks(**search_kwargs))
             search_notice = getattr(results, "notice", "")
             if not isinstance(search_notice, str):
@@ -3205,8 +3213,9 @@ def create_kb_tools(
                     else f"No knowledge notes match '{query}'."
                 )
                 notice = _index_readiness_notice(bindings)
-                return "\n\n".join(
-                    part for part in (base, search_notice, notice) if part
+                return (
+                    "\n\n".join(part for part in (base, search_notice, notice) if part)
+                    + file_results()
                 )
 
             header = (
@@ -3311,7 +3320,7 @@ def create_kb_tools(
             if snapshot_marker:
                 lines.append(snapshot_marker)
 
-            return "\n".join(lines)
+            return "\n".join(lines) + file_results()
 
         except Exception as e:
             logger.error(f"kb_search failed: {e}")
@@ -4078,6 +4087,10 @@ def create_kb_tools(
     # =========================================================================
     # Return all tools
     # =========================================================================
+
+    if kb_files.available(context, _read_bindings(context)):
+        kb_read.description += "\n\n" + READ_FILE_SENTENCE
+        kb_search.description += "\n\n" + SEARCH_FILES_SENTENCE
 
     return [
         kb_write,

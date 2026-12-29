@@ -57,6 +57,7 @@ from orchestrator.routers import (
     me_memory as me_memory_routes,
     memory_review as memory_review_routes,
     mail_runtime as mail_runtime_routes,
+    session_runtime_knowledge as session_runtime_knowledge_routes,
     session_runtime_memory as session_runtime_memory_routes,
     session_runtime_peers as session_runtime_peers_routes,
     config_catalog as config_catalog_routes,
@@ -442,8 +443,8 @@ def bind_router_dependencies(app: FastAPI, resources: ApplicationResources) -> N
             memory=personal_memory_composition.personal_memory_dependencies(resources),
         )
     )
-    app.state.mail_dependencies_factory = (
-        lambda: preparation_composition.mail_dependencies(resources)
+    app.state.runtime_connectors_factory = (
+        lambda: preparation_composition.runtime_connectors(resources)
     )
     app.state.session_runtime_memory_dependencies_factory = lambda: (
         session_runtime_memory_routes.SessionRuntimeMemoryDependencies(
@@ -573,6 +574,7 @@ def include_routers(app: FastAPI) -> None:
     app.include_router(project_memories_routes.router)
     app.include_router(memory_review_routes.router)
     app.include_router(mail_runtime_routes.router)
+    app.include_router(session_runtime_knowledge_routes.router)
     app.include_router(session_runtime_memory_routes.router)
     app.include_router(session_runtime_peers_routes.router)
     app.include_router(agent_thread_workspace_routes.router)
