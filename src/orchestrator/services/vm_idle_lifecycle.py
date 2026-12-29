@@ -963,11 +963,15 @@ class VMIdleLifecycleStore:
         # A previously admitted destructive S36/kept-disk cleanup or captured
         # S36 intent cannot be relabelled as retained. The conflict is visible
         # as a 409 and leaves the approval source intact for operator review.
+        # The sweep of kept disks counts only for this disk, and not when it left
+        # the disk to a Job that went on.
         if await conn.fetchval(
             "SELECT EXISTS(SELECT 1 FROM vm_workspace_cleanup_admissions "
             "WHERE owner_kind='job' AND owner_id=$1 "
+            "AND (source='completion_workspace_teardown' "
             "AND (pvc_uid=$2 OR pvc_uid IS NULL) "
-            "AND source IN ('completion_workspace_teardown','kept_disk')) OR "
+            "OR source='lifecycle_vm_kept_disk' AND pvc_uid=$2 "
+            "AND outcome IS DISTINCT FROM 'identity_superseded')) OR "
             "EXISTS(SELECT 1 FROM completion_effects WHERE scope_id=$1 "
             "AND effect_name='workspace_archive_teardown' AND intent_at IS NOT NULL)",
             owner_id,

@@ -3110,6 +3110,40 @@ class VMWorkspaceRecoveryStore:
         return None if decision == "purge" else "disk_not_saved"
 
     @staticmethod
+    async def _only_a_delete_takes_the_disk(
+        conn: Any, job_id: UUID, pvc_uid: UUID | None
+    ) -> bool:
+        """Whether this Job ended while its VM slept, or its final review was
+        approved, and the creation of no other VM has begun since.
+
+        Its disk was kept then, saved or not, and with or without a snapshot store.
+        A sleep that is still open counts too: the background pass has yet to close
+        it.
+        """
+        if not await conn.fetchval(
+            "SELECT to_regclass('public.vm_idle_operations') IS NOT NULL"
+        ):
+            return False
+        return bool(
+            await conn.fetchval(
+                "SELECT EXISTS(SELECT 1 FROM vm_idle_operations o "
+                "JOIN jobs j ON j.id=o.owner_id "
+                "AND j.status IN ('completed','failed','cancelled') "
+                "WHERE o.owner_kind='job' AND o.owner_id=$1 "
+                "AND ($2::uuid IS NULL OR o.pvc_uid=$2) AND (o.closed_at IS NULL "
+                "OR o.provision_generation::text="
+                "j.context #>> '{vm,provision_generation}' "
+                "AND (o.storage_disposition='retention_unknown' "
+                "OR o.phase='superseded') "
+                # This VM was never stopped by the sleep: its disk was not kept.
+                "AND NOT (o.phase='superseded' "
+                "AND o.reason IS NOT DISTINCT FROM 'disk_goes_with_vm')))",
+                job_id,
+                pvc_uid,
+            )
+        )
+
+    @staticmethod
     async def _disk_delete_was_asked_for(
         conn: Any, job_id: UUID, pvc_uid: UUID | None
     ) -> bool:
@@ -3168,6 +3202,8 @@ class VMWorkspaceRecoveryStore:
         The controller's own sweep never takes the disk of a Session that still
         exists, ended or asleep: only a person's Delete does, and that comes
         with its parent. An open one from before this rule is only repeated.
+        The same holds for the disk of a Job that ended while its VM slept, for
+        that sweep and for ours (``_only_a_delete_takes_the_disk``).
 
         ``purge_successor`` is ``(keep_digest, successor_request_id)``: when
         ``request_id`` already holds exactly that keep admission for this owner,
@@ -3337,7 +3373,7 @@ class VMWorkspaceRecoveryStore:
                     )
         if (
             owner_kind == "job"
-            and source in {"completion_workspace_teardown", "kept_disk"}
+            and source == "completion_workspace_teardown"
             and await conn.fetchval(
                 "SELECT to_regclass('public.vm_idle_operations') IS NOT NULL"
             )
@@ -3541,6 +3577,20 @@ class VMWorkspaceRecoveryStore:
                 ),
                 request_id=admitted_request_id,
             )
+        # Two sweeps look for kept disks: the orchestrator's, and the controller's
+        # own. Asked after the replay, because one that has begun must come to its
+        # end: open, it holds Resume and Delete.
+        controllers_sweep = source == "controller_rootdisk_delete" and parent_id is None
+        if (
+            owner_kind == "job"
+            and (controllers_sweep or source == "lifecycle_vm_kept_disk")
+            and await self._only_a_delete_takes_the_disk(conn, owner_id, pvc_uid)
+            and not (
+                controllers_sweep
+                and await self._disk_delete_was_asked_for(conn, owner_id, pvc_uid)
+            )
+        ):
+            return CleanupPermit(allowed=False, reason="terminal_retention_unknown")
         if (
             owner_kind == "job"
             and ended_owner_only

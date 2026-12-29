@@ -5315,11 +5315,14 @@ vmController:
     # Orphan backstop for disks whose entity row the orchestrator no longer
     # knows (a DB reset). OFF by default. The controller has no DB, so it asks
     # the orchestrator before each delete. The disk of a Job goes only when the
-    # Job has ended and its files were saved. The disk of a session stays until
-    # the session is deleted, also when it has ended or sleeps. A refused disk
-    # stays, with one line in the controller's log.
+    # Job has ended, and its files were saved or no snapshot store is configured.
+    # If the Job ended while its VM slept, its disk stays until the Job is
+    # deleted. The disk of a session stays until the session is deleted, also
+    # when it has ended or sleeps. A refused disk stays, with one line in the
+    # controller's log.
     gc:
       enabled: false
+      # The age of the disk, not the time that it has had no VM.
       orphanHours: 72
   # Offline libguestfs preparation of an immutable, scoped CDI cache disk.
   # Requires same-cluster mode, lifecycle authentication and persistentRootdisk.

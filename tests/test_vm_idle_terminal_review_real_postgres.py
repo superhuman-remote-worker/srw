@@ -801,7 +801,11 @@ async def test_retention_hold_survives_closed_operation_and_flag_off(
     )
     monkeypatch.setenv("WORKSPACE_IDLE_RELEASE_ENABLED", "false")
     recovery = VMWorkspaceRecoveryStore(db)
-    for source in ("completion_workspace_teardown", "kept_disk"):
+    for source in (
+        "completion_workspace_teardown",
+        "lifecycle_vm_kept_disk",
+        "controller_rootdisk_delete",
+    ):
         for pvc_uid in (UUID(identity["pvc_uid"]), None):
             permit = await recovery.acquire_cleanup_permit(
                 owner_kind="job",
@@ -968,6 +972,57 @@ async def test_preexisting_destructive_s36_intent_holds_approval(
         )
     assert raised.value.status_code == 409
     assert not (tmp_path / "output" / "job_completion.json").exists()
+    assert (
+        await db.fetchval("SELECT status FROM jobs WHERE id=$1", owner)
+        == "pending_review"
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("disk", "outcome", "status"),
+    [
+        ("this", "completed", 409),
+        # The Job was resumed first, and goes on with this disk.
+        ("this", "identity_superseded", 200),
+        # The disk of an earlier VM was already gone.
+        ("none", "completed", 200),
+    ],
+)
+async def test_an_earlier_sweep_of_kept_disks_holds_only_the_approval_of_that_disk(
+    db, monkeypatch, tmp_path, disk, outcome, status
+):
+    from fastapi import HTTPException
+
+    await _schema(db)
+    owner, _, identity, _command_id = await seed_final_review(db)
+    await db.execute(
+        "INSERT INTO vm_workspace_cleanup_admissions "
+        "(id,owner_kind,owner_id,pvc_uid,source,request_id,intent_digest,"
+        "admitted_at,completed_at,outcome) VALUES(gen_random_uuid(),'job',$1,$2,"
+        "'lifecycle_vm_kept_disk',gen_random_uuid(),'sha256:sweep',"
+        "clock_timestamp()-interval '1 day',clock_timestamp()-interval '1 day',$3)",
+        owner,
+        UUID(identity["pvc_uid"]) if disk == "this" else None,
+        outcome,
+    )
+    controls = await controls_for(db, monkeypatch, tmp_path)
+    monkeypatch.setattr(type(controls), "publish_terminal_review", AsyncMock())
+
+    async def approves():
+        return await controls.approve_job(
+            str(owner),
+            user={"id": "reviewer"},
+            job=await db.get_job(str(owner)),
+            request=None,
+        )
+
+    if status == 200:
+        assert (await approves())["status"] == "approved"
+        return
+    with pytest.raises(HTTPException) as raised:
+        await approves()
+    assert raised.value.status_code == status
     assert (
         await db.fetchval("SELECT status FROM jobs WHERE id=$1", owner)
         == "pending_review"

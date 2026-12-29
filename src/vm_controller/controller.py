@@ -7365,7 +7365,7 @@ class VMController:
                             carrier, outcome="deleted"
                         )
                         log.warning(
-                            "rootdisk GC: deleted orphan %s (no VM for >%dh)",
+                            "rootdisk GC: deleted orphan %s (no VM, made >%dh ago)",
                             name,
                             VM_ROOTDISK_ORPHAN_HOURS,
                         )
