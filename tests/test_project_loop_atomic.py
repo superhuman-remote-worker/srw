@@ -323,7 +323,7 @@ def test_vector_idempotency_ledgers_are_current_and_in_generated_snapshot():
             REPO_ROOT / "src" / "orchestrator" / "database" / "migrations" / "vector"
         ).glob("*.sql")
     )
-    assert migrations[-1].name == "0037_knowledge_link_targets.sql"
+    assert migrations[-1].name == "0041_knowledge_file_vectors.sql"
     snapshot = (
         REPO_ROOT / "src/orchestrator/database/vector_schema_current.sql"
     ).read_text()
