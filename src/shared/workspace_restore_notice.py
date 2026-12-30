@@ -13,9 +13,17 @@ ran before, so its first turn afterwards carries one of the four texts below.
 The texts are instructions to the agent's model, in English only. Pure: no
 I/O. ``restore`` is the job's ``context.workspace_restore``
 (``orchestrator.services.job_workspace_restore_record``).
+
+A Session with its own agent and no volume gets its files back from the archive of its
+last End. :func:`session_notice` is for one whose archive does not have everything. It
+is a line of the chat, which the person and the agent read, and starts no turn.
 """
 
 from __future__ import annotations
+
+from collections.abc import Mapping
+from datetime import datetime, timezone
+from typing import Any
 
 #: The two keys that carry a pending notice to the agent on both lanes: in
 #: the start's ``context`` (and so the agent's job metadata), in the resume
@@ -64,6 +72,27 @@ SAVED_COPY_NOTICE = (
 )
 
 
+#: The archive of a Session that was not made with Git's objects and ``repos/``.
+WITHOUT_REPOS_NOTICE = (
+    " The saved copy is of an older kind, without the folder repos/: clones there have "
+    "to be made again, and work in them that was never pushed is lost. Git does not "
+    "work in the workspace itself: commits and pushes fail, there is no history, and a "
+    "rewind brings no files back. What was pushed before is still in the session's "
+    "repository. If you need Git, start a new session and take the files along."
+)
+
+
+def session_notice(snapshot: Mapping[str, Any]) -> str:
+    """The line for a Session whose files came back without ``repos/``. ``snapshot`` is
+    the record of the archive (``threads.metadata.snapshot``)."""
+    try:
+        saved = datetime.fromisoformat(snapshot["created_at"]).astimezone(timezone.utc)
+        when = f", as they were saved on {saved:%Y-%m-%d at %H:%M} UTC"
+    except (KeyError, TypeError, ValueError):
+        when = ""
+    return f"The files of this session are back{when}.{WITHOUT_REPOS_NOTICE}"
+
+
 def workspace_notice(
     restore: dict | None, *, saved_copy: bool = False
 ) -> tuple[str, str] | None:
@@ -102,5 +131,7 @@ __all__ = [
     "RESTORED_NOTICE",
     "SAVED_COPY_NOTICE",
     "VOLUME_NOTICE",
+    "WITHOUT_REPOS_NOTICE",
+    "session_notice",
     "workspace_notice",
 ]

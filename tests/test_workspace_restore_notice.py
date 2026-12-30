@@ -23,6 +23,7 @@ from shared.workspace_restore_notice import (
     RESTORED_NOTICE,
     SAVED_COPY_NOTICE,
     VOLUME_NOTICE,
+    session_notice,
     workspace_notice,
 )
 
@@ -164,6 +165,24 @@ def test_pending_notice_fields_are_the_two_keys_an_agent_reads():
     assert pending_notice_fields({}) == {}
     assert pending_notice_fields(None) == {}
     assert pending_notice_fields("not json") == {}
+
+
+@pytest.mark.parametrize(
+    "snapshot, when",
+    [
+        (
+            {"created_at": "2026-12-30T01:18:35+01:00"},
+            ", as they were saved on 2026-12-30 at 00:18 UTC",
+        ),
+        # The files are back all the same.
+        ({"created_at": "yesterday"}, ""),
+        ({"created_at": None}, ""),
+        ({}, ""),
+    ],
+)
+def test_the_line_of_a_session_says_when_its_files_were_saved(snapshot, when):
+    line = session_notice(snapshot)
+    assert line.startswith(f"The files of this session are back{when}. The saved copy")
 
 
 def test_delivered_notice_ids_are_read_from_the_agents_delivery_keys():

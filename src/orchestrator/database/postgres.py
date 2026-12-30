@@ -41,7 +41,7 @@ from typing import (
     Callable,
     Sequence,
 )
-from uuid import UUID, uuid4
+from uuid import UUID, uuid4, uuid5
 
 if TYPE_CHECKING:
     from orchestrator.services.completion_teardown_replay import (
@@ -239,6 +239,7 @@ from shared.workspace_contract import (
     workspace_contract_authority_identity,
     workspace_contract_projection,
 )
+from shared.workspace_restore_notice import session_notice
 from shared.workspace_upgrade import VM_UPGRADE_SOURCE_KEY
 from shared.pinned_job_delivery import (
     pinned_resume_consumed_keys,
@@ -3063,6 +3064,25 @@ async def _pinned_session_files(
         if record is not None and record is not False:
             return {"pod": None, "record": record if isinstance(record, dict) else None}
     return None
+
+
+async def _tell_what_did_not_come_back(
+    conn, thread_id: UUID, files: Mapping[str, Any], snapshot: Any
+) -> None:
+    """Say it once for each archive, also when it is unpacked into another Pod.
+
+    One without a name of its own was not made by an End that saves everything. The line
+    is history: it starts no turn, and the agent reads it when it starts."""
+
+    if files["terminal_generation"] is not None:
+        return
+    await conn.execute(
+        "INSERT INTO thread_messages (id,thread_id,role,content,turn_number) "
+        "VALUES ($1::uuid,$2::uuid,'event',$3,NULL) ON CONFLICT (id) DO NOTHING",
+        uuid5(thread_id, f"restored-from:{files['checksum_sha256']}"),
+        thread_id,
+        session_notice(_strict_json_object(snapshot or {}, label="snapshot")),
+    )
 
 
 async def _files_for_the_next_pod(
@@ -30354,6 +30374,10 @@ class PostgresDB:
                 )
                 if resolved != "UPDATE 1":
                     raise RuntimeError("workspace intent resolution lost")
+                if files is not None:
+                    await _tell_what_did_not_come_back(
+                        conn, parsed_thread, files, metadata.get("snapshot")
+                    )
                 return {
                     "runtime_incarnation": pod_uid,
                     "workspace_generation": binding_generation,

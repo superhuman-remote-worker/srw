@@ -1387,6 +1387,76 @@ async def ended_without_its_files(session, monkeypatch, why):
         await store.record(session.id, **OF_AN_OLDER_VERSION[why])
 
 
+async def told_in_the_chat(session):
+    """What the chat and the agent's history got to read, and that starts no turn."""
+    rows = await session.db.fetch(
+        "SELECT role,content,turn_number FROM thread_messages WHERE thread_id=$1::uuid "
+        "ORDER BY seq",
+        session.id,
+    )
+    assert {(row["role"], row["turn_number"]) for row in rows} <= {("event", None)}
+    assert not await session.db.fetchval(
+        "SELECT count(*) FROM thread_input_deliveries WHERE thread_id=$1::uuid",
+        session.id,
+    )
+    return [row["content"] for row in rows]
+
+
+NO_REPOS = (
+    "The files of this session are back, as they were saved on {saved:%Y-%m-%d at %H:%M} "
+    "UTC. The saved copy is of an older kind, without the folder repos/: clones there "
+    "have to be made again, and work in them that was never pushed is lost. Git does not "
+    "work in the workspace itself: commits and pushes fail, there is no history, and a "
+    "rewind brings no files back. What was pushed before is still in the session's "
+    "repository. If you need Git, start a new session and take the files along."
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asleep", [False, True], ids=["ended", "asleep"])
+async def test_an_archive_without_the_repositories_is_told_once(
+    db, monkeypatch, asleep
+):
+    session = await a_session_at_work(db, monkeypatch)
+    if asleep:
+        await it_falls_asleep(session)
+    else:
+        await session.end()
+    session.store.an_older_version_made_it()
+    snapshot = json.loads((await session.row())["metadata"])["snapshot"]
+    saved = datetime.fromisoformat(snapshot["created_at"])
+    await (ensure if asleep else resume)(session)
+
+    await assert_its_files_are_there(session, pods=2)
+    told = [NO_REPOS.format(saved=saved)]
+    assert await told_in_the_chat(session) == told
+
+    if asleep:
+        return
+    # The same archive once more, and then one that has everything.
+    await session.an_agent_starts(status="created")
+    await session.the_start_fails(deletes.WORKSPACE_STOPPED)
+    dependencies = recovers.recovery_of(db, session.workspace_provisioner)
+    dependencies.provision_or_assign.side_effect = None
+    await recovers.one_pass(db, dependencies)
+    await assert_its_files_are_there(session, pods=3)
+    assert await told_in_the_chat(session) == told
+    await session.an_agent_starts()
+    await session.end()
+    await resume(session)
+    await assert_its_files_are_there(session, pods=4)
+    assert await told_in_the_chat(session) == told
+
+
+@pytest.mark.asyncio
+async def test_an_archive_with_everything_needs_no_words(db, monkeypatch):
+    session = await a_session_at_work(db, monkeypatch)
+    await session.end()
+    await resume(session)
+    await assert_its_files_are_there(session, pods=2)
+    assert await told_in_the_chat(session) == []
+
+
 OF_AN_OLDER_VERSION = {
     "not_saved": {"status": "capture_failed", "error": "tar"},
     "an_older_one_was_kept": {"last_capture_error": "tar"},
