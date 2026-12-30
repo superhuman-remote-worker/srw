@@ -2077,7 +2077,9 @@ async def create_datasource(
     Supports generic, credentials, repository, kb, PostgreSQL, Neo4j, MongoDB,
     WebDAV, email, MCP, and credential-file connectors. New connectors are canonical
     user-owned resources; job-scoped connector creation is no longer
-    supported. Global publication is controlled separately by is_global and
+    supported. Creating one requires the server-side create_datasources
+    capability, which an administrator can limit to some people; 403 means the
+    user lacks it. Global publication is controlled separately by is_global and
     requires the server-side public_datasources capability.
 
     Args:
