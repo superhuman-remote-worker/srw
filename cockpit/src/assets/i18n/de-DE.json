@@ -637,6 +637,24 @@
     }
   },
   "grants": {
+    "page": {
+      "intro": "Legen Sie jede Freigabe für einen Benutzer, ein Projekt oder für alle (Global) fest. „Gilt jetzt“ zeigt, was für die Auswahl gilt und woher es kommt. Was nicht freigegeben ist, wird bei der Nutzung abgelehnt, zum Beispiel beim Speichern eines Experten oder beim Start eines Auftrags oder einer Sitzung.",
+      "limit": "Eine Einstellung kann nur einschränken, was Global erlaubt: „Deny“ bei Global geht jedem einzelnen Benutzer und Projekt vor, auch wenn dort „Allow“ steht. Um etwas nur einzelnen Personen freizugeben, stellen Sie Global auf „Inherit“ und erlauben Sie es ihnen einzeln. Das geht dort, wo der eingebaute Standard „Deny“ ist.",
+      "userProjects": "Einstellungen der Projekte dieses Benutzers können ebenfalls zählen. Sie werden hier nicht angezeigt.",
+      "applies": "Gilt jetzt",
+      "source": {
+        "here": "hier gesetzt",
+        "global": "von Global",
+        "limited": "durch Global begrenzt",
+        "default": "eingebauter Standard"
+      },
+      "everyModel": "jedes Modell",
+      "models": "Modelle auf der Liste: {{count}}",
+      "globalInherit": "Nur, wem Sie es einzeln erlauben.",
+      "globalDeny": "Geht jedem einzelnen Benutzer und Projekt vor, auch wenn dort „Allow“ steht.",
+      "globalDenyInstead": "Geht jedem einzelnen Benutzer und Projekt vor, auch wenn dort „Allow“ steht. Um es nur einzelnen Personen zu erlauben, wählen Sie „Inherit“.",
+      "deniedByGlobal": "Global steht auf „Deny“, eine Einstellung hier ändert deshalb nichts."
+    },
     "modelSelection": {
       "none": "Keine Liste: jedes Modell",
       "filter": "Modelle filtern",

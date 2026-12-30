@@ -637,6 +637,24 @@
     }
   },
   "grants": {
+    "page": {
+      "intro": "Allow or deny each capability for one user, one project or everyone (Global). “Applies now” shows what holds for the chosen scope and where it comes from. A denied capability is refused where it is used, for example when an Expert is saved or when a Job or Session starts.",
+      "limit": "A setting can only narrow what Global allows: “Deny” at Global beats every single user and project, even one set to “Allow”. To allow a capability to some people only, set Global to “Inherit” and allow them one by one. This works where the built-in default is “Deny”.",
+      "userProjects": "Settings of this user's projects can count as well. They are not shown here.",
+      "applies": "Applies now",
+      "source": {
+        "here": "set here",
+        "global": "from Global",
+        "limited": "limited by Global",
+        "default": "built-in default"
+      },
+      "everyModel": "every model",
+      "models": "Models on the list: {{count}}",
+      "globalInherit": "Only those you allow one by one.",
+      "globalDeny": "Beats every single user and project, even one set to “Allow”.",
+      "globalDenyInstead": "Beats every single user and project, even one set to “Allow”. To allow some people only, choose “Inherit”.",
+      "deniedByGlobal": "Global is set to “Deny”, so a setting here changes nothing."
+    },
     "modelSelection": {
       "none": "No list: every model",
       "filter": "Filter models",

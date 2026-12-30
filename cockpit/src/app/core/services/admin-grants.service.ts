@@ -10,7 +10,8 @@ export type ScopeKind = 'user' | 'project' | 'global';
  * REST client for the capability-grants admin surface (GET/PUT/DELETE
  * /api/admin/grants). Every call is gated by `is_admin=TRUE` server-side; the
  * client does not re-check. `load()` refreshes the `grants`/`catalog` signals
- * for the currently-selected scope.
+ * for the currently-selected scope, and the Global rows that a user or a
+ * project inherits.
  */
 @Injectable({providedIn: 'root'})
 export class AdminGrantsService {
@@ -18,6 +19,8 @@ export class AdminGrantsService {
   private readonly baseUrl = environment.apiUrl;
 
   readonly grants = signal<Grant[]>([]);
+  /** The Global rows; null until they are read, and when that fails. */
+  readonly globalGrants = signal<Grant[] | null>(null);
   readonly catalog = signal<GrantCatalog>({});
 
   /** Load the explicitly-set grants for one scope into the signals. */
@@ -31,6 +34,16 @@ export class AdminGrantsService {
         this.grants.set(res.grants ?? []);
         if (res.catalog && Object.keys(res.catalog).length) this.catalog.set(res.catalog);
       });
+    if (scopeKind !== 'global') this.loadGlobal();
+  }
+
+  private loadGlobal(): void {
+    this.http
+      .get<GrantListResponse>(`${this.baseUrl}/admin/grants`, {
+        params: new HttpParams().set('scope_kind', 'global'),
+      })
+      .pipe(catchError(() => of(null)))
+      .subscribe((res) => this.globalGrants.set(res ? (res.grants ?? []) : null));
   }
 
   setGrant(
