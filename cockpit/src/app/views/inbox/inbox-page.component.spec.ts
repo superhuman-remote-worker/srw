@@ -316,6 +316,23 @@ describe('InboxPageComponent — unified feed', () => {
     key('Escape');
     expect(component.selectedItem()).toBeNull();
   });
+
+  it('leaves a letter pressed with Ctrl, ⌘ or Alt to the app and the browser', () => {
+    const {component} = createComponent([feedRow('a'), feedRow('b')]);
+    cleanup = () => component.ngOnDestroy();
+    component.ngOnInit();
+    const preventDefault = vi.fn();
+    const key = (k: string, held = {}) =>
+      component.onKeydown({key: k, target: document.body, preventDefault, ...held} as unknown as KeyboardEvent);
+
+    key('j');
+    key('j');
+    expect(component.selectedItem()?.id).toBe('ntf:b');
+    preventDefault.mockClear();
+    for (const held of [{ctrlKey: true}, {metaKey: true}, {altKey: true}]) key('k', held);
+    expect(component.selectedItem()?.id).toBe('ntf:b');
+    expect(preventDefault).not.toHaveBeenCalled();
+  });
 });
 
 // navigation_fixed_rail.md F9: on desktop the feed replaces the rail's rows
