@@ -1157,12 +1157,36 @@ class SessionTerminationCoordinator:
         ):
             await self.exit_workspace_not_ready(thread_id, exc)
         else:
-            self._logger.error(
-                "Dedicated session attach failed for thread %s (%s)",
+            await self.exit_attach_failed(thread_id, exc)
+
+    async def exit_attach_failed(self, thread_id: str, exc: Exception) -> NoReturn:
+        """Report any other failed attach, if its workspace is proven stopped.
+
+        Without that proof there is no receipt and no report: the orchestrator
+        misses the heartbeats of this registration and retires the runtime.
+        """
+        self._logger.error(
+            "Dedicated session attach failed for thread %s (%s)",
+            thread_id,
+            type(exc).__name__,
+        )
+        attach, client = self._ports.attach(), self._ports.orchestrator_client()
+        try:
+            if attach.release_receipt is not None:
+                await attach.release_before_dedicated_exit(thread_id)
+                # Unbound now, it would look idle to the next start.
+                if client and attach.release_receipt is None:
+                    client.stop_heartbeat()
+                    if self._ports.heartbeat_task():
+                        self._ports.heartbeat_task().cancel()
+                    await client.deregister()
+        except Exception as de:
+            self._logger.warning(
+                "Report of the failed attach failed (thread=%s type=%s)",
                 thread_id,
-                type(exc).__name__,
+                type(de).__name__,
             )
-            os._exit(1)
+        os._exit(1)
 
     async def exit_workspace_not_ready(
         self, thread_id: str, exc: Exception
@@ -1198,16 +1222,15 @@ class SessionTerminationCoordinator:
     async def exit_grant_denied(self, thread_id: str, exc: Exception) -> NoReturn:
         """Handle a capability-grant denial at session attach (the workspace endpoint
         returned 403): log the REAL reason and exit cleanly (status 0, pod Completed
-        — no K8s restart-loop). Unlike :func:`_exit_workspace_not_ready` this is NOT
-        a transient workspace problem — a rebind hits the identical denial — so we do
-        NOT claim the orchestrator will recover it. The cockpit re-surfaces the
-        reason on its next create/prepare via the grant pre-flight (Layers 1/2).
+        — no K8s restart-loop). The orchestrator checks the grants itself before it
+        starts another agent (Layers 1/2), and shows the cockpit the reason when
+        they do not allow it.
         See knowledge-base/knowledge/issues/session_permission_mode_grant_denied_ready_timeout.md.
         """
         self._logger.error(
             "Session attach denied for thread %s by capability grants (%s) — exiting "
-            "cleanly; NOT retrying (a rebind hits the same denial). The cockpit "
-            "surfaces this on its next create/prepare grant pre-flight.",
+            "cleanly. The orchestrator checks the grants again before it starts "
+            "another agent.",
             thread_id,
             exc,
         )
@@ -1230,18 +1253,18 @@ class SessionTerminationCoordinator:
         memory component (embedding-backed store or a plugin whose transport won't
         resolve — e.g. the reranker endpoint) could not be set up.
 
-        Like :func:`_exit_grant_denied` this is a deterministic config failure, NOT
-        a transient workspace problem — a rebind hits the identical failure — so we
-        exit cleanly (status 0, pod Completed, no K8s restart-loop) rather than
-        crash-looping. The cockpit re-surfaces the reason on its next create/prepare
-        via the orchestrator's endpoint pre-flight (which validates the same roles
-        before spawning a pod). See
+        Exits cleanly (status 0, pod Completed, no K8s restart-loop) after the
+        report. The orchestrator then starts another agent, which fails the same
+        way until the configuration or the endpoint is repaired; it waits longer
+        after each further failure. The cockpit re-surfaces the reason on its next
+        create/prepare via the orchestrator's endpoint pre-flight (which validates
+        the same roles before spawning a pod). See
         knowledge-base/knowledge/issues/openrouter_auxiliary_crashes_session_via_memory_reranker.md.
         """
         self._logger.error(
             "Session attach failed for thread %s — required memory unavailable (%s) "
-            "— exiting cleanly; NOT retrying (a rebind hits the same failure). The "
-            "cockpit surfaces this on its next create/prepare endpoint pre-flight.",
+            "— exiting cleanly. The orchestrator starts another agent, which fails "
+            "the same way until the memory configuration or its endpoint works.",
             thread_id,
             exc,
         )

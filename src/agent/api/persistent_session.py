@@ -2942,7 +2942,11 @@ class PersistentSession:
             quiesce = getattr(runtime, "quiesce", None)
             if not callable(quiesce):
                 raise RuntimeError("session subagent runtime has no quiesce boundary")
-            await quiesce(reason)
+            # A start that failed before its child recovery never had the
+            # authority ``quiesce`` proves, so it could never close this.
+            close_unstarted = getattr(runtime, "close_unstarted", None)
+            if not (callable(close_unstarted) and await close_unstarted()):
+                await quiesce(reason)
         self._subagent_runtime_quiesced = True
 
     async def leave_subagents_to_retirement(self, reason: str) -> None:

@@ -837,7 +837,7 @@ async def test_vm_attach_setup_loads_connector_ssh_identity(
 async def test_vm_setup_failure_is_logged_before_cleanup_settles(
     vm_attach_setup, monkeypatch, caplog, cleanup_fails
 ):
-    """The original failure stays observable even when cleanup replaces it."""
+    """The original failure is logged at once, and it is what the start ends with."""
     original = WorkspaceUnavailableError("https://user:secret-password@workspace")
     cause = RuntimeError("-----BEGIN PRIVATE KEY----- secret-cause")
     cleanup_failure = persistent_app.EventJournalUnavailable("secret-cleanup")
@@ -907,10 +907,9 @@ async def test_vm_setup_failure_is_logged_before_cleanup_settles(
             assert "cleanup remains unproven" in caplog.text
     finally:
         cleanup_released.set()
-        expected = cleanup_failure if cleanup_fails else original
-        with pytest.raises(type(expected)) as raised:
+        with pytest.raises(WorkspaceUnavailableError) as raised:
             await asyncio.wait_for(task, timeout=2)
-        assert raised.value is expected
+        assert raised.value is original
 
     assert sum("stage=session_setup" in r.getMessage() for r in caplog.records) == 1
 

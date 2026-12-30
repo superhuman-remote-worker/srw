@@ -96,6 +96,9 @@ EXACT_SETTLEMENT_RETRY_DELAYS = (0.0, 0.25, 1.0, 3.0)
 # exits anyway: the stopped Pod is itself the zero proof the orchestrator's
 # offline retirement uses, while a process kept alive only ends as a SIGKILL.
 DEDICATED_EXIT_RELEASE_TIMEOUT_SECONDS = 60.0
+# A dedicated start that failed has this long to prove its container workspace
+# stopped. Then it exits without a report, for the same reason.
+FAILED_START_CLEANUP_SECONDS = 300.0
 
 
 def subagent_batch_settle_advertised(value: Any) -> bool:
@@ -546,6 +549,8 @@ class SessionAttachCoordinator:
         self._pool_claim_token: Optional[str] = None
         self._pool_task: Optional[asyncio.Task[None]] = None
         self._startup_task: Optional[asyncio.Task[None]] = None
+        # Until when the clean-up of a failed dedicated start may be proven.
+        self._cleanup_deadline: Optional[float] = None
         # Exact proof retained between exception-safe attach rollback and the
         # orchestrator's generation-rotating release CAS. Never inferred from
         # a swallowed cleanup error or an absent session.
@@ -1971,7 +1976,7 @@ class SessionAttachCoordinator:
                     )
         except BaseException as exc:
             if not isinstance(exc, asyncio.CancelledError):
-                # Cleanup can replace this error or wait indefinitely for proof.
+                # Cleanup can wait indefinitely for proof.
                 # Retain only its class; messages/tracebacks can carry credentials.
                 self._logger.warning(
                     "Session attach failed before cleanup "
@@ -1979,9 +1984,18 @@ class SessionAttachCoordinator:
                     thread_id,
                     type(exc).__name__,
                 )
-            await self.cleanup_failed_attach(
-                thread_id, restore_thread_id=prior_thread_id
-            )
+            try:
+                await self.cleanup_failed_attach(
+                    thread_id, restore_thread_id=prior_thread_id
+                )
+            except Exception as cleanup_exc:
+                # attach() tries again. The exit needs the first error: it says
+                # why this start failed.
+                self._logger.warning(
+                    "First cleanup of the failed attach failed (thread=%s type=%s)",
+                    thread_id,
+                    type(cleanup_exc).__name__,
+                )
             raise
         self._logger.info(
             "attach step: session.setup %.2fs", time.perf_counter() - _t_step
@@ -2458,8 +2472,60 @@ class SessionAttachCoordinator:
                 *(len(outcome.get(key) or ()) for key in keys),
             )
 
+    def _cleanup_time_is_over(self) -> bool:
+        return bool(
+            self._cleanup_deadline is not None
+            and asyncio.get_running_loop().time() >= self._cleanup_deadline
+        )
+
     async def cleanup_failed_attach(
         self, thread_id: str, *, restore_thread_id: str | None = None
+    ) -> dict[str, Any] | None:
+        """Make one attempt to quiesce a partial attach, in the time left for it.
+
+        Only a dedicated start on a container has a limit. A pool process goes
+        on for its other sessions, and a VM or remote attach waits for the
+        owner's End: both keep trying.
+
+        An attempt that hangs is left behind when the time is over. It may still
+        be at work, so nothing counts as proven any more: there is no further
+        attempt and no receipt, and the process ends without a report.
+        """
+
+        if self._cleanup_deadline is None:
+            # A Session learns its tier only when its workspace is set up.
+            tier = getattr(self._session, "workspace_backend_tier", None) or (
+                self._cleanup_context or {}
+            ).get("workspace_tier")
+            if asyncio.current_task() is not self._startup_task or tier in {
+                "vm",
+                "remote",
+            }:
+                return await self._quiesce_failed_attach(thread_id, restore_thread_id)
+            self._cleanup_deadline = (
+                asyncio.get_running_loop().time() + FAILED_START_CLEANUP_SECONDS
+            )
+        if not self._cleanup_time_is_over():
+            # Its own task: a step of it can swallow a cancellation and go on.
+            attempt = asyncio.create_task(
+                self._quiesce_failed_attach(thread_id, restore_thread_id)
+            )
+            try:
+                await asyncio.wait(
+                    {attempt},
+                    timeout=self._cleanup_deadline - asyncio.get_running_loop().time(),
+                )
+            except asyncio.CancelledError:
+                attempt.cancel()
+                await asyncio.wait({attempt})
+                raise
+            if attempt.done():
+                return attempt.result()
+            attempt.cancel()
+        raise EventJournalUnavailable("no time left to prove the failed start stopped")
+
+    async def _quiesce_failed_attach(
+        self, thread_id: str, restore_thread_id: str | None
     ) -> dict[str, Any] | None:
         """Quiesce a partial attach and return its exact release proof.
 
@@ -2632,6 +2698,8 @@ class SessionAttachCoordinator:
         # rotation/retirement acknowledgement confirms its obligation settled.
         # The input/session owners are closed; identity retention grants no work.
         if release_receipt is not None:
+            if self._cleanup_time_is_over():
+                raise EventJournalUnavailable("the failed start stopped too late")
             if not self.retain_release_receipt(release_receipt):
                 raise EventJournalUnavailable(
                     "partial attach release proof conflicts with another runtime"
@@ -2661,7 +2729,11 @@ class SessionAttachCoordinator:
         *,
         restore_thread_id: str | None = None,
     ) -> dict[str, Any] | None:
-        """Keep one delivered exact attach nonclaimable until cleanup is proven."""
+        """Keep one delivered exact attach nonclaimable until cleanup is proven.
+
+        A dedicated start on a container ends with an error when its time for
+        that is over (``cleanup_failed_attach``); all others keep trying.
+        """
 
         expected_session = self._session
         expected_identity = (
@@ -2703,6 +2775,16 @@ class SessionAttachCoordinator:
                     and self._identity.attach_token == expected_identity[1]
                 )
                 if not still_exact_owner:
+                    raise
+                if self._cleanup_time_is_over():
+                    self._logger.error(
+                        "Failed attach could not be proven stopped within %ds; "
+                        "exiting without a report so the orchestrator retires "
+                        "this runtime (thread=%s type=%s)",
+                        int(FAILED_START_CLEANUP_SECONDS),
+                        thread_id,
+                        type(exc).__name__,
+                    )
                     raise
                 delay = EXACT_SETTLEMENT_RETRY_DELAYS[
                     min(

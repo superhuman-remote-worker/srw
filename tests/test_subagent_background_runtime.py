@@ -183,6 +183,61 @@ async def test_empty_quiescence_never_hides_unresolved_child_authority(
 
 
 @pytest.mark.asyncio
+async def test_a_runtime_that_never_started_closes_without_authority(tmp_path):
+    """A parent whose start failed has no authority yet, and no child either."""
+    ctx, _ = make_parent(tmp_path)
+    ledger = StrictLedger()
+    runtime = runtime_for(ctx, ledger=ledger)
+    runtime.host.settlement_authority_fn = AsyncMock(return_value=False)
+    runtime.host.effect_authority_fn = AsyncMock(return_value=False)
+
+    assert await runtime.close_unstarted() is True
+
+    assert runtime._accepting is False
+    assert not ledger.opened and not ledger.terminal_calls
+    runtime.host.settlement_authority_fn.assert_not_awaited()
+    runtime.host.effect_authority_fn.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "started", ["recovering", "recovery_failed", "recovered", "reserved_handle"]
+)
+async def test_a_runtime_that_started_is_not_closed_as_unstarted(tmp_path, started):
+    ctx, _ = make_parent(tmp_path)
+    ledger = StrictLedger()
+    runtime = runtime_for(ctx, ledger=ledger)
+    listing = asyncio.Event()
+    recovery = None
+    if started == "reserved_handle":
+        runtime.mint_handle("explorer")
+    elif started == "recovered":
+        await runtime.recover_orphans()
+    else:
+
+        async def list_live(_parent_id):
+            listing.set()
+            if started == "recovery_failed":
+                raise RuntimeError("the database is away")
+            await asyncio.Event().wait()
+
+        ledger.list_live = list_live
+        recovery = asyncio.create_task(runtime.recover_orphans())
+        await listing.wait()
+        if started == "recovery_failed":
+            with pytest.raises(RuntimeError, match="the database is away"):
+                await recovery
+
+    assert await runtime.close_unstarted() is False
+
+    # Nothing was closed: ``quiesce`` still has to do it, with its proof.
+    assert runtime._accepting is True
+    if recovery is not None:
+        recovery.cancel()
+        await asyncio.gather(recovery, return_exceptions=True)
+
+
+@pytest.mark.asyncio
 async def test_quiesced_runtime_resumes_only_with_exact_authority(tmp_path):
     ctx, _ = make_parent(tmp_path)
     runtime = runtime_for(ctx)

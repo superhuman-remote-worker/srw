@@ -394,6 +394,7 @@ class SubagentRuntime:
         self._accepting = True
         self._abandoning = False
         self._persistence_abandoned = False
+        self._recovery_started = False
         self._recovery_complete = False
         # Live voice runs a restart superseded (``recover_orphans``), waiting
         # for the job's re-attach, and each superseded handle's successor:
@@ -2637,6 +2638,7 @@ class SubagentRuntime:
         async with self._recovery_lock:
             if self._recovery_complete:
                 return []
+            self._recovery_started = True
             lister = getattr(self.ledger, "list_live", None)
             if not callable(lister):
                 raise RuntimeError(
@@ -2940,6 +2942,36 @@ class SubagentRuntime:
                 await self._notify_changed()
             return recovered
 
+    def _nothing_to_settle_locked(self) -> bool:
+        """No child of this life runs or still owes a durable write."""
+
+        return bool(
+            self._handles <= self._settled_handles
+            and not self._active
+            and not self._unheld_inflight()
+            and not self._background
+            and not self._background_reservations
+            and not self._background_admissions
+            and not self._background_tasks
+            and not self._foreground_terminal_pending
+            and not self._persistence_abandoned
+        )
+
+    async def close_unstarted(self) -> bool:
+        """Close a runtime that never started a child; needs no authority.
+
+        For a parent whose start failed before ``recover_orphans``: it has no
+        settlement authority yet, and nothing to settle with one. It took over
+        no child of an earlier life (the next start recovers those) and
+        started none itself. Returns False, and closes nothing, when either
+        may have happened: then only ``quiesce`` may close it.
+        """
+        async with self._state_lock:
+            if self._recovery_started or not self._nothing_to_settle_locked():
+                return False
+            self._accepting = False
+        return True
+
     async def quiesce(self, reason: str = "parent quiescing") -> None:
         """Close admission, settle current children, and commit their evidence.
 
@@ -2963,18 +2995,7 @@ class SubagentRuntime:
             current = False
         if not current:
             async with self._state_lock:
-                if (
-                    self._recovery_complete
-                    and self._handles <= self._settled_handles
-                    and not self._active
-                    and not self._unheld_inflight()
-                    and not self._background
-                    and not self._background_reservations
-                    and not self._background_admissions
-                    and not self._background_tasks
-                    and not self._foreground_terminal_pending
-                    and not self._persistence_abandoned
-                ):
+                if self._recovery_complete and self._nothing_to_settle_locked():
                     # Public End can revoke parent effect authority before
                     # the local watchdog runs. After orphan recovery, a life
                     # whose every minted handle settled (terminal receipt

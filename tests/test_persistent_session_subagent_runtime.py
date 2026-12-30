@@ -150,6 +150,22 @@ async def test_recovery_and_quiescence_delegate_to_the_installed_runtime_once():
     runtime.resume.assert_awaited_once_with()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("unstarted", [True, False])
+async def test_only_a_child_runtime_that_never_started_skips_the_settlement(unstarted):
+    runtime = SimpleNamespace(
+        close_unstarted=AsyncMock(return_value=unstarted), quiesce=AsyncMock()
+    )
+    session = _make_session()
+    session.tool_context = SimpleNamespace(subagent_runtime=runtime)
+
+    await session.quiesce_subagents("the start failed")
+    await session.quiesce_subagents("duplicate")
+
+    runtime.close_unstarted.assert_awaited_once_with()
+    assert runtime.quiesce.await_count == (0 if unstarted else 1)
+
+
 def test_context_probe_reads_live_manager_state_each_time():
     session = _make_session()
     session.tool_context = SimpleNamespace()
