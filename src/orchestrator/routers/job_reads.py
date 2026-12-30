@@ -76,7 +76,11 @@ async def list_jobs(
     search: str | None = Query(
         default=None,
         max_length=200,
-        description="Match against job description (substring) or id (prefix)",
+        description=(
+            "Words that must all occur in the job's title or description, in any "
+            'order. Text in "quotation marks" is one phrase. A word may also be '
+            "the start of the job's id."
+        ),
     ),
     as_of: datetime | None = Query(
         default=None,

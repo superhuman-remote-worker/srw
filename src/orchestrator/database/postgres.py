@@ -197,6 +197,7 @@ from shared.job_steering import context_delivery_key, queued_reply_key
 from shared.phase_boundary_approval import PHASE_APPROVAL_KEY, phase_approval_drop_sql
 from shared.pinned_session_identity import PinnedJobRecipient, PinnedSessionBinding
 from shared.pinned_vm_creation_retirement import ONLY_WANTED_VM_SQL
+from shared.search_words import like_literal, search_words
 from shared.pinned_workspace_evidence import (
     canonical_virtual_binding,
     has_pinned_physical_workspace_evidence,
@@ -5016,10 +5017,11 @@ class PostgresDB:
                 "COALESCE(p.status, 'active') IS DISTINCT FROM 'archived'"
             )
 
-        if search:
-            values.append(f"%{search}%")
+        # Every word must occur, as in the session search (shared.search_words).
+        for word in search_words(search or ""):
+            values.append(f"%{like_literal(word)}%")
             description_param = f"${len(values)}"
-            values.append(f"{search}%")
+            values.append(f"{like_literal(word.lower())}%")
             id_param = f"${len(values)}"
             conditions.append(
                 f"(j.description ILIKE {description_param} "
