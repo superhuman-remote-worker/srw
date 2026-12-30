@@ -19,6 +19,11 @@
 
   // Subtle fade-in
   animation: app-dialog-backdrop-in 0.15s ease-out;
+
+  &[data-placement='top'] {
+    align-items: flex-start;
+    padding-top: min(12vh, 120px);
+  }
 }
 
 .app-dialog__container {
@@ -175,7 +180,8 @@
 }
 
 @media (max-width: v.$breakpoint-md) {
-  .app-dialog__backdrop {
+  .app-dialog__backdrop,
+  .app-dialog__backdrop[data-placement='top'] {
     padding: v.$space-sm;
   }
 
@@ -204,7 +210,8 @@
     max-height: 100%;
   }
 
-  .app-dialog__backdrop:has(> [data-full-height='true']) {
+  .app-dialog__backdrop:has(> [data-full-height='true']),
+  .app-dialog__backdrop[data-placement='top']:has(> [data-full-height='true']) {
     padding: 0;
   }
 }
