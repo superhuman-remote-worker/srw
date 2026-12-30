@@ -15,10 +15,10 @@ The read-only preview added for quick chat shares the creation admission plan.
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Annotated, Any
 from uuid import UUID
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, Query, Request
 
 from orchestrator.schemas.thread_admission import ThreadCreateRequest
 from orchestrator.services import thread_admission
@@ -95,14 +95,30 @@ async def list_threads(
     request: Request,
     project_id: str | None = None,
     status: str | None = None,
+    limit: Annotated[int, Query(ge=1, le=200)] = 50,
+    cursor: str | None = None,
 ) -> dict[str, Any]:
-    """List the caller's sessions; an admin sees every user's sessions."""
+    """List the caller's sessions, the one with the newest message first.
+
+    A message is what the user or the agent said; `last_message_at` has its
+    time, and is null for a session in which nothing was said yet. Such a
+    session is placed by its creation time.
+
+    `limit` is the page size. `next_cursor` is null on the last page;
+    otherwise pass it back unchanged as `cursor`, with the same filters, for
+    the next one. A cursor of another list is refused with 400.
+
+    An admin gets every user's sessions: up to `limit` of their own and up to
+    `limit` of everyone else's on each page.
+    """
     dependencies = get_thread_admission_dependencies(request)
     user = await dependencies.require_approved_user(request, dependencies.store)
     result = await thread_admission.list_threads(
         request,
         project_id,
         status,
+        limit=limit,
+        cursor=cursor,
         dependencies=dependencies,
         user=user,
     )

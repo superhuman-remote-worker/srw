@@ -71,6 +71,7 @@ from shared.permission_modes import DEFAULT_PERMISSION_MODE, normalize_permissio
 from orchestrator.database.postgres import (
     DatasourceMaterializationAuthorizationError,
     DatasourcePolicyConflictError,
+    SessionListCursorError,
 )
 from orchestrator.schemas.inline_expert import InlineExpertSelection
 from orchestrator.schemas.thread_admission import ThreadCreateRequest
@@ -179,7 +180,7 @@ class ThreadAdmissionStore(Protocol):
         self, thread_id: str
     ) -> list[dict[str, Any]]: ...
 
-    async def list_threads(self, **kwargs: Any) -> list[dict[str, Any]]: ...
+    async def list_threads(self, **kwargs: Any) -> dict[str, Any]: ...
 
     async def merge_thread_workspace_context(
         self, thread_id: str, patch: dict[str, Any]
@@ -2374,28 +2375,36 @@ async def list_threads(
     project_id: str | None = None,
     status: str | None = None,
     *,
+    limit: int = 50,
+    cursor: str | None = None,
     dependencies: ThreadAdmissionDependencies,
     user: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """List the caller's sessions; an admin's also every other user's.
+    """One page of the caller's sessions; an admin's also of every other
+    user's: ``{"threads": [...], "next_cursor": str | None}``.
 
     The same rule as the jobs list: an admin sees the whole installation's
     sessions, a regular user only their own. An admin who chose "Only my
     data" arrives here with ``is_admin`` already off (the view-as header),
     and a project-scoped MCP token never reaches another user's sessions. Of
     its owner's it gets the ones of its project.
+
+    Order and paging are the store's (``PostgresDB.list_threads``).
     """
     try:
         if user is None:
             user = await dependencies.require_approved_user(request, dependencies.store)
         token_project = mcp_scope_project_id(user)
-        threads = await dependencies.store.list_threads(
+        page = await dependencies.store.list_threads(
             user_id=str(user["id"]),
             project_id=project_id,
             status=status,
             include_other_users=user.get("is_admin") is True and token_project is None,
             token_project_id=None if token_project is None else str(token_project),
+            limit=limit,
+            cursor=cursor,
         )
+        threads = page["threads"]
         # The cloud button opens the session's outbox folder; no mount row
         # stands in for it (main cloud slices 3 and 4).
         for t in threads:
@@ -2413,9 +2422,14 @@ async def list_threads(
             )
             for t in threads:
                 t["vm_creation"] = progress.get(str(t["id"]))
-        return {"threads": [dependencies.redact_thread_metadata(t) for t in threads]}
+        return {
+            "threads": [dependencies.redact_thread_metadata(t) for t in threads],
+            "next_cursor": page["next_cursor"],
+        }
     except HTTPException:
         raise
+    except SessionListCursorError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e)) from e
 

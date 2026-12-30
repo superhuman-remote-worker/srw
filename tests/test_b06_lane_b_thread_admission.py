@@ -89,7 +89,7 @@ def _deps(**over: Any) -> ta.ThreadAdmissionDependencies:
         register_project_officer_thread=AsyncMock(return_value={}),
         decommission_project_officer=AsyncMock(),
         list_thread_mounts=AsyncMock(return_value=[]),
-        list_threads=AsyncMock(return_value=[]),
+        list_threads=AsyncMock(return_value={"threads": [], "next_cursor": None}),
         merge_thread_workspace_context=AsyncMock(),
         bind_thread_managed_repository=AsyncMock(return_value=True),
         update_thread_main_cloud=AsyncMock(),
@@ -1459,7 +1459,11 @@ class TestListThreads:
         no mount row is read (main cloud slice 8)."""
         rows = [{"id": THREAD}, {"id": OTHER_PROJECT}]
         deps = _deps(
-            store={"list_threads": AsyncMock(return_value=rows)},
+            store={
+                "list_threads": AsyncMock(
+                    return_value={"threads": rows, "next_cursor": "more"}
+                )
+            },
             resolve_cloud_session_url=MagicMock(return_value="https://c/x"),
             redact_thread_metadata=MagicMock(
                 side_effect=lambda t: {**t, "redacted": True}
@@ -1471,6 +1475,7 @@ class TestListThreads:
         assert all(len(call.args) == 1 and not call.kwargs for call in calls)
         assert all(t["redacted"] for t in result["threads"])
         assert result["threads"][0]["cloud_session_url"] == "https://c/x"
+        assert result["next_cursor"] == "more"
 
     @pytest.mark.asyncio
     async def test_a_store_failure_is_a_500(self):
@@ -1515,4 +1520,6 @@ class TestListThreads:
             status="active",
             include_other_users=everyone,
             token_project_id=token_project,
+            limit=50,
+            cursor=None,
         )

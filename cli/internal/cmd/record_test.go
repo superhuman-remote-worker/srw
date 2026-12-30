@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -128,6 +129,52 @@ func TestRecordNamesASessionByTheStartOfItsId(t *testing.T) {
 			t.Errorf("%s: %d %s", typed, code, errOut)
 		}
 	}
+}
+
+// A session that is not on the first page of the list is found all the same.
+func TestRecordFindsAnOldSessionByTheStartOfItsId(t *testing.T) {
+	h := newHarness(t)
+	h.login()
+	session := documentOf(recordOf("session", sessionID))
+	serveBytes(h, "GET /api/persistent/threads/"+sessionID+"/run-record", session)
+	twin := ""
+	h.handle("GET /api/persistent/threads", func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Query().Get("cursor") {
+		case "":
+			fmt.Fprint(w, `{"threads":[{"id":"ffffffff-0000-4000-8000-000000000009"}],"next_cursor":"two"}`)
+		case "two":
+			fmt.Fprintf(w, `{"threads":[{"id":"%s"}],"next_cursor":"three"}`, sessionID)
+		default:
+			fmt.Fprintf(w, `{"threads":[%s],"next_cursor":null}`, twin)
+		}
+	})
+	if out, errOut, code := h.run("", "record", "session/7d1e9a40"); code != 0 || out != string(session) {
+		t.Errorf("on page two: %d %s", code, errOut)
+	}
+	if _, _, code := h.run("", "record", "session/aaaaaaaa"); code != exit.NotFound {
+		t.Errorf("on no page: %d", code)
+	}
+	// Two sessions with the same start, on different pages.
+	twin = `{"id":"7d1e9a40-ffff-4000-8000-000000000001"}`
+	_, errOut, code := h.run("", "record", "session/7d1e9a40")
+	if code != exit.Usage {
+		t.Errorf("an ambiguous start: %d", code)
+	}
+	want(t, errOut, "is the start of 2 session ids")
+}
+
+// A list without an end is an error, not a session that does not exist.
+func TestRecordStopsAtASessionListWithoutAnEnd(t *testing.T) {
+	h := newHarness(t)
+	h.login()
+	h.handle("GET /api/persistent/threads", func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"threads":[{"id":"ffffffff-0000-4000-8000-000000000009"}],"next_cursor":"again"}`)
+	})
+	_, errOut, code := h.run("", "record", "session/7d1e9a40")
+	if code != exit.Failed {
+		t.Errorf("exit code %d", code)
+	}
+	want(t, errOut, "the session list did not end")
 }
 
 func TestRecordRefusesARecordThatDoesNotMatchItsDigest(t *testing.T) {

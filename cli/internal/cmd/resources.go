@@ -469,7 +469,7 @@ func (a *App) getCommand() *cobra.Command {
 	f.StringArrayVar(&flags.jobs.origins, "origin", nil, "Jobs: only this origin, for example user or automation (repeatable)")
 	f.StringVar(&flags.jobs.search, "search", "", "Jobs: only those whose task, name or id matches")
 	f.IntVar(&flags.jobs.limit, "limit", 50, "Jobs, scheduled jobs: how many to read per request, 1 to 500")
-	f.BoolVar(&flags.jobs.all, "all", false, "Jobs: read every page, not only the first")
+	f.BoolVar(&flags.jobs.all, "all", false, "Jobs, sessions: read every page, not only the first")
 	f.BoolVar(&flags.jobs.subjobs, "subjobs", false, "Jobs: also list the jobs that other jobs started")
 	return command
 }

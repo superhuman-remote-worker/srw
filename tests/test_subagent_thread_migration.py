@@ -2530,7 +2530,7 @@ async def test_replay_onto_seeded_rows_and_the_child_lifecycle(
                 )
                 is None
             )
-        sessions = await orchestrator.list_threads(user_id=str(owner))
+        sessions = (await orchestrator.list_threads(user_id=str(owner)))["threads"]
         assert {str(t["id"]) for t in sessions} == {
             str(session_id),
             str(stateless_session_id),
@@ -2541,7 +2541,7 @@ async def test_replay_onto_seeded_rows_and_the_child_lifecycle(
         assert foreground_child_id not in {str(t["id"]) for t in sessions}
         assert {
             str(thread["id"])
-            for thread in await orchestrator.list_threads(status="ended")
+            for thread in (await orchestrator.list_threads(status="ended"))["threads"]
         } == {str(stateless_session_id)}
 
         # --- real stateless lease steal: queue -> job -> child ------------
