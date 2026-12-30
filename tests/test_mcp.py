@@ -1019,6 +1019,29 @@ async def test_update_datasource_tool_says_that_a_new_host_needs_the_secret():
 
 
 @pytest.mark.asyncio
+async def test_create_datasource_tool_says_why_it_was_refused():
+    """Without the grant the person reads what is missing and whom to ask, not
+    the address of the orchestrator."""
+    mock_client = AsyncMock()
+    reason = (
+        "Creating connectors requires the 'create_datasources' capability grant. "
+        "Ask an administrator to grant it (Settings → Grants)."
+    )
+    url = "http://srw-orchestrator:8085/api/datasources"
+    mock_client.create_datasource.side_effect = httpx.HTTPStatusError(
+        f"Client error '403 Forbidden' for url '{url}'",
+        request=httpx.Request("POST", url),
+        response=httpx.Response(403, json={"detail": reason}),
+    )
+
+    with patch.object(_mcp_server_mod, "_get_client", return_value=mock_client):
+        result = await _mcp_server_mod.create_datasource(name="Orders", type="postgres")
+
+    assert reason in result
+    assert "srw-orchestrator" not in result
+
+
+@pytest.mark.asyncio
 async def test_update_datasource_tool_reports_each_notice():
     """An edit that dropped a stored variable no connector may set says so,
     one line per notice, as the cockpit does."""

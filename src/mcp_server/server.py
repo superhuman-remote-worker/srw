@@ -2116,22 +2116,26 @@ async def create_datasource(
         Created connector summary with masked URL
     """
     client = _get_client()
-    result = await client.create_datasource(
-        name=name,
-        ds_type=type,
-        connection_url=connection_url,
-        description=description,
-        credentials=credentials,
-        cli_hint=cli_hint,
-        default_branch=default_branch,
-        config=config,
-        is_global=is_global,
-        read_only=read_only,
-        scope_mode=scope_mode,
-        project_ids=project_ids,
-        auto_attach=auto_attach,
-        tool_name=tool_name,
-    )
+    try:
+        result = await client.create_datasource(
+            name=name,
+            ds_type=type,
+            connection_url=connection_url,
+            description=description,
+            credentials=credentials,
+            cli_hint=cli_hint,
+            default_branch=default_branch,
+            config=config,
+            is_global=is_global,
+            read_only=read_only,
+            scope_mode=scope_mode,
+            project_ids=project_ids,
+            auto_attach=auto_attach,
+            tool_name=tool_name,
+        )
+    except httpx.HTTPStatusError as e:
+        # The refusal says why, for example that a grant is missing.
+        return fmt.format_action_error("create", name, e, target_kind="connector")
     return fmt.format_created_datasource(result)
 
 
