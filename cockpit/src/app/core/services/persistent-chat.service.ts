@@ -1028,6 +1028,8 @@ export class PersistentChatService {
       switch (event.state) {
         case 'provisioning':
         case 'booting':
+          // The next agent starts: "tries again in N minutes" is over.
+          if (untracked(this.startupPhase) === 'paused') this.error.set(null);
           this.startupPhase.set(event.state);
           break;
         case 'ready':
@@ -1040,6 +1042,18 @@ export class PersistentChatService {
         case 'failed':
           // The refused open already says it, in the reader's language.
           if (this.vmFailure()) break;
+          if (event.reason_code === 'agent_start_paused' && event.retry_minutes) {
+            this.startupPhase.set('paused');
+            this.error.set(
+              this.transloco.translate(
+                event.retry_minutes === 1
+                  ? 'errors.sessions.startPausedOne'
+                  : 'errors.sessions.startPaused',
+                { minutes: event.retry_minutes },
+              ),
+            );
+            break;
+          }
           this.error.set(event.reason || 'session preparation failed');
           break;
       }

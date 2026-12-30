@@ -7065,7 +7065,9 @@
       "createFailed": "Sitzung konnte nicht erstellt werden.",
       "renameFailed": "Sitzung konnte nicht umbenannt werden.",
       "bindingInvalid": "Diese Sitzungsverbindung ist nicht mehr autoritativ. Warten Sie auf die Wiederherstellung der Sitzung oder wenden Sie sich an einen Administrator.",
-      "vmFailed": "Die VM dieser Sitzung ist fehlgeschlagen: {{error}}. Um es mit einer neuen VM erneut zu versuchen, beenden Sie die Sitzung und setzen Sie sie fort."
+      "vmFailed": "Die VM dieser Sitzung ist fehlgeschlagen: {{error}}. Um es mit einer neuen VM erneut zu versuchen, beenden Sie die Sitzung und setzen Sie sie fort.",
+      "startPaused": "Der Agent konnte mehrmals nicht starten. SRW versucht es in {{minutes}} Minuten erneut. Um es sofort zu versuchen, beenden Sie die Sitzung und setzen Sie sie fort.",
+      "startPausedOne": "Der Agent konnte mehrmals nicht starten. SRW versucht es in {{minutes}} Minute erneut. Um es sofort zu versuchen, beenden Sie die Sitzung und setzen Sie sie fort."
     },
     "cloudDiff": {
       "applyFailed": "Änderungen konnten nicht übernommen werden.",

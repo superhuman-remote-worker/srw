@@ -291,6 +291,34 @@ describe('parked unit composer', () => {
   // closed box names the way out instead: Retry when the owner may revive the
   // unit, the administrator release when only an operator can.
   it.each([
+    ['provisioning', null, 0, '.startup-card'],
+    ['provisioning', null, 1, '.startup-banner'],
+    ['provisioning', 'The upload failed', 0, '.startup-card'],
+    ['paused', 'SRW tries again in 15 minutes', 0, null],
+    ['paused', 'SRW tries again in 15 minutes', 1, null],
+    // Dismissed, or cleared when the event stream came back.
+    ['paused', null, 0, '.startup-card'],
+    ['paused', null, 1, '.startup-banner'],
+  ])('says that it starts or when it tries again, and lets the person type (%s, %s, %i turns)', async (phase, sentence, turns, shown) => {
+    const chat = sessionState() as any;
+    chat.sessionReady.set(false);
+    chat.isConnected.set(false);
+    chat.isStartingSession.set(true);
+    chat.startupPhase.set(phase);
+    chat.error.set(sentence);
+    chat.turns.set(Array(turns).fill({}));
+    const fixture = await mountChat(chat, api, false);
+    try {
+      const el = fixture.nativeElement as HTMLElement;
+      expect(el.querySelector('.startup-card, .startup-banner')?.matches(shown!) ?? null).toBe(shown && true);
+      expect(el.querySelector('[data-testid="chat-error"]')?.textContent?.includes(sentence!) ?? null).toBe(sentence && true);
+      expect(el.querySelector<HTMLTextAreaElement>('[data-testid="chat-composer"]')!.disabled).toBe(false);
+    } finally {
+      fixture.destroy();
+    }
+  });
+
+  it.each([
     ['live', true, 'chat.input.parked'],
     ['live', false, 'chat.input.parkedBlocked'],
     // A reload of a parked session stays "starting" (a park is no readiness

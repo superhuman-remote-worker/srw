@@ -273,7 +273,9 @@ function createHarness() {
             {provide: IndexedDbService, useValue: mockCache},
             {provide: AppToastService, useValue: mockToast},
             {provide: NotificationService, useValue: mockNotifications},
-            {provide: TranslocoService, useValue: {translate: (k: string) => k}},
+            {provide: TranslocoService, useValue: {
+                translate: (k: string, params?: object) => params ? `${k} ${JSON.stringify(params)}` : k,
+            }},
             PersistentChatService,
         ],
     });
@@ -408,6 +410,63 @@ describe('PersistentChatService — the start panel and a completed first turn',
         expect(ctx.service.startupPhase()).not.toBe('provisioning');
         expect(ctx.service.isStartingSession()).toBe(false);
         expect(assistantTexts(ctx.service)).toContain(REPLY_TEXT);
+    });
+
+    describe('a pause after several failed starts', () => {
+        async function starting() {
+            const ctx = createHarness();
+            ctx.server.stateFails = true;
+            void ctx.service.connect(THREAD_ID);
+            await settle();
+            const says = async (event: Record<string, unknown>) => {
+                ctx.mockNotifications.lifecycleEvent.set({thread_id: THREAD_ID, ...event});
+                await settle(2);
+            };
+            return {ctx, says};
+        }
+        const paused = (minutes?: unknown) => ({
+            state: 'failed', reason: 'English', reason_code: 'agent_start_paused', retry_minutes: minutes,
+        });
+
+        it.each([
+            [1, 'errors.sessions.startPausedOne'],
+            [15, 'errors.sessions.startPaused'],
+        ])('says in the reader\'s language when SRW tries again: %i', async (minutes, key) => {
+            const {ctx, says} = await starting();
+
+            await says(paused(minutes));
+
+            expect(ctx.service.error()).toBe(`${key} {"minutes":${minutes}}`);
+            expect(ctx.service.startupPhase()).toBe('paused');
+            // The composer stays open: the Session still will start.
+            expect(ctx.service.isStartingSession()).toBe(true);
+        });
+
+        it.each([
+            {state: 'failed', reason: 'English'},
+            {state: 'failed', reason: 'English', reason_code: 'of_a_newer_server', retry_minutes: 2},
+            paused(undefined),
+        ])('shows the text of the server when it cannot read the pause', async (event) => {
+            const {ctx, says} = await starting();
+
+            await says(event);
+
+            expect(ctx.service.error()).toBe('English');
+            expect(ctx.service.startupPhase()).not.toBe('paused');
+        });
+
+        it('takes the text away when the next agent starts, and leaves any other', async () => {
+            const {ctx, says} = await starting();
+            await says(paused(2));
+
+            await says({state: 'provisioning'});
+            expect(ctx.service.error()).toBeNull();
+            expect(ctx.service.startupPhase()).toBe('provisioning');
+
+            await says({state: 'failed', reason: 'something else'});
+            await says({state: 'booting'});
+            expect(ctx.service.error()).toBe('something else');
+        });
     });
 
     it('leaves the panel up while the unit has not finished', async () => {

@@ -46,6 +46,10 @@ export interface LifecycleEvent {
     session_runtime_generation?: string;
     state: 'provisioning' | 'booting' | 'ready' | 'failed' | (string & {});
     reason?: string;
+    /** `agent_start_paused`: several starts failed, and SRW tries again in
+     *  `retry_minutes`. `reason` says the same in English. */
+    reason_code?: string;
+    retry_minutes?: number;
     /**
      * Workspace backend the session is starting on, tagged by the orchestrator's
      * binding paths. Present as `'vm'` for VM-backed sessions so the startup card
@@ -443,6 +447,8 @@ export class NotificationService {
             session_runtime_generation: data.session_runtime_generation,
             state: data.state,
             reason: data.reason,
+            reason_code: data.reason_code,
+            retry_minutes: data.retry_minutes,
             backend: data.backend,
         });
     } else if (data.type === 'cloud.diff_staged') {

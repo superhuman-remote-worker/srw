@@ -319,6 +319,18 @@ describe('NotificationService.handleSseEvent — legacy frames that still ride t
     expect(service.lifecycleEvent()).toEqual({thread_id: 't-1', state: 'booting', reason: undefined, backend: 'vm'});
   });
 
+  it('hands on the pause after failed starts', () => {
+    const {service} = createService();
+    service.handleSseEvent({
+      type: 'session.lifecycle', thread_id: 't-1', state: 'failed', reason: 'English',
+      reason_code: 'agent_start_paused', retry_minutes: 15,
+    });
+    expect(service.lifecycleEvent()).toEqual({
+      thread_id: 't-1', state: 'failed', reason: 'English',
+      reason_code: 'agent_start_paused', retry_minutes: 15,
+    });
+  });
+
   it('session.* frames collect in sessionEvents and session.resolved clears the thread', () => {
     const {service} = createService();
     service.handleSseEvent({type: 'session.permission_request', event_id: 'e-1', thread_id: 't-1', tool: 'bash'});

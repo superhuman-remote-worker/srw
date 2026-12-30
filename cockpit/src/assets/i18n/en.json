@@ -7065,7 +7065,9 @@
       "createFailed": "Couldn't create the session.",
       "renameFailed": "Couldn't rename the session.",
       "bindingInvalid": "This session connection is no longer authoritative. Wait for the session to recover or contact an administrator.",
-      "vmFailed": "This session's VM failed: {{error}}. To try again with a new VM, end the session and resume it."
+      "vmFailed": "This session's VM failed: {{error}}. To try again with a new VM, end the session and resume it.",
+      "startPaused": "The agent could not start several times. SRW tries again in {{minutes}} minutes. To try at once, end the session and resume it.",
+      "startPausedOne": "The agent could not start several times. SRW tries again in {{minutes}} minute. To try at once, end the session and resume it."
     },
     "cloudDiff": {
       "applyFailed": "Couldn't apply the staged changes.",

@@ -2132,7 +2132,7 @@ export function draftDefaultsRetryShown(isDraftSession: boolean, defaultsError: 
                   (landingOpened)="focusComposerOnLanding()"
                   (suggestionPicked)="pickSuggestion($event)"
                 />
-              } @else if (chat.isStartingSession()) {
+              } @else if (startupShown()) {
                 <div class="startup-wrapper">
                   <ng-container *ngTemplateOutlet="startupCardTpl"></ng-container>
                 </div>
@@ -3671,13 +3671,20 @@ export class PersistentChatComponent implements OnInit, AfterViewChecked, OnDest
     /** The startup step to surface in the slim banner (active, or last as a fallback). */
     readonly currentStartupStep = computed(() => pickCurrentStartupStep(this.startupSteps()));
 
+    /** While SRW waits after several failed starts, the sentence that says so
+     *  takes the card's place, as long as it is there. */
+    readonly startupShown = computed(
+        () => this.chat.isStartingSession()
+            && !(this.chat.startupPhase() === 'paused' && this.chat.error()),
+    );
+
     /**
      * Show the slim startup banner once a turn exists while still starting —
      * mutually exclusive with the @empty centered card, so the card never
      * floats over the message list.
      */
     readonly startupBannerVisible = computed(() =>
-        isStartupBannerVisible(this.chat.isStartingSession(), this.chat.turns().length),
+        isStartupBannerVisible(this.startupShown(), this.chat.turns().length),
     );
 
     /**
