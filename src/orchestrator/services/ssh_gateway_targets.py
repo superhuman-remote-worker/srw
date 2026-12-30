@@ -126,6 +126,11 @@ def resolve_workspace_state(thread: dict[str, Any], metadata: dict[str, Any]) ->
         # not ended here (checked above).
         if workspace_restore_on_its_way(container):
             return STATE_RESTORING
+        if lane == "pinned" and thread.get("status") == "suspended":
+            return STATE_SUSPENDED
+        if lane == "pinned" and thread.get("status") == "created":
+            # Resumed, and its next Pod is planned after some seconds.
+            return STATE_RESTORING
         return STATE_DELETED
     # Everything in the spec's §7.1 status set is now matched above, so this
     # is reached only by a status this module has never heard of. Reporting

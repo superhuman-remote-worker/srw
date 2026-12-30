@@ -484,10 +484,41 @@ async def test_a_session_that_ends_before_its_restore_keeps_its_snapshot(
     # The period of the archive starts again with this End.
     assert not await the_clean_up_may_take_it(session, ended_before=first_end)
     # The row names no Pod any more, and still no empty one may take its place.
+    await assert_resume_is_refused(session, 409, "can be resumed in about 10 minutes")
     placeholder = await the_fence_is_retired(session)
     await resume(session)
     await assert_its_files_are_there(session, pods=4)
     assert session.workspaces.created[2] == placeholder
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("held", ["its_agent", "the_claim_of_its_agent"])
+async def test_a_resume_says_when_the_names_of_the_last_start_are_free(
+    db, monkeypatch, held
+):
+    session = await a_session_at_work(db, monkeypatch)
+    await session.end()
+    until = "fenced_at=now(),gc_after=now()+interval '10 minutes',resolved_at=NULL"
+    async with db.acquire() as conn, conn.transaction():
+        await conn.execute("SET LOCAL session_replication_role='replica'")
+        if held == "its_agent":
+            changed = await conn.execute(
+                f"UPDATE thread_agent_pod_provision_intents SET status='fenced',{until} "
+                "WHERE thread_id=$1::uuid",
+                session.id,
+            )
+        else:
+            changed = await conn.execute(
+                "INSERT INTO thread_agent_workspace_claims (claim_id,thread_id,"
+                "created_runtime_generation,create_attempt,provisioner,pvc_name,status,"
+                "pvc_uid,fenced_at,gc_after) SELECT gen_random_uuid(),id,"
+                "runtime_generation,gen_random_uuid(),'agent','pvc-agent-s-x','fenced',"
+                "'x',now(),now()+interval '10 minutes' FROM threads WHERE id=$1::uuid",
+                session.id,
+            )
+    assert changed.endswith(" 1")
+
+    await assert_resume_is_refused(session, 409, "can be resumed in about 10 minutes")
 
 
 @pytest.mark.asyncio
@@ -1215,6 +1246,27 @@ async def test_a_delete_does_not_wait_for_the_save_of_an_open_end(db, monkeypatc
     assert await session.row() is None
     assert "pod" not in session.workspaces.objects
     assert len(session.store.captures) == 1
+
+
+@pytest.mark.asyncio
+@END_OR_DELETE
+async def test_a_delete_during_an_end_says_when_it_can_be_repeated(
+    db, monkeypatch, permanent
+):
+    session = await a_session_at_work(db, monkeypatch)
+    other = await db.begin_pinned_thread_retirement(session.id, permanent=not permanent)
+    assert other["state"] == "pending", other
+
+    with pytest.raises(HTTPException) as refused:
+        await the_person_ends_it(session, permanent=permanent)
+
+    assert refused.value.status_code == 409
+    assert refused.value.detail["reason"] == "retirement_mode_changed"
+    assert refused.value.detail.get("message") == (
+        "The session is still ending. Delete it again in a minute."
+        if permanent
+        else None
+    )
 
 
 @pytest.mark.asyncio

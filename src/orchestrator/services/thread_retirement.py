@@ -3513,6 +3513,11 @@ async def _end_thread_flow_owned(
                             "message": "Close active IDE or SSH access, then retry ending this session"
                         }
                         if retirement.get("reason") == "active_workspace_access"
+                        else {
+                            "message": "The session is still ending. Delete it again in a minute."
+                        }
+                        if permanent
+                        and retirement.get("reason") == "retirement_mode_changed"
                         else {}
                     ),
                 },

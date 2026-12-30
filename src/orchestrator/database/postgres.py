@@ -30790,18 +30790,22 @@ class PostgresDB:
     async def get_pinned_retained_creation_wait(
         self, thread_id: str
     ) -> Dict[str, Any] | None:
+        """Until when the names of its last start are held, which refuse a Resume."""
         async with self.acquire() as conn:
             row = await conn.fetchrow(
-                "SELECT intent.gc_after FROM threads thread "
-                "JOIN thread_workspace_provision_intents intent ON "
-                "intent.attempt_id::text=thread.metadata->>'_pinned_retained_creation_attempt' "
-                "AND intent.thread_id=thread.id AND intent.runtime_generation=thread.runtime_generation "
+                "SELECT max(held.gc_after) AS gc_after FROM threads thread JOIN ("
+                "SELECT thread_id,status,gc_after FROM thread_workspace_provision_intents "
+                "UNION ALL "
+                "SELECT thread_id,status,gc_after FROM thread_agent_pod_provision_intents "
+                "UNION ALL "
+                "SELECT thread_id,status,gc_after FROM thread_agent_workspace_claims"
+                ") held ON held.thread_id=thread.id "
                 "WHERE thread.id=$1::uuid AND thread.execution_lane='pinned' "
                 "AND thread.status='ended' AND thread.runtime_retirement_token IS NULL "
-                "AND intent.status='fenced' AND intent.cleanup_disposition='retain'",
+                "AND held.status='fenced'",
                 thread_id,
             )
-        return dict(row) if row is not None else None
+        return dict(row) if row["gc_after"] is not None else None
 
     async def fence_pinned_thread_workspace_provision_intent(
         self,

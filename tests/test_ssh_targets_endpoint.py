@@ -106,6 +106,17 @@ def test_deleted_is_not_reported_as_never_provisioned():
     )
 
 
+@pytest.mark.parametrize(
+    "status,state",
+    [("created", "restoring"), ("suspended", "suspended"), ("active", "deleted")],
+)
+def test_a_session_with_its_own_agent_comes_back_after_its_pod(status, state):
+    """Its Pod is deleted when it ends or falls asleep. Resumed, it gets the next one
+    after some seconds; "start a new session" would give its files up."""
+    metadata = {"workspace_container": {"status": "deleted"}}
+    assert resolve_workspace_state(_thread(status=status), metadata) == state
+
+
 def test_an_unknown_status_still_falls_through():
     """The fallthrough survives, now covering only statuses this module has
     never heard of — a guess, where the branches above are facts."""

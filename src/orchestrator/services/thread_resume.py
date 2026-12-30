@@ -8,6 +8,8 @@ from dataclasses import dataclass
 from functools import partial
 import json
 import logging
+from datetime import datetime, timezone
+from math import ceil
 from typing import Any
 
 from fastapi import HTTPException
@@ -706,11 +708,17 @@ async def resume_thread(
             await wait_probe(postgres_db, thread_id) if callable(wait_probe) else None
         )
         if pending_fence is not None:
+            left = pending_fence["gc_after"] - datetime.now(timezone.utc)
+            minutes = max(1, ceil(left.total_seconds() / 60))
             raise HTTPException(
                 status_code=409,
                 detail={
                     "code": "workspace_predecessor_cleanup_pending",
-                    "message": "Workspace cleanup is still waiting for prior creation requests to expire. The session remains ended; retry Resume after cleanup finishes.",
+                    "message": (
+                        f"The session can be resumed in about {minutes} "
+                        f"minute{'s' if minutes > 1 else ''}. SRW first waits for late "
+                        "requests of its last start."
+                    ),
                     "retry_after": pending_fence["gc_after"].isoformat(),
                 },
             )
