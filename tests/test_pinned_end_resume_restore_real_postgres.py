@@ -2190,6 +2190,42 @@ async def test_a_session_that_slept_gets_its_volume_again(db, monkeypatch):
     await session.assert_nothing_is_left()
 
 
+async def assert_it_got_its_volume_again(session, volume):
+    _, workspace, binding = await recovers.session(session.db, session.id)
+    assert (workspace["status"], binding["backing_id"]) == ("ready", volume)
+    await session.an_agent_starts()
+    await session.end()
+    assert (await session.row())["status"] == "ended"
+
+
+@pytest.mark.asyncio
+@FAILED_STARTS
+async def test_a_session_whose_start_failed_gets_its_volume_again(
+    db, monkeypatch, failed
+):
+    session = await a_session_at_work(db, monkeypatch, volume=True, failed=failed)
+    volume = (await recovers.session(db, session.id))[2]["backing_id"]
+    await session.end()
+
+    await resume(session)
+    await ensure(session)
+
+    await assert_it_got_its_volume_again(session, volume)
+
+
+@pytest.mark.asyncio
+async def test_a_session_whose_start_failed_wakes_with_its_volume(db, monkeypatch):
+    session = await a_session_at_work(
+        db, monkeypatch, volume=True, failed=[deletes.NEVER_BEGUN]
+    )
+    volume = (await recovers.session(db, session.id))[2]["backing_id"]
+    await it_falls_asleep(session)
+
+    await ensure(session)
+
+    await assert_it_got_its_volume_again(session, volume)
+
+
 @pytest.mark.asyncio
 async def test_a_sleeping_session_ends_with_its_files(db, monkeypatch):
     session = await a_session_at_work(db, monkeypatch)

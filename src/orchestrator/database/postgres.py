@@ -2891,12 +2891,12 @@ async def _settled_pinned_workspace_predecessor_generation(
     _binding_generation, pvc_uid = identity
 
     row = await conn.fetchrow(
-        """
+        f"""
         SELECT intent.runtime_generation::text AS runtime_generation
           FROM thread_workspace_provision_intents AS intent
           JOIN thread_runtime_retirement_outcomes AS outcome
             ON outcome.thread_id = intent.thread_id
-           AND outcome.runtime_generation = intent.runtime_generation
+           AND outcome.runtime_generation IN {_LIVES_IN_ITS_POD}
          WHERE intent.thread_id = $1::uuid
            AND intent.namespace = $2
            AND intent.pod_name = $3
