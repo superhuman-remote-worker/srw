@@ -822,6 +822,18 @@ class TestUpdateThreadConfig:
         assert "exceeds grants" in exc_info.value.detail
 
     @pytest.mark.asyncio
+    async def test_a_refusal_with_a_code_says_only_its_message(self, client):
+        """The person who changed the setting reads this text."""
+        message = "Model `h` (chat model) is not configured."
+        body = {"detail": {"code": "model.unavailable", "message": message}}
+        with patch.object(client, "_client", AsyncMock()) as mock_client:
+            mock_client.patch = AsyncMock(return_value=self._response(409, body))
+            with pytest.raises(ThreadConfigUpdateDenied) as exc_info:
+                await client.update_thread_config("thread-1", {"llm": {"model": "h"}})
+        assert exc_info.value.status_code == 409
+        assert exc_info.value.detail == message
+
+    @pytest.mark.asyncio
     async def test_4xx_without_json_body_uses_text(self, client):
         with patch.object(client, "_client", AsyncMock()) as mock_client:
             mock_client.patch = AsyncMock(
