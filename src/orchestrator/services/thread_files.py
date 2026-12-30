@@ -29,6 +29,7 @@ from collections.abc import Awaitable, Callable
 from typing import Any
 from uuid import UUID
 
+from orchestrator.database.session_end_snapshot_hold import pod_has_the_only_copy
 from orchestrator.services.stateless_workspace_gate import thread_metadata_object
 from orchestrator.services.workspace_lifecycle import WorkspaceOwner
 
@@ -155,6 +156,14 @@ async def _prepare_pinned_k8s_thread_upload(
         pod_ip,
         _expected_destination,
     ) = expected_thread
+    if thread.get("status") == "created" and pod_has_the_only_copy(
+        thread_metadata_object(thread)
+    ):
+        # A failed agent start takes a Pod without a volume away, and the file with it.
+        raise ThreadUploadError(
+            status_code=409,
+            detail="This session waits for its agent. Try again when that has started.",
+        )
     if not expected_agent_id or not pod_ip:
         raise ThreadUploadError(
             status_code=409,
@@ -206,9 +215,10 @@ async def _prepare_pinned_k8s_thread_upload(
             raise
         except Exception:
             return "unknown"
+        # Not ``workspace_generation``: the provisioner names the backing's UID
+        # there, the binding a random UUID of its own. ``backing_id`` has the UID.
         if not (
             attestation.runtime_incarnation == runtime_incarnation
-            and attestation.workspace_generation == generation
             and attestation.backing_id == backing_id
             and attestation.ssh_host_key_fingerprint == fingerprint
             and attestation.pod_ip == pod_ip
