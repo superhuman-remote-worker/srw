@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
@@ -1061,8 +1062,46 @@ func TestGetJobs(t *testing.T) {
 		}
 	}
 	h.record("GET /api/persistent/threads", 200, map[string]any{"threads": []any{map[string]any{"id": "t1", "status": "active", "title": "Planning"}}})
-	if out, _, _ := h.run("", "get", "sessions"); !strings.Contains(out, "t1  active  Planning") {
-		t.Errorf("sessions:\n%s", out)
+	out, errOut, _ = h.run("", "get", "sessions")
+	if !strings.Contains(out, "t1  active  Planning") || errOut != "" {
+		t.Errorf("sessions:\n%s%s", out, errOut)
+	}
+}
+
+// The session list is paged: the first page says that there are more, and
+// --all follows the cursor.
+func TestGetSessionsIsPaged(t *testing.T) {
+	h := newHarness(t)
+	h.login()
+	var asked []string
+	h.handle("GET /api/persistent/threads", func(w http.ResponseWriter, r *http.Request) {
+		asked = append(asked, r.URL.RawQuery)
+		if r.URL.Query().Get("cursor") == "" {
+			fmt.Fprint(w, `{"threads":[{"id":"t1","status":"active","title":"Planning"}],"next_cursor":"next+/="}`)
+			return
+		}
+		fmt.Fprint(w, `{"threads":[{"id":"t2","status":"ended","title":"Taxes"}],"next_cursor":null}`)
+	})
+	out, errOut, code := h.run("", "get", "sessions", "--no-headers")
+	if code != 0 || strings.Join(strings.Fields(out), " ") != "t1 active Planning" {
+		t.Errorf("the first page: %d %q", code, out)
+	}
+	want(t, errOut, "There are more sessions; --all lists them.")
+	if len(asked) != 1 || asked[0] != "" {
+		t.Errorf("the first page asked %q", asked)
+	}
+	// Output for a program stays free of the remark, as for jobs.
+	if _, errOut, _ := h.run("", "get", "sessions", "-o", "name"); errOut != "" {
+		t.Errorf("-o name: %q", errOut)
+	}
+
+	asked = nil
+	out, errOut, code = h.run("", "get", "sessions", "--all", "-o", "name")
+	if code != 0 || out != "session/t1\nsession/t2\n" || errOut != "" {
+		t.Errorf("--all: %d %q %q", code, out, errOut)
+	}
+	if strings.Join(asked, " ") != "limit=200 cursor=next%2B%2F%3D&limit=200" {
+		t.Errorf("--all asked %q", asked)
 	}
 }
 

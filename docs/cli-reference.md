@@ -562,7 +562,7 @@ a scope.
 | Flag | Meaning |
 |---|---|
 | `--account` | Your own account (the default) |
-| `--all` | Jobs: read every page, not only the first |
+| `--all` | Jobs, sessions: read every page, not only the first |
 | `--catalog` | The shared catalog |
 | `--kind string` | With no kind argument: only stored resources of this manifest kind |
 | `--limit int` | Jobs, scheduled jobs: how many to read per request, 1 to 500 (default 50) |
