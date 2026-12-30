@@ -70,8 +70,10 @@ import yaml
 from shared.runtime.core.loader import (
     IGNORE_KEYS_DIRECTIVE,
     INHERIT_MODEL,
+    LLM_INHERITED_KEYS,
     ROLE_ROOTS,
     ROOT_NAMES,
+    ROSTER_INHERIT_MARKER,
     _apply_settings_matrix,
     _root_name_for_path,
     authored_llm_keys,
@@ -84,6 +86,7 @@ from shared.runtime.core.loader import (
     normalize_llm_tiers,
     prune_ignored_keys,
     resolve_config_path,
+    resolve_model_settings,
     strip_loader_owned_keys,
 )
 from shared.runtime.core.tool_policy import normalize_tool_policy
@@ -626,6 +629,89 @@ def _resolve_entry(ctx: _Context, name: str, raw: Any) -> Dict[str, Any]:
     from shared.runtime.core.expert_skills import imply_skill_tool
 
     return imply_skill_tool(merged)
+
+
+#: How an entry's model is reached. Every start looks it up again by the
+#: model's name, and an inheriting entry takes its parent's
+#: (``sync_inherited_roster_llm``), so a resolved entry needs none of it.
+LLM_ROUTE_KEYS = (
+    "provider",
+    "base_url",
+    "api_key",
+    "served_model",
+    "request_fields",
+    "client_protocol",
+    "extra_headers",
+    "tls_pinned_cert",
+)
+
+
+def move_entry_to_parent_model(
+    entry: Dict[str, Any],
+    parent_llm: Dict[str, Any],
+    *,
+    previous_parent_llm: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """A copy of a resolved ``entry`` that runs on its parent's model.
+
+    For a parent whose model changed after the roster was resolved: what the
+    entry got for its previous model gives way to what the new one's family
+    says, as if the entry were resolved again. A value counts as the previous
+    model's while it still equals that family's (the subagent base's where the
+    family has none) or, for a limit that comes with the parent's model,
+    ``previous_parent_llm``'s. Any other was set for this entry and stays.
+
+    The copy carries no route (``LLM_ROUTE_KEYS``), neither the previous
+    model's nor the new one's. An entry without an ``llm`` block (a live
+    voice) has no model to move.
+    """
+    moved = copy.deepcopy(entry)
+    llm = moved.get("llm")
+    if not isinstance(llm, dict) or not parent_llm.get("model"):
+        return moved
+    directory = entry.get("_deployment_dir")
+    if directory:
+        directory = str(get_project_root() / directory)
+    limits = moved.get("limits")
+    limits = limits if isinstance(limits, dict) else {}
+    window = "model_max_context_tokens"
+    if limits.get(window):
+        # A load copies the parent's window into `llm`. The one the entry was
+        # resolved with is in its limits.
+        llm[window] = limits[window]
+    previous = resolve_model_settings(llm.get("model") or "", directory)
+    base = _set_values(load_role_base(SUBAGENT_ROLE).get("llm") or {})
+    with_model = [key for key in LLM_INHERITED_KEYS if key not in LLM_ROUTE_KEYS]
+    own = {
+        key: value
+        for key, value in llm.items()
+        if value is not None
+        and key != "model"
+        and key not in LLM_ROUTE_KEYS
+        and value != previous.get(key, base.get(key))
+        and not (key in with_model and value == (previous_parent_llm or {}).get(key))
+    }
+    if parent_llm.get(window) and own.get(window, 0) > parent_llm[window]:
+        # A window that was set for the entry can narrow the model's, not
+        # widen it.
+        del own[window]
+    inherited = {
+        key: copy.deepcopy(parent_llm[key])
+        for key in with_model
+        if key not in own and parent_llm.get(key) is not None
+    }
+    for key in ("image_tokens", "pdf_render_dpi"):
+        if key in previous and limits.get(key) == previous[key]:
+            del limits[key]
+    # Only these two blocks follow the model: a child runs in its parent's
+    # shell, and the delegation cap is the parent's.
+    resolved = {
+        "llm": {**base, **own, **inherited, ROSTER_INHERIT_MARKER: True},
+        "limits": limits,
+    }
+    _apply_settings_matrix(resolved, {*own, *inherited}, directory)
+    moved["llm"], moved["limits"] = resolved["llm"], resolved["limits"]
+    return moved
 
 
 #: The live entry an expert without one gets when its job names a voice.

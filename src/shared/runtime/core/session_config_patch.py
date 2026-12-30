@@ -4,12 +4,17 @@ from copy import deepcopy
 
 from shared.runtime.core.delegation_settings import FAMILY_SESSION_MAX_CONCURRENT_KEY
 from shared.runtime.core.loader import (
+    ROSTER_INHERIT_MARKER,
     _apply_settings_matrix,
     deep_merge,
     load_agent_config_from_dict,
     normalize_delegation_block,
     normalize_llm_tiers,
     strip_loader_owned_keys,
+)
+from shared.runtime.core.subagent_roster import (
+    LLM_ROUTE_KEYS,
+    move_entry_to_parent_model,
 )
 from shared.runtime.core.tool_policy import normalize_tool_policy
 
@@ -58,6 +63,45 @@ def validate_session_settings_patch(override):
             "Session settings PATCH cannot replace Expert, prompt, skill or roster sources "
             f"({', '.join(sorted(offending))}). Create a new session with the selected Expert."
         )
+
+
+def _replacement(old, new):
+    """The delta that a merge turns ``old`` into ``new`` with."""
+    delta = {key: None for key in old if key not in new}
+    for key, value in new.items():
+        delta[key] = (
+            _replacement(old[key], value)
+            if isinstance(value, dict) and isinstance(old.get(key), dict)
+            else deepcopy(value)
+        )
+    return delta
+
+
+def _move_inheriting_subagents(agent, previous_llm):
+    """Move the subagents that inherit their model from the one of
+    ``previous_llm`` to ``agent``'s current one.
+
+    Changes ``agent`` in place and returns the delta of its ``subagents``, or
+    ``None`` when no entry inherits. The delta also clears the previous
+    model's route, which only a running copy of the entry has.
+    """
+    roster = (agent.get("subagents") or {}).get("roster") or {}
+    moved = {}
+    for name, entry in roster.items():
+        llm = entry.get("llm") if isinstance(entry, dict) else None
+        if not isinstance(llm, dict) or not llm.get(ROSTER_INHERIT_MARKER):
+            continue
+        roster[name] = move_entry_to_parent_model(
+            entry, agent["llm"], previous_parent_llm=previous_llm
+        )
+        moved[name] = {
+            "llm": {
+                **dict.fromkeys(LLM_ROUTE_KEYS),
+                **_replacement(llm, roster[name]["llm"]),
+            },
+            "limits": _replacement(entry.get("limits") or {}, roster[name]["limits"]),
+        }
+    return {"roster": moved} if moved else None
 
 
 def patch_frozen_session(blob, policy, override, *, deployment_dir=None):
@@ -120,6 +164,9 @@ def patch_frozen_session(blob, policy, override, *, deployment_dir=None):
             if not isinstance(delta_delegation, dict):
                 delta_delegation = delta["delegation"] = {}
             delta_delegation[FAMILY_SESSION_MAX_CONCURRENT_KEY] = after
+        subagents = _move_inheriting_subagents(agent, blob["agent"].get("llm"))
+        if subagents:
+            delta["subagents"] = subagents
     for group, marker in {
         "orchestrator": "_fleet_management_disabled",
         "job_control": "_job_control_disabled",
@@ -138,4 +185,11 @@ def patch_frozen_session(blob, policy, override, *, deployment_dir=None):
     load_agent_config_from_dict(agent, deployment_dir=deployment_dir)
     updated = deepcopy(blob)
     updated["agent"] = agent
-    return updated, deep_merge(deepcopy(policy), delta), delta
+    policy = deep_merge(deepcopy(policy), delta)
+    headers = (delta.get("llm") or {}).get("extra_headers")
+    if headers:
+        # A running subagent copies the rest of the new model's route from its
+        # parent. Added last: the saved subagents name no route.
+        for entry in (delta.get("subagents") or {}).get("roster", {}).values():
+            entry["llm"]["extra_headers"] = deepcopy(headers)
+    return updated, policy, delta

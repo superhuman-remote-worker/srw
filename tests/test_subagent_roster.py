@@ -44,9 +44,11 @@ from shared.runtime.core.loader import (
     serialize_resolved_config,
 )
 from shared.runtime.core.subagent_roster import (
+    LLM_ROUTE_KEYS,
     MAX_REF_HOPS,
     ROSTER_WARNINGS_KEY,
     RosterResolutionError,
+    move_entry_to_parent_model,
     resolve_subagent_roster,
 )
 from agent.subagents.budgets import BUILTIN_DEFAULTS, ChildBudgets
@@ -270,6 +272,114 @@ def test_inherit_with_a_modelless_parent_is_left_and_recorded():
     out = _resolve({"roster": {"twin": {}}}, llm={"temperature": 0.1})
     assert out["subagents"]["roster"]["twin"]["llm"]["model"] == INHERIT_MODEL
     assert any("left unresolved" in w for w in out[ROSTER_WARNINGS_KEY])
+
+
+# ---------------------------------------------------------------------------
+# An entry whose parent's model changed
+# ---------------------------------------------------------------------------
+
+
+def _model_settings(entry) -> tuple[dict, dict]:
+    """What an entry runs its model with, without how the model is reached."""
+    llm = {
+        key: value
+        for key, value in entry["llm"].items()
+        if value is not None and key not in LLM_ROUTE_KEYS
+    }
+    return llm, entry["limits"]
+
+
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [
+        ("gpt-5.6-sol", "gpt-oss-120b"),
+        ("gpt-oss-120b", "gpt-5.6-sol"),
+        ("MiniMax-M3", "claude-opus-5-5"),  # extra_body and top_p go
+        ("claude-haiku-4-5", "MiniMax-M3"),  # pdf_render_dpi goes
+        ("gpt-oss-120b", "glm-5.3"),  # its reasoning_level comes ...
+        ("glm-5.3", "gpt-oss-120b"),  # ... and goes
+    ],
+)
+@pytest.mark.parametrize(
+    "authored",
+    [
+        {"$ref": "subagents/explorer"},
+        {"llm": {"temperature": 0.42, "extra_body": {"foo": 1}}},
+        {"llm": {"model_max_context_tokens": 50000, "max_request_images": 3}},
+        # Before it ran on the parent's model it had one of its own.
+        {"llm": {"model": "pinned", "provider": "custom", "temperature": 0.42}},
+    ],
+)
+def test_a_moved_entry_equals_one_resolved_for_the_new_model(old, new, authored):
+    def resolved(entry, parent):
+        return _entry({"roster": {"child": entry}}, "child", llm={"model": parent})
+
+    before, after = json.loads(json.dumps(authored)), json.loads(json.dumps(authored))
+    if "model" in authored.get("llm", {}):
+        before["llm"]["model"], after["llm"]["model"] = old, INHERIT_MODEL
+    entry = resolved(before, old)
+    kept = json.loads(json.dumps(entry))
+
+    moved = move_entry_to_parent_model(entry, {"model": new, "api_key": "k"})
+
+    assert _model_settings(moved) == _model_settings(resolved(after, new))
+    assert moved["llm"][ROSTER_INHERIT_MARKER] is True
+    assert not set(LLM_ROUTE_KEYS) & set(moved["llm"])
+    unmoved = {"llm", "limits"}
+    assert {k: v for k, v in moved.items() if k not in unmoved} == {
+        k: v for k, v in kept.items() if k not in unmoved
+    }
+    assert entry == kept  # the input stays
+
+
+def test_a_moved_entry_takes_the_limits_set_for_the_parents_model():
+    entry = _entry({"roster": {"twin": {}}}, "twin")
+    parent = {
+        "model": "gpt-5.6-sol",
+        "model_max_context_tokens": 200000,
+        "max_request_images": 7,
+    }
+
+    moved = move_entry_to_parent_model(entry, parent)
+
+    assert moved["llm"]["model_max_context_tokens"] == 200000
+    assert moved["llm"]["max_request_images"] == 7
+    assert moved["limits"]["model_max_context_tokens"] == 200000
+    assert moved["limits"]["context_threshold_tokens"] == 160000
+
+
+def test_a_moved_entry_loses_the_limits_of_the_parents_previous_model():
+    """An admin's window for a model travels with that model, not with the
+    entry that took it over."""
+    entry = _entry({"roster": {"twin": {}}}, "twin")
+    assert entry["limits"]["model_max_context_tokens"] == 400000
+
+    moved = move_entry_to_parent_model(
+        entry, {"model": "gpt-5.6-sol"}, previous_parent_llm=_PARENT_LLM
+    )
+
+    assert moved["llm"]["model_max_context_tokens"] == 1000000
+    assert moved["limits"]["model_max_context_tokens"] == 1000000
+
+
+def test_a_window_set_for_an_entry_never_exceeds_the_new_models():
+    entry = _entry(
+        {"roster": {"wide": {"llm": {"model_max_context_tokens": 500000}}}},
+        "wide",
+        llm={"model": "gpt-5.6-sol"},
+    )
+    assert entry["limits"]["model_max_context_tokens"] == 500000
+
+    moved = move_entry_to_parent_model(
+        entry, {"model": "gpt-oss-120b", "model_max_context_tokens": 131072}
+    )
+
+    assert moved["limits"]["model_max_context_tokens"] == 131072
+
+
+def test_a_live_voice_has_no_model_to_move():
+    voice = {"driver": "live", "live": {"engine": {"model": "v"}}, "limits": {}}
+    assert move_entry_to_parent_model(voice, {"model": "gpt-5.6-sol"}) == voice
 
 
 # ---------------------------------------------------------------------------

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from copy import deepcopy
 from typing import Any
 from unittest.mock import AsyncMock
 
@@ -546,6 +547,39 @@ async def test_terminal_message_rotates_generation_and_resumes_durable_history(
     assert max(turn for _child, _message, turn in ledger.messages) > first_turn
     assert len(ledger.terminal_calls) == 2
     assert ledger.terminal_calls[1][1]["delivery_id"] != first_delivery
+    await runtime.close()
+
+
+@pytest.mark.asyncio
+async def test_a_changed_roster_reaches_the_next_start_of_a_child(tmp_path):
+    """The parent's model changed after the child ran: the child it revives,
+    and every new one, are built from the changed entry."""
+    ctx, _ = make_parent(tmp_path)
+    limits = []
+    models = [FakeChatModel([text_turn(text)]) for text in ("one", "two", "three")]
+
+    def factory(config, child_limits):
+        limits.append(child_limits.model_max_context_tokens)
+        return models.pop(0)
+
+    runtime = runtime_for(ctx, factory=factory, ledger=StrictLedger())
+    receipt = await runtime.run_background(call(run_in_background=True))
+    handle = receipt.split()[1]
+    await asyncio.wait_for(runtime._background[handle].task, 5)
+    assert runtime.drain_local_deliveries()
+
+    entry = deepcopy(dict(runtime.roster["explorer"]))
+    entry["limits"] = {**(entry.get("limits") or {}), "model_max_context_tokens": 54321}
+    runtime.refresh_roster({"explorer": entry, "broken": None})
+
+    assert runtime.roster_names == ["explorer"]
+    await runtime.message_agent(handle, "go on")
+    await asyncio.wait_for(runtime._background[handle].task, 5)
+    receipt = await runtime.run_background(call("c2", run_in_background=True))
+    await asyncio.wait_for(runtime._background[receipt.split()[1]].task, 5)
+
+    assert limits[0] != 54321
+    assert limits[1:] == [54321, 54321]
     await runtime.close()
 
 

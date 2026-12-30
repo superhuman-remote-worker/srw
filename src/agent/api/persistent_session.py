@@ -2610,10 +2610,12 @@ class PersistentSession:
             )
 
     def refresh_subagent_models(self) -> None:
-        """Hand subagents the CURRENT main model config and auxiliary model.
+        """Hand subagents the CURRENT main model config, auxiliary model and
+        roster.
 
-        ``_setup_tools`` handed both over once, so after a live model change a
-        subagent that inherits its parent's model kept the old model and key.
+        ``_setup_tools`` handed them over once, so after a live model change a
+        subagent that inherits its parent's model kept the old model and key,
+        and the window and settings of the old model's family.
         """
         context = self.tool_context
         if context is None:
@@ -2624,6 +2626,8 @@ class PersistentSession:
         if host is not None:
             host.live_llm_config = self.config.llm
             host.auxiliary_llm = self.auxiliary_llm
+        if context.subagent_runtime is not None:
+            context.subagent_runtime.refresh_roster(self.config.subagents.roster)
 
     def apply_subagent_fanout_advertisement(
         self, *, batch_settle_contract: bool, fanout: bool
