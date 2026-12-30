@@ -57705,7 +57705,8 @@ class PostgresDB:
         restart-safe headless provisioning worklist: an old G1 outcome cannot
         adopt G3, and a bound/retiring/terminal G2 is no longer eligible.
         ``provision_or_assign`` owns its normal exact-generation/Kubernetes
-        deduplication once a candidate is handed off.
+        deduplication once a candidate is handed off. A Session that waits
+        after several failed starts is left out until its pause is over.
         """
 
         bounded_limit = max(1, min(int(limit), 100))
@@ -57729,12 +57730,77 @@ class PostgresDB:
                    AND t.status = 'created'
                    AND t.runtime_retirement_token IS NULL
                    AND t.agent_id IS NULL
+                   AND NOT COALESCE(
+                       t.metadata #>> '{_failed_start_pause,generation}'
+                           = t.runtime_generation::text
+                       AND t.metadata #> '{_failed_start_pause,until}'
+                           > to_jsonb(EXTRACT(EPOCH FROM now())),
+                       false)
                  ORDER BY o.released_at ASC, o.thread_id ASC
                  LIMIT $1
                 """,
                 bounded_limit,
             )
         return [dict(row) for row in rows]
+
+    async def recent_failed_thread_starts(self, thread_id: str) -> Dict[str, Any]:
+        """Count the failed starts in the hour up to the newest one, and its age.
+
+        ``first_seconds_ago`` is the age of the first one since no start works.
+        An End starts the count again: who resumes the Session does not wait.
+        """
+
+        async with self.acquire() as conn:
+            row = await conn.fetchrow(
+                """
+                WITH failed AS (
+                    SELECT released_at, max(released_at) OVER () AS newest,
+                           min(released_at) OVER () AS first
+                      FROM thread_runtime_attach_abort_outcomes
+                     WHERE thread_id = $1::uuid
+                       AND released_at > COALESCE(
+                           (SELECT max(settled_at)
+                              FROM thread_runtime_retirement_outcomes
+                             WHERE thread_id = $1::uuid), '-infinity')
+                )
+                SELECT count(*) AS failed,
+                       EXTRACT(EPOCH FROM now() - max(newest))::float8
+                           AS seconds_ago,
+                       EXTRACT(EPOCH FROM now() - min(first))::float8
+                           AS first_seconds_ago
+                  FROM failed
+                 WHERE released_at > newest - interval '1 hour'
+                """,
+                thread_id,
+            )
+        return dict(row)
+
+    async def begin_failed_start_pause(
+        self, thread_id: str, *, runtime_generation: str, seconds: int
+    ) -> bool:
+        """Note the pause before this generation's start; True only once."""
+        async with self.acquire() as conn:
+            return bool(
+                await conn.fetchval(
+                    """
+                    UPDATE threads
+                       SET metadata = COALESCE(metadata, '{}'::jsonb)
+                           || jsonb_build_object('_failed_start_pause',
+                              jsonb_build_object(
+                                  'generation', $2::text,
+                                  'until', EXTRACT(EPOCH FROM now()) + $3::int))
+                     WHERE id = $1::uuid
+                       AND runtime_generation = $2::text::uuid
+                       AND agent_id IS NULL
+                       AND metadata #>> '{_failed_start_pause,generation}'
+                           IS DISTINCT FROM $2::text
+                    RETURNING true
+                    """,
+                    thread_id,
+                    runtime_generation,
+                    seconds,
+                )
+            )
 
     async def abort_stale_pinned_retirement_preflights(
         self, *, grace_seconds: int = 300, limit: int = 25

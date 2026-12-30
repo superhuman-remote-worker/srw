@@ -23,6 +23,22 @@ _LISTENER_CHECK_SECONDS = 10.0
 _RECONNECT_MIN_SECONDS = 1.0
 _RECONNECT_MAX_SECONDS = 30.0
 _LIFECYCLE_STATES = frozenset({"provisioning", "booting", "ready", "failed"})
+_START_PAUSED = "agent_start_paused"
+
+
+def start_paused(minutes: int) -> dict[str, Any]:
+    """The fields of a ``failed`` start that SRW tries again in ``minutes``.
+
+    The page makes its own sentence from the code and the number. ``reason``
+    is for a page from before the code.
+    """
+    return {
+        "reason_code": _START_PAUSED,
+        "retry_minutes": minutes,
+        "reason": "The agent could not start several times. SRW tries again in "
+        f"{minutes} minute{'' if minutes == 1 else 's'}. To try at once, end the "
+        "session and resume it.",
+    }
 
 
 def _uuid(value: Any) -> str | None:
@@ -152,6 +168,10 @@ class NotificationFeedService:
         }
         if extra.get("backend") == "vm":
             event["backend"] = "vm"
+        # A free ``reason`` can name private details, so it stays local.
+        if extra.get("reason_code") == _START_PAUSED:
+            event["reason_code"] = _START_PAUSED
+            event["retry_minutes"] = extra["retry_minutes"]
         self._queue_wire_event(event)
 
     def publish_cloud_diff_staged(self, user_id: str, data: dict[str, Any]) -> None:
@@ -236,13 +256,20 @@ class NotificationFeedService:
             and state in _LIFECYCLE_STATES
         ):
             return
-        data: dict[str, str] = {
+        data: dict[str, Any] = {
             "thread_id": thread,
             "state": state,
             "session_runtime_generation": generation,
         }
         if event.get("backend") == "vm":
             data["backend"] = "vm"
+        minutes = event.get("retry_minutes")
+        if (
+            event.get("reason_code") == _START_PAUSED
+            and type(minutes) is int
+            and minutes > 0
+        ):
+            data.update(start_paused(minutes))
         self.broadcast(owner, "session.lifecycle", data)
 
     def _receive_cloud_diff_staged(self, event: dict[str, Any]) -> None:

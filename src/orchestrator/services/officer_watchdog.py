@@ -37,6 +37,10 @@ from orchestrator.services.runtime_actor import (
     maintain_current_officer_runtime,
     settle_officer_runtime_incident_notification,
 )
+from orchestrator.services.session_attach_recovery import (
+    FAILED_START_PAUSES,
+    current_attach_abort_successor,
+)
 from orchestrator.services.session_runtime_identity import thread_uses_pinned_execution
 
 logger = logging.getLogger(__name__)
@@ -61,6 +65,8 @@ class OfficerWatchdogDependencies:
 
 OFFICER_WATCHDOG_INTERVAL_S = int(os.getenv("OFFICER_WATCHDOG_INTERVAL_S", "60"))
 OFFICER_WAKE_GRACE_MINUTES = int(os.getenv("OFFICER_WAKE_GRACE_MINUTES", "10"))
+# No start has worked this long after the first failed one: tell the owner.
+OFFICER_START_OVERDUE_S = 30 * 60
 
 
 async def maintain_officer_runtime_authorization(
@@ -291,6 +297,46 @@ async def officer_watchdog_check_one(
                 )
                 session_wake_svc.kick_event_drain(dependencies.store)
         return
+
+    # After a failed start ``session_attach_recovery`` starts the next agent,
+    # maybe after a pause. Until that one works (the Session gets ``active``)
+    # there is no pod to recycle, also when it is bound already, and the
+    # recycler would hold the post for good.
+    generation = str(thread.get("runtime_generation") or "")
+    if current_attach_abort_successor(
+        {**thread, "agent_id": None, "runtime_attach_token": None},
+        thread_id=thread_id,
+        successor_generation=generation,
+    ):
+        # A start that worked cannot fail again before an End or a suspend, so
+        # their number names this series of failed starts: one page for each.
+        series = await dependencies.store.fetchval(
+            "SELECT (SELECT count(*) FROM thread_runtime_retirement_outcomes "
+            "WHERE thread_id=$1::uuid) FROM thread_runtime_attach_abort_outcomes "
+            "WHERE thread_id=$1::uuid AND successor_generation=$2::uuid",
+            thread_id,
+            generation,
+        )
+        if series is not None:
+            recent = await dependencies.store.recent_failed_thread_starts(thread_id)
+            if (
+                recent["failed"] >= len(FAILED_START_PAUSES)
+                or recent["first_seconds_ago"] >= OFFICER_START_OVERDUE_S
+            ):
+                await dependencies.dispatch_officer_page(
+                    officer_row,
+                    thread_id,
+                    category="officer_runtime",
+                    dedup_key=f"officer_start_failed:{thread_id}:{series}",
+                    subject="Your Officer's agent does not start",
+                    message_md=(
+                        "The Officer's agent failed to start, and no start has "
+                        "worked since. Until one works, the Officer does no "
+                        "work; the post and its queued wakes are kept. Check "
+                        "its model, memory endpoint and grants."
+                    ),
+                )
+            return
 
     # Duty 3: a missing pod is another observation for the same durable
     # lifecycle owner used by image drift and the supported operator action.

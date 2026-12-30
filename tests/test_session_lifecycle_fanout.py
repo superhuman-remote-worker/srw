@@ -7,7 +7,10 @@ from uuid import uuid4
 
 import pytest
 
-from orchestrator.services.notification_feed import NotificationFeedService
+from orchestrator.services.notification_feed import (
+    NotificationFeedService,
+    start_paused,
+)
 
 
 class _Bus:
@@ -272,6 +275,77 @@ async def test_legacy_or_sensitive_progress_stays_local():
         assert remote.empty()  # no canonical generation: cannot wake a retired tab
     finally:
         await _stopped(*starts)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("minutes,text", [(1, "in 1 minute."), (15, "in 15 minutes.")])
+async def test_the_pause_after_failed_starts_reaches_the_page_on_the_other_replica(
+    minutes, text
+):
+    """The code and the number travel; both replicas make the same event."""
+    bus = _Bus()
+    first, second = NotificationFeedService(), NotificationFeedService()
+    starts = await asyncio.gather(_started(first, _DB(bus)), _started(second, _DB(bus)))
+    owner = str(uuid4())
+    local, remote = first.subscribe_sse(owner), second.subscribe_sse(owner)
+    try:
+        first.publish_lifecycle(
+            owner,
+            str(uuid4()),
+            "failed",
+            session_runtime_generation=str(uuid4()),
+            **start_paused(minutes),
+        )
+        event = await asyncio.wait_for(remote.get(), 1)
+        assert event == await asyncio.wait_for(local.get(), 1)
+        assert (event["reason_code"], event["retry_minutes"]) == (
+            "agent_start_paused",
+            minutes,
+        )
+        # A page from before the code shows this sentence.
+        assert text in event["reason"]
+    finally:
+        await _stopped(*starts)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {},
+        {"reason_code": "agent_start_paused"},
+        {"reason_code": "agent_start_paused", "retry_minutes": "2"},
+        {"reason_code": "agent_start_paused", "retry_minutes": True},
+        {"reason_code": "agent_start_paused", "retry_minutes": 0},
+        {"reason_code": "of_a_newer_replica", "retry_minutes": 2},
+        {"reason_code": [], "reason": "https://user:secret@workspace"},
+    ],
+)
+async def test_a_failed_start_from_another_replica_is_shown_without_its_pause(fields):
+    """An older or newer replica sends no pause this one can read."""
+    feed = NotificationFeedService()
+    owner, thread, generation = (str(uuid4()) for _ in range(3))
+    stream = feed.subscribe_sse(owner)
+    feed._receive_lifecycle_wire(
+        json.dumps(
+            {
+                "v": 1,
+                "origin": str(uuid4()),
+                "kind": "lifecycle",
+                "user_id": owner,
+                "thread_id": thread,
+                "session_runtime_generation": generation,
+                "state": "failed",
+                **fields,
+            }
+        )
+    )
+    assert (await asyncio.wait_for(stream.get(), 1)) == {
+        "type": "session.lifecycle",
+        "thread_id": thread,
+        "state": "failed",
+        "session_runtime_generation": generation,
+    }
 
 
 @pytest.mark.asyncio

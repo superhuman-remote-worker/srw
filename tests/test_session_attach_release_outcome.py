@@ -37,6 +37,16 @@ SUCCESSOR_WORKSPACE_RUNTIME = "66666666-6666-4666-8666-666666666666"
 POD_UID = "pod-uid-a"
 
 
+@pytest.fixture(autouse=True)
+def _first_failed_start(monkeypatch):
+    """No pause: these Sessions failed to start for the first time."""
+    monkeypatch.setattr(
+        main.app.state.resources.postgres_db,
+        "recent_failed_thread_starts",
+        AsyncMock(return_value={"failed": 1, "seconds_ago": 0.0}),
+    )
+
+
 def _thread(*, workspace: bool = False, **updates):
     metadata = {"config_override": {"workspace": {"backend": "sandbox"}}}
     if workspace:

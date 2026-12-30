@@ -40,6 +40,10 @@ was handed:
   before calling ``provision_or_assign``, whose own lifecycle lock must never
   nest beneath it; the post-release re-read is the CAS that makes a lost race
   a silent no-op.
+* **A start that keeps failing waits.** From the third failed start within an
+  hour on, the next agent comes after a pause (:data:`FAILED_START_PAUSES`).
+  The workspace is replaced before it, so End and an opened page meet a live
+  one. The pause is a time in the database: no task and no lock waits with it.
 
 The task registry is a field on :class:`SessionAttachRecoveryDependencies`
 rather than a module global. ``orchestrator.main`` keeps owning that dict —
@@ -52,14 +56,17 @@ from __future__ import annotations
 import asyncio
 import inspect
 import logging
+import math
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable
 from uuid import UUID
 
+from orchestrator.services import session_lifecycle
 from orchestrator.services.container_provisioner import (
     WORKSPACE_RUNTIME_INCARNATION_KEY,
 )
+from orchestrator.services.notification_feed import start_paused
 from orchestrator.services.session_runtime_admission import (
     same_thread_runtime_authority,
     thread_runtime_authority,
@@ -77,6 +84,10 @@ from shared.runtime.core.loader import canonical_config_name
 logger = logging.getLogger(__name__)
 
 AttachAbortSuccessorTaskKey = tuple[str, str, str, str]
+
+# Seconds from the first, second, ... failed start within an hour to the next
+# start. The last number holds for every further one.
+FAILED_START_PAUSES = (0, 0, 120, 300, 900)
 
 
 @dataclass(frozen=True)
@@ -110,6 +121,29 @@ class SessionAttachRecoveryDependencies:
     reconcile_attach_abort_successor: Callable[..., Awaitable[bool]]
     provision_or_assign: Callable[..., Awaitable[None]]
     successor_tasks: dict[AttachAbortSuccessorTaskKey, "asyncio.Task[None]"]
+
+
+async def failed_start_pause(thread_id: str, *, store: Any) -> int:
+    """Seconds until this Session may get its next agent; 0 when it may now."""
+    recent = await store.recent_failed_thread_starts(thread_id)
+    failed = int(recent["failed"])
+    if not failed:
+        return 0
+    pause = FAILED_START_PAUSES[min(failed, len(FAILED_START_PAUSES)) - 1]
+    return max(0, math.ceil(pause - float(recent["seconds_ago"])))
+
+
+def tell_failed_start_pause(
+    user_id: str, thread_id: str, runtime_generation: str, seconds: int
+) -> None:
+    """Show the owner a failed start, not one that is still under way."""
+    session_lifecycle.emit(
+        user_id,
+        thread_id,
+        "failed",
+        session_runtime_generation=runtime_generation,
+        **start_paused(math.ceil(seconds / 60)),
+    )
 
 
 def current_attach_abort_successor(
@@ -491,6 +525,15 @@ async def reconcile_attach_abort_successor(
         thread_id=thread_id,
         successor_generation=successor_generation,
     ):
+        return False
+    seconds = await failed_start_pause(thread_id, store=store)
+    if seconds:
+        if await store.begin_failed_start_pause(
+            thread_id, runtime_generation=successor_generation, seconds=seconds
+        ):
+            tell_failed_start_pause(
+                current_user_id, thread_id, successor_generation, seconds
+            )
         return False
     await dependencies.provision_or_assign(
         current_user_id,

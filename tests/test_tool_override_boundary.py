@@ -1754,7 +1754,10 @@ class TestPrepareBoundary:
                     "runtime_generation": SESSION_RUNTIME_GENERATION,
                     "runtime_retirement_token": None,
                 }
-            )
+            ),
+            recent_failed_thread_starts=AsyncMock(
+                return_value={"failed": 0, "seconds_ago": None}
+            ),
         )
         do_prepare = MagicMock()
         monkeypatch.setattr(sessions_mod, "_do_prepare", do_prepare)

@@ -44,6 +44,10 @@ from orchestrator.services.agent_pod_entrypoint import (
     validate_config_name,
 )
 from orchestrator.services.pinned_saved_files import files_come_before_the_agent
+from orchestrator.services.session_attach_recovery import (
+    failed_start_pause,
+    tell_failed_start_pause,
+)
 from orchestrator.services.session_attention import wake_pinned_session
 from orchestrator.services.session_lifecycle import emit as lifecycle_emit
 from orchestrator.services.session_lifecycle import (
@@ -322,6 +326,10 @@ async def prepare_session(
     feed and waits for ``session.lifecycle`` events with state=ready, then
     calls GET /api/sessions/{tid}/connection for the token.
 
+    ``state: failed``: the session's agent could not start several times and
+    SRW waits before the next try. No agent is started now; the lifecycle
+    event says when SRW tries again.
+
     409 ``session_vm_failed``: the session's VM failed for good (``vm_error``
     says why) and no agent is started. End the session and resume it to get a
     new VM.
@@ -414,6 +422,15 @@ async def prepare_session(
             raise HTTPException(
                 status_code=409, detail=session_vm_failed_detail(vm_error)
             )
+        # An open page repeats this request by itself, with the body that a
+        # person's opening sends, so the pause holds for both. End and Resume
+        # do not wait for it.
+        pause = await failed_start_pause(thread_id, store=db)
+        if pause:
+            tell_failed_start_pause(
+                str(user["id"]), thread_id, runtime_authority.generation, pause
+            )
+            return PrepareResponse(state="failed")
 
     # This body's config_override is a write boundary, not a hint: it flows to
     # _resolve_session_config (main.py), where a non-None value REPLACES the
