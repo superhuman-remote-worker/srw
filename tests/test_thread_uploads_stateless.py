@@ -118,7 +118,8 @@ class _AsyncSFTP:
                 remainder = existing[len(prefix) :]
                 if remainder:
                     children.add(remainder.split("/", 1)[0])
-        return sorted(children)
+        # AsyncSSH hands on what the server lists, these two included.
+        return [".", "..", *sorted(children)]
 
     def open(self, path: str, mode: str) -> _AsyncFile:
         assert mode == "xb"
@@ -137,6 +138,11 @@ class _AsyncSFTP:
         if any(item.startswith(prefix) for item in (*self.dirs, *self.files)):
             raise OSError("directory not empty")
         self.dirs.remove(path)
+
+
+class _OpenServer(asyncssh.SSHServer):
+    def begin_auth(self, username: str) -> bool:
+        return False
 
 
 class _PinnedPool:
@@ -287,6 +293,94 @@ async def test_attested_delete_recurses_with_v4_file_types(attested_upload):
     assert leaf not in attested_upload.sftp.files
     assert tree not in attested_upload.sftp.dirs
     assert nested not in attested_upload.sftp.dirs
+
+
+@pytest.mark.asyncio
+async def test_attested_delete_removes_an_unpacked_zip_from_a_real_sftp_server(
+    attested_upload, tmp_path, monkeypatch
+):
+    from orchestrator.services import thread_uploads
+
+    workspace = tmp_path / "home" / "agent-host" / "workspace"
+    bundle = workspace / "uploads" / "bundle"
+    (bundle / "nested" / "empty").mkdir(parents=True)
+    (bundle / "nested" / "notes.txt").write_text("hello")
+    (bundle / ".hidden").write_text("hello")
+    (bundle / "..two-dots").write_text("hello")
+    beside = workspace / "uploads" / "beside.txt"
+    beside.write_text("stays")
+    linked = workspace / "linked"
+    linked.mkdir()
+    (linked / "work.txt").write_text("stays")
+    (bundle / "link").symlink_to("../../linked")
+
+    server = await asyncssh.listen(
+        "127.0.0.1",
+        0,
+        server_factory=_OpenServer,
+        server_host_keys=[asyncssh.generate_private_key("ssh-ed25519")],
+        sftp_factory=lambda channel: asyncssh.SFTPServer(channel, chroot=str(tmp_path)),
+    )
+    try:
+        async with asyncssh.connect(
+            "127.0.0.1",
+            server.get_port(),
+            username="agent-host",
+            known_hosts=None,
+            client_keys=None,
+            config=None,
+        ) as connection:
+            async with connection.start_sftp_client() as sftp:
+                monkeypatch.setattr(
+                    thread_uploads, "_ATTESTED_SFTP_POOL", _PinnedPool(sftp)
+                )
+                removed = await delete_file_from_attested_stateless_workspace(
+                    attested_upload.thread,
+                    "bundle",
+                    destination=attested_upload.target,
+                    expected_workspace_generation=GENERATION,
+                    expected_runtime_incarnation=RUNTIME,
+                    expected_host_key_fingerprint=FINGERPRINT,
+                    authority_probe=AsyncMock(return_value="exact_live"),
+                )
+    finally:
+        server.close()
+        await server.wait_closed()
+
+    assert removed == "bundle"
+    assert not bundle.exists()
+    assert beside.read_text() == "stays"
+    assert (linked / "work.txt").read_text() == "stays"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", ["", "../beside.txt", "nested/notes.txt", b"notes"])
+async def test_attested_delete_refuses_a_name_that_leaves_the_folder(
+    attested_upload, monkeypatch, name
+):
+    uploads_dir = "/home/agent-host/workspace/uploads"
+    beside = f"{uploads_dir}/beside.txt"
+    attested_upload.sftp.dirs.update({uploads_dir, f"{uploads_dir}/bundle"})
+    attested_upload.sftp.files[beside] = b"stays"
+    monkeypatch.setattr(
+        attested_upload.sftp, "listdir", AsyncMock(return_value=[".", "..", name])
+    )
+
+    with pytest.raises(ThreadUploadError) as error:
+        await delete_file_from_attested_stateless_workspace(
+            attested_upload.thread,
+            "bundle",
+            destination=attested_upload.target,
+            expected_workspace_generation=GENERATION,
+            expected_runtime_incarnation=RUNTIME,
+            expected_host_key_fingerprint=FINGERPRINT,
+            authority_probe=AsyncMock(return_value="exact_live"),
+        )
+
+    assert error.value.status_code == 409
+    assert error.value.detail == "Workspace returned an invalid directory entry"
+    assert attested_upload.sftp.files == {beside: b"stays"}
+    assert f"{uploads_dir}/bundle" in attested_upload.sftp.dirs
 
 
 @pytest.mark.asyncio
