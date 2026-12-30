@@ -1038,6 +1038,11 @@ export class PersistentChatService {
           // connection" phase. session.state arriving on the WS
           // will flip sessionReady=true and hide the card.
           this.startupPhase.set('connecting');
+          // The pauses between failed starts can outlast the page's own
+          // attempts. Then nothing else would open the WS.
+          if (this.controlWsReconnectAttempt >= CONTROL_WS_RECONNECT_MAX_ATTEMPTS) {
+            untracked(() => this._ensureControlWs());
+          }
           break;
         case 'failed':
           // The refused open already says it, in the reader's language.

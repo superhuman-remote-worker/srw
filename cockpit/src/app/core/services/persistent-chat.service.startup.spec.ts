@@ -152,6 +152,8 @@ function createHarness() {
         /** Hold `/connection` open — what a not-yet-ready protected-cloud
          *  runtime does to the cockpit's readiness poll. */
         connectionPending: false,
+        /** No agent is bound yet: `/connection` answers 425. */
+        noAgent: false,
     };
 
     const createSubject = new Subject<{thread_id: string}>();
@@ -169,6 +171,7 @@ function createHarness() {
                 return of({messages: server.messages, total: server.messages.length});
             }
             if (isConnection(url)) {
+                if (server.noAgent) return throwError(() => ({status: 425}));
                 return server.connectionPending
                     ? connectionSubject.asObservable()
                     : of(statelessConnection(server.queue));
@@ -288,6 +291,7 @@ function createHarness() {
         mockNotifications,
         sseInstances,
         inputPostCount: () => inputPosts,
+        connectionReads: () => mockHttp.get.mock.calls.filter((call: unknown[]) => isConnection(call[0])).length,
         /** Resolve the deliberately slow `POST /persistent/threads`. */
         resolveCreate: () => {
             createSubject.next({thread_id: THREAD_ID});
@@ -466,6 +470,26 @@ describe('PersistentChatService — the start panel and a completed first turn',
             await says({state: 'failed', reason: 'something else'});
             await says({state: 'booting'});
             expect(ctx.service.error()).toBe('something else');
+        });
+
+        it('connects to an agent that comes after the page has stopped asking', async () => {
+            vi.useFakeTimers();
+            const ctx = createHarness();
+            ctx.server.noAgent = true;
+            void ctx.service.connect(THREAD_ID);
+            // The pauses grow to 15 minutes; the page asks for about 25.
+            await vi.advanceTimersByTimeAsync(40 * 60_000);
+            const asked = ctx.connectionReads();
+            await vi.advanceTimersByTimeAsync(10 * 60_000);
+            expect(ctx.connectionReads()).toBe(asked);
+            expect(ctx.service.sessionReady()).toBe(false);
+
+            ctx.server.noAgent = false;
+            ctx.mockNotifications.lifecycleEvent.set({thread_id: THREAD_ID, state: 'ready'});
+            await vi.advanceTimersByTimeAsync(1_000);
+
+            expect(ctx.connectionReads()).toBe(asked + 1);
+            expect(ctx.service.sessionReady()).toBe(true);
         });
     });
 
