@@ -1518,7 +1518,9 @@ async def _delete_attested_sftp_tree(sftp: Any, path: str, *, depth: int = 0) ->
         raise
     if _async_sftp_entry_type(attrs) == asyncssh.FILEXFER_TYPE_DIRECTORY:
         for name in await sftp.listdir(path):
-            if not isinstance(name, str) or name in {"", ".", ".."} or "/" in name:
+            if name in {".", ".."}:
+                continue  # AsyncSSH hands these on; the folder itself and its parent
+            if not isinstance(name, str) or not name or "/" in name:
                 raise ThreadUploadError(
                     status_code=409,
                     detail="Workspace returned an invalid directory entry",
