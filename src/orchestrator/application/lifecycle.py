@@ -634,6 +634,9 @@ async def bind_services(resources: ApplicationResources) -> None:
         cloud_mount_grant_waiter=workspace_composition.cloud_mount_grant_waiter(
             resources
         ),
+        extract_snapshot=(
+            workspace_suspension.workspace_suspension_service._extract_snapshot
+        ),
     )
 
     # Initialize Docker Compose provisioner (static workspace pool, used when k8s unavailable)

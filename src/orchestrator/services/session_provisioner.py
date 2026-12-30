@@ -330,6 +330,13 @@ async def ensure_session_workspace(
             _restore_pod_given_back=True,
         )
 
+    restore_marker = {
+        key: value
+        for key, value in workspace_context.items()
+        if key == WORKSPACE_SNAPSHOT_RESTORE_REQUIRED_KEY
+        # A pinned Session's names the archive, and its creation unpacks that.
+        and not (pinned_authority is not None and isinstance(value, dict))
+    }
     result = await ensure_workspace(
         WorkspaceOwner.session(thread_id),
         provisioner=provisioner,
@@ -347,12 +354,10 @@ async def ensure_session_workspace(
         # Exact-boolean lifecycle sentinel: only JSON true authorizes restore.
         # Passing raw preserves malformed present values so the lifecycle
         # service can fail closed instead of truthiness-coercing them.
-        snapshot_restore_required=workspace_context.get(
+        snapshot_restore_required=restore_marker.get(
             WORKSPACE_SNAPSHOT_RESTORE_REQUIRED_KEY
         ),
-        snapshot_restore_marker_present=(
-            WORKSPACE_SNAPSHOT_RESTORE_REQUIRED_KEY in workspace_context
-        ),
+        snapshot_restore_marker_present=bool(restore_marker),
         **creation_arguments,
         pinned_runtime_lock_held=_pinned_runtime_lock_held,
     )

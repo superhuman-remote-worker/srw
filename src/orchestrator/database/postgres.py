@@ -49,6 +49,7 @@ if TYPE_CHECKING:
     )
 
 
+from shared.backend_kinds import LITE_BACKENDS, VM_BACKENDS
 from shared.embedding_recipes import VECTOR_SIZE
 from shared.helm_provenance import provenance_from_breadcrumb
 from shared.thread_conversation import INCLUDED_CORRECTION_SQL
@@ -3019,6 +3020,75 @@ async def _pod_stopped_by_an_earlier_end(
         "pod_uid": pod_uid,
         "ssh_host_key_fingerprint": str(binding["ssh_host_key_fingerprint"]),
     }
+
+
+#: The archive that a pinned Session's new Pod has to get before it is published
+#: (``pinned_saved_files``). Under the second key it is kept after that: a failed
+#: agent start takes the Pod away again.
+_FILES_DUE_KEY = "_snapshot_restore_required"
+_FILES_BROUGHT_BACK_KEY = "_restored_snapshot"
+
+
+async def _pinned_session_files(
+    conn,
+    *,
+    thread_id: UUID,
+    workspace: Mapping[str, Any],
+    binding: Mapping[str, Any],
+    before: UUID | None = None,
+) -> dict[str, Any] | None:
+    """Where the files of a pinned Session are that has no Pod and no volume.
+
+    None: there is nothing to bring back. ``pod`` is the stopped Pod that the row
+    still names. ``record`` is the archive that was named for a Pod after it. With
+    neither of them nothing is proven, and no empty Pod may take the place.
+    """
+
+    if workspace.get("_runtime_incarnation") is not None:
+        return None
+    in_a_pod = str(binding.get("backing_id") or "").startswith("k8s-pod:")
+    if not in_a_pod and (binding or workspace.get("pod_name") is not None):
+        return None
+    if workspace.get("pod_name") is not None:
+        stopped = await _pod_stopped_by_an_earlier_end(
+            conn,
+            thread_id=thread_id,
+            workspace=workspace,
+            binding=binding,
+            before=before,
+        )
+        return {"pod": stopped, "record": None}
+    for key in (_FILES_DUE_KEY, _FILES_BROUGHT_BACK_KEY):
+        record = workspace.get(key)
+        if record is not None and record is not False:
+            return {"pod": None, "record": record if isinstance(record, dict) else None}
+    return None
+
+
+async def _files_for_the_next_pod(
+    conn, thread_id: UUID, metadata: Mapping[str, Any]
+) -> dict[str, Any] | None:
+    """:func:`_pinned_session_files`, unless the Session gets no Pod: the kind of its
+    workspace can be changed while it is ended."""
+
+    workspace, binding, config = (
+        _strict_json_object(metadata.get(key) or {}, label=key)
+        for key in ("workspace_container", "_workspace_binding", "config_override")
+    )
+    if (config.get("workspace") or {}).get("backend") in LITE_BACKENDS | VM_BACKENDS:
+        return None
+    return await _pinned_session_files(
+        conn, thread_id=thread_id, workspace=workspace, binding=binding
+    )
+
+
+async def _its_pod_is_gone(conn, *, before: UUID, **names) -> bool:
+    """This life of a pinned Session without a volume has no Pod: the End of one
+    ``before`` it removed that, or a failed agent start took a restored one away and
+    left the record of its archive."""
+
+    files = await _pinned_session_files(conn, before=before, **names)
+    return bool(files and (files["pod"] or files["record"]))
 
 
 async def _settled_pinned_workspace_current_generation(
@@ -19445,7 +19515,7 @@ class PostgresDB:
                 if (
                     not captured_workspace
                     and not captured_binding
-                    and await _pod_stopped_by_an_earlier_end(
+                    and await _its_pod_is_gone(
                         conn,
                         thread_id=thread_uuid,
                         workspace=current_workspace,
@@ -29609,6 +29679,7 @@ class PostgresDB:
         network_tier: str,
         manifest_fingerprint: str,
         expected_existing_attempt_id: str | None = None,
+        files: Mapping[str, Any] | None = None,
     ) -> Dict[str, Any] | None:
         """Durably name every pinned Kubernetes create before its first effect.
 
@@ -29616,6 +29687,9 @@ class PostgresDB:
         End, Resume, actor rebind, or another workspace publication cannot
         install an intent afterwards.  Retries adopt the sole exact planned
         attempt and therefore never issue a second set of names.
+
+        ``files`` is the archive that the caller has proven for this Session. It is
+        required when the last Pod had the only copy, and refused otherwise.
         """
 
         def _dns_name(value: object, *, optional: bool = False) -> str | None:
@@ -29792,7 +29866,26 @@ class PostgresDB:
                     and allowed_status in {"", "deleted", "failed", "suspended"}
                 ):
                     return None
-                if any(
+                due = await _pinned_session_files(
+                    conn,
+                    thread_id=parsed_thread,
+                    workspace=workspace,
+                    binding=current_binding or {},
+                )
+                if due is None:
+                    if files is not None:
+                        return None
+                elif files is None or parsed_pvc_name is not None:
+                    return None
+                elif due["record"] is not None:
+                    if due["record"] != files:
+                        return None
+                elif (
+                    due["pod"] is None
+                    or due["pod"]["pod_uid"] != files["runtime_incarnation"]
+                ):
+                    return None
+                if due is None and any(
                     _json_field_is_nonnull(workspace, field)
                     for field in (
                         "_runtime_incarnation",
@@ -29904,6 +29997,9 @@ class PostgresDB:
                     str(retained_service_uid or "").strip() or None,
                 )
                 pending = dict(workspace)
+                pending.pop(_FILES_BROUGHT_BACK_KEY, None)
+                if files is not None:
+                    pending[_FILES_DUE_KEY] = dict(files)
                 pending.update(
                     {
                         "status": "pending",
@@ -29935,6 +30031,25 @@ class PostgresDB:
                 if result != "UPDATE 1":
                     raise RuntimeError("workspace provision intent publication lost")
                 return dict(intent)
+
+    async def pinned_session_files(self, thread_id: str) -> dict[str, Any] | None:
+        """Where the files of this Session are if its next Pod has to get them, with
+        what the row says about its snapshot (:func:`_files_for_the_next_pod`)."""
+
+        async with self.acquire() as conn, conn.transaction():
+            row = await conn.fetchrow(
+                "SELECT metadata FROM threads "
+                "WHERE id=$1::uuid AND execution_lane='pinned'",
+                UUID(thread_id),
+            )
+            metadata = _strict_json_object(
+                (row and row["metadata"]) or {}, label="thread metadata"
+            )
+            files = await _files_for_the_next_pod(conn, UUID(thread_id), metadata)
+        if files is None:
+            return None
+        snapshot = _strict_json_object(metadata.get("snapshot") or {}, label="snapshot")
+        return {**files, "snapshot": snapshot}
 
     async def publish_pinned_thread_workspace_provision_resource(
         self,
@@ -30047,8 +30162,12 @@ class PostgresDB:
         pod_ip: str,
         ssh_host_key_fingerprint: str,
         port: int = 30022,
+        files: Mapping[str, Any] | None = None,
     ) -> Dict[str, Any] | None:
-        """Publish Ready + backing from one fully observed workspace attempt."""
+        """Publish Ready + backing from one fully observed workspace attempt.
+
+        ``files`` is the archive that is in the Pod now. While the row asks for one,
+        nothing is published without it."""
 
         if (
             not isinstance(pod_ip, str)
@@ -30163,6 +30282,7 @@ class PostgresDB:
                     == str(parsed_generation)
                     and isinstance(current_binding, dict)
                     and current_binding == previous_binding
+                    and (workspace.get(_FILES_DUE_KEY) or None) == files
                 ):
                     return None
                 pod_uid = str(intent["pod_uid"])
@@ -30191,6 +30311,8 @@ class PostgresDB:
                 ready = dict(workspace)
                 ready.pop("_workspace_provision_attempt", None)
                 ready.pop("_workspace_provision_generation", None)
+                if files is not None:
+                    ready[_FILES_BROUGHT_BACK_KEY] = ready.pop(_FILES_DUE_KEY)
                 ready.update(
                     {
                         "status": "ready",
@@ -49920,14 +50042,12 @@ class PostgresDB:
                                     # life has no workspace to stop. The row goes
                                     # on naming the old Pod, whose saved files
                                     # the next Resume needs.
-                                    has_no_workspace = bool(
-                                        await _pod_stopped_by_an_earlier_end(
-                                            conn,
-                                            thread_id=parsed_thread_id,
-                                            workspace=workspace_context,
-                                            binding=workspace_binding_context,
-                                            before=UUID(generation),
-                                        )
+                                    has_no_workspace = await _its_pod_is_gone(
+                                        conn,
+                                        thread_id=parsed_thread_id,
+                                        workspace=workspace_context,
+                                        binding=workspace_binding_context,
+                                        before=UUID(generation),
                                     )
                                     if not has_no_workspace:
                                         raise RuntimeError(
@@ -56016,8 +56136,8 @@ class PostgresDB:
     async def resume_thread(self, thread_id: str) -> bool:
         """Resume a thread and revive only its durably pending session work.
 
-        Raises ``SessionArchiveExpired`` for a stateless Session whose files
-        were only in an archive the retention clean-up has removed.
+        Raises ``SessionArchiveExpired`` for a Session whose files were only
+        in an archive the retention clean-up has removed.
         """
         async with self.acquire() as conn:
             async with conn.transaction():
@@ -56282,6 +56402,21 @@ class PostgresDB:
                                 "stateless resume lost runtime-generation binding"
                             )
                 else:
+                    pinned = _strict_json_object(
+                        thread["metadata"] or {}, label="thread metadata"
+                    )
+                    if (pinned.get("snapshot") or {}).get(
+                        "status"
+                    ) == "gc_deleted" and (
+                        await _files_for_the_next_pod(conn, thread["id"], pinned)
+                        is not None
+                    ):
+                        # As above: claimed since Resume has looked at the archive.
+                        from orchestrator.services.snapshot_retention import (
+                            SessionArchiveExpired,
+                        )
+
+                        raise SessionArchiveExpired(thread_id)
                     row = await conn.fetchval(
                         """
                         UPDATE threads

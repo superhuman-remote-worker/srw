@@ -11,28 +11,38 @@ the agent, the snapshot store and the SSH into the Pod are doubles.
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import hashlib
+import inspect
 import json
 import logging
 from dataclasses import fields
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace as NS
-from unittest.mock import AsyncMock
-from uuid import UUID
+from unittest.mock import AsyncMock, create_autospec
+from uuid import UUID, uuid4
 
 import pytest
 from fastapi import HTTPException
 
 from orchestrator import main
-from orchestrator.application import controls
+from orchestrator.application import controls, lifecycle
 from orchestrator.database.session_end_snapshot_hold import session_end_snapshot_name
+from orchestrator.routers import sessions as sessions_router
 from orchestrator.services import stale_agent_detector
+from orchestrator.services.container_provisioner import ContainerProvisioner
 from orchestrator.services.session_attach_binding import release_session_attach_binding
 from orchestrator.services.session_provisioner import ensure_session_workspace
+from orchestrator.services.session_runtime_admission import thread_runtime_authority
 from orchestrator.services.session_vm_final_save import VM_END_KEY
+from orchestrator.services.snapshot_service import SnapshotStoreUnreachable
 from orchestrator.services.thread_resume import ThreadResumeDependencies, resume_thread
-from orchestrator.services.workspace_suspension import WorkspaceSuspensionService
+from orchestrator.services.workspace_lifecycle import WorkspaceOwner
+from orchestrator.services.workspace_suspension import (
+    WorkspaceSuspensionService,
+    workspace_suspension_service,
+)
 from orchestrator.services.workspace_tier_policy import thread_workspace_backend
 from tests import test_delete_after_a_failed_agent_start_real_postgres as deletes
 from tests import (
@@ -69,8 +79,10 @@ class SnapshotStore:
     def __init__(self, db, cluster):
         self.db, self.cluster = db, cluster
         self.files = {}
-        self.archive = None
-        self.captures, self.extracts = [], []
+        #: The archive that a restore loads, and those that an End has named.
+        self.archive, self.named = None, {}
+        self.damaged = self.cut_short = self.unreachable = False
+        self.captures, self.extracts, self.read = [], [], []
         self.capture_answers, self.extract_answers = [], []
 
     @property
@@ -80,8 +92,50 @@ class SnapshotStore:
     def files_in_the_pod(self):
         return self.files.get(self.pod_uid, {})
 
-    async def reconcile_terminal_snapshot_generation(self, *_, **__):
-        return False, "missing"
+    async def find_terminal_snapshot_generation(
+        self,
+        _thread_id,
+        *,
+        terminal_generation,
+        expected_runtime_incarnation,
+        expected_host_key_fingerprint,
+        entity_type,
+    ):
+        assert entity_type == "threads"
+        if self.unreachable:
+            return None, "probe error: no route"
+        archive = self.named.get(terminal_generation)
+        if archive is None:
+            return None, "missing"
+        right = (expected_runtime_incarnation, expected_host_key_fingerprint)
+        if self.cut_short or archive["of"] != right:
+            return None, "partial: identity or integrity metadata mismatch"
+        return b"{}", "complete"
+
+    async def reconcile_terminal_snapshot_generation(self, thread_id, **terms):
+        manifest, answer = await self.find_terminal_snapshot_generation(
+            thread_id, **terms
+        )
+        if manifest is None:
+            return False, answer
+        self.read.append(terms["terminal_generation"])
+        if self.damaged:
+            return False, "partial: sha256 mismatch"
+        self.archive = self.named[terms["terminal_generation"]]["files"]
+        return True, "complete"
+
+    async def get_manifest(self, _thread_id, *, entity_type, raise_unreachable):
+        assert entity_type == "threads" and raise_unreachable
+        if self.unreachable:
+            raise SnapshotStoreUnreachable("no route")
+        return None if self.archive is None else {"checksum_sha256": self.checksum()}
+
+    def an_older_version_made_it(self):
+        self.named.clear()
+
+    def loses_everything(self):
+        self.named.clear()
+        self.archive = None
 
     async def capture_vm_snapshot(self, *, job_id, **terms):
         self.captures.append({**terms, "pod": self.pod_uid})
@@ -91,6 +145,10 @@ class SnapshotStore:
         if not answer or not self.is_available:
             return False
         self.archive = dict(self.files_in_the_pod())
+        self.named[terms.get("terminal_generation")] = {
+            "of": (self.pod_uid, terms["expected_host_key_fingerprint"]),
+            "files": self.archive,
+        }
         await self.record(
             job_id,
             status="available",
@@ -122,7 +180,10 @@ class SnapshotStore:
                 "checksum": terms.get("expected_checksum_sha256"),
             }
         )
+        assert terms["expected_host_key_fingerprint"] == recovers.FINGERPRINT
         if self.extract_answers and not self.extract_answers.pop(0):
+            return False
+        if terms["expected_checksum_sha256"] != self.checksum():
             return False
         self.files[self.pod_uid] = dict(self.archive)
         return True
@@ -166,16 +227,20 @@ async def a_session_at_work(db, monkeypatch, *, volume=False, failed=()):
     session.workspace_provisioner._snapshot_service = store
     session.suspension = WorkspaceSuspensionService()
     session.suspension.connect(db, store, session.workspace_provisioner)
-    session.suspension._extract_snapshot = store.extract
+    session.workspace_provisioner._extract_snapshot = store.extract
     return session
 
 
-async def resume(session):
+async def resume(session, **others):
     """Resume as the route does it; it starts no agent of its own here."""
-    tasks = []
+    tasks, answered = [], asyncio.Event()
+
+    async def after_the_answer(work):
+        await answered.wait()
+        return await work
 
     def create_task(work):
-        tasks.append(asyncio.ensure_future(work))
+        tasks.append(asyncio.ensure_future(after_the_answer(work)))
         return tasks[-1]
 
     nobody = NS(is_available=False)
@@ -196,7 +261,8 @@ async def resume(session):
         create_task=create_task,
         logger=logging.getLogger(__name__),
     )
-    row = await session.row()
+    values.update(others)
+    row, read = await session.row(), len(session.store.read)
     answer = await resume_thread(
         session.id,
         {"id": str(row["user_id"]), "is_admin": False},
@@ -204,6 +270,9 @@ async def resume(session):
         dependencies=ThreadResumeDependencies(**values),
     )
     assert answer["status"] == "created"
+    # The person did not have to wait until a large archive was read.
+    assert len(session.store.read) == read
+    answered.set()
     await asyncio.gather(*tasks)
 
 
@@ -251,25 +320,30 @@ async def the_sweep_goes_on(session):
         )
 
 
-async def the_fence_is_retired(db, thread_id):
+async def the_fence_is_retired(session):
     """Resume waits ten minutes for late requests of a start that was ended."""
-    async with db.acquire() as conn, conn.transaction():
+    async with session.db.acquire() as conn, conn.transaction():
         await conn.execute("SET LOCAL session_replication_role='replica'")
         await conn.execute(
             "UPDATE thread_workspace_provision_intents SET "
             "created_at=created_at-interval '1 hour',"
             "fenced_at=fenced_at-interval '1 hour',gc_after=gc_after-interval '1 hour' "
             "WHERE thread_id=$1::uuid AND status='fenced'",
-            thread_id,
+            session.id,
         )
-    (fence,) = await db.list_pinned_thread_workspace_provision_fences_for_gc()
-    assert await db.retire_pinned_thread_workspace_provision_fence(
+    (fence,) = await session.db.list_pinned_thread_workspace_provision_fences_for_gc()
+    delete = (
+        session.workspace_provisioner.delete_pinned_workspace_provision_fences_exact
+    )
+    assert await delete(fence)
+    assert await session.db.retire_pinned_thread_workspace_provision_fence(
         str(fence["attempt_id"]),
         **{
             f"expected_fence_{kind}_uid": fence[f"fence_{kind}_uid"]
             for kind in ("pod", "pvc", "configmap", "service")
         },
     )
+    return fence["fence_pod_uid"]
 
 
 async def assert_its_files_are_there(session, *, pods):
@@ -284,12 +358,193 @@ async def assert_its_files_are_there(session, *, pods):
     for extract in store.extracts:
         assert extract["status"] != "ready" and extract["endpoint"] is None
     assert store.extracts[-1]["checksum"] == store.checksum()
+    # An open restore would keep people from their files.
+    assert "_snapshot_restore_required" not in workspace
     return row
 
 
 def the_dead_name(row):
     metadata = deletes.authority._json(row["metadata"])
     return metadata["workspace_container"], metadata["_workspace_binding"]
+
+
+@pytest.mark.asyncio
+async def test_a_resumed_session_works_with_its_files(db, monkeypatch):
+    session = await a_session_at_work(db, monkeypatch)
+    await session.end()
+    assert "pod" not in session.workspaces.objects
+
+    await resume(session)
+
+    await assert_its_files_are_there(session, pods=2)
+    await session.an_agent_starts()
+    await session.end()
+    await session.delete()
+    await session.assert_nothing_is_left()
+
+
+@pytest.mark.asyncio
+async def test_each_resume_brings_the_newest_files(db, monkeypatch):
+    session = await a_session_at_work(db, monkeypatch)
+    newest = FILES
+    for life in ("second", "third"):
+        await session.end()
+        await resume(session)
+        assert session.store.files_in_the_pod() == newest
+        await session.an_agent_starts()
+        newest = {**newest, f"workspace/{life}.md": f"from the {life} life"}
+        session.store.files[session.store.pod_uid] = newest
+    # The first archive is in the store all the time, and nobody takes it again.
+    assert len(session.store.named) == 2
+    await session.end()
+    await resume(session)
+
+    assert session.store.files_in_the_pod() == newest
+    assert len(session.workspaces.created) == 4
+
+
+@pytest.mark.asyncio
+async def test_a_failed_restore_is_tried_again_in_the_same_pod(db, monkeypatch):
+    session = await a_session_at_work(db, monkeypatch)
+    await session.end()
+    session.store.extract_answers = [False]
+
+    await resume(session)
+
+    workspace = (await recovers.session(db, session.id))[1]
+    assert len(session.store.extracts) == 1
+    assert workspace["status"] == "pending"
+    # An older version makes an empty workspace of plain ``true``.
+    assert isinstance(workspace["_snapshot_restore_required"], dict)
+    await ensure(session)
+    await assert_its_files_are_there(session, pods=2)
+
+
+async def the_clean_up_may_take_it(session, *, ended_before):
+    return await session.db.mark_snapshot_expired(
+        session.id,
+        entity_type="threads",
+        cutoff=ended_before,
+        expired_at=datetime.now(timezone.utc),
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_session_that_ends_before_its_restore_keeps_its_snapshot(
+    db, monkeypatch
+):
+    session = await a_session_at_work(db, monkeypatch)
+    await session.end()
+    first_end = datetime.now(timezone.utc)
+    session.store.extract_answers = [False]
+    await resume(session)
+    assert len(session.store.extracts) == 1
+    tomorrow = first_end + timedelta(days=1)
+    assert not await the_clean_up_may_take_it(session, ended_before=tomorrow)
+
+    await the_person_ends_it(session, permanent=False)
+
+    assert (await session.row())["status"] == "ended"
+    # The half-filled Pod is no source of a snapshot.
+    assert len(session.store.captures) == 1
+    # The period of the archive starts again with this End.
+    assert not await the_clean_up_may_take_it(session, ended_before=first_end)
+    # The row names no Pod any more, and still no empty one may take its place.
+    placeholder = await the_fence_is_retired(session)
+    await resume(session)
+    await assert_its_files_are_there(session, pods=4)
+    assert session.workspaces.created[2] == placeholder
+
+
+@pytest.mark.asyncio
+async def test_an_archive_that_expires_after_an_unfinished_restore_is_missed(
+    db, monkeypatch
+):
+    session = await a_session_at_work(db, monkeypatch)
+    await session.end()
+    session.store.extract_answers = [False]
+    await resume(session)
+    await the_person_ends_it(session, permanent=False)
+    await the_fence_is_retired(session)
+    tomorrow = datetime.now(timezone.utc) + timedelta(days=1)
+    assert await the_clean_up_may_take_it(session, ended_before=tomorrow)
+
+    await assert_resume_is_refused(session, 409, "session_archive_expired")
+
+
+@pytest.mark.asyncio
+async def test_the_files_come_again_after_a_failed_agent_start(db, monkeypatch):
+    """The recovery takes the Pod away, and with it the files it had got."""
+    session = await a_session_at_work(db, monkeypatch)
+    await session.end()
+    await resume(session)
+    await assert_its_files_are_there(session, pods=2)
+    await session.an_agent_starts(status="created")
+    await session.the_start_fails(deletes.WORKSPACE_STOPPED)
+
+    dependencies = recovers.recovery_of(db, session.workspace_provisioner)
+    dependencies.provision_or_assign.side_effect = None
+    await recovers.one_pass(db, dependencies)
+
+    await assert_its_files_are_there(session, pods=3)
+
+
+@pytest.mark.asyncio
+@FAILED_STARTS
+async def test_the_files_come_back_after_failed_agent_starts(db, monkeypatch, failed):
+    """In the first life and in a restored one: the Pod is the same all the time."""
+    session = await a_session_at_work(db, monkeypatch, failed=failed)
+    await session.end()
+    await resume(session)
+    await assert_its_files_are_there(session, pods=2)
+    await session.an_agent_starts(status="created")
+    await its_starts_fail(session, failed)
+    newest = {**FILES, "workspace/second.md": "from the second life"}
+    session.store.files[session.store.pod_uid] = newest
+
+    await session.end()
+    await resume(session)
+
+    assert session.store.files_in_the_pod() == newest
+    assert len(session.workspaces.created) == 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("why", ["the_store_is_down", "the_archive_is_gone"])
+@END_OR_DELETE
+async def test_a_restored_session_ends_after_a_failed_start_took_its_pod(
+    db, monkeypatch, why, permanent
+):
+    """The Pod's name goes with it. What is left is the record of the archive."""
+    session = await a_session_at_work(db, monkeypatch)
+    await session.end()
+    await resume(session)
+    await session.an_agent_starts(status="created")
+    await session.the_start_fails(deletes.WORKSPACE_STOPPED)
+    if why == "the_store_is_down":
+        session.store.unreachable = True
+    else:
+        session.store.loses_everything()
+    dependencies = recovers.recovery_of(db, session.workspace_provisioner)
+    dependencies.provision_or_assign.side_effect = None
+    await recovers.one_pass(db, dependencies)
+    dependencies.provision_or_assign.assert_not_awaited()
+    assert (await recovers.session(db, session.id))[1]["pod_name"] is None
+
+    await the_person_ends_it(session, permanent=permanent)
+
+    if permanent:
+        assert await session.row() is None
+        return
+    assert (await session.row())["status"] == "ended"
+    if why == "the_archive_is_gone":
+        await assert_resume_is_refused(session, 409, GONE)
+    session.store.unreachable = False
+    if why == "the_store_is_down":
+        await resume(session)
+        await assert_its_files_are_there(session, pods=3)
+    await the_person_ends_it(session, permanent=True)
+    assert await session.row() is None
 
 
 @pytest.mark.asyncio
@@ -697,24 +952,591 @@ async def test_a_pod_that_is_not_proven_gone_is_not_forgotten(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "snapshot",
-    [
-        {"status": "capture_failed", "error": "tar"},
-        {"status": "gc_deleted"},
-        {"status": "available", "created_at": "2026-01-01T00:00:00+00:00"},
-    ],
-    ids=["not_saved", "expired", "of_an_earlier_end"],
-)
-async def test_no_empty_workspace_takes_the_place_of_lost_files(
-    db, monkeypatch, snapshot
-):
+async def test_a_session_that_never_got_its_workspace_finds_its_files(db, monkeypatch):
+    """Also when an older version ended it: its archive has no name of its own."""
     session = await a_session_at_work(db, monkeypatch)
     await session.end()
-    await session.store.record(session.id, **snapshot)
+    session.store.an_older_version_made_it()
+    await resumed_without_a_workspace(session)
+
+    await ensure(session)
+
+    await assert_its_files_are_there(session, pods=2)
+
+
+async def ended_without_its_files(session, monkeypatch, why):
+    """It ends, and then its archive is not there or is no proof."""
+    await session.end()
+    store = session.store
+    if why == "expired":
+        await store.record(session.id, status="gc_deleted")
+    elif why == "gone":
+        store.loses_everything()
+    elif why in ("cut_short", "damaged"):
+        setattr(store, why, True)
+    elif why == "no_store":
+        monkeypatch.setattr(store, "is_available", False)
+    elif why == "unproven":
+        async with session.db.acquire() as conn, conn.transaction():
+            await conn.execute("SET LOCAL session_replication_role='replica'")
+            await conn.execute(
+                "UPDATE managed_repository_process_zero_receipts SET "
+                "runtime_incarnation=gen_random_uuid()::text WHERE owner_id=$1::uuid",
+                session.id,
+            )
+    else:
+        store.an_older_version_made_it()
+        await store.record(session.id, **OF_AN_OLDER_VERSION[why])
+
+
+OF_AN_OLDER_VERSION = {
+    "not_saved": {"status": "capture_failed", "error": "tar"},
+    "an_older_one_was_kept": {"last_capture_error": "tar"},
+    "of_an_earlier_life": {"created_at": "2026-01-01T00:00:00+00:00"},
+    "made_later": {"created_at": "2199-01-01T00:00:00+00:00"},
+    "of_a_vm": {"source_type": "vm"},
+    "another_checksum": {"checksum_sha256": "0" * 64},
+    "no_checksum": {"checksum_sha256": None},
+}
+GONE = "The storage of this Session is gone"
+LOST = {
+    "expired": "session_archive_expired",
+    "gone": GONE,
+    "cut_short": GONE,
+    "damaged": GONE,
+    "no_store": GONE,
+    "unproven": "SRW can't confirm that the files",
+    **dict.fromkeys(OF_AN_OLDER_VERSION, GONE),
+}
+
+
+async def assert_resume_is_refused(session, status_code, answer):
+    with pytest.raises(HTTPException) as refused:
+        await resume(session)
+    assert refused.value.status_code == status_code
+    assert answer in str(refused.value.detail)
+    assert (await session.row())["status"] == "ended"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("why", [why for why in LOST if why != "damaged"])
+async def test_a_resume_without_the_files_is_refused(db, monkeypatch, why):
+    session = await a_session_at_work(db, monkeypatch)
+    await ended_without_its_files(session, monkeypatch, why)
+
+    await assert_resume_is_refused(session, 409, LOST[why])
+
+    if why != "unproven":  # Nobody can prove its Pod for a Delete either.
+        await session.delete()
+        await session.assert_nothing_is_left()
+
+
+@pytest.mark.asyncio
+async def test_a_resume_waits_for_a_store_that_does_not_answer(db, monkeypatch):
+    session = await a_session_at_work(db, monkeypatch)
+    await session.end()
+    session.store.unreachable = True
+    await assert_resume_is_refused(session, 503, "could not be checked")
+
+    session.store.unreachable = False
+    await resume(session)
+    await assert_its_files_are_there(session, pods=2)
+
+
+@pytest.mark.asyncio
+async def test_an_archive_that_is_taken_during_the_resume_is_missed(db, monkeypatch):
+    session = await a_session_at_work(db, monkeypatch)
+    await session.end()
+    look = session.workspace_provisioner.saved_session_files
+
+    async def and_then_the_clean_up_comes(thread_id, **how):
+        files = await look(thread_id, **how)
+        tomorrow = datetime.now(timezone.utc) + timedelta(days=1)
+        assert await the_clean_up_may_take_it(session, ended_before=tomorrow)
+        return files
+
+    monkeypatch.setattr(
+        session.workspace_provisioner,
+        "saved_session_files",
+        and_then_the_clean_up_comes,
+    )
+    await assert_resume_is_refused(session, 409, "session_archive_expired")
+
+
+@pytest.mark.asyncio
+async def test_the_archive_of_this_end_is_enough_for_a_resume(db, monkeypatch):
+    """The copy that a restore loads is another one, if the End was cut off before it
+    had made it. The restore makes it."""
+    session = await a_session_at_work(db, monkeypatch)
+    await session.end()
+    session.store.archive = None
+
+    await resume(session)
+
+    await assert_its_files_are_there(session, pods=2)
+
+
+@pytest.mark.asyncio
+async def test_a_damaged_archive_is_told_after_the_resume(db, monkeypatch):
+    """Only reading it shows that, and the Resume does not wait for that."""
+    session = await a_session_at_work(db, monkeypatch)
+    await session.end()
+    session.store.damaged = True
+    told = []
+
+    assert await resume_with_an_agent(session, told, agents_stay=False) == []
+
+    assert len(told) == 1 and GONE in told[0]
+    assert "pod" not in session.workspaces.objects
+    await the_person_ends_it(session, permanent=False)
+    await the_person_ends_it(session, permanent=True)
+    assert await session.row() is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("backend", ["virtual", "none", "vm"])
+async def test_a_session_that_gets_no_pod_any_more_needs_no_files(
+    db, monkeypatch, backend
+):
+    """Its kind of workspace was changed while it was ended."""
+    session = await a_session_at_work(db, monkeypatch)
+    await session.end()
+    await db.execute(
+        "UPDATE threads SET metadata=jsonb_set(metadata,"
+        "'{config_override,workspace,backend}',to_jsonb($2::text)) WHERE id=$1::uuid",
+        session.id,
+        backend,
+    )
+    session.store.loses_everything()
+    await session.store.record(session.id, status="gc_deleted")
+    told = []
+
+    started = await resume_with_an_agent(session, told, agents_stay=False)
+
+    assert (len(started), told) == (1, [])
+    assert "pod" not in session.workspaces.objects
+    await session.an_agent_starts()
+    await its_agent_is_gone(session)
+    for permanent in (False, True):
+        await the_person_ends_it(session, permanent=permanent)
+    await session.assert_nothing_is_left()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("why", LOST)
+async def test_no_empty_workspace_takes_the_place_of_lost_files(
+    db, monkeypatch, caplog, why
+):
+    """Of a Session that is resumed already, as those that are stuck today."""
+    session = await a_session_at_work(db, monkeypatch)
+    await ended_without_its_files(session, monkeypatch, why)
+    if why == "expired":
+        await session.store.record(session.id, status="available")
     assert await db.resume_thread(session.id)
+    if why == "expired":
+        await session.store.record(session.id, status="gc_deleted")
 
     await ensure(session)
 
     assert (await recovers.session(db, session.id))[1]["status"] != "ready"
     assert "pod" not in session.workspaces.objects
+    assert "because its files can't be brought back" in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("locked", [False, True])
+@pytest.mark.parametrize("restore", ["not_begun", "failed_once"])
+async def test_nobody_publishes_the_workspace_before_its_files(
+    db, monkeypatch, restore, locked
+):
+    """Some callers create the workspace without the ensure: a new Session, a child
+    Session, a change of the tier, a wake, the repair of a lost Pod and the
+    continuation of a start."""
+    session = await a_session_at_work(db, monkeypatch)
+    await session.end()
+    session.store.extract_answers = [False, False]
+    if restore == "failed_once":
+        await resume(session)
+    else:
+        assert await db.resume_thread(session.id)
+
+    async def create():
+        create = session.workspace_provisioner.create_pinned_thread_workspace
+        if not locked:
+            return await create(session.id)
+        async with db.thread_advisory_lock(session.id):
+            return await create(session.id, runtime_lock_held=True)
+
+    for _ in range(len(session.store.extract_answers)):
+        assert not await create()
+        workspace = (await recovers.session(db, session.id))[1]
+        assert workspace["status"] == "pending"
+        assert not (workspace["pod_ip"] or workspace["host"])
+    assert await create()
+
+    await assert_its_files_are_there(session, pods=2)
+
+
+@pytest.mark.asyncio
+async def test_the_database_publishes_no_pod_that_has_not_got_its_files(
+    db, monkeypatch
+):
+    session = await a_session_at_work(db, monkeypatch)
+    await session.end()
+    session.store.extract_answers = [False]
+    await resume(session)
+    intent = await db.fetchrow(
+        "SELECT * FROM thread_workspace_provision_intents "
+        "WHERE thread_id=$1::uuid AND status='planned'",
+        session.id,
+    )
+    due = (await recovers.session(db, session.id))[1]["_snapshot_restore_required"]
+
+    async def publish(**files):
+        return await db.complete_pinned_thread_workspace_provision_intent(
+            session.id,
+            expected_runtime_generation=str(intent["runtime_generation"]),
+            attempt_id=str(intent["attempt_id"]),
+            expected_pod_uid=intent["pod_uid"],
+            expected_pvc_uid=None,
+            expected_seed_configmap_uid=intent["seed_configmap_uid"],
+            expected_service_uid=None,
+            pod_ip="10.0.0.9",
+            ssh_host_key_fingerprint=recovers.FINGERPRINT,
+            **files,
+        )
+
+    assert await publish() is None
+    assert await publish(files={**due, "checksum_sha256": "0" * 64}) is None
+    assert await publish(files=due)
+
+
+@pytest.mark.asyncio
+async def test_the_database_plans_a_pod_only_with_the_right_archive(db, monkeypatch):
+    session = await a_session_at_work(db, monkeypatch)
+    await session.end()
+    assert await db.resume_thread(session.id)
+    right = await session.workspace_provisioner.saved_session_files(session.id)
+
+    async def plan(files, pvc_name=None):
+        row, workspace, binding = await recovers.session(db, session.id)
+        intent = await db.reserve_pinned_thread_workspace_provision_intent(
+            session.id,
+            expected_runtime_generation=str(row["runtime_generation"]),
+            expected_agent_id=None,
+            expected_attach_token=None,
+            expected_workspace_context=workspace,
+            expected_binding_context=binding,
+            attempt_id=str(uuid4()),
+            namespace=workspace["namespace"],
+            pod_name=f"ws-session-{session.id}",
+            pvc_name=pvc_name,
+            seed_configmap_name=None,
+            service_name=pvc_name,
+            retained_service_uid=None,
+            network_tier="internet-only",
+            manifest_fingerprint="a" * 64,
+            files=files,
+        )
+        return intent is not None
+
+    assert not await plan(None)
+    assert not await plan({**right, "runtime_incarnation": str(uuid4())})
+    assert not await plan(right, pvc_name="a-new-volume")
+    # The names are gone after a failed agent start; the record demands them still.
+    await db.execute(
+        "UPDATE threads SET metadata=jsonb_set(metadata,'{workspace_container}',"
+        "metadata->'workspace_container' || $2::jsonb) WHERE id=$1::uuid",
+        session.id,
+        json.dumps({"pod_name": None, "namespace": None, "_restored_snapshot": right}),
+    )
+    namespace = session.workspace_provisioner._namespace
+    await db.execute(
+        "UPDATE threads SET metadata=jsonb_set(metadata,"
+        "'{workspace_container,namespace}',to_jsonb($2::text)) WHERE id=$1::uuid",
+        session.id,
+        namespace,
+    )
+    assert not await plan(None)
+    assert not await plan({**right, "checksum_sha256": "0" * 64})
+    assert await plan(right)
+
+
+@pytest.mark.asyncio
+async def test_a_session_without_lost_files_gets_no_archive(db, monkeypatch):
+    session = await deletes.a_starting_session(
+        db, monkeypatch, claim=False, volume=False
+    )
+    assert await db.pinned_session_files(session.id) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("backing_id", ["k8s-vmi:x", "k8s-pvc:agent-workspaces:x"])
+async def test_an_archive_means_nothing_once_the_files_are_elsewhere(
+    db, monkeypatch, backing_id
+):
+    """A restored Session went on in a VM: its Resume does not ask for the archive."""
+    session = await a_session_at_work(db, monkeypatch)
+    await session.end()
+    await resume(session)
+    await session.an_agent_starts()
+    await session.end()
+    await db.execute(
+        "UPDATE threads SET metadata=jsonb_set(jsonb_set(jsonb_set(metadata,"
+        "'{_workspace_binding,backing_id}',to_jsonb($2::text)),"
+        "'{workspace_container,pod_name}','null'),"
+        "'{snapshot,status}','\"gc_deleted\"') WHERE id=$1::uuid",
+        session.id,
+        backing_id,
+    )
+    workspace = (await recovers.session(db, session.id))[1]
+    assert workspace["_restored_snapshot"]
+
+    assert await db.pinned_session_files(session.id) is None
+    assert await db.resume_thread(session.id)
+
+
+@pytest.mark.asyncio
+async def test_files_from_a_pod_come_back_into_a_pod(db, monkeypatch):
+    """Also when the installation gives new Sessions a volume by now."""
+    session = await a_session_at_work(db, monkeypatch)
+    await session.end()
+    monkeypatch.setattr(session.workspace_provisioner, "_pvc_enabled", True)
+
+    await resume(session)
+
+    await assert_its_files_are_there(session, pods=2)
+    assert "pvc" not in session.workspaces.objects
+
+
+@pytest.mark.asyncio
+async def test_a_server_that_can_not_unpack_says_so(db, monkeypatch, caplog):
+    """Without that the Session gets no workspace, and nobody finds out why."""
+    session = await a_session_at_work(db, monkeypatch)
+    await session.end()
+    session.workspace_provisioner._extract_snapshot = None
+
+    await resume(session)
+
+    assert (await recovers.session(db, session.id))[1]["status"] == "pending"
+    assert f"unpack the files of session {session.id}" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_the_server_starts_with_what_unpacks_an_archive(monkeypatch):
+    """The part that a double stands in for everywhere else in this file."""
+    (connect,) = [
+        node
+        for node in ast.walk(ast.parse(inspect.getsource(lifecycle.bind_services)))
+        if isinstance(node, ast.Call)
+        and ast.unparse(node.func).endswith(".container_provisioner.connect")
+    ]
+    given = {word.arg: ast.unparse(word.value) for word in connect.keywords}
+    unpacks = eval(given["extract_snapshot"], vars(lifecycle))
+    assert unpacks == workspace_suspension_service._extract_snapshot
+    provisioner = ContainerProvisioner()
+    monkeypatch.setattr(provisioner, "_init_k8s", lambda: None)
+    asked = create_autospec(unpacks, return_value=True)
+    provisioner.connect(None, extract_snapshot=asked)
+
+    assert await provisioner._bring_the_files_back(
+        WorkspaceOwner.session(str(uuid4())),
+        {"terminal_generation": None, "checksum_sha256": "0" * 64},
+        pod_ip="10.0.0.9",
+        host_key_fingerprint=recovers.FINGERPRINT,
+    )
+
+    asked.assert_awaited_once()
+
+
+def test_an_older_version_does_not_finish_a_restore(monkeypatch):
+    """It would publish the planned Pod without the files. It knows the Pod by the
+    fingerprint of its manifest, which names the archive, too."""
+    provisioner = ContainerProvisioner()
+    known = dict.fromkeys(
+        inspect.signature(
+            provisioner._pinned_workspace_provision_fingerprint
+        ).parameters
+    )
+    known |= {"owner": WorkspaceOwner.session(str(uuid4())), "seed_files": {}}
+    known.pop("files")
+    before = provisioner._pinned_workspace_provision_fingerprint(**known)
+
+    def fingerprint(files):
+        return provisioner._pinned_workspace_provision_fingerprint(**known, files=files)
+
+    assert fingerprint(None) == before
+    one, another = {"checksum_sha256": "1"}, {"checksum_sha256": "2"}
+    assert len({before, fingerprint(one), fingerprint(another)}) == 3
+
+
+async def resume_with_an_agent(session, told, *, agents_stay):
+    """What the workspace was when the agent was started, or None without one."""
+    seen = []
+
+    async def provision_agent(**_):
+        seen.append((await recovers.session(session.db, session.id))[1]["status"])
+        return NS(usable=True)
+
+    async def tell(_thread_id, _user_id, _authority, reason):
+        told.append(reason)
+
+    await resume(
+        session,
+        agent_provisioner=NS(
+            is_available=not agents_stay, provision_agent=provision_agent
+        ),
+        persistent_provisioner=NS(
+            is_available=agents_stay,
+            create_agent_pod=lambda _, **how: provision_agent(**how),
+        ),
+        find_idle_persistent_agent=AsyncMock(return_value=None),
+        thread_uses_pinned_execution=lambda _: True,
+        await_protected_cloud_runtime_ready=AsyncMock(return_value=True),
+        late_cloud_setup_tasks={},
+        late_cloud_setup_attach_timeout_s=lambda: 1,
+        emit_session_provisioning_failure=tell,
+    )
+    return seen
+
+
+async def prepare_with_an_agent(session, told, monkeypatch):
+    seen = []
+
+    class Started(Exception):
+        pass
+
+    async def provision(**_):
+        seen.append((await recovers.session(session.db, session.id))[1]["status"])
+        raise Started
+
+    def emit(_user_id, _thread_id, state, **extra):
+        if state == "failed" and not seen:
+            told.append(extra["reason"])
+
+    monkeypatch.setattr(sessions_router, "_provision_agent_for_thread", provision)
+    monkeypatch.setattr(sessions_router, "lifecycle_emit", emit)
+    row = await session.row()
+    await sessions_router._do_prepare(
+        session.id,
+        str(row["user_id"]),
+        None,
+        None,
+        thread_runtime_authority(row),
+        dependencies=NS(
+            store=session.db,
+            container_provisioner=session.workspace_provisioner,
+            workspace_suspension_service=session.suspension,
+            ensure_session_workspace=ensure_session_workspace,
+            await_late_cloud_setup=AsyncMock(),
+            await_protected_cloud_runtime_ready=AsyncMock(return_value=True),
+            session_grant_violations=AsyncMock(return_value=[]),
+            session_endpoint_violations=AsyncMock(return_value=[]),
+        ),
+    )
+    return seen
+
+
+async def opened(session, how, monkeypatch, told):
+    if how != "prepare":
+        return await resume_with_an_agent(
+            session, told, agents_stay=how == "resume_with_agents_that_stay"
+        )
+    assert await session.db.resume_thread(session.id)
+    return await prepare_with_an_agent(session, told, monkeypatch)
+
+
+HOW_IT_IS_OPENED = pytest.mark.parametrize(
+    "how", ["resume", "resume_with_agents_that_stay", "prepare"]
+)
+
+
+@pytest.mark.asyncio
+@HOW_IT_IS_OPENED
+async def test_the_agent_starts_after_the_files_are_back(db, monkeypatch, how):
+    """It waits two minutes for its workspace and gives up then."""
+    session = await a_session_at_work(db, monkeypatch)
+    await session.end()
+    told = []
+
+    assert await opened(session, how, monkeypatch, told) == ["ready"]
+
+    assert told == []
+    await assert_its_files_are_there(session, pods=2)
+
+
+@pytest.mark.asyncio
+@HOW_IT_IS_OPENED
+async def test_no_agent_starts_while_the_files_are_not_back(db, monkeypatch, how):
+    session = await a_session_at_work(db, monkeypatch)
+    await session.end()
+    session.store.extract_answers = [False] * 3
+    told = []
+
+    assert await opened(session, how, monkeypatch, told) == []
+
+    assert told == ["The saved workspace could not be restored. Try again."]
+    # The next open is the next try.
+    session.store.extract_answers = []
+    assert await prepare_with_an_agent(session, told, monkeypatch) == ["ready"]
+    assert len(told) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_store_that_does_not_answer_is_not_a_lost_archive(db, monkeypatch):
+    session = await a_session_at_work(db, monkeypatch)
+    await session.end()
+    session.store.extract_answers = [False]
+    await resume(session)
+    session.store.unreachable = True
+    told = []
+
+    assert await prepare_with_an_agent(session, told, monkeypatch) == []
+
+    assert told == ["The storage of this Session could not be checked. Try again."]
+    session.store.unreachable = False
+    assert await prepare_with_an_agent(session, told, monkeypatch) == ["ready"]
+    await assert_its_files_are_there(session, pods=2)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("when", ["before_the_pod", "in_the_pod"])
+async def test_a_restore_that_failed_for_good_is_told_and_can_be_left(
+    db, monkeypatch, when
+):
+    """The archive went after the Resume. No endless start: whoever opens the Session
+    is told, and can end and delete it."""
+    session = await a_session_at_work(db, monkeypatch)
+    await session.end()
+    if when == "in_the_pod":
+        session.store.extract_answers = [False]
+        await resume(session)
+    else:
+        assert await db.resume_thread(session.id)
+    session.store.loses_everything()
+
+    for _ in range(2):
+        told = []
+        assert await prepare_with_an_agent(session, told, monkeypatch) == []
+        assert len(told) == 1 and GONE in told[0]
+
+    await the_person_ends_it(session, permanent=False)
+    assert (await session.row())["status"] == "ended"
+    if when == "in_the_pod":
+        await the_fence_is_retired(session)
+    await assert_resume_is_refused(session, 409, GONE)
+    await the_person_ends_it(session, permanent=True)
+    assert await session.row() is None
+
+
+@pytest.mark.asyncio
+async def test_a_restore_that_failed_for_good_can_be_deleted_at_once(db, monkeypatch):
+    session = await a_session_at_work(db, monkeypatch)
+    await session.end()
+    session.store.extract_answers = [False]
+    await resume(session)
+    session.store.loses_everything()
+
+    await the_person_ends_it(session, permanent=True)
+
+    assert await session.row() is None

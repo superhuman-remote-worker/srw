@@ -35,6 +35,7 @@ src/orchestrator/services/container_idle_release.py  ContainerIdleReleaseService
 src/orchestrator/services/container_idle_release.py  ContainerIdleReleaseService._capture_session  remote-effect  self._snapshot_service.capture_vm_snapshot  1904aa26f89d  #1  fresh-k8s-attestation
 src/orchestrator/services/container_idle_release.py  ContainerIdleReleaseService._fresh_release_does_not_fit  remote-effect  measure  10606fe5ff7c  #1  fresh-k8s-attestation
 src/orchestrator/services/container_idle_release.py  ContainerIdleReleaseService._release  remote-effect  quiesce_job_workspace  4b7c84f22547  #1  fresh-k8s-attestation
+src/orchestrator/services/container_provisioner.py  ContainerProvisioner._bring_the_files_back  remote-effect  self._extract_snapshot  0348572ddd1f  #1  fresh-k8s-attestation
 src/orchestrator/services/container_provisioner.py  ContainerProvisioner._create_ide_pod_legacy  remote-effect  self._seed_workspace_state  cd45bd21d0c8  #1  fresh-k8s-attestation
 src/orchestrator/services/container_provisioner.py  ContainerProvisioner._create_pinned_workspace_legacy  remote-effect  self._seed_workspace_state  cd45bd21d0c8  #1  fresh-k8s-attestation
 src/orchestrator/services/container_provisioner.py  ContainerProvisioner._observe_container_startup_stage  ssh  wait_for_agent_ssh  7d63e924597b  #1  pinned-host-key

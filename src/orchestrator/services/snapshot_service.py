@@ -2501,6 +2501,95 @@ class SnapshotService:
                 return None
             raise
 
+    async def find_terminal_snapshot_generation(
+        self,
+        job_id: str,
+        *,
+        terminal_generation: str,
+        entity_type: str = "jobs",
+        expected_runtime_incarnation: str,
+        expected_host_key_fingerprint: object,
+    ) -> tuple[bytes | None, str]:
+        """The manifest of one command-keyed strict snapshot, and how it stands.
+
+        For a request that a person waits for: nothing of the archive is read.
+        The manifest is written after the archive. It must name the exact
+        completion command/runtime/SSH key, and the archive must have its size.
+        That proves which archive it is, not that its bytes are whole: whoever
+        unpacks it proves that (:meth:`reconcile_terminal_snapshot_generation`).
+        """
+
+        if not self._available:
+            return None, "unavailable"
+        try:
+            generation_name = _terminal_generation_name(terminal_generation)
+        except ValueError:
+            return None, "invalid generation"
+        if (
+            not isinstance(expected_runtime_incarnation, str)
+            or not expected_runtime_incarnation
+            or not _valid_ssh_sha256_fingerprint(expected_host_key_fingerprint)
+        ):
+            return None, "invalid runtime identity"
+
+        prefix = f"{entity_type}/{job_id}"
+        history_prefix = f"{prefix}/history/{generation_name}"
+        archive_key = f"{history_prefix}/env.tar.zst"
+        manifest_key = f"{history_prefix}/manifest.json"
+
+        archive_head: dict[str, Any] | None = None
+        manifest_bytes: bytes | None = None
+        try:
+            archive_head = await _joined_blocking_call(
+                self._s3.head_object, Bucket=self._bucket, Key=archive_key
+            )
+        except ClientError as exc:
+            if not _snapshot_object_missing(exc):
+                return None, f"probe error: {exc}"
+        except Exception as exc:
+            return None, f"probe error: {exc}"
+        try:
+            manifest_bytes = await self.get_blob(
+                manifest_key, max_bytes=MAX_SNAPSHOT_MANIFEST_BYTES
+            )
+        except ClientError as exc:
+            if not _snapshot_object_missing(exc):
+                return None, f"probe error: {exc}"
+        except Exception as exc:
+            return None, f"probe error: {exc}"
+
+        if archive_head is None and manifest_bytes is None:
+            return None, "missing"
+        if archive_head is None or manifest_bytes is None:
+            return None, "partial"
+        try:
+            manifest = json.loads(manifest_bytes)
+        except (TypeError, ValueError):
+            return None, "partial: malformed manifest"
+        if not isinstance(manifest, dict):
+            return None, "partial: malformed manifest"
+
+        digest = manifest.get("sha256_compressed")
+        checksum = manifest.get("checksum_sha256")
+        size = manifest.get("size_compressed_bytes")
+        if (
+            manifest.get("strict_terminal") is not True
+            or manifest.get("terminal_generation") != terminal_generation
+            or manifest.get("runtime_incarnation") != expected_runtime_incarnation
+            or manifest.get("ssh_host_key_fingerprint") != expected_host_key_fingerprint
+            or not isinstance(digest, str)
+            or len(digest) != 64
+            or any(char not in "0123456789abcdef" for char in digest)
+            or checksum != digest
+            or isinstance(size, bool)
+            or not isinstance(size, int)
+            or size <= 0
+            or size > _snapshot_archive_max_bytes()
+            or archive_head.get("ContentLength") != size
+        ):
+            return None, "partial: identity or integrity metadata mismatch"
+        return manifest_bytes, "complete"
+
     async def reconcile_terminal_snapshot_generation(
         self,
         job_id: str,
@@ -2521,75 +2610,22 @@ class SnapshotService:
         unless it is ``history_only``.
         """
 
-        if not self._available:
-            return False, "unavailable"
-        try:
-            generation_name = _terminal_generation_name(terminal_generation)
-        except ValueError:
-            return False, "invalid generation"
-        if (
-            not isinstance(expected_runtime_incarnation, str)
-            or not expected_runtime_incarnation
-            or not _valid_ssh_sha256_fingerprint(expected_host_key_fingerprint)
-        ):
-            return False, "invalid runtime identity"
-
+        manifest_bytes, answer = await self.find_terminal_snapshot_generation(
+            job_id,
+            terminal_generation=terminal_generation,
+            entity_type=entity_type,
+            expected_runtime_incarnation=expected_runtime_incarnation,
+            expected_host_key_fingerprint=expected_host_key_fingerprint,
+        )
+        if manifest_bytes is None:
+            return False, answer
+        manifest = json.loads(manifest_bytes)
+        digest = manifest["sha256_compressed"]
         prefix = f"{entity_type}/{job_id}"
-        history_prefix = f"{prefix}/history/{generation_name}"
-        archive_key = f"{history_prefix}/env.tar.zst"
-        manifest_key = f"{history_prefix}/manifest.json"
-
-        archive_head: dict[str, Any] | None = None
-        manifest_bytes: bytes | None = None
-        try:
-            archive_head = await _joined_blocking_call(
-                self._s3.head_object, Bucket=self._bucket, Key=archive_key
-            )
-        except ClientError as exc:
-            if not _snapshot_object_missing(exc):
-                return False, f"probe error: {exc}"
-        except Exception as exc:
-            return False, f"probe error: {exc}"
-        try:
-            manifest_bytes = await self.get_blob(
-                manifest_key, max_bytes=MAX_SNAPSHOT_MANIFEST_BYTES
-            )
-        except ClientError as exc:
-            if not _snapshot_object_missing(exc):
-                return False, f"probe error: {exc}"
-        except Exception as exc:
-            return False, f"probe error: {exc}"
-
-        if archive_head is None and manifest_bytes is None:
-            return False, "missing"
-        if archive_head is None or manifest_bytes is None:
-            return False, "partial"
-        try:
-            manifest = json.loads(manifest_bytes)
-        except (TypeError, ValueError):
-            return False, "partial: malformed manifest"
-        if not isinstance(manifest, dict):
-            return False, "partial: malformed manifest"
-
-        digest = manifest.get("sha256_compressed")
-        checksum = manifest.get("checksum_sha256")
-        size = manifest.get("size_compressed_bytes")
-        if (
-            manifest.get("strict_terminal") is not True
-            or manifest.get("terminal_generation") != terminal_generation
-            or manifest.get("runtime_incarnation") != expected_runtime_incarnation
-            or manifest.get("ssh_host_key_fingerprint") != expected_host_key_fingerprint
-            or not isinstance(digest, str)
-            or len(digest) != 64
-            or any(char not in "0123456789abcdef" for char in digest)
-            or checksum != digest
-            or isinstance(size, bool)
-            or not isinstance(size, int)
-            or size <= 0
-            or size > _snapshot_archive_max_bytes()
-            or archive_head.get("ContentLength") != size
-        ):
-            return False, "partial: identity or integrity metadata mismatch"
+        archive_key = (
+            f"{prefix}/history/{_terminal_generation_name(terminal_generation)}"
+            "/env.tar.zst"
+        )
         try:
             observed_digest = await _joined_blocking_call(
                 self._streaming_sha256_from_s3, archive_key
@@ -2625,7 +2661,7 @@ class SnapshotService:
                 "status": "available",
                 "source_type": "pod",
                 "created_at": manifest.get("created_at"),
-                "size_compressed_bytes": size,
+                "size_compressed_bytes": manifest["size_compressed_bytes"],
                 "phase_number": None,
                 "checksum_sha256": digest,
             },

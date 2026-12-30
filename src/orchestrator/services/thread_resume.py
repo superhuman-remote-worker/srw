@@ -16,6 +16,7 @@ from orchestrator.schemas.thread_lifecycle import (
     ThreadResumeRequest,
     ThreadRewindRequest,
 )
+from orchestrator.database.session_end_snapshot_hold import pod_has_the_only_copy
 from orchestrator.services.cloud import (
     CloudBackendError,
     CloudBackendErrorKind,
@@ -44,6 +45,14 @@ from orchestrator.services.session_cloud_preparation import (
     outbox_selected,
 )
 from orchestrator.services.session_class_policy import require_stateless_end_workspace
+from orchestrator.services.pinned_saved_files import (
+    ARCHIVE_IS_EXPIRED,
+    FILES_ARE_UNPROVEN,
+    STORAGE_IS_GONE,
+    STORAGE_IS_UNCHECKED,
+    SavedFilesLost,
+    files_come_before_the_agent,
+)
 from orchestrator.services.session_provisioner import ensure_session_workspace
 from orchestrator.services.session_runtime_admission import (
     protected_cloud_marker_state,
@@ -57,6 +66,7 @@ from orchestrator.services.session_vm_final_save import (
     why_it_is_held,
 )
 from orchestrator.services.snapshot_retention import SessionArchiveExpired
+from orchestrator.services.snapshot_service import SnapshotStoreUnreachable
 from orchestrator.services.stateless_workspace_gate import thread_metadata_object
 from orchestrator.services.thread_retirement import (
     CLOUD_UPLOADS_LOST_KEY,
@@ -657,34 +667,16 @@ async def resume_thread(
                             ),
                         )
                     if saved_volume_state == "missing":
-                        raise HTTPException(
-                            status_code=409,
-                            detail=(
-                                "The storage of this Session is gone, so it can't "
-                                "be resumed; start a new Session"
-                            ),
-                        )
+                        raise HTTPException(status_code=409, detail=STORAGE_IS_GONE)
                     if saved_volume_state != "present":
                         raise HTTPException(
-                            status_code=503,
-                            detail=(
-                                "The storage of this Session could not be checked. "
-                                "Try again."
-                            ),
+                            status_code=503, detail=STORAGE_IS_UNCHECKED
                         )
                 try:
                     resumed = await postgres_db.resume_thread(thread_id)
                 except SessionArchiveExpired as exc:
                     raise HTTPException(
-                        status_code=409,
-                        detail={
-                            "code": "session_archive_expired",
-                            "message": (
-                                "This Session's saved files were deleted after "
-                                "the retention period, so it can't be resumed; "
-                                "start a new Session"
-                            ),
-                        },
+                        status_code=409, detail=dict(ARCHIVE_IS_EXPIRED)
                     ) from exc
                 if not resumed:
                     raise HTTPException(
@@ -700,14 +692,7 @@ async def resume_thread(
                 thread = await postgres_db.get_thread(thread_id) or locked_thread
                 metadata = thread_metadata_object(thread)
         except SavedVolumeUnproven as exc:
-            raise HTTPException(
-                status_code=409,
-                detail=(
-                    "SRW can't confirm that the files of this Session are on its "
-                    "storage, so it can't be resumed. Ask an administrator before "
-                    "you delete it."
-                ),
-            ) from exc
+            raise HTTPException(status_code=409, detail=FILES_ARE_UNPROVEN) from exc
         except asyncio.TimeoutError as exc:
             raise HTTPException(
                 status_code=503,
@@ -736,7 +721,21 @@ async def resume_thread(
         )
 
         try:
+            # Without its files it would come back empty, or wait for them for good.
+            # Refused, it stays ended and can be deleted.
+            if pod_has_the_only_copy(thread_metadata_object(thread)):
+                await container_provisioner.saved_session_files(
+                    thread_id, read_it=False
+                )
             resumed = await postgres_db.resume_thread(thread_id)
+        except SavedFilesLost as exc:
+            raise HTTPException(status_code=409, detail=exc.detail) from exc
+        except SessionArchiveExpired as exc:
+            raise HTTPException(
+                status_code=409, detail=dict(ARCHIVE_IS_EXPIRED)
+            ) from exc
+        except SnapshotStoreUnreachable as exc:
+            raise HTTPException(status_code=503, detail=STORAGE_IS_UNCHECKED) from exc
         except VmUpgradeDiskPurged as exc:
             raise HTTPException(
                 status_code=409,
@@ -986,6 +985,30 @@ async def resume_thread(
         )
         return True
 
+    async def _files_missing_told(current: dict[str, Any]) -> bool:
+        """The files come before the agent. Without them it does not start, and the
+        person is told why."""
+        why = await files_come_before_the_agent(
+            postgres_db,
+            container_provisioner,
+            current,
+            lambda: ensure_session_workspace(
+                thread_id,
+                db=postgres_db,
+                provisioner=container_provisioner,
+                suspension=workspace_suspension_service,
+                expected_runtime_generation=resume_runtime_authority.generation,
+            ),
+        )
+        if why is not None:
+            await _emit_session_provisioning_failure(
+                thread_id,
+                str(current.get("user_id") or "") or None,
+                resume_runtime_authority,
+                why,
+            )
+        return why is not None
+
     # Only the exact pinned lane receives a registered agent. Queue-served
     # sessions restore/recreate their workspace below and wait for user input
     # to create the next run_queue turn.
@@ -1012,6 +1035,8 @@ async def resume_thread(
                 if not await _resume_runtime_is_current():
                     return
                 if not await _await_protected_cloud_runtime_ready(tid):
+                    return
+                if await _files_missing_told(thread):
                     return
                 if not await _resume_runtime_is_current():
                     return
@@ -1178,6 +1203,8 @@ async def resume_thread(
                 if not await _resume_runtime_is_current():
                     return
                 if not await _await_protected_cloud_runtime_ready(tid):
+                    return
+                if await _files_missing_told(thread):
                     return
                 if not await _resume_runtime_is_current():
                     return

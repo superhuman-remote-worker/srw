@@ -43,6 +43,7 @@ from orchestrator.services.agent_pod_entrypoint import (
     InvalidConfigNameError,
     validate_config_name,
 )
+from orchestrator.services.pinned_saved_files import files_come_before_the_agent
 from orchestrator.services.session_lifecycle import emit as lifecycle_emit
 from orchestrator.services.session_lifecycle import (
     probe_ready,
@@ -515,6 +516,26 @@ async def _do_prepare(
 
     needs_binding_wait = False
     try:
+        if not thread.get("agent_id"):
+            why = await files_come_before_the_agent(
+                db,
+                dependencies.container_provisioner,
+                thread,
+                lambda: dependencies.ensure_session_workspace(
+                    thread_id,
+                    db=db,
+                    provisioner=dependencies.container_provisioner,
+                    suspension=dependencies.workspace_suspension_service,
+                    expected_runtime_generation=runtime_authority.generation,
+                ),
+            )
+            if why is not None:
+                if same_thread_runtime_authority(
+                    await db.get_thread(thread_id), runtime_authority
+                ):
+                    _emit("failed", reason=why)
+                return
+
         async with db.thread_advisory_lock(thread_id):
             thread = await db.get_thread(thread_id)
             if not thread:

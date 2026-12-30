@@ -1050,6 +1050,43 @@ class TestTerminalSnapshotGeneration:
         assert {key: fake_s3.store[key] for key in current} == current
 
     @pytest.mark.asyncio
+    async def test_a_generation_is_found_without_its_archive_being_read(
+        self, fake_svc, fake_s3
+    ):
+        """What a person waits for may not depend on how large the archive is."""
+        history = f"jobs/job-1/history/completion-{self.GENERATION}"
+        payload = b"strict-terminal"
+        manifest = json.dumps(self._manifest(payload)).encode()
+        stored = {
+            f"{history}/env.tar.zst": payload,
+            f"{history}/manifest.json": manifest,
+        }
+        fake_s3.store.update(stored)
+        fake_svc._streaming_sha256_from_s3 = MagicMock()
+
+        async def find(**other):
+            return await fake_svc.find_terminal_snapshot_generation(
+                "job-1",
+                **{
+                    "terminal_generation": self.GENERATION,
+                    "expected_runtime_incarnation": self.RUNTIME,
+                    "expected_host_key_fingerprint": self.FINGERPRINT,
+                    **other,
+                },
+            )
+
+        assert await find() == (manifest, "complete")
+        assert fake_s3.store == stored
+        fake_svc._streaming_sha256_from_s3.assert_not_called()
+        fake_svc._set_snapshot_context.assert_not_awaited()
+
+        assert await find(terminal_generation=self.RUNTIME) == (None, "missing")
+        another = await find(expected_runtime_incarnation="another")
+        fake_s3.store[f"{history}/env.tar.zst"] = payload[:-1]
+        for found, answer in (another, await find()):
+            assert found is None and answer.startswith("partial")
+
+    @pytest.mark.asyncio
     async def test_one_object_generation_is_partial_and_never_promoted(
         self, fake_svc, fake_s3
     ):

@@ -62,6 +62,7 @@ from orchestrator.database.container_startup_stage import (
 )
 from orchestrator.database.session_creation_candidates import SessionCreationCandidate
 from orchestrator.database.session_end_snapshot_hold import (
+    pod_has_the_only_copy,
     session_end_snapshot_generation,
     session_end_snapshot_name,
 )
@@ -82,6 +83,7 @@ from orchestrator.services.container_idle_settings import (
 )
 from orchestrator.services.pod_image_observations import pod_image_observations
 from orchestrator.services.ssh_helpers import (
+    EXTRACT_HOME_REMOTE_CMD,
     SSHPrivateKeyError,
     wait_for_agent_ssh,
     workspace_private_key_fingerprint,
@@ -158,6 +160,7 @@ from orchestrator.services.job_final_save import (
     volume_waited_too_long,
 )
 from orchestrator.services.job_vm_final_save import store_is_configured
+from orchestrator.services.pinned_saved_files import SavedFilesLost, saved_files
 from orchestrator.services.job_workspace_quiesce import quiesce_job_workspace
 from orchestrator.services.job_workspace_restore_record import (
     VOLUME_REPLACED_MESSAGE,
@@ -2173,6 +2176,7 @@ class ContainerProvisioner:
             Callable[..., Awaitable[CloudMountPlan | None]] | None
         ) = None,
         cloud_mount_grant_waiter: Callable[[str], Awaitable[None]] | None = None,
+        extract_snapshot: Callable[..., Awaitable[bool]] | None = None,
     ) -> None:
         """Initialize the provisioner.
 
@@ -2185,7 +2189,11 @@ class ContainerProvisioner:
             cloud_mount_grant_waiter: Awaits a protected session's in-flight
                 reader grant, outside the thread's advisory lock (the engage
                 that mints it takes the same lock).
+            extract_snapshot: Unpacks an archive of the snapshot store into a Pod
+                (``WorkspaceSuspensionService``), for a pinned Session whose files
+                are only there.
         """
+        self._extract_snapshot = extract_snapshot
         self._db = db
         self._snapshot_service = snapshot_service
         self._cloud_mount_planner = cloud_mount_planner
@@ -5347,6 +5355,51 @@ class ContainerProvisioner:
             )
             return False
 
+    async def saved_session_files(
+        self, thread_id: str, *, read_it: bool = True
+    ) -> dict[str, Any] | None:
+        """The archive that the next Pod of this pinned Session has to get, proven in
+        the store (:func:`pinned_saved_files.saved_files`), or None."""
+        return await saved_files(
+            self._db, self._snapshot_service, thread_id, read_it=read_it
+        )
+
+    async def _bring_the_files_back(
+        self,
+        owner: WorkspaceOwner,
+        files: Mapping[str, Any],
+        *,
+        pod_ip: str,
+        host_key_fingerprint: str,
+    ) -> bool:
+        """Unpack them into a Pod that nobody knows yet. A failed try leaves it so,
+        and the next one unpacks over what is there."""
+        if self._extract_snapshot is None:
+            logger.warning(
+                "Nothing here can unpack the files of session %s, so it gets no "
+                "workspace",
+                owner.id,
+            )
+            return False
+        if not await self._extract_snapshot(
+            owner.id,
+            pod_ip,
+            ssh_port=30022,
+            entity_type="threads",
+            expected_host_key_fingerprint=host_key_fingerprint,
+            remote_cmd=EXTRACT_HOME_REMOTE_CMD,
+            require_pipefail=files["terminal_generation"] is not None,
+            expected_checksum_sha256=files["checksum_sha256"],
+        ):
+            logger.warning(
+                "The files of session %s are not in its new workspace yet; the next "
+                "try unpacks them again",
+                owner.id,
+            )
+            return False
+        logger.info("The files of session %s are back in its workspace", owner.id)
+        return True
+
     async def _create_pinned_workspace_legacy(
         self,
         owner: WorkspaceOwner,
@@ -5519,6 +5572,23 @@ class ContainerProvisioner:
             else await self._resolve_ide_needs_state(owner, seed_exts)
         )
         pvc_name: Optional[str] = _pvc_name_for(owner) if self._pvc_enabled else None
+        files: dict[str, Any] | None = None
+        if strict_pinned and pod_has_the_only_copy(
+            {"_workspace_binding": expected_binding_context}
+        ):
+            try:
+                files = await self.saved_session_files(owner.id)
+            except (SavedFilesLost, SnapshotStoreUnreachable) as exc:
+                logger.warning(
+                    "Session %s gets no workspace, because its files can't be "
+                    "brought back: %s",
+                    owner.id,
+                    exc,
+                )
+                return False
+            if files is not None:
+                # As it was before: files from a Pod come back into a Pod.
+                pvc_name = None
         seed_cm_name = (
             self._seed_configmap_name(pod_name) if seed_files or seed_exts else None
         )
@@ -5545,6 +5615,7 @@ class ContainerProvisioner:
                 profile=plan_profile,
                 cloud_plan=plan,
                 network_gate=network_gate,
+                files=files,
             )
 
         async def intent_fingerprint(
@@ -5656,6 +5727,7 @@ class ContainerProvisioner:
                 retained_service_uid=retained_service_uid,
                 network_tier=network_tier,
                 manifest_fingerprint=manifest_fingerprint,
+                **({} if files is None else {"files": files}),
                 **(
                     {"expected_existing_attempt_id": expected_creation.source_id}
                     if expected_creation is not None
@@ -5697,7 +5769,7 @@ class ContainerProvisioner:
         # prerequisite (and it fails closed: never silently downgrade to
         # emptyDir, that would trade a visible failure for silent data loss).
         pvc_reattach = False
-        if self._pvc_enabled:
+        if pvc_name is not None:
             # Fresh recovery (Phase 3b single-replica fallback): the prior reattach
             # was wedged because the PVC's only replica is on a dead node. Delete
             # the stuck PVC (and wait for it to release) so the create below makes
@@ -6362,6 +6434,15 @@ class ContainerProvisioner:
                             canvas_generation = completed.get("workspace_generation")
                             runtime_incarnation = trusted_runtime_incarnation
                         elif strict_pinned:
+                            if files is not None and not (
+                                await self._bring_the_files_back(
+                                    owner,
+                                    files,
+                                    pod_ip=pod_ip,
+                                    host_key_fingerprint=fingerprint,
+                                )
+                            ):
+                                return False
                             complete_impl = getattr(
                                 type(self._db),
                                 "complete_pinned_thread_workspace_provision_intent",
@@ -6384,6 +6465,7 @@ class ContainerProvisioner:
                                     pod_ip=pod_ip,
                                     ssh_host_key_fingerprint=fingerprint,
                                     port=30022,
+                                    **({} if files is None else {"files": files}),
                                 )
                                 if callable(complete_impl)
                                 else None
@@ -19173,6 +19255,7 @@ class ContainerProvisioner:
         profile: SandboxPodProfile | None = None,
         cloud_plan: CloudMountPlan | None = None,
         network_gate: Mapping[str, Any] | None = None,
+        files: Mapping[str, Any] | None = None,
     ) -> str:
         """Digest the complete deterministic pinned create rendering contract.
 
@@ -19242,6 +19325,10 @@ class ContainerProvisioner:
         # Likewise only while the start-up gate is on.
         if network_gate is not None:
             contract["network_gate"] = dict(network_gate)
+        # And only for a Pod that gets saved files: an older version, which would
+        # publish it without them, then takes the attempt for a changed one.
+        if files is not None:
+            contract["files"] = dict(files)
         return hashlib.sha256(
             json.dumps(
                 contract,
