@@ -550,6 +550,15 @@ describe('officer log lens', () => {
         ]);
     });
 
+    it('leaves the one wake open that somebody came to read', () => {
+        const turns = [
+            sys('s1', '[SITREP] one'), asst('a1', [sleep('c1')]),
+            sys('s2', '[SITREP] two'), asst('a2', [sleep('c2')]),
+        ];
+        expect(shape(foldWakeCycles(turns, 'a1'))).toEqual(['turn(s1)', 'turn(a1)', 'cycle(s2+a2)']);
+        expect(shape(foldWakeCycles(turns, 'gone'))).toEqual(['cycle(s1+a1)', 'cycle(s2+a2)']);
+    });
+
     it('a sitrep with no completed wake behind it stays a plain turn', () => {
         expect(shape(foldWakeCycles([sys('s1', '[SITREP] one')]))).toEqual(['turn(s1)']);
         expect(shape(foldWakeCycles([sys('s1', '[SITREP] one'), asst('a1', [sleep('c')], 'streaming')])))

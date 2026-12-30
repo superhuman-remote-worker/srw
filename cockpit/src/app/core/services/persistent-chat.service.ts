@@ -1473,6 +1473,12 @@ export class PersistentChatService {
       : null);
   }
   readonly historyLoaded = signal(false);
+  /**
+   * What the server said to the newest read of this session's history. The
+   * cached copy is painted, and `historyLoaded` set, while this is still
+   * 'loading'; so only 'answered' can prove that a message is not there.
+   */
+  readonly historyAnswer = signal<HistoryAnswer>('loading');
 
   // --- Render windowing (display-only) ---
   // The full conversation lives in `turns`; the component renders only the
@@ -1483,6 +1489,7 @@ export class PersistentChatService {
   // (re)load and once the user is back at the bottom.
   private readonly DEFAULT_WINDOW = 50;
   private readonly WINDOW_STEP = 50;
+  private readonly TURNS_ABOVE = 10;
   readonly windowSize = signal(this.DEFAULT_WINDOW);
   readonly visibleTurns = computed(() => {
     const all = this.turns();
@@ -1499,6 +1506,13 @@ export class PersistentChatService {
   /** Anchor the visible top while turns stream in below a scrolled-away user. */
   growWindow(delta: number): void {
     if (delta > 0) this.windowSize.update((n) => n + delta);
+  }
+
+  /** Widen the render window until turn `index` of {@link turns} is drawn, with a few before it. */
+  showTurn(index: number): void {
+    const count = this.turns().length;
+    if (index < 0 || this.windowSize() >= count - index) return;
+    this.windowSize.set(Math.min(count, count - index + this.TURNS_ABOVE));
   }
 
   /** Re-bound the DOM to the most recent window (on (re)load / back at bottom). */
@@ -3468,6 +3482,7 @@ export class PersistentChatService {
 
   private async loadHistory(threadId: string, generation?: number): Promise<void> {
     const historyGeneration = ++this.historyLoadGeneration;
+    this.historyAnswer.set('loading');
     try {
       // 1. Cache-first: paint the cached conversation immediately (zero
       //    latency on reopen). Empty when this thread isn't cached yet.
@@ -3561,6 +3576,7 @@ export class PersistentChatService {
         this.resetWindow();
         this._recordDurableMessages(threadId, applied.messages.length);
         this.historyLoaded.set(true);
+        this.historyAnswer.set('answered');
         this._redispatchOutboxBubbles(true);
         return;
       }
@@ -3569,6 +3585,8 @@ export class PersistentChatService {
       // render the already-cached rows but may not merge into or downgrade v2.
       if (cacheEpoch) {
         this.historyLoaded.set(true);
+        // Its rows are not shown, so nothing can be said about a missing one.
+        this.historyAnswer.set('failed');
         return;
       }
 
@@ -3589,12 +3607,40 @@ export class PersistentChatService {
         this._recordDurableMessages(threadId, merged.length);
       }
       this.historyLoaded.set(true);
+      this.historyAnswer.set('answered');
     } catch {
       // Network failure is non-fatal — any cached transcript was already
       // painted above; just mark history loaded.
       if (this._isCurrentThreadRequest(threadId, generation)) {
         this.historyLoaded.set(true);
+        if (historyGeneration === this.historyLoadGeneration) this.historyAnswer.set('failed');
       }
+    }
+  }
+
+  /**
+   * Ask the server for one stored message of the open session, without touching
+   * the conversation: a full reload would put a second copy beside live turns.
+   *
+   * @returns null when the session does not hold it, 'unreachable' when nobody could say
+   */
+  async readStoredMessage(
+    threadId: string,
+    messageId: string,
+  ): Promise<{ turnNumber: number | null } | null | 'unreachable'> {
+    try {
+      const { messages } = await firstValueFrom(
+        this.http
+          .get<{ messages: HistoryMessage[] }>(
+            `${environment.apiUrl}/persistent/threads/${threadId}/messages`,
+            { headers: { 'ngsw-bypass': 'true' } },
+          )
+          .pipe(timeout(15000)),
+      );
+      const row = messages.find((m) => m.id === messageId);
+      return row ? { turnNumber: row.turn_number } : null;
+    } catch {
+      return 'unreachable';
     }
   }
 
@@ -10588,6 +10634,9 @@ export function isReturnedToolError(result: string): boolean {
   return head.startsWith('Error:') || head.startsWith('Tool execution error:');
 }
 
+/** 'answered' and 'failed' are about the server; the cached copy counts as neither. */
+export type HistoryAnswer = 'loading' | 'answered' | 'failed';
+
 export function historyToTurns(messages: HistoryMessage[]): Turn[] {
   const turns: Turn[] = [];
   const turnByNumber = new Map<number, AssistantTurn>();
@@ -10779,6 +10828,8 @@ export function historyToTurns(messages: HistoryMessage[]): Turn[] {
       turn.events.push({
         kind: 'text',
         id: `${turn.id}.b${turn.events.length}`,
+        // This row's own id: the turn's id is only the id of its first row.
+        messageId: m.id,
         content: m.content,
         status: 'done',
         startedAt: ts,

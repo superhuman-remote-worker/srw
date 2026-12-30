@@ -593,6 +593,21 @@ describe('PersistentChatService — render windowing', () => {
     expect(visible[0].id).toBe(topBefore); // visible top unchanged
   });
 
+  it('showTurn widens until the turn is drawn, with a few before it, and never narrows', () => {
+    const { service } = createService();
+    seed(service, 120);
+    service.showTurn(100); // drawn already
+    expect(service.visibleTurns().length).toBe(50);
+    service.showTurn(30);
+    expect(service.visibleTurns()[10].id).toBe(service.turns()[30].id);
+    service.showTurn(90);
+    expect(service.visibleTurns().length).toBe(100);
+    service.showTurn(2); // no turns before the first one
+    expect(service.visibleTurns()[0].id).toBe(service.turns()[0].id);
+    service.showTurn(-1);
+    expect(service.visibleTurns().length).toBe(120);
+  });
+
   it('resetWindow re-bounds to the default window', () => {
     const { service } = createService();
     seed(service, 120);
@@ -773,6 +788,56 @@ describe('PersistentChatService — message cache (loadHistory)', () => {
     expect(turns.length).toBe(2);
     expect(turns[0].kind).toBe('user');
     expect(turns[1].kind).toBe('assistant');
+  });
+
+  describe('historyAnswer', () => {
+    const stored = (id: string) => ({
+      id, threadId: 'thread-answer', role: 'human', content: id, tool_calls: null, turn_number: 1,
+      created_at: '2026-05-15T08:00:00Z',
+    });
+
+    it("is still 'loading' while the cached copy is on the screen, then 'answered'", async () => {
+      const { service, mockHttp, mockCache } = createService();
+      const answer = new Subject<unknown>();
+      mockCache.getThreadMessages.mockResolvedValue([stored('m1')]);
+      mockHttp.get.mockImplementation((url: string) =>
+        url.includes('/messages') ? answer : of({ status: 'active', total_turns: 1 }));
+
+      const connected = service.connect('thread-answer');
+      await vi.waitFor(() => expect(service.historyLoaded()).toBe(true));
+      expect(service.turns()).toHaveLength(1);
+      expect(service.historyAnswer()).toBe('loading');
+
+      answer.next({ messages: [stored('m2')], total: 2 });
+      answer.complete();
+      await connected;
+      expect(service.historyAnswer()).toBe('answered');
+    });
+
+    it("is 'failed' when the server was not reached, although the cached copy is shown", async () => {
+      const { service, mockHttp, mockCache } = createService();
+      mockCache.getThreadMessages.mockResolvedValue([stored('m1')]);
+      mockHttp.get.mockImplementation((url: string) =>
+        url.includes('/messages')
+          ? throwError(() => new Error('offline'))
+          : of({ status: 'active', total_turns: 1 }));
+
+      await service.connect('thread-answer');
+      expect(service.turns()).toHaveLength(1);
+      expect(service.historyLoaded()).toBe(true);
+      expect(service.historyAnswer()).toBe('failed');
+    });
+  });
+
+  it('readStoredMessage says whether the server has the row, and leaves the conversation alone', async () => {
+    const { service, mockHttp } = createService();
+    const before = service.turns();
+    mockHttp.get.mockReturnValue(of({ messages: [{ id: 'm1', turn_number: 4 }], total: 1 }));
+    expect(await service.readStoredMessage('t', 'm1')).toEqual({ turnNumber: 4 });
+    expect(await service.readStoredMessage('t', 'm2')).toBeNull();
+    mockHttp.get.mockReturnValue(throwError(() => new Error('offline')));
+    expect(await service.readStoredMessage('t', 'm1')).toBe('unreachable');
+    expect(service.turns()).toBe(before);
   });
 
   it('renders a role="summary" history row as a compaction banner', async () => {
