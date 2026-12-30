@@ -2927,6 +2927,100 @@ async def _settled_pinned_workspace_predecessor_generation(
         return None
 
 
+#: The lives of a Session in the Pod of the creation ``intent``: a failed agent start
+#: gives the Session the next life and leaves it the Pod.
+_LIVES_IN_ITS_POD = """(
+    WITH RECURSIVE life(generation) AS (
+        SELECT intent.runtime_generation
+        UNION
+        SELECT abort.successor_generation
+          FROM life
+          JOIN thread_runtime_attach_abort_outcomes AS abort
+            ON abort.thread_id = intent.thread_id
+           AND abort.runtime_generation = life.generation
+           AND abort.workspace_runtime_incarnation::text = intent.pod_uid
+    )
+    SELECT generation FROM life
+)"""
+
+
+async def _pod_stopped_by_an_earlier_end(
+    conn,
+    *,
+    thread_id: UUID,
+    workspace: Mapping[str, Any],
+    binding: Mapping[str, Any],
+    before: UUID | None = None,
+) -> dict[str, Any] | None:
+    """The Pod without a volume that the row still names, proven to be gone.
+
+    A soft End deletes such a Pod and leaves its name and binding on the row:
+    they say which life the saved files are from. After Resume the row names it
+    until the next Pod is planned. The published creation, the settled End of a
+    life in that Pod, the binding and the process-zero receipt have to agree on
+    one Pod UID. With ``before`` that life is an earlier one than this: of the Pod of its
+    own life an ended Session needs more proof
+    (:func:`_settled_pinned_workspace_current_generation`).
+    """
+
+    namespace = str(workspace.get("namespace") or "")
+    pod_name = str(workspace.get("pod_name") or "")
+    identity = _retained_pinned_workspace_resource_identity(
+        workspace=workspace,
+        binding=binding,
+        namespace=namespace,
+        pod_name=pod_name,
+        pvc_name=None,
+        backing_kind="pod",
+    )
+    if identity is None:
+        return None
+    workspace_generation, pod_uid = identity
+    row = await conn.fetchrow(
+        f"""
+        SELECT intent.runtime_generation::text AS runtime_generation,
+               intent.resolved_at AS started_at,
+               outcome.retirement_token::text AS retirement_token,
+               outcome.settled_at AS ended_at
+          FROM thread_workspace_provision_intents AS intent
+          JOIN thread_runtime_retirement_outcomes AS outcome
+            ON outcome.thread_id = intent.thread_id
+           AND outcome.runtime_generation IN {_LIVES_IN_ITS_POD}
+           AND outcome.runtime_generation IS DISTINCT FROM $5::uuid
+         WHERE intent.thread_id = $1::uuid
+           AND intent.namespace = $2
+           AND intent.pod_name = $3
+           AND intent.pod_uid = $4
+           AND intent.pvc_name IS NULL
+           AND intent.status = 'published'
+           AND outcome.disposition = 'ended'
+           AND outcome.permanent = false
+           AND outcome.outcome = 'settled'
+           AND EXISTS (
+                SELECT 1 FROM managed_repository_process_zero_receipts AS proof
+                 WHERE proof.owner_kind = 'thread' AND proof.owner_id = $1::uuid
+                   AND proof.scope = 'workspace_container'
+                   AND proof.provisioner = 'k8s'
+                   AND proof.runtime_incarnation = intent.pod_uid
+           )
+         FOR SHARE OF intent, outcome
+        """,
+        thread_id,
+        namespace,
+        pod_name,
+        pod_uid,
+        before,
+    )
+    if row is None:
+        return None
+    return {
+        **dict(row),
+        "workspace_generation": workspace_generation,
+        "pod_uid": pod_uid,
+        "ssh_host_key_fingerprint": str(binding["ssh_host_key_fingerprint"]),
+    }
+
+
 async def _settled_pinned_workspace_current_generation(
     conn,
     *,
@@ -19347,6 +19441,23 @@ class PostgresDB:
                 )
                 if current_agent_pod and current_pod not in captured_actor_pods:
                     return False
+
+                if (
+                    not captured_workspace
+                    and not captured_binding
+                    and await _pod_stopped_by_an_earlier_end(
+                        conn,
+                        thread_id=thread_uuid,
+                        workspace=current_workspace,
+                        binding=current_binding,
+                        before=generation_uuid,
+                    )
+                ):
+                    # Begin captured no workspace, because the Pod that the row
+                    # names was gone before this life. Its name goes with it.
+                    current_workspace = soft_fenced_workspace(current_workspace)
+                    current_workspace.pop("status")
+                    current_binding = {}
 
                 captured_workspace_runtime = str(
                     captured_workspace.get("_runtime_incarnation") or ""
@@ -49562,6 +49673,7 @@ class PostgresDB:
                         "reason": "workspace_backend_malformed",
                     }
                 retained_soft_workspace: dict[str, Any] | None = None
+                has_no_workspace = False
                 vm_creation_source: dict[str, Any] | None = None
                 try:
                     if vm_evidence:
@@ -49794,23 +49906,32 @@ class PostgresDB:
                                 "_runtime_incarnation"
                             )
                             if runtime_identity is None:
-                                if not (permanent and status == "ended"):
-                                    raise RuntimeError(
-                                        "Kubernetes workspace authority is malformed"
-                                    )
-                                retained_soft_workspace = (
-                                    await _settled_pinned_workspace_current_generation(
+                                if permanent and status == "ended":
+                                    retained_soft_workspace = await _settled_pinned_workspace_current_generation(
                                         conn,
                                         thread_id=parsed_thread_id,
                                         current_generation=UUID(generation),
                                         workspace=workspace_context,
                                         binding=workspace_binding_context,
                                     )
-                                )
                                 if retained_soft_workspace is None:
-                                    raise RuntimeError(
-                                        "Kubernetes workspace authority is malformed"
+                                    # Resumed, and no Pod came since then: this
+                                    # life has no workspace to stop. The row goes
+                                    # on naming the old Pod, whose saved files
+                                    # the next Resume needs.
+                                    has_no_workspace = bool(
+                                        await _pod_stopped_by_an_earlier_end(
+                                            conn,
+                                            thread_id=parsed_thread_id,
+                                            workspace=workspace_context,
+                                            binding=workspace_binding_context,
+                                            before=UUID(generation),
+                                        )
                                     )
+                                    if not has_no_workspace:
+                                        raise RuntimeError(
+                                            "Kubernetes workspace authority is malformed"
+                                        )
                             else:
                                 runtime_uid = _canonical_uuid_text(
                                     runtime_identity,
@@ -49927,8 +50048,14 @@ class PostgresDB:
                     "agent_workspace_claim": workspace_claim,
                     "workspace_provision_intent": workspace_provision_intent,
                     "retained_soft_workspace": retained_soft_workspace,
-                    "workspace_container": metadata.get("workspace_container"),
-                    "workspace_binding": metadata.get("_workspace_binding"),
+                    "workspace_container": (
+                        None
+                        if has_no_workspace
+                        else metadata.get("workspace_container")
+                    ),
+                    "workspace_binding": (
+                        None if has_no_workspace else metadata.get("_workspace_binding")
+                    ),
                     # Before an effect has an exact VM identity, the retry
                     # source is the cleanup authority. Do not represent a
                     # provisioning marker as a captured physical VM.
