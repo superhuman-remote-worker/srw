@@ -613,21 +613,7 @@ class PersistentSession:
         self.permission_mode = self.config.interactive.permission_mode
         self.narration_mode = self.config.interactive.narration_mode
         self.memory_extraction_prompt = resolve_memory_extraction_prompt(self.config)
-        # Citation verification (Phase 2): reuse the auxiliary model in sessions,
-        # gated by auxiliary.tasks.verify_citations.
-        _verify_task = self.config.auxiliary.tasks.get("verify_citations")
-        if (
-            self.config.auxiliary.enabled
-            and _verify_task is not None
-            and _verify_task.enabled
-        ):
-            self.citation_verify_aux = self.auxiliary_llm
-            self.citation_verification_prompt = resolve_citation_verification_prompt(
-                self.config
-            )
-        else:
-            self.citation_verify_aux = None
-            self.citation_verification_prompt = ""
+        self.refresh_citation_verifier()
 
         _steps: Dict[str, float] = {}
         _t = time.perf_counter()
@@ -2596,11 +2582,40 @@ class PersistentSession:
         for key in [key for key in current if key not in fresh]:
             del current[key]
 
-    def refresh_subagent_models(self) -> None:
-        """Hand subagents the CURRENT main model config and auxiliary model.
+    def refresh_citation_verifier(self) -> None:
+        """Check citations with the CURRENT auxiliary model, or with none.
 
-        ``_setup_tools`` handed both over once, so after a live model change a
-        subagent that inherits its parent's model kept the old model and key.
+        Citation verification (Phase 2) reuses the auxiliary model in sessions,
+        gated by auxiliary.tasks.verify_citations. The tool context and the
+        engine it built on first use each keep a copy, so a live change has to
+        reach both.
+        """
+        task = self.config.auxiliary.tasks.get("verify_citations")
+        if self.config.auxiliary.enabled and task is not None and task.enabled:
+            self.citation_verify_aux = self.auxiliary_llm
+            self.citation_verification_prompt = resolve_citation_verification_prompt(
+                self.config
+            )
+        else:
+            self.citation_verify_aux = None
+            self.citation_verification_prompt = ""
+        context = self.tool_context
+        if context is None:
+            return
+        context.verify_aux = self.citation_verify_aux
+        context.verify_citation_prompt = self.citation_verification_prompt
+        if context.citation_engine is not None:
+            context.citation_engine.set_verifier(
+                self.citation_verify_aux, self.citation_verification_prompt
+            )
+
+    def refresh_subagent_models(self) -> None:
+        """Hand subagents the CURRENT main model config, auxiliary model and
+        roster.
+
+        ``_setup_tools`` handed them over once, so after a live model change a
+        subagent that inherits its parent's model kept the old model and key,
+        and the window and settings of the old model's family.
         """
         context = self.tool_context
         if context is None:
@@ -2611,6 +2626,8 @@ class PersistentSession:
         if host is not None:
             host.live_llm_config = self.config.llm
             host.auxiliary_llm = self.auxiliary_llm
+        if context.subagent_runtime is not None:
+            context.subagent_runtime.refresh_roster(self.config.subagents.roster)
 
     def apply_subagent_fanout_advertisement(
         self, *, batch_settle_contract: bool, fanout: bool

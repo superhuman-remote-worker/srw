@@ -3688,6 +3688,9 @@ class OrchestratorClient:
                         detail = r.json().get("detail")
                     except Exception:
                         detail = None
+                    if isinstance(detail, dict) and detail.get("message"):
+                        # {code, message}: the message is for the person.
+                        detail = detail["message"]
                     if not isinstance(detail, str):
                         detail = str(detail) if detail else (r.text or "")[:500]
                     raise ThreadConfigUpdateDenied(r.status_code, detail)

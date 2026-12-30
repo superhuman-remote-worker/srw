@@ -75,6 +75,7 @@ from orchestrator.services.cloud_connector_mounts import (
 from orchestrator.services.config_overrides import deep_merge_dicts
 from orchestrator.services.manifest_runtime_ownership import require_srw_runtime
 from orchestrator.services.model_availability import (
+    REASON_NOT_ALLOWED,
     WHERE_SESSION,
     ModelUnavailable,
     UnavailableModel,
@@ -104,6 +105,7 @@ from shared.hidden_credentials import (
 )
 from shared.run_queue import LANE_PINNED, LANE_STATELESS
 from shared.runtime.core.loader import canonical_config_name
+from shared.runtime.core.model_access import model_allowed
 from shared.workspace_upgrade import (
     VM_UPGRADE_NOT_RECORDED,
     metadata_object,
@@ -286,8 +288,9 @@ class ThreadConfigUpdateDependencies:
       ``build_datasource_tool_override`` and
       ``datasource_selection_provenance`` (live connector selection),
       ``enforce_session_create_grants`` (the owner's capability grants),
-      ``inject_model_credentials`` (model-swap transport enrichment) and
-      ``log_security_event`` (the ``session_config_updated`` audit writer).
+      ``inject_model_credentials`` (model-swap transport enrichment),
+      ``log_security_event`` (the ``session_config_updated`` audit writer) and
+      ``resolve_model_grants`` (which models the owner may use).
     """
 
     store: ThreadConfigStore
@@ -306,6 +309,7 @@ class ThreadConfigUpdateDependencies:
     enforce_session_create_grants: Callable[..., Awaitable[Any]]
     inject_model_credentials: Callable[..., Awaitable[Any]]
     log_security_event: Callable[..., Awaitable[Any]]
+    resolve_model_grants: Callable[..., Awaitable[Any]] | None = None
 
 
 def config_change_summary(
@@ -357,6 +361,103 @@ async def _refuse_extra_body_on_network(
         refuse_caller_extra_body(tier or settings.default, authored, settings)
     except NetworkTierRefused as exc:
         raise HTTPException(422, str(exc)) from None
+
+
+def _model_refused(slot: str, model: Any, reason: str) -> HTTPException:
+    """An explicit pin is refused, never swapped for another model
+    (unavailable_model_handling.md D2)."""
+    refusal = ModelUnavailable(
+        [UnavailableModel(slot=slot, model=str(model), reason=reason)]
+    )
+    return HTTPException(status_code=409, detail=refusal.detail(where=WHERE_SESSION))
+
+
+#: A model swap must fully determine its transport. Any of these fields that
+#: resolution didn't set becomes an explicit None so the agent-side deep_merge
+#: CLEARS the previous model's value instead of inheriting it (e.g. swapping
+#: off an endpoint-backed model must not keep its base_url). The old family's
+#: matrix values (extra_body, top_p, ...) are cleared where the frozen llm
+#: block is patched, which knows the old model:
+#: manifest_execution_snapshot.previous_family_llm_resets.
+_TRANSPORT_KEYS = ("provider", "base_url", "api_key")
+
+
+async def _with_model_route(
+    slot: str,
+    section: dict[str, Any],
+    thread_row: Mapping[str, Any],
+    *,
+    dependencies: ThreadConfigUpdateDependencies,
+    **inject_options: Any,
+) -> dict[str, Any]:
+    """A copy of ``section`` with the transport of the model it names. 409 when
+    that model has none."""
+    section = dict(section)
+    reason = await dependencies.inject_model_credentials(
+        section=section,
+        model_id=section["model"],
+        user_id=str(thread_row["user_id"]) if thread_row.get("user_id") else None,
+        resolved_keys=await dependencies.store.resolve_system_api_keys(),
+        **inject_options,
+    )
+    if reason:
+        raise _model_refused(slot, section["model"], reason)
+    for transport_key in _TRANSPORT_KEYS:
+        section.setdefault(transport_key, None)
+    return section
+
+
+async def _with_helper_route(
+    thread_id: str,
+    section: dict[str, Any],
+    thread_row: Mapping[str, Any],
+    *,
+    dependencies: ThreadConfigUpdateDependencies,
+) -> dict[str, Any]:
+    """:func:`_with_model_route` for the auxiliary model.
+
+    The grants check reads no auxiliary model, and a start replaces one that
+    the owner may not use. A change names it, so it is refused here instead,
+    by the same grants. Without a model the main model does this work, and the
+    previous one's transport goes.
+    """
+    if not section["model"]:
+        return {**dict.fromkeys(_TRANSPORT_KEYS), **section}
+    grants = None
+    if dependencies.resolve_model_grants is not None:
+        grants = await dependencies.resolve_model_grants(
+            str(thread_row["user_id"]) if thread_row.get("user_id") else None,
+            [str(thread_row["project_id"])]
+            if thread_row.get("project_id")
+            else await dependencies.thread_project_ids(thread_id),
+        )
+    if not model_allowed(section["model"], grants):
+        raise _model_refused("auxiliary", section["model"], REASON_NOT_ALLOWED)
+    return await _with_model_route(
+        "auxiliary",
+        section,
+        thread_row,
+        dependencies=dependencies,
+        capability="auxiliary",
+        # Only an admin's session may name a route of its own.
+        **({} if grants is None else {"allow_explicit_transport": False}),
+    )
+
+
+def _without_helper_route(
+    config_override: dict[str, Any], own_section: Any
+) -> dict[str, Any]:
+    """``config_override`` as it is saved: the auxiliary section says what the
+    change itself said (``own_section``).
+
+    The rest is the route of its model. Every start looks that up again, so
+    the saved settings name no address. Its keys stay as None, which clears
+    the previous model's.
+    """
+    section = config_override.get("auxiliary")
+    if not isinstance(section, dict) or not isinstance(own_section, dict):
+        return config_override
+    return {**config_override, "auxiliary": {**dict.fromkeys(section), **own_section}}
 
 
 async def apply_thread_config_update(
@@ -419,6 +520,7 @@ async def apply_thread_config_update(
                     409,
                     "Session configuration changed; reattach to load its current generation before editing settings.",
                 )
+        own_helper = config_override.get("auxiliary")
         result = await apply_thread_config_update_locked(
             thread_id,
             dict(current),
@@ -431,11 +533,16 @@ async def apply_thread_config_update(
         )
         try:
             saved = await dependencies.store.refresh_session_execution(
-                thread_id, conn=conn, config_override=result[0]
+                thread_id,
+                conn=conn,
+                config_override=_without_helper_route(result[0], own_helper),
             )
         except DatasourceMaterializationAuthorizationError as exc:
             raise HTTPException(403, str(exc)) from exc
-        return saved["delivery_override"], result[1]
+        delivery = saved["delivery_override"]
+        if "auxiliary" in result[0]:
+            delivery = {**delivery, "auxiliary": result[0]["auxiliary"]}
+        return delivery, result[1]
 
 
 async def apply_thread_config_update_locked(
@@ -791,39 +898,14 @@ async def apply_thread_config_update_locked(
     llm_section = config_override.get("llm")
     if llm_section and llm_section.get("model"):
         if thread_row:
-            user_id = str(thread_row["user_id"]) if thread_row.get("user_id") else None
-            resolved_keys = await dependencies.store.resolve_system_api_keys()
-            llm_section = dict(llm_section)
-            reason = await dependencies.inject_model_credentials(
-                section=llm_section,
-                model_id=llm_section["model"],
-                user_id=user_id,
-                resolved_keys=resolved_keys,
+            config_override["llm"] = await _with_model_route(
+                "llm", llm_section, thread_row, dependencies=dependencies
             )
-            if reason:
-                # An explicit pin: refused, never swapped for another model
-                # (unavailable_model_handling.md D2). Nothing is persisted.
-                refusal = ModelUnavailable(
-                    [
-                        UnavailableModel(
-                            slot="llm", model=str(llm_section["model"]), reason=reason
-                        )
-                    ]
-                )
-                raise HTTPException(
-                    status_code=409, detail=refusal.detail(where=WHERE_SESSION)
-                )
-            # A model swap must fully determine its transport. Any field
-            # resolution didn't set becomes an explicit None so the
-            # agent-side deep_merge CLEARS the previous model's value
-            # instead of inheriting it (e.g. swapping off an
-            # endpoint-backed model must not keep its base_url). The old
-            # family's matrix values (extra_body, top_p, ...) are cleared
-            # where the frozen llm block is patched, which knows the old
-            # model: manifest_execution_snapshot.previous_family_llm_resets.
-            for transport_key in ("provider", "base_url", "api_key"):
-                llm_section.setdefault(transport_key, None)
-            config_override["llm"] = llm_section
+    helper_section = config_override.get("auxiliary")
+    if thread_row and isinstance(helper_section, dict) and "model" in helper_section:
+        config_override["auxiliary"] = await _with_helper_route(
+            thread_id, helper_section, thread_row, dependencies=dependencies
+        )
 
     # Persist WITHOUT secrets — the agent rebuilds its LLM from the enriched
     # dict returned below, and resume re-injects from source. The explicit
@@ -831,7 +913,8 @@ async def apply_thread_config_update_locked(
     # clears the previous model's transport; resume re-injection treats them
     # as absent (see _inject_thread_dispatch_credentials).
     ok = await dependencies.store.merge_thread_config_override(
-        thread_id, redact_config_override(config_override)
+        thread_id,
+        redact_config_override(_without_helper_route(config_override, helper_section)),
     )
     if not ok:
         raise HTTPException(status_code=404, detail="Thread not found")

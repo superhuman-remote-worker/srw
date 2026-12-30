@@ -111,6 +111,7 @@ class Fakes:
             "datasource_selection_provenance": PROVENANCE,
             "enforce_session_create_grants": None,
             "inject_model_credentials": None,
+            "resolve_model_grants": None,
             "log_security_event": None,
             "transaction.enter": None,
             "transaction.exit": None,
@@ -168,6 +169,9 @@ class Fakes:
 
     async def inject_model_credentials(self, *args: Any, **kwargs: Any) -> Any:
         return self.invoke("inject_model_credentials", args, kwargs)
+
+    async def resolve_model_grants(self, *args: Any, **kwargs: Any) -> Any:
+        return self.invoke("resolve_model_grants", args, kwargs)
 
     async def log_security_event(self, *args: Any, **kwargs: Any) -> Any:
         return self.invoke("log_security_event", args, kwargs)
@@ -310,6 +314,7 @@ def apply_locked() -> Callable[[Fakes], BoundCore]:
             datasource_selection_provenance=fakes.datasource_selection_provenance,
             enforce_session_create_grants=fakes.enforce_session_create_grants,
             inject_model_credentials=fakes.inject_model_credentials,
+            resolve_model_grants=fakes.resolve_model_grants,
             log_security_event=fakes.log_security_event,
         )
         core = functools.partial(
@@ -1356,7 +1361,7 @@ class TestGrantEnforcement:
 # --------------------------------------------------------------------------- #
 
 
-def _inject_transport(*, section, model_id, user_id, resolved_keys):
+def _inject_transport(*, section, model_id, user_id, resolved_keys, **_options):
     section["api_key"] = "sk-injected"
     section["base_url"] = "https://models.example/v1"
 
@@ -1525,6 +1530,221 @@ class TestModelEnrichment:
         )
         assert result == ({"llm": {"model": "m-1"}}, None)
         assert fakes.names() == PERSIST_AND_AUDIT
+
+
+class TestAuxiliaryModelEnrichment:
+    """The auxiliary model of a change is checked and routed like the main
+    model. Its refusal is a 409 too, also for a model the owner may not use:
+    the grants check above reads no auxiliary model."""
+
+    @pytest.mark.parametrize("reason", ["unknown", "disabled"])
+    async def test_a_model_without_a_route_is_refused_and_not_persisted(
+        self, apply, fakes, reason
+    ):
+        fakes.results["inject_model_credentials"] = reason
+        refused = await _refused(
+            apply,
+            THREAD,
+            pinned_row(),
+            {"auxiliary": {"model": "h-1"}},
+            None,
+            request=REQUEST,
+            actor=ACTOR,
+        )
+        assert refused.status_code == 409
+        assert refused.detail["code"] == "model.unavailable"
+        assert "`h-1` (auxiliary model)" in refused.detail["message"]
+        for effect in PERSIST_AND_AUDIT:
+            assert effect not in fakes.names()
+
+    async def test_a_model_the_owner_may_not_use_is_refused_before_it_gets_a_key(
+        self, apply, fakes
+    ):
+        fakes.results["resolve_model_grants"] = {
+            "model_denied": ["h-restricted"],
+            "model_selection": None,
+        }
+        refused = await _refused(
+            apply,
+            THREAD,
+            pinned_row(),
+            {"auxiliary": {"model": "h-restricted"}},
+            None,
+            request=REQUEST,
+            actor=ACTOR,
+        )
+        assert refused.status_code == 409
+        assert (
+            "`h-restricted` (auxiliary model) is not available to you"
+            in refused.detail["message"]
+        )
+        assert fakes.names()[-1] == "resolve_model_grants"
+
+    async def test_the_agent_gets_the_route_and_the_row_does_not(self, apply, fakes):
+        fakes.effects["inject_model_credentials"] = _inject_transport
+        own = {"model": "h-1", "temperature": 0.2}
+        result = await apply(
+            THREAD,
+            pinned_row(project_id=uuid.UUID(PROJECT)),
+            {"auxiliary": own},
+            None,
+            request=REQUEST,
+            actor=ACTOR,
+        )
+        assert fakes.names() == [
+            "enforce_session_create_grants",
+            "resolve_model_grants",
+            "store.resolve_system_api_keys",
+            "inject_model_credentials",
+            *PERSIST_AND_AUDIT,
+        ]
+        assert fakes.only("resolve_model_grants") == ((OWNER, [PROJECT]), {})
+        assert fakes.only("inject_model_credentials") == (
+            (),
+            {
+                "section": {"model": "h-1", "temperature": 0.2},
+                "model_id": "h-1",
+                "user_id": OWNER,
+                "resolved_keys": RESOLVED_KEYS,
+                "capability": "auxiliary",
+            },
+        )
+        assert result == (
+            {
+                "auxiliary": {
+                    "model": "h-1",
+                    "temperature": 0.2,
+                    "api_key": "sk-injected",
+                    "base_url": "https://models.example/v1",
+                    "provider": None,
+                }
+            },
+            None,
+        )
+        # No address either: every start looks the route up again.
+        assert fakes.only("store.merge_thread_config_override")[0] == (
+            THREAD,
+            {
+                "auxiliary": {
+                    "model": "h-1",
+                    "temperature": 0.2,
+                    "base_url": None,
+                    "provider": None,
+                }
+            },
+        )
+        assert own == {"model": "h-1", "temperature": 0.2}
+
+    async def test_only_an_admins_session_may_name_a_route_of_its_own(
+        self, apply, fakes
+    ):
+        """An installation's key never goes to a model that is in no catalog,
+        for anybody but an admin (as at a start)."""
+        fragment = {"auxiliary": {"model": "h-own", "base_url": "https://own.example"}}
+        fakes.results["resolve_model_grants"] = {"model_denied": []}
+        await apply(
+            THREAD, pinned_row(), dict(fragment), None, request=REQUEST, actor=ACTOR
+        )
+        assert (
+            fakes.only("inject_model_credentials")[1]["allow_explicit_transport"]
+            is False
+        )
+
+        fakes.calls.clear()
+        fakes.results["resolve_model_grants"] = None  # an admin's session
+        await apply(
+            THREAD, pinned_row(), dict(fragment), None, request=REQUEST, actor=ACTOR
+        )
+        assert (
+            "allow_explicit_transport" not in fakes.only("inject_model_credentials")[1]
+        )
+        # The address somebody named is a setting and stays one.
+        stored = fakes.only("store.merge_thread_config_override")[0][1]
+        assert stored["auxiliary"]["base_url"] == "https://own.example"
+
+    async def test_a_session_without_a_project_counts_all_it_is_linked_to(
+        self, apply, fakes
+    ):
+        await apply(
+            THREAD,
+            pinned_row(),
+            {"auxiliary": {"model": "h-1"}},
+            None,
+            request=REQUEST,
+            actor=ACTOR,
+        )
+        assert fakes.only("resolve_model_grants")[0] == (
+            OWNER,
+            [PROJECT, LINKED_PROJECT],
+        )
+
+    async def test_unresolved_and_removed_routes_are_cleared(self, apply, fakes):
+        cleared = {"provider": None, "base_url": None, "api_key": None}
+        for model in ("h-1", None):
+            result, _ = await apply(
+                THREAD,
+                pinned_row(),
+                {"auxiliary": {"model": model}},
+                None,
+                request=REQUEST,
+                actor=ACTOR,
+            )
+            assert result == {"auxiliary": {"model": model, **cleared}}
+        # Nothing to check or route for "no auxiliary model".
+        assert fakes.names().count("inject_model_credentials") == 1
+
+    async def test_no_model_means_no_enrichment(self, apply, fakes):
+        fragment = {"auxiliary": {"temperature": 0.1}}
+        result = await apply(
+            THREAD,
+            pinned_row(user_id=None),
+            dict(fragment),
+            None,
+            request=REQUEST,
+            actor=None,
+        )
+        assert result == (fragment, None)
+        assert fakes.names() == PERSIST_AND_AUDIT
+
+    async def test_the_frozen_settings_get_no_route_and_the_agent_does(
+        self, apply, fakes
+    ):
+        fakes.results["conn.fetchrow"] = pinned_row()
+        fakes.effects["inject_model_credentials"] = _inject_transport
+        fakes.effects["store.refresh_session_execution"] = (
+            lambda _thread_id, *, conn, config_override: {
+                "delivery_override": {**config_override, "_marker": {"generation": 2}}
+            }
+        )
+        delivered, _ = await tcu.apply_thread_config_update(
+            THREAD,
+            pinned_row(),
+            {"auxiliary": {"model": "h-1"}, "limits": {"max_turns": 3}},
+            None,
+            request=REQUEST,
+            actor=ACTOR,
+            dependencies=apply.dependencies,
+        )
+        frozen = fakes.only("store.refresh_session_execution")[1]["config_override"]
+        assert frozen == {
+            "auxiliary": {
+                "model": "h-1",
+                "provider": None,
+                "base_url": None,
+                "api_key": None,
+            },
+            "limits": {"max_turns": 3},
+        }
+        assert delivered == {
+            "auxiliary": {
+                "model": "h-1",
+                "provider": None,
+                "base_url": "https://models.example/v1",
+                "api_key": "sk-injected",
+            },
+            "limits": {"max_turns": 3},
+            "_marker": {"generation": 2},
+        }
 
 
 # --------------------------------------------------------------------------- #

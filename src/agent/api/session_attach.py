@@ -310,6 +310,50 @@ def apply_session_vision_env(env_keys: Optional[Dict[str, Any]]) -> None:
     _replace_session_env("VISION", env_keys)
 
 
+def build_session_auxiliary_llm(config: Any, main_llm: Any) -> Any:
+    """The session's ``AuxiliaryLLM``, for its start and for a live change.
+
+    With a model of its own, the main model stands in while that one cannot
+    answer. Without one, the main model does its work.
+    """
+    from shared.runtime.core.loader import (
+        create_auxiliary_llms,
+        resolve_model_settings,
+    )
+    from shared.runtime.services.auxiliary import AuxiliaryLLM
+
+    aux_cfg = config.auxiliary
+    main_method = resolve_model_settings(config.llm.model, config._deployment_dir).get(
+        "structured_output_method", "json_schema"
+    )
+    if not aux_cfg.model:
+        return AuxiliaryLLM(
+            llm=main_llm,
+            max_iterations=aux_cfg.max_iterations,
+            timeout=aux_cfg.timeout,
+            max_context_tokens=config.limits.model_max_context_tokens,
+            structured_output_method=main_method,
+        )
+    model_settings = resolve_model_settings(aux_cfg.model, config._deployment_dir)
+    aux_clients = create_auxiliary_llms(aux_cfg, model_settings, config.limits)
+    return AuxiliaryLLM(
+        llm=aux_clients.llm,
+        summarization_llm=aux_clients.summarization_llm,
+        max_iterations=aux_cfg.max_iterations,
+        timeout=aux_cfg.timeout,
+        max_context_tokens=model_settings.get("model_max_context_tokens"),
+        structured_output_method=model_settings.get(
+            "structured_output_method", "json_schema"
+        ),
+        # Drop-in fallback to the main session model when the dedicated aux
+        # model is unreachable — keeps compaction/memory/titles alive instead
+        # of crashing the session. See
+        # knowledge-base/knowledge/issues/openrouter_auxiliary_misrouted_to_openai.md.
+        fallback_llm=main_llm,
+        fallback_structured_output_method=main_method,
+    )
+
+
 def _replace_session_env(prefix: str, env_keys: Optional[Dict[str, Any]]) -> None:
     from shared.runtime.core.transport_resolution import (
         DISPATCH_ENV_KEY_NAMES,
@@ -1761,42 +1805,8 @@ class SessionAttachCoordinator:
             and effective_config.auxiliary
             and effective_config.auxiliary.model
         ):
-            from shared.runtime.core.loader import (
-                create_auxiliary_llms,
-                resolve_model_settings,
-            )
-            from shared.runtime.services.auxiliary import AuxiliaryLLM
-
+            auxiliary_llm = build_session_auxiliary_llm(effective_config, llm)
             aux_cfg = effective_config.auxiliary
-            model_settings = resolve_model_settings(
-                aux_cfg.model, effective_config._deployment_dir
-            )
-            aux_structured_output_method = model_settings.get(
-                "structured_output_method", "json_schema"
-            )
-            fallback_model = effective_config.llm.model
-            fallback_settings = resolve_model_settings(
-                fallback_model, effective_config._deployment_dir
-            )
-            aux_clients = create_auxiliary_llms(
-                aux_cfg, model_settings, effective_config.limits
-            )
-            auxiliary_llm = AuxiliaryLLM(
-                llm=aux_clients.llm,
-                summarization_llm=aux_clients.summarization_llm,
-                max_iterations=aux_cfg.max_iterations,
-                timeout=aux_cfg.timeout,
-                max_context_tokens=model_settings.get("model_max_context_tokens"),
-                structured_output_method=aux_structured_output_method,
-                # Drop-in fallback to the main session model when the dedicated aux
-                # model is unreachable — keeps compaction/memory/titles alive instead
-                # of crashing the session. See
-                # knowledge-base/knowledge/issues/openrouter_auxiliary_misrouted_to_openai.md.
-                fallback_llm=llm,
-                fallback_structured_output_method=fallback_settings.get(
-                    "structured_output_method", "json_schema"
-                ),
-            )
             self._logger.info(
                 "Auxiliary override applied: model=%s, base_url=%s",
                 aux_cfg.model,
@@ -1806,22 +1816,7 @@ class SessionAttachCoordinator:
             # No auxiliary model this session may use: its main model does that
             # work. The pod's own client has only the image's placeholder and
             # no route.
-            from shared.runtime.core.loader import resolve_model_settings
-            from shared.runtime.services.auxiliary import AuxiliaryLLM
-
-            aux_cfg = effective_config.auxiliary
-            main_settings = resolve_model_settings(
-                effective_config.llm.model, effective_config._deployment_dir
-            )
-            auxiliary_llm = AuxiliaryLLM(
-                llm=llm,
-                max_iterations=aux_cfg.max_iterations,
-                timeout=aux_cfg.timeout,
-                max_context_tokens=effective_config.limits.model_max_context_tokens,
-                structured_output_method=main_settings.get(
-                    "structured_output_method", "json_schema"
-                ),
-            )
+            auxiliary_llm = build_session_auxiliary_llm(effective_config, llm)
             self._logger.info("No auxiliary model: using the session's main model")
 
         # Embedding override + scrub-on-claim (§5.6): replace the process-wide

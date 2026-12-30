@@ -76,6 +76,7 @@ from shared.runtime.core.model_registry import (
     UnknownModelError,
     effective_client_protocol,
 )
+from shared.runtime.core.subagent_roster import LLM_ROUTE_KEYS
 from shared.runtime.core.transport_resolution import (
     CITATION_PROVIDER_ENV_KEY,
     NO_KEY_SENTINEL,
@@ -119,17 +120,7 @@ class DispatchCredentialDependencies:
 
 #: The transport keys a model section carries next to its model: cleared with
 #: the model when the default order replaces or drops a helper slot.
-_SECTION_ROUTE_KEYS = (
-    "model",
-    "provider",
-    "base_url",
-    "api_key",
-    "served_model",
-    "request_fields",
-    "client_protocol",
-    "extra_headers",
-    "tls_pinned_cert",
-)
+_SECTION_ROUTE_KEYS = ("model", *LLM_ROUTE_KEYS)
 
 
 #: ``(slot prefix, endpoint id)`` of the unreadable keys this process already

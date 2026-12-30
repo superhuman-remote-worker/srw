@@ -293,6 +293,16 @@ def _handle_base(subagent_type: str) -> str:
     return base or "agent"
 
 
+def _usable_entries(
+    roster: Optional[Mapping[str, Mapping[str, Any]]],
+) -> Dict[str, Mapping[str, Any]]:
+    return {
+        str(name): entry
+        for name, entry in (roster or {}).items()
+        if isinstance(entry, Mapping)
+    }
+
+
 class SubagentRuntime:
     """The per-parent delegation runtime behind ``delegate_agent``."""
 
@@ -312,11 +322,7 @@ class SubagentRuntime:
     ) -> None:
         self.parent_context = parent_context
         self.host = host
-        self.roster: Dict[str, Mapping[str, Any]] = {
-            str(name): entry
-            for name, entry in (roster or {}).items()
-            if isinstance(entry, Mapping)
-        }
+        self.roster = _usable_entries(roster)
         self.default = str(default) if default else None
         # The cap is either fixed or a zero-argument callable over the
         # parent's LIVE context (from_context): the limiter re-reads it at
@@ -438,6 +444,17 @@ class SubagentRuntime:
         instead of when the next child finishes. Returns how many started.
         """
         return self._semaphore.wake()
+
+    def refresh_roster(self, roster: Mapping[str, Mapping[str, Any]]) -> None:
+        """Take the roster of a changed config.
+
+        A child is built from its entry when it starts, so this reaches every
+        later start, also of a child that still waits for a free place or is
+        revived. A running child keeps what it was built with.
+        """
+        self.roster = _usable_entries(roster)
+        for run in self._background.values():
+            run.entry = self.roster.get(run.subagent_type, run.entry)
 
     # ------------------------------------------------------------------
     # Roster / handles / counters / batch

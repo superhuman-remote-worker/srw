@@ -414,3 +414,97 @@ async def test_a_session_gets_a_rows_request_fields_live_and_never_saves_them():
         settings_db(), prepared, {"id": WORK}, {}, [], back
     )
     assert "request_fields" not in deep_merge(running, delta)["llm"]
+
+
+def session_with_subagents():
+    """A session on MiniMax-M3 with a subagent on the same model, one on a
+    model of its own and a voice."""
+    from shared.runtime.core.subagent_roster import resolve_subagent_roster
+
+    agent = resolve_subagent_roster(
+        {
+            "agent_id": "session",
+            "display_name": "Session",
+            "llm": {
+                key: value for key, value in MINIMAX_M3_LLM.items() if key != "base_url"
+            },
+            "limits": {},
+            "subagents": {
+                "roster": {"twin": {}, "own": {"llm": {"model": "gpt-oss-120b"}}}
+            },
+        },
+        db_refs={},
+    )
+    agent["subagents"]["roster"]["voice"] = {"agent_id": "voice", "driver": "live"}
+    return {"agent": agent}
+
+
+def test_a_model_change_moves_only_the_subagents_that_inherit_the_model():
+    blob = session_with_subagents()
+    before = deepcopy(blob)
+    override = deepcopy(SWAP_TO_CLAUDE)
+    route = {"base_url": "https://claude.invalid", "api_key": "key-c7"}
+    override["llm"].update(route, extra_headers={"Anthropic-Beta": "thinking"})
+
+    updated, policy, delta = patch_frozen_session(blob, blob["agent"], override)
+
+    assert blob == before
+    assert list(delta["subagents"]["roster"]) == ["twin"]
+    saved = updated["agent"]["subagents"]["roster"]
+    # The policy the grants are checked against has the same subagents. (A
+    # merge drops a key that is None.)
+    assert policy["subagents"]["roster"]["twin"]["llm"] == {
+        key: value for key, value in saved["twin"]["llm"].items() if value is not None
+    }
+    assert policy["subagents"]["roster"]["twin"]["limits"] == saved["twin"]["limits"]
+    for name in ("own", "voice"):
+        assert saved[name] == before["agent"]["subagents"]["roster"][name]
+    assert saved["twin"]["llm"]["model"] == "claude-opus-5-5"
+    assert "extra_body" not in saved["twin"]["llm"]
+    # Neither an address nor a key nor a header of the new model is saved.
+    for subagent in (saved["twin"], policy["subagents"]["roster"]["twin"]):
+        assert not {*route, "extra_headers"} & set(subagent["llm"])
+
+
+def test_a_running_subagent_swaps_the_whole_route_of_its_model():
+    blob = session_with_subagents()
+    running = deepcopy(blob["agent"])
+    old_route = {
+        "base_url": "https://old.invalid",
+        "api_key": "key-old",
+        "extra_headers": {"Anthropic-Beta": "old"},
+        "served_model": "old-name",
+        "request_fields": '{"speed":"old"}',
+        "tls_pinned_cert": "old-pin",
+    }
+    # A start delivers the route of every model; the snapshot has none.
+    for llm in (running["llm"], running["subagents"]["roster"]["twin"]["llm"]):
+        llm.update(deepcopy(old_route))
+    override = deepcopy(SWAP_TO_CLAUDE)
+    override["llm"].update(
+        dict.fromkeys(old_route),
+        api_key="key-new",
+        extra_headers={"Anthropic-Beta": "thinking"},
+    )
+
+    _, _, delta = patch_frozen_session(blob, blob["agent"], override)
+
+    config = load_agent_config_from_dict(deep_merge(running, delta))
+    llm = config.subagents.roster["twin"]["llm"]
+    assert llm["provider"] == "anthropic"
+    assert llm["api_key"] == "key-new"
+    assert llm["extra_headers"] == {"Anthropic-Beta": "thinking"}
+    for gone in ("base_url", "served_model", "request_fields", "tls_pinned_cert"):
+        assert llm.get(gone) is None
+
+
+@pytest.mark.parametrize(
+    "llm", [{"temperature": 0.7}, {"model": "MiniMax-M3", "temperature": 0.7}]
+)
+def test_a_change_that_keeps_the_model_leaves_the_subagents_alone(llm):
+    blob = session_with_subagents()
+
+    updated, _, delta = patch_frozen_session(blob, blob["agent"], {"llm": llm})
+
+    assert "subagents" not in delta
+    assert updated["agent"]["subagents"] == blob["agent"]["subagents"]

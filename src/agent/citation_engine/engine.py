@@ -1116,6 +1116,16 @@ class CitationEngine:
             "has_snapshot": bool(cloud.get("snapshot_blob_key")),
         }
 
+    def set_verifier(self, verify_aux: Any | None, verify_prompt: str | None) -> None:
+        """Check citations with another model from now on.
+
+        A check that already runs ends on the model it started with. Closing
+        the engine for a new one would cancel it, and its citation would stay
+        ``pending``.
+        """
+        self._verify_aux = verify_aux
+        self._verify_prompt = verify_prompt or ""
+
     def _schedule_verification(self, citation_id: int) -> None:
         """Schedule background verification for a freshly-created citation.
 
