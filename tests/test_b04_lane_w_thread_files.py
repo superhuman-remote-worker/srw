@@ -7,6 +7,7 @@ strings the cockpit's composer distinguishes on.
 
 import json
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 from uuid import UUID
@@ -22,6 +23,7 @@ from orchestrator.routers.thread_files import (
     router,
 )
 from orchestrator.services import thread_files as operations
+from orchestrator.services.container_provisioner import WorkspaceRuntimeAttestation
 from orchestrator.services.thread_uploads import ThreadUploadError, UploadedFile
 
 THREAD = "66666666-6666-4666-8666-666666666666"
@@ -1075,6 +1077,90 @@ class TestPreparePinnedK8sThreadUpload:
 
         store.get_thread = AsyncMock(return_value=self._thread(status="ended"))
         assert await probe() == "replacement"
+
+    # What the server writes for a workspace of its own making: the binding's
+    # generation is a random UUID, and the backing's UID stands only in
+    # ``backing_id``. The provisioner names that UID as its generation.
+    POD_UID = "33333333-3333-4333-8333-333333333333"
+    VOLUME_UID = "44444444-4444-4444-8444-444444444444"
+    FINGERPRINT = "SHA256:" + "a" * 43
+    SERVICE = "ws-thread-1.srw.svc.cluster.local"
+
+    def _server_made(self, *, volume):
+        backing_uid = self.VOLUME_UID if volume else self.POD_UID
+        backing_id = f"k8s-{'pvc' if volume else 'pod'}:srw:{backing_uid}"
+        thread = self._thread()
+        thread["metadata"]["config_override"] = {"workspace": {"backend": "sandbox"}}
+        thread["metadata"]["workspace_container"].update(
+            port=30022, host=self.SERVICE if volume else None
+        )
+        thread["metadata"]["_workspace_binding"].update(
+            backing_id=backing_id, ssh_host_key_fingerprint=self.FINGERPRINT
+        )
+        attestation = WorkspaceRuntimeAttestation(
+            backing_id=backing_id,
+            workspace_generation=backing_uid,
+            runtime_incarnation=self.POD_UID,
+            ssh_host_key_fingerprint=self.FINGERPRINT,
+            host=self.SERVICE if volume else "10.42.0.7",
+            pod_ip="10.42.0.7",
+        )
+        return thread, attestation
+
+    async def _probe_of(self, monkeypatch, thread, attestation):
+        from orchestrator.services import thread_uploads
+
+        monkeypatch.setattr(thread_uploads, "resolve_ssh_key_path", lambda: "/k")
+        binding = SimpleNamespace(
+            agent_id="agent-1", agent_status="ready", target_key="tk-1"
+        )
+        *_, probe = await operations._prepare_pinned_k8s_thread_upload(
+            THREAD,
+            thread,
+            thread_uploads.resolve_thread_upload_destination(thread),
+            store=SimpleNamespace(
+                get_pinned_session_binding=AsyncMock(return_value=binding),
+                get_thread=AsyncMock(return_value=thread),
+            ),
+            container_provisioner=SimpleNamespace(
+                attest_workspace_runtime=AsyncMock(return_value=attestation)
+            ),
+        )
+        return await probe()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("volume", [False, True], ids=["pod", "volume"])
+    async def test_a_workspace_as_the_server_makes_it_takes_uploads(
+        self, monkeypatch, volume
+    ):
+        thread, attestation = self._server_made(volume=volume)
+
+        assert await self._probe_of(monkeypatch, thread, attestation) == "exact_live"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("volume", [False, True], ids=["pod", "volume"])
+    @pytest.mark.parametrize(
+        "changed",
+        [
+            {"runtime_incarnation": "55555555-5555-4555-8555-555555555555"},
+            {"backing_id": "k8s-pvc:srw:55555555-5555-4555-8555-555555555555"},
+            {"backing_id": "k8s-pod:srw:55555555-5555-4555-8555-555555555555"},
+            {"ssh_host_key_fingerprint": "SHA256:" + "b" * 43},
+            {"pod_ip": "10.42.0.8"},
+            {"host": "10.42.0.8"},
+            {"port": 22},
+        ],
+        ids=["pod-uid", "volume-uid", "backing", "host-key", "pod-ip", "host", "port"],
+    )
+    async def test_a_workspace_that_is_another_one_takes_no_uploads(
+        self, monkeypatch, volume, changed
+    ):
+        thread, attestation = self._server_made(volume=volume)
+
+        assert (
+            await self._probe_of(monkeypatch, thread, replace(attestation, **changed))
+            == "replacement"
+        )
 
 
 # =============================================================================

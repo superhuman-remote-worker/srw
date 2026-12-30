@@ -206,9 +206,10 @@ async def _prepare_pinned_k8s_thread_upload(
             raise
         except Exception:
             return "unknown"
+        # Not ``workspace_generation``: the provisioner names the backing's UID
+        # there, the binding a random UUID of its own. ``backing_id`` has the UID.
         if not (
             attestation.runtime_incarnation == runtime_incarnation
-            and attestation.workspace_generation == generation
             and attestation.backing_id == backing_id
             and attestation.ssh_host_key_fingerprint == fingerprint
             and attestation.pod_ip == pod_ip
