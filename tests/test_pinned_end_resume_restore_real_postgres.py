@@ -18,6 +18,7 @@ import hashlib
 import inspect
 import json
 import logging
+import threading
 from dataclasses import fields
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace as NS
@@ -33,6 +34,7 @@ from orchestrator.application import controls, lifecycle
 from orchestrator.database.session_end_snapshot_hold import session_end_snapshot_name
 from orchestrator.routers import sessions as sessions_router
 from orchestrator.services import session_attention, stale_agent_detector
+from orchestrator.services.blocking_effect import joined_blocking_call
 from orchestrator.services.container_provisioner import ContainerProvisioner
 from orchestrator.services.pinned_saved_files import RESTORE_FAILED
 from orchestrator.services.session_attach_binding import release_session_attach_binding
@@ -43,7 +45,10 @@ from orchestrator.services.session_vm_final_save import (
     SessionVMSaveDue,
     give_the_files_up,
 )
-from orchestrator.services.snapshot_service import SnapshotStoreUnreachable
+from orchestrator.services.snapshot_service import (
+    SnapshotStoreUnreachable,
+    snapshot_limit_seconds,
+)
 from orchestrator.services.thread_projection import redact_thread_metadata
 from orchestrator.services.thread_resume import ThreadResumeDependencies, resume_thread
 from orchestrator.services.workspace_lifecycle import WorkspaceOwner
@@ -146,8 +151,11 @@ class SnapshotStore:
         self.archive = None
 
     async def capture_vm_snapshot(self, *, job_id, **terms):
-        self.captures.append({**terms, "pod": self.pod_uid})
+        limit = snapshot_limit_seconds("A_LIMIT_THAT_NOBODY_SET")
+        self.captures.append({**terms, "pod": self.pod_uid, "limit": limit})
         answer = self.capture_answers.pop(0) if self.capture_answers else True
+        if callable(answer):
+            answer = await answer(terms)
         if isinstance(answer, Exception):
             raise answer
         if not answer or not self.is_available:
@@ -849,6 +857,251 @@ async def test_an_end_that_waits_for_something_else_names_no_files(db, monkeypat
     stays.assert_awaited_once()
     assert (await session.row())["runtime_retirement_token"]
     assert await what_the_page_shows(session) is None
+
+
+class Detector:
+    """Its passes over the Ends that are open, one after the other."""
+
+    def __init__(self, monkeypatch):
+        for grace in ("RETRY", "PROVEN_RETRY", "TERMINAL_PROBE"):
+            name = f"PINNED_RETIREMENT_{grace}_GRACE_SECONDS"
+            monkeypatch.setattr(stale_agent_detector, name, 0)
+        monkeypatch.setattr(stale_agent_detector, "VM_END_WAIT_SECONDS", 0.3)
+        self.dependencies = controls.stale_agent_detector_dependencies(
+            main.app.state.resources
+        )
+        self.beside = {
+            "vm_ends": stale_agent_detector._VMEnds(self.dependencies),
+            "pod_ends": stale_agent_detector._PodEnds(self.dependencies),
+        }
+
+    async def sweeps(self):
+        async def step(_name, work):
+            return await work
+
+        async with asyncio.timeout(10):
+            await stale_agent_detector._retry_pinned_retirement_batch(
+                **self.beside,
+                dependencies=self.dependencies,
+                retirement_cursor=None,
+                resource_cursor=None,
+                run_step=step,
+            )
+
+    async def has_finished_what_it_began(self):
+        async with asyncio.timeout(10):
+            await asyncio.gather(*self.beside["pod_ends"]._tasks.values())
+
+
+async def an_end_is_left_to_the_detector(session, monkeypatch):
+    row = await an_end_that_can_not_save(session, monkeypatch, "the_capture_fails")
+    await its_agent_is_gone(session)
+    return session.id, str(row["runtime_generation"])
+
+
+@pytest.mark.asyncio
+async def test_each_try_comes_later_and_may_take_longer(db, monkeypatch, caplog):
+    session = await a_session_at_work(db, monkeypatch)
+    end = await an_end_is_left_to_the_detector(session, monkeypatch)
+    session.store.capture_answers = [False] * 6
+    detector, pauses = Detector(monkeypatch), []
+
+    for _ in range(6):
+        await detector.sweeps()
+        # This one looks too early.
+        await detector.sweeps()
+        _, pause = stale_agent_detector._offline_retirement_backoff[end]
+        stale_agent_detector._offline_retirement_backoff[end] = (0.0, pause)
+        pauses.append(pause)
+
+    assert pauses == [300, 600, 1200, 2400, 3600, 3600]
+    # The first two are that of the End itself and the first one here.
+    assert [capture["limit"] for capture in session.store.captures] == [300, *pauses]
+    assert "Next attempt in 300s" in caplog.text
+    # One that waits is no failure of the pass.
+    assert "remain unresolved" not in caplog.text
+    await detector.sweeps()
+    assert (await session.row())["status"] == "ended"
+    assert end not in stale_agent_detector._offline_retirement_backoff
+
+
+@pytest.mark.asyncio
+async def test_a_long_save_does_not_hold_the_detector_up(db, monkeypatch):
+    session = await a_session_at_work(db, monkeypatch)
+    await an_end_is_left_to_the_detector(session, monkeypatch)
+    read = asyncio.Event()
+    session.store.capture_answers = [lambda _: read.wait()]
+    detector = Detector(monkeypatch)
+
+    await detector.sweeps()
+    await detector.sweeps()
+
+    assert len(session.store.captures) == 2
+    assert (await session.row())["status"] == "active"
+    read.set()
+    await detector.has_finished_what_it_began()
+    assert (await session.row())["status"] == "ended"
+    assert session.store.archive == FILES
+
+
+@pytest.mark.asyncio
+async def test_a_delete_waits_neither_for_a_long_save_nor_for_the_pause(
+    db, monkeypatch
+):
+    session = await a_session_at_work(db, monkeypatch)
+    await an_end_is_left_to_the_detector(session, monkeypatch)
+
+    session.store.capture_answers = [lambda _: asyncio.Event().wait()]
+    detector = Detector(monkeypatch)
+    await detector.sweeps()
+    resources = main.app.state.resources
+    answer = await controls.thread_retirement_operations(resources).end_thread_flow(
+        session.id, dict(await session.row()), permanent=True, force=True
+    )
+    assert answer["status"] == "ending" and answer["retirement_permanent"] is True
+
+    # What goes on without a save is not broken off again.
+    provisioner, begun, goes_on = session.workspace_provisioner, [], asyncio.Event()
+    delete_the_pod = provisioner._delete_pinned_workspace_legacy
+
+    async def delete_it_slowly(*args, **how):
+        begun.append(args)
+        await goes_on.wait()
+        return await delete_the_pod(*args, **how)
+
+    monkeypatch.setattr(
+        provisioner, "_delete_pinned_workspace_legacy", delete_it_slowly
+    )
+    for _ in range(3):
+        await detector.sweeps()
+    assert len(begun) == 1
+    goes_on.set()
+    await detector.has_finished_what_it_began()
+    await stale_agent_detector._finish_accepted_deletes(
+        dependencies=detector.dependencies
+    )
+
+    assert await session.row() is None
+    assert len(session.store.captures) == 2
+
+
+@pytest.mark.asyncio
+async def test_an_upload_that_can_not_be_broken_off_does_not_hold_the_detector_up(
+    db, monkeypatch
+):
+    """The real one runs in a thread, which no cancel reaches."""
+    session = await a_session_at_work(db, monkeypatch)
+    await an_end_is_left_to_the_detector(session, monkeypatch)
+    uploaded = threading.Event()
+
+    async def uploads(_):
+        return await joined_blocking_call(uploaded.wait, 60)
+
+    session.store.capture_answers = [uploads]
+    detector, stays = Detector(monkeypatch), AsyncMock(return_value=False)
+    monkeypatch.setattr(stale_agent_detector, "VM_END_WAIT_SECONDS", 1)
+    await detector.sweeps()
+    resources = main.app.state.resources
+    await controls.thread_retirement_operations(resources).end_thread_flow(
+        session.id, dict(await session.row()), permanent=True, force=True
+    )
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                session.workspace_provisioner, "_delete_pinned_workspace_legacy", stays
+            )
+            await detector.sweeps()
+            # Only the first sweep after the Delete waits for it at all.
+            async with asyncio.timeout(0.9):
+                await detector.sweeps()
+                await detector.sweeps()
+            # Nobody else goes on with this End meanwhile.
+            stays.assert_not_awaited()
+    finally:
+        uploaded.set()
+    await asyncio.wait(detector.beside["pod_ends"]._tasks.values(), timeout=10)
+
+    await detector.sweeps()
+    await detector.has_finished_what_it_began()
+    await stale_agent_detector._finish_accepted_deletes(
+        dependencies=detector.dependencies
+    )
+    assert await session.row() is None
+    assert len(session.store.captures) == 2
+
+
+@pytest.mark.asyncio
+async def test_an_end_that_waits_for_something_else_does_not_pause(db, monkeypatch):
+    session = await a_session_at_work(db, monkeypatch)
+    end = await an_end_is_left_to_the_detector(session, monkeypatch)
+    detector = Detector(monkeypatch)
+    stays = AsyncMock(return_value=False)
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            session.workspace_provisioner, "_delete_pinned_workspace_legacy", stays
+        )
+        await detector.sweeps()
+        await detector.sweeps()
+
+    assert stays.await_count == 2
+    assert end not in stale_agent_detector._offline_retirement_backoff
+
+
+@pytest.mark.parametrize(
+    "ends_as, permanent, backing, beside",
+    [
+        ("ended", False, "k8s-pod:srw:uid", True),
+        ("suspended", False, "k8s-pod:srw:uid", True),
+        # It saves nothing.
+        ("ended", True, "k8s-pod:srw:uid", False),
+        ("ended", False, "k8s-pvc:srw:uid", False),
+        ("ended", False, None, False),
+    ],
+)
+def test_what_saves_the_files_of_a_pod_runs_beside_the_sweeps(
+    ends_as, permanent, backing, beside
+):
+    context = {"settle_status": ends_as, "workspace_binding": {"backing_id": backing}}
+    for stored in (context, json.dumps(context)):
+        candidate = {
+            "runtime_retirement_context": stored,
+            "runtime_retirement_permanent": permanent,
+        }
+        assert stale_agent_detector._PodEnds.takes(candidate) is beside
+        assert not stale_agent_detector._VMEnds.takes(candidate)
+
+
+@pytest.mark.asyncio
+async def test_the_detector_of_a_server_saves_beside_itself_and_stops(db, monkeypatch):
+    session = await a_session_at_work(db, monkeypatch)
+    await an_end_is_left_to_the_detector(session, monkeypatch)
+    Detector(monkeypatch)
+    stopped, saves = asyncio.Event(), asyncio.Event()
+
+    async def for_good(_):
+        saves.set()
+        await asyncio.Event().wait()
+
+    async def last_step(**_):
+        await saves.wait()
+        stopped.set()
+        return 0
+
+    session.store.capture_answers = [for_good]
+    monkeypatch.setattr(db, "gc_offline_agents", last_step)
+    monkeypatch.setattr(stale_agent_detector, "PINNED_RETIREMENT_POLL_SECONDS", 0.05)
+    running = asyncio.all_tasks()
+    async with asyncio.timeout(30):
+        await stale_agent_detector.stale_agent_detector(
+            stopped,
+            dependencies=controls.stale_agent_detector_dependencies(
+                main.app.state.resources
+            ),
+        )
+
+    assert asyncio.all_tasks() <= running
+    assert (await session.row())["status"] == "active"
+    assert session.store.files_in_the_pod() == FILES
 
 
 @pytest.mark.asyncio

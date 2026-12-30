@@ -851,7 +851,9 @@ with everything else, and asks first.
 
 **Symptom.** A session was ended, but its workspace pod is still there. End
 answers 503, Resume answers 409, and the orchestrator warns
-`The End of thread … still has no snapshot of its home folder`.
+`The End of thread … still has no snapshot of its home folder`. If the session
+has its own agent (`execution_lane: pinned`), the page also says **Files not
+saved**.
 
 **Cause.** The session has no volume (`workspace.pvcEnabled: false`), so End
 saves its home folder to the snapshot store before it removes the pod. That
@@ -870,7 +872,8 @@ An End has 300 seconds to read and store the home folder
 orchestrator). A home folder that needs longer gets through on its own: each
 attempt of the orchestrator has twice the time of the one before, up to an
 hour. While such an attempt runs, End and Delete of the session answer 503 and
-can be sent again after it.
+can be sent again after it. If the session has its own agent, a Delete need not
+be sent again: the orchestrator stops the attempt and finishes the Delete.
 
 If nobody needs the files, delete the session: that needs no snapshot. Delete
 removes the pod first and then the session's old snapshots. While the store is

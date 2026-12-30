@@ -29,6 +29,7 @@ from fastapi import HTTPException
 
 from orchestrator.services.session_vm_final_save import (
     SessionVMSaveDue,
+    files_were_given_up,
     accepted_deletes,
 )
 from orchestrator.services.session_wake import (
@@ -86,8 +87,9 @@ STATELESS_END_SETTLEMENT_SWEEP_SECONDS = 5.0
 # settlement. The same tracked detector owns these retries between full scans;
 # this cadence is not a deadline or permission to cancel an external actuator.
 PINNED_RETIREMENT_POLL_SECONDS = 5.0
-# The End of a Session may read the whole home folder of its VM. A pass waits this
-# long for one, and then it goes on beside the sweeps (``_VMEnds``).
+# The End of a Session may read the whole home folder of its VM, or of its Pod. A
+# pass waits this long for one, and then it goes on beside the sweeps (``_VMEnds``,
+# ``_PodEnds``).
 VM_END_WAIT_SECONDS = 10.0
 VM_ENDS_AT_ONCE = 4
 # An End that waits for its VM can wait for days, and each look asks the cluster.
@@ -193,7 +195,7 @@ _OFFLINE_RETIREMENT_AUTHORITY_REASONS = frozenset(
 _OFFLINE_RETIREMENT_TRANSIENT_REASONS = frozenset({"legacy_vm_absence_pending"})
 OFFLINE_RETIREMENT_REFUSAL_BACKOFF_SECONDS = (300.0, 3600.0)
 # (thread, runtime generation) -> (monotonic retry time, current backoff).
-# Also of stateless Ends that failed beside the sweep.
+# Also of Ends that could not save their home folder beside the sweep.
 _offline_retirement_backoff: dict[tuple[str, str], tuple[float, float]] = {}
 # (thread, runtime generation) of ended Sessions that were named as lost.
 _stateless_ends_without_files: set[tuple[str, str]] = set()
@@ -223,6 +225,23 @@ def _back_off(key: tuple[str, str]) -> float:
     delay = _next_backoff(key)
     _offline_retirement_backoff[key] = (time.monotonic() + delay, delay)
     return delay
+
+
+def _may_save_for_longer(key: tuple[str, str]) -> None:
+    """In the task that asks: as much longer as the wait after it would be."""
+    SNAPSHOT_LIMIT_FACTOR.set(
+        _next_backoff(key) / OFFLINE_RETIREMENT_REFUSAL_BACKOFF_SECONDS[0]
+    )
+
+
+def _put_off_without_a_snapshot(key: tuple[str, str]) -> None:
+    logger.warning(
+        "The End of thread %s still has no snapshot of its home folder; its "
+        "workspace, if it still runs, is kept until it has one or the Session is "
+        "deleted. Next attempt in %ds",
+        key[0],
+        int(_back_off(key)),
+    )
 
 
 def _note_offline_retirement_refusal(
@@ -267,7 +286,8 @@ async def retry_pending_pinned_retirement(
 ) -> bool:
     """Retry exact durable retirement after actor loss or an accepted VM drain.
 
-    Raises :class:`SessionVMSaveDue` for an End that waits for the save of its VM."""
+    Raises :class:`SessionVMSaveDue` for an End that waits for the save of its VM, or
+    of its Pod."""
 
     context = candidate.get("runtime_retirement_context") or {}
     if isinstance(context, str):
@@ -614,10 +634,7 @@ class _StatelessEndSnapshots:
         self._task = asyncio.create_task(self._finish(candidate, key))
 
     async def _finish(self, candidate: Mapping[str, Any], key: tuple[str, str]) -> None:
-        # Of this task alone: as much longer as the wait after it would be.
-        SNAPSHOT_LIMIT_FACTOR.set(
-            _next_backoff(key) / OFFLINE_RETIREMENT_REFUSAL_BACKOFF_SECONDS[0]
-        )
+        _may_save_for_longer(key)
         try:
             if await _finish_stateless_end(candidate, dependencies=self._dependencies):
                 _offline_retirement_backoff.pop(key, None)
@@ -635,15 +652,12 @@ class _StatelessEndSnapshots:
                 return
         except Exception:
             logger.exception("Stateless End of thread %s failed", key[0])
+        if candidate.get("needs_snapshot") is True:
+            _put_off_without_a_snapshot(key)
+            return
         logger.warning(
-            (
-                "The End of thread %s still has no snapshot of its home folder; "
-                "its workspace, if it still runs, is kept until it has one or the "
-                "Session is deleted. Next attempt in %ds"
-                if candidate.get("needs_snapshot") is True
-                else "The End of thread %s is not finished; its workspace, if it "
-                "still runs, is kept until it is. Next attempt in %ds"
-            ),
+            "The End of thread %s is not finished; its workspace, if it still runs, "
+            "is kept until it is. Next attempt in %ds",
             key[0],
             int(_back_off(key)),
         )
@@ -681,7 +695,11 @@ class _VMEnds:
         self._held: dict[str, float] = {}
 
     @staticmethod
-    def takes(candidate: Mapping[str, Any]) -> bool:
+    def _saves(context: Mapping[str, Any]) -> bool:
+        return bool(context.get("vm"))
+
+    @classmethod
+    def takes(cls, candidate: Mapping[str, Any]) -> bool:
         context = candidate.get("runtime_retirement_context") or {}
         if isinstance(context, str):
             try:
@@ -691,9 +709,17 @@ class _VMEnds:
         return (
             isinstance(context, Mapping)
             and context.get("settle_status") in {"ended", "suspended"}
-            and bool(context.get("vm"))
+            and cls._saves(context)
             and not candidate.get("runtime_retirement_permanent")
         )
+
+    async def _is_put_off(self, candidate: Mapping[str, Any]) -> bool:
+        return self._held.get(str(candidate["id"]), 0) > time.monotonic()
+
+    async def _put_off(self, candidate: Mapping[str, Any]) -> None:
+        now = time.monotonic()
+        self._held = {key: at for key, at in self._held.items() if at > now}
+        self._held[str(candidate["id"])] = now + HELD_VM_END_PAUSE_SECONDS
 
     async def retry(self, candidate: Mapping[str, Any]) -> bool | None:
         """Whether it is done now. None while it goes on, or is held."""
@@ -701,7 +727,7 @@ class _VMEnds:
         if (
             thread_id in self._tasks
             or len(self._tasks) >= VM_ENDS_AT_ONCE
-            or self._held.get(thread_id, 0) > time.monotonic()
+            or await self._is_put_off(candidate)
         ):
             return None
         task = asyncio.create_task(self._go_on(candidate, thread_id))
@@ -709,19 +735,20 @@ class _VMEnds:
         await asyncio.wait({task}, timeout=VM_END_WAIT_SECONDS)
         return task.result() if task.done() else None
 
+    async def _finish(self, candidate: Mapping[str, Any]) -> bool:
+        return await retry_pending_pinned_retirement(
+            candidate, dependencies=self._dependencies
+        )
+
     async def _go_on(self, candidate: Mapping[str, Any], thread_id: str) -> bool | None:
         # Nobody may be waiting any more, so the task keeps no answer to itself.
         try:
-            return await retry_pending_pinned_retirement(
-                candidate, dependencies=self._dependencies
-            )
+            return await self._finish(candidate)
         except SessionVMSaveDue:
-            now = time.monotonic()
-            self._held = {key: at for key, at in self._held.items() if at > now}
-            self._held[thread_id] = now + HELD_VM_END_PAUSE_SECONDS
+            await self._put_off(candidate)
             return None
         except Exception:
-            logger.exception("End of session %s on a VM failed", thread_id)
+            logger.exception("End of session %s failed", thread_id)
             return False
         finally:
             self._tasks.pop(thread_id, None)
@@ -731,6 +758,69 @@ class _VMEnds:
         for task in running:
             task.cancel()
         await asyncio.gather(*running, return_exceptions=True)
+
+
+class _PodEnds(_VMEnds):
+    """The same for Sessions whose Pod has the only copy of the files.
+
+    One that cannot save them pauses for longer each time, and its next save may take
+    longer, as at an End of the shared pool (:class:`_StatelessEndSnapshots`)."""
+
+    def __init__(self, dependencies: StaleAgentDetectorDependencies) -> None:
+        super().__init__(dependencies)
+        #: The running ones that began while the files were still wanted.
+        self._may_save: set[str] = set()
+
+    @staticmethod
+    def _saves(context: Mapping[str, Any]) -> bool:
+        binding = context.get("workspace_binding")
+        return isinstance(binding, Mapping) and str(
+            binding.get("backing_id")
+        ).startswith("k8s-pod:")
+
+    @staticmethod
+    def _key(candidate: Mapping[str, Any]) -> tuple[str, str]:
+        return str(candidate["id"]), str(candidate.get("runtime_generation") or "")
+
+    async def _needs_no_save(self, candidate: Mapping[str, Any]) -> bool:
+        """A person has deleted the Session meanwhile."""
+        return files_were_given_up(
+            await self._dependencies.store.get_thread(str(candidate["id"])),
+            candidate.get("runtime_retirement_token"),
+        )
+
+    async def _is_put_off(self, candidate: Mapping[str, Any]) -> bool:
+        return _offline_retirement_backed_off(
+            *self._key(candidate)
+        ) and not await self._needs_no_save(candidate)
+
+    async def _put_off(self, candidate: Mapping[str, Any]) -> None:
+        if not await self._needs_no_save(candidate):
+            _put_off_without_a_snapshot(self._key(candidate))
+
+    async def retry(self, candidate: Mapping[str, Any]) -> bool | None:
+        thread_id = str(candidate["id"])
+        if thread_id in self._may_save and await self._needs_no_save(candidate):
+            # That save could go on for an hour. An upload that has begun runs to its
+            # end all the same: then the Delete begins in the first sweep after it.
+            self._may_save.discard(thread_id)
+            saves = self._tasks[thread_id]
+            saves.cancel()
+            await asyncio.wait({saves}, timeout=VM_END_WAIT_SECONDS)
+        return await super().retry(candidate)
+
+    async def _finish(self, candidate: Mapping[str, Any]) -> bool:
+        thread_id, _ = key = self._key(candidate)
+        _may_save_for_longer(key)
+        if not await self._needs_no_save(candidate):
+            self._may_save.add(thread_id)
+        try:
+            done = await super()._finish(candidate)
+        finally:
+            self._may_save.discard(thread_id)
+        if done:
+            _offline_retirement_backoff.pop(key, None)
+        return done
 
 
 async def _finish_accepted_deletes(
@@ -762,6 +852,7 @@ async def _finish_accepted_deletes(
 async def _retry_pinned_retirement_batch(
     *,
     vm_ends: _VMEnds,
+    pod_ends: _PodEnds,
     dependencies: StaleAgentDetectorDependencies,
     retirement_cursor: tuple[datetime, str] | None,
     resource_cursor: tuple[datetime, str] | None,
@@ -807,13 +898,16 @@ async def _retry_pinned_retirement_batch(
                 )
             if not isinstance(candidate, Mapping):
                 continue
-            if vm_ends.takes(candidate):
+            beside = next(
+                (ends for ends in (vm_ends, pod_ends) if ends.takes(candidate)), None
+            )
+            if beside is not None:
 
-                async def end_of_a_vm(candidate=candidate) -> str:
-                    done = await vm_ends.retry(candidate)
+                async def end_that_saves(beside=beside, candidate=candidate) -> str:
+                    done = await beside.retry(candidate)
                     return "goes on" if done is None else "done" if done else "refused"
 
-                answer = await run_step("retry_vm_end", end_of_a_vm())
+                answer = await run_step("retry_end_that_saves", end_that_saves())
                 retired += answer == "done"
                 quiet += answer == "goes on"
             elif await run_step(
@@ -840,16 +934,18 @@ async def stale_agent_detector(
 ) -> None:
     """Run the detector, and stop with it what it started beside itself."""
     end_snapshots = _StatelessEndSnapshots(dependencies)
-    vm_ends = _VMEnds(dependencies)
+    vm_ends, pod_ends = _VMEnds(dependencies), _PodEnds(dependencies)
     try:
         await _run_stale_agent_detector(
             shutdown_event,
             dependencies=dependencies,
             end_snapshots=end_snapshots,
             vm_ends=vm_ends,
+            pod_ends=pod_ends,
         )
     finally:
         await vm_ends.stop()
+        await pod_ends.stop()
         await end_snapshots.stop()
 
 
@@ -859,6 +955,7 @@ async def _run_stale_agent_detector(
     dependencies: StaleAgentDetectorDependencies,
     end_snapshots: _StatelessEndSnapshots,
     vm_ends: _VMEnds,
+    pod_ends: _PodEnds,
 ) -> None:
     """Background task that reconciles agent state every 60 seconds.
 
@@ -1131,6 +1228,7 @@ async def _run_stale_agent_detector(
                 vm_cleanup_resource_cursor,
             ) = await _retry_pinned_retirement_batch(
                 vm_ends=vm_ends,
+                pod_ends=pod_ends,
                 dependencies=dependencies,
                 retirement_cursor=pinned_retirement_cursor,
                 resource_cursor=vm_cleanup_resource_cursor,
@@ -1413,6 +1511,7 @@ async def _run_stale_agent_detector(
                     "pinned_retirement_poll",
                     _retry_pinned_retirement_batch(
                         vm_ends=vm_ends,
+                        pod_ends=pod_ends,
                         dependencies=dependencies,
                         retirement_cursor=pinned_retirement_cursor,
                         resource_cursor=vm_cleanup_resource_cursor,
