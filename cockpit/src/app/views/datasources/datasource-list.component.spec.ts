@@ -1,7 +1,8 @@
-import {Injector, runInInjectionContext, signal} from '@angular/core';
-import {TranslocoService} from '@jsverse/transloco';
+import {Injector, NO_ERRORS_SCHEMA, runInInjectionContext, signal} from '@angular/core';
+import {TestBed} from '@angular/core/testing';
+import {TranslocoPipe, TranslocoService, TranslocoTestingModule} from '@jsverse/transloco';
 import {of, Subject, throwError} from 'rxjs';
-import {describe, expect, it, vi} from 'vitest';
+import {afterEach, describe, expect, it, vi} from 'vitest';
 
 import {Datasource, DatasourceIndexStatus} from '../../core/models/api.model';
 import {ApiService} from '../../core/services/api.service';
@@ -2702,3 +2703,67 @@ describe('DatasourceListComponent editing a description', () => {
   });
 });
 
+describe('DatasourceListComponent the right to create connectors', () => {
+  afterEach(() => TestBed.resetTestingModule());
+
+  /** The page with no connector on it. Its parts stay plain elements here. */
+  function render(may: boolean) {
+    const {api} = createComponent();
+    TestBed.configureTestingModule({
+      imports: [
+        TranslocoTestingModule.forRoot({
+          langs: {en},
+          translocoConfig: {availableLangs: ['en'], defaultLang: 'en'},
+          preloadLangs: true,
+        }),
+      ],
+      providers: [
+        {provide: ApiService, useValue: api},
+        {provide: AdminUsersService, useValue: {mcpServerQuestions: signal(null), loadMcpServerQuestions: vi.fn()}},
+        {provide: ViewportService, useValue: {isMobile: signal(false)}},
+        {provide: UserService, useValue: {currentUser: signal({id: 'user-1', is_admin: false})}},
+        {provide: ConnectorDriversService, useValue: {drivers: signal(null), load: vi.fn(), forType: () => null}},
+        {provide: ActivatedRoute, useValue: {snapshot: {queryParamMap: {get: () => null}}}},
+        {
+          provide: CapabilitiesService,
+          useValue: {
+            canPublishDatasources: () => false,
+            canCreateDatasources: () => may,
+            datasourceScopeAutoAttachAvailable: () => true,
+            datasourceScopeAutoAttachAvailability$: of(true),
+          },
+        },
+      ],
+    }).overrideComponent(DatasourceListComponent, {
+      set: {imports: [TranslocoPipe], schemas: [NO_ERRORS_SCHEMA]},
+    });
+    const fixture = TestBed.createComponent(DatasourceListComponent);
+    fixture.detectChanges();
+    const host = fixture.nativeElement as HTMLElement;
+    const create = [...host.querySelectorAll('app-button')]
+      .filter((button) => button.textContent?.includes(en.datasources.new))
+      .map((button) => (button as unknown as {disabled: boolean}).disabled);
+    return {fixture, create, reason: () => host.querySelector('[data-create-locked]')?.textContent};
+  }
+
+  it('locks both buttons and says whom to ask', () => {
+    const {create, reason} = render(false);
+    expect(create).toEqual([true, true]);
+    expect(reason()).toContain(en.grants.locked.create_datasources);
+  });
+
+  it('says nothing to who may', () => {
+    const {create, reason} = render(true);
+    expect(create).toEqual([false, false]);
+    expect(reason()).toBeUndefined();
+  });
+
+  it('still opens a connector to change it, without the notice', () => {
+    const {fixture, reason} = render(false);
+    fixture.componentInstance.openEditForm(kbDatasource());
+    expect(fixture.componentInstance.editingId()).toBe('kb-1');
+    fixture.changeDetectorRef.markForCheck();
+    fixture.detectChanges();
+    expect(reason()).toBeUndefined();
+  });
+});

@@ -36,6 +36,7 @@ interface SelectOption {
 }
 
 import {ApiService} from '../../core/services/api.service';
+import {CapabilitiesService} from '../../core/services/capabilities.service';
 import {UserService} from '../../core/services/user.service';
 import {LiveTalkService} from '../../core/services/live-talk.service';
 import {ViewModeService} from '../../core/services/view-mode.service';
@@ -192,6 +193,7 @@ export function mayEditAutomation(
 export class AutomationsPageComponent implements OnInit {
   private readonly service = inject(AutomationsService);
   private readonly api = inject(ApiService);
+  readonly capabilities = inject(CapabilitiesService);
   private readonly route = inject(ActivatedRoute);
   private readonly router = inject(Router);
   private readonly transloco = inject(TranslocoService);

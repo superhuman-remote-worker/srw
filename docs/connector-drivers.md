@@ -529,7 +529,9 @@ Every driver on that page carries one of these trust labels (`trust.tier` in
 ## 6. Create a connector and use it
 
 Create a connector of type `image_driver` that names the registration (or the
-driver's name), with config and credentials for your spec:
+driver's name), with config and credentials for your spec. Where an
+administrator limited who may create connectors, you need the
+`create_datasources` grant for it:
 
 ```bash
 curl -X POST "$SRW/api/datasources" -H "Authorization: Bearer $TOKEN" \

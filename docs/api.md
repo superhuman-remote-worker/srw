@@ -118,7 +118,9 @@ name/name`, to its `resourceVersion`, for example
 `{"Expert/Account/<user id>/front-desk": 4}`. Without it the answer is `409`.
 Creating, changing or deleting a project, expert,
 skill, connector or model through its own route (for example
-`PATCH /api/projects/{id}`) still needs `admin`.
+`PATCH /api/projects/{id}`) still needs `admin`. Creating a connector
+(`POST /api/datasources`) also needs the `create_datasources` grant, which
+everybody has until an administrator limits it; without it the answer is `403`.
 
 Tokens cannot create or change other tokens, SSH keys or MCP tokens, and they
 cannot open WebSocket connections. The same holds for an MCP token: access

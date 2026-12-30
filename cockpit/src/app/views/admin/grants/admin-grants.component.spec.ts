@@ -5,6 +5,7 @@ import {provideRouter, RouterLink} from '@angular/router';
 import {TranslocoPipe, TranslocoTestingModule} from '@jsverse/transloco';
 import {afterEach, beforeAll, beforeEach, describe, expect, it, vi} from 'vitest';
 import {of, throwError} from 'rxjs';
+import de from '../../../../assets/i18n/de-DE.json';
 import en from '../../../../assets/i18n/en.json';
 import {AdminGrantsService} from '../../../core/services/admin-grants.service';
 import {AdminModelsService} from '../../../core/services/admin-models.service';
@@ -12,7 +13,7 @@ import {AdminProvidersService} from '../../../core/services/admin-providers.serv
 import {AdminUsersService} from '../../../core/services/admin-users.service';
 import {ApiService} from '../../../core/services/api.service';
 import {CatalogModel, Grant, GrantCatalog} from '../../../core/models/api.model';
-import {AdminGrantsComponent, modelSelectionOptions} from './admin-grants.component';
+import {AdminGrantsComponent, appliedGrant, modelSelectionOptions} from './admin-grants.component';
 
 /**
  * The model_selection editor (restricted_models.md, WP6): a multi-select over
@@ -71,6 +72,7 @@ describe('AdminGrantsComponent model_selection', () => {
   const grants = signal<Grant[]>([]);
   const svc = {
     grants,
+    globalGrants: signal<Grant[] | null>([]),
     catalog: signal<GrantCatalog>(CATALOG),
     load: vi.fn(),
     setGrant: vi.fn(() => of({})),
@@ -235,5 +237,175 @@ describe('AdminGrantsComponent model_selection', () => {
     expect((fixture.nativeElement as HTMLElement).querySelector('.banner.err')?.textContent).toContain(
       'not in the model catalog: x',
     );
+  });
+});
+
+const BOOL_NO = {type: 'bool', default: false, restrict_only: true} as const;
+const BOOL_YES = {type: 'bool', default: true, restrict_only: true} as const;
+const MODES = {type: 'enum', default: 'full', restrict_only: true, order: ['review', 'partial', 'full']} as const;
+const MODELS = {type: 'list', default: null, restrict_only: true} as const;
+
+/** The same rule as the server's `resolve_grants` for one scope below Global. */
+describe('appliedGrant', () => {
+  it.each([
+    // spec, own setting, Global's setting, what applies, where it comes from
+    [BOOL_NO, undefined, undefined, false, 'default'],
+    [BOOL_YES, undefined, undefined, true, 'default'],
+    [BOOL_NO, undefined, true, true, 'global'],
+    [BOOL_YES, undefined, false, false, 'global'],
+    [BOOL_NO, true, undefined, true, 'here'],
+    [BOOL_NO, false, true, false, 'here'],
+    [BOOL_NO, true, true, true, 'here'],
+    // Global's Deny beats the Allow of a person.
+    [BOOL_NO, true, false, false, 'limited'],
+    [MODES, undefined, 'review', 'review', 'global'],
+    [MODES, 'full', 'review', 'review', 'limited'],
+    [MODES, 'review', 'full', 'review', 'here'],
+    [MODELS, undefined, undefined, null, 'default'],
+    // A stored null is no setting.
+    [MODELS, null, ['a'], ['a'], 'global'],
+    [MODELS, ['a'], ['a', 'b'], ['a'], 'here'],
+    [MODELS, ['a', 'c'], ['a', 'b'], ['a'], 'limited'],
+  ])('%#: %o, own %o, Global %o', (spec, own, global, value, source) => {
+    expect(appliedGrant(spec as never, own, global)).toEqual({value, source});
+  });
+});
+
+describe('AdminGrantsComponent: what applies', () => {
+  const KEY = 'create_datasources';
+  const grants = signal<Grant[]>([]);
+  const globalGrants = signal<Grant[] | null>([]);
+  const svc = {
+    grants,
+    globalGrants,
+    catalog: signal<GrantCatalog>({
+      [KEY]: {...BOOL_NO, description: 'Create connectors.'},
+      browser: {...BOOL_YES},
+      autonomy_ceiling: {...MODES, order: [...MODES.order]},
+      permission_mode: {
+        type: 'enum', default: 'autonomous', restrict_only: true, order: ['read_only', 'auto_accept', 'autonomous'],
+      },
+      model_selection: {...MODELS},
+    }),
+    load: vi.fn(),
+    setGrant: vi.fn(() => of({})),
+    deleteGrant: vi.fn(() => of({})),
+  };
+
+  const row = (key: string, value: unknown): Grant => ({
+    key, value_json: value, granted_by: null, updated_at: '2026-12-30T00:00:00Z',
+  });
+
+  beforeAll(async () => {
+    await ɵresolveComponentResources(() => Promise.resolve(''));
+  });
+
+  beforeEach(() => {
+    grants.set([]);
+    globalGrants.set([]);
+  });
+
+  afterEach(() => TestBed.resetTestingModule());
+
+  function setup(scope: 'user' | 'project' | 'global', lang: 'en' | 'de-DE' = 'en') {
+    TestBed.configureTestingModule({
+      imports: [
+        AdminGrantsComponent,
+        TranslocoTestingModule.forRoot({
+          langs: {en, 'de-DE': de},
+          translocoConfig: {availableLangs: ['en', 'de-DE'], defaultLang: lang},
+        }),
+      ],
+      providers: [
+        provideRouter([]),
+        {provide: AdminGrantsService, useValue: svc},
+        {provide: AdminUsersService, useValue: {users: signal([]), loadUsers: vi.fn()}},
+        {
+          provide: ApiService,
+          useValue: {
+            getProjects: () => of([]),
+            getExperts: () => of([]),
+            getApplicationExpertDefaults: () => of({defaults: {}}),
+          },
+        },
+        {provide: AdminModelsService, useValue: {models: signal([]), loadModels: vi.fn()}},
+        {provide: AdminProvidersService, useValue: {systemEndpoints: signal([]), loadSystemEndpoints: vi.fn()}},
+      ],
+    });
+    TestBed.overrideComponent(AdminGrantsComponent, {
+      set: {imports: [FormsModule, TranslocoPipe, RouterLink], schemas: [CUSTOM_ELEMENTS_SCHEMA]},
+    });
+    const fixture = TestBed.createComponent(AdminGrantsComponent);
+    fixture.componentInstance.onScopeKindChange(scope);
+    if (scope !== 'global') fixture.componentInstance.onScopeId('s-1');
+    fixture.detectChanges();
+    const host = fixture.nativeElement as HTMLElement;
+    const text = (el: Element | null | undefined) => el?.textContent?.replace(/\s+/g, ' ').trim() ?? '';
+    const line = (key: string) => host.querySelector(`[data-grant="${key}"]`);
+    return {
+      page: () => text(host),
+      applies: (key: string) => text(line(key)?.querySelector('[data-applies]')),
+      inherit: (key: string) => text(line(key)?.querySelector('option[value="__inherit__"]')),
+      note: (key: string) => text(line(key)?.querySelector('[data-grant-note]')),
+    };
+  }
+
+  it('a person without a setting has what Global says, not the built-in default', () => {
+    globalGrants.set([row(KEY, true), row('autonomy_ceiling', 'review'), row('model_selection', ['a', 'b'])]);
+    const view = setup('user');
+    expect(view.applies(KEY)).toBe('Applies now: Allow from Global');
+    expect(view.inherit(KEY)).toBe('Inherit (Allow, from Global)');
+    expect(view.applies('autonomy_ceiling')).toBe('Applies now: review from Global');
+    expect(view.applies('model_selection')).toBe('Applies now: Models on the list: 2 from Global');
+    expect(view.applies('browser')).toBe('Applies now: Allow built-in default');
+    expect(view.inherit('browser')).toBe('Inherit (Allow, built-in default)');
+    expect(view.note(KEY)).toBe('');
+  });
+
+  it("a person's Allow below Global's Deny shows Deny and says why", () => {
+    grants.set([row(KEY, true)]);
+    globalGrants.set([row(KEY, false)]);
+    const view = setup('user');
+    expect(view.applies(KEY)).toBe('Applies now: Deny limited by Global');
+    expect(view.note(KEY)).toBe(en.grants.page.deniedByGlobal);
+  });
+
+  it('a mode stored under its old name counts as the mode it means', () => {
+    globalGrants.set([row('permission_mode', 'supervised')]);
+    expect(setup('project').applies('permission_mode')).toBe('Applies now: read_only from Global');
+  });
+
+  it('says nothing about a Global setting it could not read', () => {
+    globalGrants.set(null);
+    grants.set([row('browser', false)]);
+    const view = setup('user');
+    expect(view.applies(KEY)).toBe('Applies now: —');
+    expect(view.applies('browser')).toBe('Applies now: —');
+    expect(view.inherit(KEY)).toBe('Inherit');
+    expect(view.note(KEY)).toBe('');
+  });
+
+  it('at Global, Inherit is the way to allow some people only', () => {
+    const view = setup('global');
+    expect(view.applies(KEY)).toBe('Applies now: Deny built-in default');
+    expect(view.note(KEY)).toBe(en.grants.page.globalInherit);
+    // Inherit means everybody there.
+    expect(view.note('browser')).toBe('');
+  });
+
+  it("at Global, Deny says that it beats every person's Allow", () => {
+    grants.set([row(KEY, false), row('browser', false)]);
+    const view = setup('global');
+    expect(view.applies(KEY)).toBe('Applies now: Deny set here');
+    expect(view.note(KEY)).toBe(en.grants.page.globalDenyInstead);
+    expect(view.note('browser')).toBe(en.grants.page.globalDeny);
+  });
+
+  it('explains it above the table, in both languages', () => {
+    expect(setup('user').page()).toContain(en.grants.page.limit);
+    TestBed.resetTestingModule();
+    const view = setup('user', 'de-DE');
+    expect(view.page()).toContain(de.grants.page.limit);
+    expect(view.applies(KEY)).toBe('Gilt jetzt: Deny eingebauter Standard');
   });
 });

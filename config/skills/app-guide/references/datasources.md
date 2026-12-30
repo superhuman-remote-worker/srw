@@ -4,7 +4,9 @@ A **connector** is a stored configuration for something the agent should work
 with: a database, MCP server, mailbox, cloud folder, git repository, knowledge
 base, or credential file. You create connectors once, then attach them to
 projects or individual jobs and sessions. Attaching is what grants access —
-agents never see connectors you didn't attach.
+agents never see connectors you didn't attach. An administrator can limit who
+may create connectors (the `create_datasources` grant); **New Connector** is
+then greyed out for everybody else.
 
 ## Supported types
 

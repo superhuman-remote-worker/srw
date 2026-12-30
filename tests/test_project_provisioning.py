@@ -254,6 +254,8 @@ class TestPlanFromConnector:
         store.get_datasource = AsyncMock(
             side_effect=AssertionError("connector lookup on the inline path")
         )
+        store.list_member_project_ids = AsyncMock(return_value=[])
+        store.user_can_create_datasource = AsyncMock(return_value=True)
         plan = await provisioning.plan_external_kb_vault(
             body, caller=OWNER, dependencies=_deps(store=store)
         )

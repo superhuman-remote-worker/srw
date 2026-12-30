@@ -15,6 +15,7 @@ import {TranslocoTestingModule} from '@jsverse/transloco';
 import {of, throwError} from 'rxjs';
 import {afterEach, beforeAll, beforeEach, describe, expect, it, vi} from 'vitest';
 import {ApiService} from '../../core/services/api.service';
+import {CapabilitiesService} from '../../core/services/capabilities.service';
 import {SessionService} from '../../core/services/session.service';
 import {SidebarService} from '../../core/services/sidebar.service';
 import {UserService} from '../../core/services/user.service';
@@ -167,7 +168,11 @@ function stubApi(
   };
 }
 
-async function mount(api: ReturnType<typeof stubApi>, router = {navigate: vi.fn()}) {
+async function mount(
+  api: ReturnType<typeof stubApi>,
+  router = {navigate: vi.fn()},
+  canCreateDatasources = true,
+) {
   TestBed.configureTestingModule({
     imports: [
       ProjectListPageComponent,
@@ -178,6 +183,7 @@ async function mount(api: ReturnType<typeof stubApi>, router = {navigate: vi.fn(
     ],
     providers: [
       {provide: ApiService, useValue: api},
+      {provide: CapabilitiesService, useValue: {canCreateDatasources: () => canCreateDatasources}},
       {provide: UserService, useValue: {currentUserId: signal('user-1'), currentUser: signal({id: 'user-1', default_project_id: OWN_PERSONAL})}},
       {provide: SessionService, useValue: {forceRefresh: vi.fn().mockResolvedValue(undefined)}},
       {provide: Router, useValue: router},
@@ -373,6 +379,21 @@ describe('ProjectListPageComponent — external knowledge base', () => {
 
     (fixture.nativeElement.querySelector('.create-form .kb-connector-link button') as HTMLButtonElement).click();
     expect(router.navigate).toHaveBeenCalledWith(['/datasources']);
+  });
+
+  it('says who can help when the user may not create connectors', async () => {
+    const router = {navigate: vi.fn()};
+    const fixture = await mount(stubApi(undefined, []), router, false);
+    openCreateForm(fixture);
+    toggleExternalKb(fixture);
+
+    const form = fixture.nativeElement.querySelector('.create-form') as HTMLElement;
+    expect(form.textContent).toContain(en.projects.externalKb.noConnectorsLocked);
+    expect(form.textContent).not.toContain(en.projects.externalKb.noConnectors);
+    const create = form.querySelector('.kb-connector-link button') as HTMLButtonElement;
+    expect(create.disabled).toBe(true);
+    create.click();
+    expect(router.navigate).not.toHaveBeenCalled();
   });
 
   it('forgets the chosen connector when the section is collapsed', async () => {

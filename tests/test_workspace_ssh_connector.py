@@ -523,6 +523,12 @@ def app_client(monkeypatch):
         "require_approved_user",
         AsyncMock(return_value={"id": _OWNER_ID, "is_admin": False}),
     )
+    # The caller may create connectors.
+    store = main.app.state.resources.postgres_db
+    monkeypatch.setattr(store, "list_member_project_ids", AsyncMock(return_value=[]))
+    monkeypatch.setattr(
+        store, "user_can_create_datasource", AsyncMock(return_value=True)
+    )
     return TestClient(main.app)
 
 

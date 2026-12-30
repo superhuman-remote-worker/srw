@@ -73348,6 +73348,36 @@ class PostgresDB:
             logger.exception("public_datasources grant read failed; denying publish")
             return False
 
+    async def user_can_create_datasource(
+        self, user: dict, project_ids: list[str]
+    ) -> bool:
+        """Effective create_datasources grant (make a new connector).
+
+        Admins short-circuit to True. Mirrors user_can_publish_datasource,
+        and the fail mode is CLOSED as there. Unlike it, this one takes the
+        projects the user sees, the ones ``my_capabilities`` resolves with:
+        a project grant then counts, and the Cockpit is told what the server
+        will answer. Callers go through
+        ``services.connector_creation.require_connector_creation``.
+        """
+        if user.get("is_admin"):
+            return True
+        try:
+            scoped = await self.list_grants_for_scopes(
+                user_id=str(user["id"]), project_ids=project_ids
+            )
+            from shared.runtime.core.capability_grants import resolve_grants
+
+            g = resolve_grants(
+                user_rows=scoped["user"],
+                project_rows=scoped["project"],
+                global_rows=scoped["global"],
+            )
+            return bool(g.get("create_datasources"))
+        except Exception:
+            logger.exception("create_datasources grant read failed; denying create")
+            return False
+
     async def user_can_complete_unmerged_pr(
         self, user: dict, project_id: str | None
     ) -> bool:

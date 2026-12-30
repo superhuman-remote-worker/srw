@@ -376,7 +376,8 @@ APP_INPUT_DELIVERY_CONSTRAINTS_NOT_VALID = (
     / "src/orchestrator/database/migrations/app/0213_input_delivery_constraints_not_valid.sql"
 )
 APP_CURRENT_MIGRATION_HEAD = (
-    ROOT / "src/orchestrator/database/migrations/app/0649_embedding_refused.sql"
+    ROOT
+    / "src/orchestrator/database/migrations/app/0650_everybody_may_create_connectors.sql"
 )
 AUDIT_EXPANSION = (
     ROOT

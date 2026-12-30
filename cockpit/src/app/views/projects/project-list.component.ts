@@ -2,6 +2,7 @@ import {Component, computed, effect, inject, OnInit, signal} from '@angular/core
 import {ProjectNamePipe} from '../../core/pipes/project-name.pipe';
 import {Router} from '@angular/router';
 import {ApiService} from '../../core/services/api.service';
+import {CapabilitiesService} from '../../core/services/capabilities.service';
 import {ErrorMessageService} from '../../core/services/error-message.service';
 import {UserService} from '../../core/services/user.service';
 import {SessionService} from '../../core/services/session.service';
@@ -107,8 +108,16 @@ function errorDetail(err: unknown): string {
               @if (isLoadingKbConnectors()) {
                 <p class="form-hint">{{ 'projects.externalKb.loading' | transloco }}</p>
               } @else if (kbConnectors().length === 0) {
-                <p class="form-hint">{{ 'projects.externalKb.noConnectors' | transloco }}</p>
-                <app-button variant="ghost" size="sm" class="kb-connector-link" (clicked)="openConnectors()">
+                <p class="form-hint">
+                  {{ (capabilities.canCreateDatasources() ? 'projects.externalKb.noConnectors' : 'projects.externalKb.noConnectorsLocked') | transloco }}
+                </p>
+                <app-button
+                  variant="ghost"
+                  size="sm"
+                  class="kb-connector-link"
+                  [disabled]="!capabilities.canCreateDatasources()"
+                  (clicked)="openConnectors()"
+                >
                   {{ 'projects.externalKb.createConnector' | transloco }}
                 </app-button>
               } @else {
@@ -438,6 +447,7 @@ function errorDetail(err: unknown): string {
 })
 export class ProjectListPageComponent implements OnInit {
   private readonly api = inject(ApiService);
+  readonly capabilities = inject(CapabilitiesService);
   private readonly errors = inject(ErrorMessageService);
   private readonly userService = inject(UserService);
   private readonly session = inject(SessionService);

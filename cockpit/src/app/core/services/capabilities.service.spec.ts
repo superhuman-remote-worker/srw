@@ -131,6 +131,19 @@ describe('CapabilitiesService.canPublishDatasources', () => {
   });
 });
 
+it('only a caller known to lack the grant is kept from creating a connector', () => {
+  const may = (caps: UserCapabilities | null) => {
+    TestBed.resetTestingModule();
+    return make(caps).canCreateDatasources();
+  };
+  expect(may({is_admin: false, grants: {create_datasources: false}, catalog: CATALOG})).toBe(false);
+  expect(may({is_admin: false, grants: {create_datasources: true}, catalog: CATALOG})).toBe(true);
+  expect(may({is_admin: true, grants: null, catalog: CATALOG})).toBe(true);
+  // An older server does not send the key, and a failed read says nothing.
+  expect(may({is_admin: false, grants: {}, catalog: CATALOG})).toBe(true);
+  expect(may(null)).toBe(true);
+});
+
 describe('CapabilitiesService.protectedCloudAvailable', () => {
   it('is true when the deployment feature flag is on', () => {
     const svc = make({

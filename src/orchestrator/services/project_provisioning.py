@@ -39,6 +39,7 @@ from orchestrator.services.cloud.identity import (
     resolve_user_identity_cached,
     with_cached_identity,
 )
+from orchestrator.services.connector_creation import require_connector_creation
 from orchestrator.services.datasource_config import (
     validate_kb_repository_auth,
     validate_kb_repository_url,
@@ -930,6 +931,9 @@ async def plan_external_kb_vault(
             project_id,
             dependencies=dependencies,
         )
+    # An address and a token become a connector of their own; the branch above
+    # takes one the caller already has.
+    await require_connector_creation(caller, dependencies.store)
     return kb_vault_plan(
         external_kb.repo_url,
         external_kb.branch,

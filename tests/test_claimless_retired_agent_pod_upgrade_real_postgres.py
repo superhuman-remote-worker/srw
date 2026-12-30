@@ -459,8 +459,12 @@ async def _application_data(database):
 #: upgrade cannot keep their rows: users' and projects' provider keys (0580).
 DROPPED_BY_LATER_MIGRATIONS = frozenset({"user_api_keys", "project_api_keys"})
 #: Rows a migration published after the capture adds on purpose: the
-#: model_selection backfill's marker (0583).
-ADDED_BY_LATER_MIGRATIONS = {"system_settings": ("key", {"models.selection_backfill"})}
+#: model_selection backfill's marker (0583) and the global grant that lets
+#: everybody create connectors (0650).
+ADDED_BY_LATER_MIGRATIONS = {
+    "system_settings": ("key", {"models.selection_backfill"}),
+    "capability_grants": ("key", {"create_datasources"}),
+}
 
 
 def _rewritten_by_later_migrations(table, row):

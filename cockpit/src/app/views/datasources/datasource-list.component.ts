@@ -216,13 +216,19 @@ const TOOL_NAME_PATTERN = /^[a-z][a-z0-9]*([_-][a-z0-9]+)*$/;
           </app-icon-button>
           <app-button
             variant="primary"
-            [disabled]="showForm()"
+            [disabled]="showForm() || !capabilities.canCreateDatasources()"
             (clicked)="openCreateForm()"
           >
             {{ 'datasources.new' | transloco }}
           </app-button>
         </div>
       </div>
+      @if (!capabilities.canCreateDatasources() && !showForm()) {
+        <p class="create-locked" data-create-locked>
+          <app-icon size="xs">lock</app-icon>
+          {{ 'grants.locked.create_datasources' | transloco }}
+        </p>
+      }
 
       <!-- The user's own cloud root, a connector SRW keeps for them: its
            connection is theirs to make, here (main cloud slice 4). -->
@@ -1727,7 +1733,12 @@ const TOOL_NAME_PATTERN = /^[a-z][a-z0-9]*([_-][a-z0-9]+)*$/;
                 {{ 'datasources.catalog.clearFilters' | transloco }}
               </app-button>
             } @else {
-              <app-button variant="primary" size="sm" (clicked)="openCreateForm()">
+              <app-button
+                variant="primary"
+                size="sm"
+                [disabled]="!capabilities.canCreateDatasources()"
+                (clicked)="openCreateForm()"
+              >
                 {{ 'datasources.new' | transloco }}
               </app-button>
             }
@@ -2318,6 +2329,18 @@ const TOOL_NAME_PATTERN = /^[a-z][a-z0-9]*([_-][a-z0-9]+)*$/;
         font-weight: 600;
         color: var(--text-primary);
         flex-shrink: 0;
+      }
+
+      .create-locked {
+        display: flex;
+        align-items: baseline;
+        gap: 0.375rem;
+        margin: 0 0 0.75rem;
+        padding: 0 var(--ds-gutter);
+        max-width: 78ch;
+        font-size: 13px;
+        line-height: 1.45;
+        color: var(--text-muted);
       }
 
       .list-hint {

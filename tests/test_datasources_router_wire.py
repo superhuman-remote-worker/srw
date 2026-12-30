@@ -76,6 +76,7 @@ def _store(**over):
             return_value={"project_ids": [PROJECT_ID]}
         ),
         delete_datasource=AsyncMock(return_value=True),
+        user_can_create_datasource=AsyncMock(return_value=True),
         user_can_publish_datasource=AsyncMock(return_value=True),
         user_can_autonomous_send=AsyncMock(return_value=False),
     )

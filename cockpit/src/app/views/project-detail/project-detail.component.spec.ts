@@ -149,6 +149,7 @@ function createComponent(
           datasourceScopeAutoAttachAvailability$: of(policyAvailable),
           personalMemoryAvailable: () => true,
           canRunUnattendedOperations: () => true,
+          canCreateDatasources: () => true,
         },
       },
       {provide: PersonalMemoryService, useValue: personalMemory},
@@ -1372,6 +1373,7 @@ describe('ProjectDetailPageComponent cloud link', () => {
             datasourceScopeAutoAttachAvailability$: of(true),
             personalMemoryAvailable: () => true,
             canRunUnattendedOperations: () => true,
+            canCreateDatasources: () => true,
           },
         },
         {provide: PersonalMemoryService, useValue: {}},
@@ -1828,6 +1830,78 @@ describe('ProjectDetailPageComponent connectors tab', () => {
     expect(de.projectDetail.datasources.groups.included.title).toBe(de.datasources.kept.title);
     expect(en.datasources.platform.managedByProject).toContain('Kept by SRW');
     expect(en.projectDetail.datasources.accessEnforcedBy).toBe('How SRW limits it:');
+  });
+});
+
+describe('ProjectDetailPageComponent without the right to create connectors', () => {
+  afterEach(() => TestBed.resetTestingModule());
+
+  function render(may: boolean) {
+    const made = createComponent({userRole: 'owner'});
+    const router = {navigate: vi.fn()};
+    TestBed.configureTestingModule({
+      imports: [
+        TranslocoTestingModule.forRoot({
+          langs: {en},
+          translocoConfig: {availableLangs: ['en'], defaultLang: 'en'},
+          preloadLangs: true,
+        }),
+      ],
+      providers: [
+        {provide: ApiService, useValue: {...made.api, getUsers: () => of([]), getExpertDetail: () => of(null)}},
+        {provide: ActivatedRoute, useValue: {paramMap: of({get: () => null}), queryParamMap: of({get: () => null})}},
+        {provide: Router, useValue: router},
+        {provide: UserService, useValue: {currentUser: signal({id: 'user-1', is_admin: false})}},
+        {
+          provide: CapabilitiesService,
+          useValue: {
+            datasourceScopeAutoAttachAvailable: () => true,
+            datasourceScopeAutoAttachAvailability$: of(true),
+            personalMemoryAvailable: () => true,
+            canRunUnattendedOperations: () => true,
+            canCreateDatasources: () => may,
+          },
+        },
+        {provide: PersonalMemoryService, useValue: {}},
+        {provide: ViewportService, useValue: {isMobile: signal(false)}},
+        {provide: ConnectorDriversService, useValue: {drivers: signal(null), load: vi.fn(), forType: () => null}},
+      ],
+    }).overrideComponent(ProjectDetailPageComponent, {
+      set: {imports: [TranslocoPipe, ProjectNamePipe], schemas: [NO_ERRORS_SCHEMA]},
+    });
+    const fixture = TestBed.createComponent(ProjectDetailPageComponent);
+    const component = fixture.componentInstance;
+    component.project.set({id: 'project-a', name: 'Agentur', status: 'active', is_default: false} as never);
+    component.members.set([{project_id: 'project-a', user_id: 'user-1', role: 'owner', joined_at: ''}]);
+    fixture.detectChanges();
+    const show = (tab: 'knowledge' | 'datasources') => {
+      component.activeTab.set(tab);
+      if (tab === 'datasources') component.linkPickerOpen.set(true);
+      fixture.detectChanges();
+      return fixture.nativeElement as HTMLElement;
+    };
+    return {show, router};
+  }
+
+  it.each([true, false])('knowledge base connector (may create: %s)', (may) => {
+    const strings = en.projectDetail.knowledge;
+    const attach = render(may).show('knowledge').querySelector('.kb-attach')!;
+    expect(attach.textContent).toContain(may ? strings.attachNoConnectors : strings.attachNoConnectorsLocked);
+    expect(attach.textContent).not.toContain(may ? strings.attachNoConnectorsLocked : strings.attachNoConnectors);
+    // The button itself stays a plain element here, so its input is read.
+    expect((attach.querySelector('app-button') as unknown as {disabled: boolean}).disabled).toBe(!may);
+  });
+
+  it.each([true, false])('list of connectors to link (may create: %s)', (may) => {
+    const {show, router} = render(may);
+    const group = show('datasources').querySelector('[data-connector-group="linked"]')!;
+    const {hint, hintLocked} = en.projectDetail.datasources.groups.linked;
+    expect(group.querySelector('.cx-group-hint')?.textContent).toBe(may ? hint : hintLocked);
+    const create = group.querySelector<HTMLButtonElement>('.cx-text-link')!;
+    expect(create.disabled).toBe(!may);
+    expect(!!group.querySelector('[data-create-locked]')).toBe(!may);
+    create.click();
+    expect(router.navigate).toHaveBeenCalledTimes(may ? 1 : 0);
   });
 });
 

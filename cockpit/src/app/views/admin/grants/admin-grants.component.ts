@@ -7,7 +7,7 @@ import {AdminUsersService} from '../../../core/services/admin-users.service';
 import {ApiService} from '../../../core/services/api.service';
 import {AdminModelsService} from '../../../core/services/admin-models.service';
 import {AdminProvidersService} from '../../../core/services/admin-providers.service';
-import {CatalogModel, Expert, GrantCatalogEntry} from '../../../core/models/api.model';
+import {CatalogModel, Expert, Grant, GrantCatalogEntry} from '../../../core/models/api.model';
 import {normalizePermissionMode} from '../../../core/models/permission-mode';
 import {TranslocoPipe, TranslocoService} from '@jsverse/transloco';
 import {RouterLink} from '@angular/router';
@@ -56,6 +56,40 @@ function sameIds(a: readonly string[], b: readonly string[]): boolean {
   return b.every((id) => set.has(id));
 }
 
+/** Where the value that applies comes from: this scope's own setting, Global,
+ *  Global narrowing the own setting, or the catalog's default. */
+export type GrantSource = 'here' | 'global' | 'limited' | 'default';
+
+/** The narrower of two values (`meet` in capability_grants.py). */
+function narrower(spec: GrantCatalogEntry, a: unknown, b: unknown): unknown {
+  if (spec.type === 'bool') return a === true && b === true;
+  if (spec.type === 'enum') {
+    const order = spec.order ?? [];
+    return order.indexOf(String(a)) <= order.indexOf(String(b)) ? a : b;
+  }
+  const allowed = new Set(b as unknown[]);
+  return (a as unknown[]).filter((id) => allowed.has(id));
+}
+
+/**
+ * What applies at a user or a project: its own setting, else Global's, else
+ * the default. A setting only narrows, so Global's caps the own one. The rule
+ * of the server's `resolve_grants`, where a stored null is no setting.
+ */
+export function appliedGrant(
+  spec: GrantCatalogEntry,
+  own: unknown,
+  global: unknown,
+): {value: unknown; source: GrantSource} {
+  if (own == null) {
+    return global == null ? {value: spec.default, source: 'default'} : {value: global, source: 'global'};
+  }
+  if (global == null) return {value: own, source: 'here'};
+  const value = narrower(spec, own, global);
+  const unchanged = Array.isArray(value) ? value.length === (own as unknown[]).length : value === own;
+  return {value, source: unchanged ? 'here' : 'limited'};
+}
+
 /**
  * Admin → Grants panel: set/revoke capability grants per user/project/global.
  * Restrict-only; each key's default and description come from the catalog the
@@ -100,13 +134,8 @@ function sameIds(a: readonly string[], b: readonly string[]): boolean {
         </section>
 
         <section class="admin-section">
-          <p class="desc">
-            Allow or deny each capability for one user, one project or everyone.
-            The Default column applies wherever nothing is set. A setting can only
-            narrow what a wider scope allows: a Global deny holds for every
-            project and user. A denied capability is refused when an Expert is
-            saved and when a Job or Session starts.
-          </p>
+          <p class="desc">{{ 'grants.page.intro' | transloco }}</p>
+          <p class="desc">{{ 'grants.page.limit' | transloco }}</p>
 
           <div class="scope-bar">
             <label>Scope
@@ -149,28 +178,39 @@ function sameIds(a: readonly string[], b: readonly string[]): boolean {
           }
 
           @if (scopeReady()) {
+            @if (scopeKind() === 'user') {
+              <p class="desc">{{ 'grants.page.userProjects' | transloco }}</p>
+            }
             <table class="grid app-table">
-              <thead><tr><th>Capability</th><th>Default</th><th>Grant</th></tr></thead>
+              <thead><tr><th>Capability</th><th>{{ 'grants.page.applies' | transloco }}</th><th>Grant</th></tr></thead>
               <tbody>
                 @for (k of catalogKeys(); track k) {
-                  <tr>
+                  <tr [attr.data-grant]="k">
                     <td class="capability">
                       <code>{{ k }}</code>
                       @if (svc.catalog()[k].description; as description) {
                         <span class="capability-desc">{{ description }}</span>
                       }
                     </td>
-                    <td class="muted">{{ fmt(svc.catalog()[k].default) }}</td>
+                    <td data-applies>
+                      <span class="cell-label">{{ 'grants.page.applies' | transloco }}:</span>&ngsp;
+                      @if (applied(k); as now) {
+                        <span>{{ valueText(k, now.value) }}</span>&ngsp;
+                        <span class="source">{{ ('grants.page.source.' + now.source) | transloco }}</span>
+                      } @else {
+                        <span>—</span>
+                      }
+                    </td>
                     <td>
                       @if (svc.catalog()[k].type === 'bool') {
                         <select [ngModel]="currentValue(k)" (ngModelChange)="apply(k, $event)">
-                          <option value="__inherit__">Inherit (default: {{ fmt(svc.catalog()[k].default) }})</option>
+                          <option value="__inherit__">{{ inheritText(k) }}</option>
                           <option value="true">Allow</option>
                           <option value="false">Deny</option>
                         </select>
                       } @else if (svc.catalog()[k].type === 'enum') {
                         <select [ngModel]="currentValue(k)" (ngModelChange)="apply(k, $event)">
-                          <option value="__inherit__">Inherit (default: {{ fmt(svc.catalog()[k].default) }})</option>
+                          <option value="__inherit__">{{ inheritText(k) }}</option>
                           @for (o of svc.catalog()[k].order; track o) {
                             <option [value]="o">{{ o }}</option>
                           }
@@ -207,7 +247,10 @@ function sameIds(a: readonly string[], b: readonly string[]): boolean {
                           <span class="capability-desc">{{ 'grants.modelSelection.hint' | transloco }}</span>
                         </div>
                       } @else {
-                        <span class="muted">{{ fmt(storedList(k)) }}</span>
+                        <span class="muted">{{ valueText(k, storedList(k)) }}</span>
+                      }
+                      @if (noteKey(k); as note) {
+                        <span class="capability-desc" data-grant-note>{{ note | transloco }}</span>
                       }
                     </td>
                   </tr>
@@ -252,6 +295,8 @@ function sameIds(a: readonly string[], b: readonly string[]): boolean {
       display: block; margin-top: 0.2rem; max-width: 46ch;
       color: var(--text-muted); font-size: 0.8rem; line-height: 1.35;
     }
+    .cell-label { display: none; color: var(--text-muted); }
+    .source { display: block; color: var(--text-muted); font-size: 0.8rem; }
     .model-list { display: flex; flex-direction: column; gap: 0.4rem; min-width: 16rem; max-width: 32rem; }
     .model-list-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; }
     .unsaved { color: var(--warning, #b45309); font-size: 0.8rem; }
@@ -278,7 +323,8 @@ function sameIds(a: readonly string[], b: readonly string[]): boolean {
       }
       .grid td { border-bottom: none; padding: 0.2rem 0; }
       .grid td:first-child { padding-bottom: 0.35rem; }
-      .grid td:nth-child(2)::before { content: 'Default: '; color: var(--text-muted); }
+      .grid .cell-label, .grid .source { display: inline; }
+      .grid .source::before { content: '· '; }
       .grid td:nth-child(3) select,
       .grid td:nth-child(3) input { width: 100%; box-sizing: border-box; }
     }
@@ -406,8 +452,58 @@ export class AdminGrantsComponent implements OnInit {
     this.svc.load(this.scopeKind(), this.scopeId());
   }
 
-  fmt(v: unknown): string {
-    return v === null ? 'all' : String(v);
+  /** The value in the words of the select beside it. */
+  valueText(key: string, value: unknown): string {
+    const spec = this.spec(key);
+    if (spec.type === 'bool') return value === true ? 'Allow' : 'Deny';
+    if (spec.type === 'enum') return String(value);
+    return Array.isArray(value)
+      ? this.transloco.translate('grants.page.models', {count: value.length})
+      : this.transloco.translate('grants.page.everyModel');
+  }
+
+  /** What applies in the chosen scope and why; null while Global's rows,
+   *  which decide it for a user or a project, are not known. */
+  applied(key: string): {value: unknown; source: GrantSource} | null {
+    const own = this.settingIn(this.svc.grants(), key);
+    if (this.scopeKind() === 'global') return appliedGrant(this.spec(key), own, undefined);
+    const global = this.svc.globalGrants();
+    return global && appliedGrant(this.spec(key), own, this.settingIn(global, key));
+  }
+
+  /** "Inherit", with what it would mean here. */
+  inheritText(key: string): string {
+    const global = this.scopeKind() === 'global' ? [] : this.svc.globalGrants();
+    if (!global) return 'Inherit';
+    const {value, source} = appliedGrant(this.spec(key), undefined, this.settingIn(global, key));
+    return `Inherit (${this.valueText(key, value)}, ${this.transloco.translate(`grants.page.source.${source}`)})`;
+  }
+
+  /** What an administrator easily gets wrong at this switch: a Global Deny
+   *  also beats the people allowed one by one. */
+  noteKey(key: string): string | null {
+    const spec = this.spec(key);
+    if (spec.type !== 'bool') return null;
+    if (this.scopeKind() !== 'global') {
+      const global = this.svc.globalGrants();
+      return global && this.settingIn(global, key) === false ? 'grants.page.deniedByGlobal' : null;
+    }
+    const deniedByDefault = spec.default !== true;
+    switch (this.currentValue(key)) {
+      case 'false':
+        return deniedByDefault ? 'grants.page.globalDenyInstead' : 'grants.page.globalDeny';
+      case INHERIT:
+        return deniedByDefault ? 'grants.page.globalInherit' : null;
+      default:
+        return null;
+    }
+  }
+
+  /** The value a list of rows sets for the key, if any. A mode stored before
+   *  its rename counts as the mode it means. */
+  private settingIn(rows: readonly Grant[], key: string): unknown {
+    const value = rows.find((g) => g.key === key)?.value_json;
+    return key === 'permission_mode' ? (normalizePermissionMode(value) ?? value) : value;
   }
 
   spec(key: string): GrantCatalogEntry {

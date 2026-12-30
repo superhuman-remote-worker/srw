@@ -398,9 +398,9 @@ type Tab = 'overview' | 'jobs' | 'knowledge' | 'memories' | 'datasources' | 'rep
                   </p>
                   @if (kbConnectors().length === 0) {
                     <p class="kb-attach-hint">
-                      {{ 'projectDetail.knowledge.attachNoConnectors' | transloco }}
+                      {{ (canCreateDatasources() ? 'projectDetail.knowledge.attachNoConnectors' : 'projectDetail.knowledge.attachNoConnectorsLocked') | transloco }}
                     </p>
-                    <app-button variant="secondary" size="sm" (clicked)="openConnectors()">
+                    <app-button variant="secondary" size="sm" [disabled]="!canCreateDatasources()" (clicked)="openConnectors()">
                       {{ 'projectDetail.knowledge.attachCreateConnector' | transloco }}
                     </app-button>
                   } @else {
@@ -456,7 +456,7 @@ type Tab = 'overview' | 'jobs' | 'knowledge' | 'memories' | 'datasources' | 'rep
                   <header class="cx-group-head">
                     <div class="cx-group-text">
                       <h3 class="cx-group-title">{{ 'projectDetail.datasources.groups.' + group.id + '.title' | transloco }}</h3>
-                      <p class="cx-group-hint">{{ 'projectDetail.datasources.groups.' + group.id + '.hint' | transloco }}</p>
+                      <p class="cx-group-hint">{{ groupHintKey(group.id) | transloco }}</p>
                     </div>
                     @if (group.id === 'linked') {
                       <app-button
@@ -541,9 +541,12 @@ type Tab = 'overview' | 'jobs' | 'knowledge' | 'memories' | 'datasources' | 'rep
                         }
                         <span class="cx-picker-new">
                           {{ 'projectDetail.datasources.picker.notListed' | transloco }}
-                          <button type="button" class="cx-text-link" (click)="openNewConnector()">
+                          <button type="button" class="cx-text-link" [disabled]="!canCreateDatasources()" (click)="openNewConnector()">
                             {{ 'projectDetail.datasources.picker.create' | transloco }}
                           </button>
+                          @if (!canCreateDatasources()) {
+                            &ngsp;<span data-create-locked>({{ 'grants.lockedShort' | transloco }})</span>
+                          }
                         </span>
                       </div>
                     </div>
@@ -1990,6 +1993,12 @@ type Tab = 'overview' | 'jobs' | 'knowledge' | 'memories' | 'datasources' | 'rep
 
     .cx-text-link:hover { text-decoration: underline; }
 
+    .cx-text-link:disabled {
+      color: var(--text-muted);
+      cursor: not-allowed;
+      text-decoration: none;
+    }
+
     .cx-text-link:focus-visible {
       outline: 2px solid var(--accent-color);
       outline-offset: 2px;
@@ -2483,6 +2492,7 @@ export class ProjectDetailPageComponent implements OnInit, OnDestroy {
 
   /** The Officers tab loads its own read and management permissions. */
   readonly canRunUnattendedOperations = this.capabilities.canRunUnattendedOperations;
+  readonly canCreateDatasources = this.capabilities.canCreateDatasources;
 
   /** Tabs that are always available, in display order. */
   private readonly baseTabs: { id: Tab; labelKey: string }[] = [
@@ -2949,6 +2959,13 @@ export class ProjectDetailPageComponent implements OnInit, OnDestroy {
   linkCandidate(datasourceId: string): void {
     this.dsLinkId.set(datasourceId);
     this.linkDatasource();
+  }
+
+  /** The linked ones say where new connectors are made, or that the reader
+   *  may not make any. */
+  groupHintKey(group: string): string {
+    const locked = group === 'linked' && !this.canCreateDatasources();
+    return `projectDetail.datasources.groups.${group}.${locked ? 'hintLocked' : 'hint'}`;
   }
 
   /** A connector that is not in the picker has to be created first: the

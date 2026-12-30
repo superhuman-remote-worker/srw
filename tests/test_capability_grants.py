@@ -53,6 +53,7 @@ def test_catalog_keys_and_defaults():
         "autonomy_ceiling",
         "permission_mode",
         "public_datasources",
+        "create_datasources",
         "email_autonomous_send",
         "catalog_authoring",
         "complete_unmerged_pr",
@@ -74,6 +75,9 @@ def test_catalog_keys_and_defaults():
     assert CATALOG["catalog_authoring"]["default"] is True
     assert CATALOG["permission_mode"]["default"] == "autonomous"
     assert CATALOG["public_datasources"]["default"] is False  # deny-by-default
+    # Denied here and allowed for everybody by the global row of 0650, so that
+    # removing the row leaves only the people allowed one by one.
+    assert CATALOG["create_datasources"]["default"] is False
     assert CATALOG["email_autonomous_send"]["default"] is False  # deny-by-default
     assert CATALOG["browser"]["default"] is True  # spec-deferred allow
     assert CATALOG["datasource_tools"]["default"] is True
@@ -739,7 +743,7 @@ def test_kitchen_sink_fragment_strips_every_current_violation_at_once():
 
 #: Grant keys `evaluate` never reads at all — not part of the fragment PDP
 #: (they gate other endpoints: personal-default forking, datasource
-#: publishing, email autonomous-send), so `strip_to_grants` correctly has no
+#: creation and publishing, email autonomous-send), so `strip_to_grants` correctly has no
 #: branch for them. Explicit, reviewed, and commented, rather than "whatever
 #: the probe didn't happen to trigger" — see the test below for why that
 #: distinction is load-bearing.
@@ -751,6 +755,10 @@ _NOT_ENFORCED_BY_EVALUATE_FRAGMENT_PDP = {
     "public_datasources": (
         "gates is_global at the datasource routes, not a field evaluate() "
         "reads on an expert fragment"
+    ),
+    "create_datasources": (
+        "gates new connectors at the datasource and project routes, not a "
+        "field evaluate() reads on an expert fragment"
     ),
     "email_autonomous_send": (
         "gates datasource.unattended_send at the datasource routes, not a "

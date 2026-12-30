@@ -88,7 +88,9 @@ are on by default: `personal_default_experts`, `vm_workspace`, `shell_tools`,
 `permission_mode` ceiling at Autonomous, the `autonomy_ceiling` at Full and
 every model selectable. The others
 are off by default. An administrator turns a default off with a global, project
-or user grant set to off. The current grant catalog covers:
+or user grant set to off. `create_datasources` is off by default, too, but SRW
+ships with a global grant that allows it, so everybody may create connectors
+until an administrator limits it. The current grant catalog covers:
 
 - `personal_default_experts` — set or fork personal default experts;
 - `vm_workspace` — select or upgrade to a VM workspace (VM templates need it).
@@ -97,6 +99,10 @@ or user grant set to off. The current grant catalog covers:
 - `shell_tools` — load shell tools;
 - `delegation` — enable subagent delegation;
 - `public_datasources` — publish a connector to all users;
+- `create_datasources` — create connectors. To allow it to some people only, an
+  administrator sets it to **Inherit** at Global, not to **Deny** (a Global Deny
+  beats every person and project), and allows those people or projects. Without
+  it, a user still uses, edits, attaches and deletes the connectors they have;
 - `email_autonomous_send` — allow fail-closed unattended email sending;
 - `datasource_tools` — load connector-backed tools;
 - `browser` — load the agent's direct browser tools;

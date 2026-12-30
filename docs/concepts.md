@@ -105,7 +105,9 @@ folders](cloud-folders.md)). Attaching a connector to a session or job binds
 its credential there and adds the matching tools; an agent reaches a
 connector's system only while that connector is attached. When SRW has no
 connector type for a credential, you can [build a connector
-driver](connector-drivers.md).
+driver](connector-drivers.md). Everybody may create connectors, unless an
+administrator limits this to some people or projects with the
+`create_datasources` grant (Settings → Grants).
 
 The agent knows a connector by its name: it names an MCP server's tools
 (`mcp__<name>__<tool>`) and the connector's line in the README of the agent's
