@@ -2290,6 +2290,8 @@ export class PersistentChatService {
   >();
   private controlWsReconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private controlWsReconnectAttempt = 0;
+  /** What `/done` showed when the server refused it; over once the session has ended. */
+  private endRefusal: string | null = null;
   private controlWsLastMessageAt = 0;
   private controlWsWatchdogTimer: ReturnType<typeof setInterval> | null = null;
   /** Latest committed user edit waiting for a reconnecting control socket. */
@@ -2791,7 +2793,14 @@ export class PersistentChatService {
     this.sessionReady.set(false);
     if (lifecycle === 'ended' || this.retirementDisposition() === 'ended') {
       this.workspaceLifecycle.set(null);
-      this.containerLifecycle.set(null);
+      // An End that waits until its files are saved says so while it waits.
+      if (lifecycle === 'ended' || !sessionFilesNotSaved(this.containerLifecycle())) {
+        this.containerLifecycle.set(null);
+      }
+    }
+    if (lifecycle === 'ended' && this.endRefusal !== null) {
+      if (this.error() === this.endRefusal) this.error.set(null);
+      this.endRefusal = null;
     }
     this.startupPhase.set(null);
     if (this.vmFailure()) {
@@ -2852,7 +2861,7 @@ export class PersistentChatService {
     if (this.threadId() !== threadId || this.threadStatus() === 'ended') return;
     this.threadStatus.set('suspended');
     this.endedAt.set(null);
-    // It sleeps only after its files are saved, and nothing reads it again.
+    // Nothing is kept for these files any more, and nothing reads it again.
     if (sessionFilesNotSaved(this.containerLifecycle())) this.containerLifecycle.set(null);
   }
 
@@ -5171,9 +5180,9 @@ export class PersistentChatService {
     } catch (err: unknown) {
       const code = (err as { error?: { detail?: { code?: unknown } } } | null)?.error?.detail?.code;
       if (END_NOT_BEGUN.has(code)) this.dispatch({ type: 'remove_turn', id: line });
-      this.error.set(
-        vmCheckFailedMessage(err) ?? this.errors.translate(err, 'errors.sessions.endFailed'),
-      );
+      this.endRefusal =
+        vmCheckFailedMessage(err) ?? this.errors.translate(err, 'errors.sessions.endFailed');
+      this.error.set(this.endRefusal);
     }
   }
 

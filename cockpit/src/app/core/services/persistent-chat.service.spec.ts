@@ -2438,6 +2438,28 @@ describe('PersistentChatService — SSE event dispatch', () => {
     expect(service.containerLifecycle()).toEqual(view('suspended', null));
   });
 
+  it('says why an End waits for its files, until the session has ended', async () => {
+    const { service, es } = await setup();
+    const unsaved = {
+      state: 'unsaved' as const, since: null, reason_code: 'session_files_not_saved',
+      idle_expires_at: null, next_retry_at: null,
+    };
+    service.containerLifecycle.set(unsaved);
+    (service as any)._retireEndingControl('thread-X', 'ended');
+    expect(service.threadStatus()).toBe('ending');
+    expect(service.containerLifecycle()).toEqual(unsaved);
+
+    fireSseMessage(es, { method: 'session.ended', params: {} }, '1:1');
+    expect(service.threadStatus()).toBe('ended');
+    expect(service.containerLifecycle()).toBeNull();
+
+    // Any other state is over as soon as the End has begun.
+    service.threadStatus.set('active');
+    service.containerLifecycle.set({ ...unsaved, state: 'waking', reason_code: null });
+    (service as any)._retireEndingControl('thread-X', 'ended');
+    expect(service.containerLifecycle()).toBeNull();
+  });
+
   it('generation-fences delayed suspend frames after the same thread reconnects', async () => {
     const { service, es } = await setup();
     const generation2 = '66666666-6666-4666-8666-666666666666';
@@ -5704,6 +5726,29 @@ describe('PersistentChatService — control commands', () => {
     const sent = ctx.wsInstances[0].send.mock.calls.map((c: any) => JSON.parse(c[0]));
     expect(sent.some((frame: any) => frame.method === 'archive')).toBe(false);
     expect(ctx.service.error()).toBeNull();
+  });
+
+  it('/done takes its refusal away once the session has ended, and no other error', async () => {
+    // "To give the files up, delete the session" must not stay after they are saved.
+    const ctx = await readySession();
+    ctx.mockHttp.delete.mockReturnValue(
+      throwError(() => ({
+        status: 503,
+        error: { detail: { code: 'pinned_retirement_retry_pending', message: 'the files are not saved yet' } },
+      })),
+    );
+    await ctx.service.sendMessage('/done');
+    for (let i = 0; i < 5; i++) await Promise.resolve();
+    expect(ctx.service.error()).toBeTruthy();
+
+    (ctx.service as any)._retireEndingControl('thread-c', 'ended');
+    expect(ctx.service.error()).toBeTruthy();
+    (ctx.service as any)._retireTerminalControl('thread-c');
+    expect(ctx.service.error()).toBeNull();
+
+    ctx.service.error.set('something else');
+    (ctx.service as any)._retireTerminalControl('thread-c');
+    expect(ctx.service.error()).toBe('something else');
   });
 
   it('/done mid-turn that the user declines takes its "Ending session..." line back', async () => {
