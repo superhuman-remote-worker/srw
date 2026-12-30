@@ -582,6 +582,7 @@ async def test_real_abort_holds_unbound_successor_and_preserves_initial_end_hist
         thread_project_ids=AsyncMock(return_value=[]),
         reconcile_attach_abort_successor=AsyncMock(),
         provision_or_assign=provision,
+        end_thread_flow=AsyncMock(),
         successor_tasks={},
     )
     assert (

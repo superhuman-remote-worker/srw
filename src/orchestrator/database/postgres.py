@@ -239,7 +239,7 @@ from shared.workspace_contract import (
     workspace_contract_authority_identity,
     workspace_contract_projection,
 )
-from shared.workspace_restore_notice import session_notice
+from shared.workspace_restore_notice import NOTHING_SAVED_NOTICE, session_notice
 from shared.workspace_upgrade import VM_UPGRADE_SOURCE_KEY
 from shared.pinned_job_delivery import (
     pinned_resume_consumed_keys,
@@ -57743,11 +57743,65 @@ class PostgresDB:
             )
         return [dict(row) for row in rows]
 
+    async def ide_was_open_on_the_only_copy(
+        self, thread_id: str, *, pod_uid: str
+    ) -> bool:
+        """Whether somebody had the IDE open on this Pod of a Session without a volume.
+
+        Not for a Pod that waits for its files, nor for an Officer: only a person
+        wakes one that sleeps."""
+        async with self.acquire() as conn:
+            return await conn.fetchval(
+                "SELECT EXISTS (SELECT 1 FROM threads t JOIN workspace_access_leases l "
+                "ON l.owner_kind='thread' AND l.owner_id=t.id WHERE t.id=$1::uuid "
+                "AND t.runtime_retirement_token IS NULL "
+                "AND l.access_kind='ide' AND l.runtime_incarnation::text=$2 "
+                "AND t.metadata#>>'{workspace_container,_runtime_incarnation}'=$2 "
+                "AND t.metadata#>>'{_workspace_binding,backing_id}' LIKE 'k8s-pod:%' "
+                "AND t.metadata#>>'{workspace_container,_snapshot_restore_required}' "
+                f"IS NULL AND NOT {self.OFFICER_ENABLED_SQL})",
+                thread_id,
+                pod_uid,
+            )
+
+    async def tell_files_lost_with_the_pod(
+        self, thread_id: str, *, pod_uid: str
+    ) -> None:
+        """Say once that this Pod is replaced and nobody could save its files.
+
+        If it had got an archive itself, that comes back, and the line with it
+        (:func:`_tell_what_did_not_come_back`). Else the next Pod starts empty. Nothing
+        is said of a Session that has another Pod or an agent by now, or sleeps."""
+        this_pod = (
+            "WHERE id=$1::uuid AND runtime_retirement_token IS NULL "
+            "AND status='created' AND agent_id IS NULL "
+            "AND metadata#>>'{workspace_container,_runtime_incarnation}'=$2 "
+            "AND jsonb_typeof(metadata#>'{workspace_container,_restored_snapshot}')"
+        )
+        async with self.acquire() as conn, conn.transaction():
+            await conn.execute(
+                "UPDATE threads SET metadata=jsonb_set(metadata,'{workspace_container,"
+                "_restored_snapshot,unsaved_runtime_incarnation}',to_jsonb($2::text)) "
+                f"{this_pod}='object'",
+                thread_id,
+                pod_uid,
+            )
+            await conn.execute(
+                "INSERT INTO thread_messages (id,thread_id,role,content) "
+                f"SELECT $3::uuid,id,'event',$4 FROM threads {this_pod} "
+                "IS DISTINCT FROM 'object' ON CONFLICT (id) DO NOTHING",
+                thread_id,
+                pod_uid,
+                uuid5(UUID(thread_id), f"lost-with:{pod_uid}"),
+                NOTHING_SAVED_NOTICE,
+            )
+
     async def recent_failed_thread_starts(self, thread_id: str) -> Dict[str, Any]:
         """Count the failed starts in the hour up to the newest one, and its age.
 
         ``first_seconds_ago`` is the age of the first one since no start works.
-        An End starts the count again: who resumes the Session does not wait.
+        An End starts the count again: who resumes the Session does not wait. A
+        sleep without an agent does not: a failed start brought it about.
         """
 
         async with self.acquire() as conn:
@@ -57761,7 +57815,8 @@ class PostgresDB:
                        AND released_at > COALESCE(
                            (SELECT max(settled_at)
                               FROM thread_runtime_retirement_outcomes
-                             WHERE thread_id = $1::uuid), '-infinity')
+                             WHERE thread_id = $1::uuid AND (disposition = 'ended'
+                                OR agent_id IS NOT NULL)), '-infinity')
                 )
                 SELECT count(*) AS failed,
                        EXTRACT(EPOCH FROM now() - max(newest))::float8

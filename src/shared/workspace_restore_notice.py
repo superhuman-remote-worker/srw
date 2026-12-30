@@ -88,6 +88,14 @@ WITHOUT_LATER_WORK_NOTICE = (
 )
 
 
+#: Nobody could save the Pod of a Session before it was replaced: it had stopped, or
+#: there is no snapshot store. There is no earlier archive either.
+NOTHING_SAVED_NOTICE = (
+    "The workspace of this session had to be replaced, and its files could not be "
+    "saved. Files that were only in the old workspace are lost."
+)
+
+
 def session_notice(
     snapshot: Mapping[str, Any], *, without_repos: bool, without_later_work: bool
 ) -> str:
@@ -137,6 +145,7 @@ def workspace_notice(
 __all__ = [
     "GIT_NOTICE",
     "KEPT_NOTICE",
+    "NOTHING_SAVED_NOTICE",
     "NOTICE_DELIVERY_KIND",
     "NOTICE_ID_KEY",
     "NOTICE_TEXT_KEY",

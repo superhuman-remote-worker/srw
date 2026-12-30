@@ -303,6 +303,11 @@ def session_attach_recovery_dependencies(
             provision_or_assign_dependencies,
             resources,
         ),
+        end_thread_flow=lambda *args, **kwargs: (
+            controls_composition.thread_retirement_operations(
+                resources
+            ).end_thread_flow(*args, **kwargs)
+        ),
         successor_tasks=resources.attach_abort_successor_tasks,
     )
 

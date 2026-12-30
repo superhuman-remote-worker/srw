@@ -112,6 +112,7 @@ def _deps(
         thread_project_ids=project_ids or AsyncMock(return_value=[]),
         reconcile_attach_abort_successor=reconcile or AsyncMock(return_value=True),
         provision_or_assign=provision or AsyncMock(),
+        end_thread_flow=AsyncMock(),
         successor_tasks=tasks if tasks is not None else {},
     )
 
@@ -345,6 +346,7 @@ async def test_a_successor_pod_has_its_cloud_prepared_before_the_lock(
     container.await_cloud_mount_grant = prepare
     store = MagicMock()
     store.get_thread = AsyncMock(return_value=_successor_thread())
+    store.ide_was_open_on_the_only_copy = AsyncMock(return_value=False)
 
     @asynccontextmanager
     async def lock(_thread_id):

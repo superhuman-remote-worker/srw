@@ -282,6 +282,7 @@ def _recovery_dependencies(store, successor_tasks, reconcile):
         thread_project_ids=None,  # type: ignore[arg-type]
         reconcile_attach_abort_successor=reconcile,
         provision_or_assign=None,  # type: ignore[arg-type]
+        end_thread_flow=None,  # type: ignore[arg-type]
         successor_tasks=successor_tasks,
     )
 

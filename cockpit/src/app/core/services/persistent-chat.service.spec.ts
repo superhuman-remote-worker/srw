@@ -4044,6 +4044,36 @@ describe('PersistentChatService — REST sends', () => {
     expect(staleApplies).toBe(false);
   });
 
+  it('keeps a message that waited for the agent when the session falls asleep, and sends it first', async () => {
+    const ctx = createService();
+    ctx.service.threadId.set('thread-waits');
+    ctx.service.threadStatus.set('created');
+    (ctx.service as any).sessionRuntimeGeneration = SESSION_RUNTIME_GENERATION;
+    (ctx.service as any).runtimeGenerationContractThreads.add('thread-waits');
+    const connect = vi.spyOn(ctx.service, 'connect').mockResolvedValue();
+    ctx.mockHttp.post.mockClear();
+
+    await expect(ctx.service.sendMessage('typed in the pause')).resolves.toBe(true);
+    (ctx.service as any)._settleSuspendedControl('thread-waits');
+
+    expect(ctx.service.outbox().map((item) => item.displayContent)).toEqual(['typed in the pause']);
+    // A page that knows it sleeps leaves it asleep.
+    expect(connect).not.toHaveBeenCalled();
+    expect(ctx.mockHttp.post).not.toHaveBeenCalled();
+
+    await expect(ctx.service.sendMessage('hello?')).resolves.toBe(true);
+    expect(connect).toHaveBeenCalledOnce();
+    (ctx.service as any).sessionRuntimeGeneration = SESSION_RUNTIME_GENERATION_B;
+    ctx.service.sessionReady.set(true);
+    await (ctx.service as any)._flushOutbox();
+
+    const sent = ctx.mockHttp.post.mock.calls
+      .filter((call: any[]) => String(call[0]).endsWith('/persistent/threads/thread-waits/input'))
+      .map((call: any[]) => call[1].content);
+    expect(sent).toEqual(['typed in the pause', 'hello?']);
+    expect(ctx.service.outbox()).toEqual([]);
+  });
+
   it('an accepted send to an asleep session reads the session once more and stops when it is awake', async () => {
     // A stateless Session falls asleep without a terminal frame, so nothing
     // re-reads it after the message that wakes it is accepted: the view
@@ -7549,6 +7579,72 @@ describe('PersistentChatService — direct session WS (prepare + connection)', (
     // by the app shell), not from a per-connect listener.
     const lifecycleEs = ctx.sseInstances.find((es) => es.url.includes('/notifications/events'));
     expect(lifecycleEs).toBeUndefined();
+  });
+
+  it('wakes a session that fell asleep before its first agent was ready, and sends what waited', async () => {
+    vi.useFakeTimers();
+    try {
+      const ctx = createService();
+      const waiting = connectGetMock({
+        connectionResponses: [throwError(() => ({ status: 425 }))],
+      });
+      let ready = false;
+      ctx.mockHttp.get.mockImplementation((url: string) =>
+        ready && url.endsWith('/connection')
+          ? of({
+              state: 'ready',
+              control_socket: 'websocket',
+              ws_url: 'wss://api.example.com/p/t-asleep/ws?t=tok',
+              token: 'tok',
+              expires_at: 0,
+              pinned_runtime_generation_contract: 1,
+              session_runtime_generation: SESSION_RUNTIME_GENERATION_B,
+            })
+          : waiting(url),
+      );
+      const posts = (path: string) =>
+        ctx.mockHttp.post.mock.calls.filter((c: any) => String(c[0]).endsWith(path));
+
+      const passes = async (ms: number) => {
+        for (; ms > 0; ms -= 10_000) {
+          fireSseNamedEvent(ctx.sseInstances[0], 'ping', {});
+          await vi.advanceTimersByTimeAsync(Math.min(ms, 10_000));
+        }
+      };
+
+      void ctx.service.connect('t-asleep');
+      await vi.advanceTimersByTimeAsync(1_000);
+      ctx.sseInstances[0].readyState = 1;
+      ctx.sseInstances[0].onopen?.({} as Event);
+      await ctx.service.sendMessage('typed in the pause');
+      expect(posts('/prepare')).toHaveLength(1);
+
+      // This page has no generation to compare with, so it goes on waiting.
+      fireSseMessage(
+        ctx.sseInstances[0],
+        {
+          method: 'session.suspended',
+          params: { session_runtime_generation: SESSION_RUNTIME_GENERATION },
+        },
+        '1:1',
+      );
+      expect(ctx.service.threadStatus()).not.toBe('suspended');
+      await passes(170_000);
+      expect(posts('/prepare')).toHaveLength(1);
+      await passes(20_000);
+      expect(posts('/prepare')).toHaveLength(2);
+      expect(posts('/t-asleep/input')).toHaveLength(0);
+
+      ready = true;
+      await passes(10_000);
+      expect(posts('/t-asleep/input').map((c: any) => c[1].content)).toEqual([
+        'typed in the pause',
+      ]);
+      expect(ctx.service.outbox()).toEqual([]);
+      ctx.service.disconnect();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('shows the error of a VM that failed for good and stops starting the session', async () => {

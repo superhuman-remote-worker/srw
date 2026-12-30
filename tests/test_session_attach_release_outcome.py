@@ -39,12 +39,17 @@ POD_UID = "pod-uid-a"
 
 @pytest.fixture(autouse=True)
 def _first_failed_start(monkeypatch):
-    """No pause: these Sessions failed to start for the first time."""
-    monkeypatch.setattr(
-        main.app.state.resources.postgres_db,
-        "recent_failed_thread_starts",
-        AsyncMock(return_value={"failed": 1, "seconds_ago": 0.0}),
-    )
+    """No pause: these Sessions failed to start for the first time. Nobody had the IDE
+    open."""
+    for question, answer in {
+        "recent_failed_thread_starts": {"failed": 1, "seconds_ago": 0.0},
+        "ide_was_open_on_the_only_copy": False,
+    }.items():
+        monkeypatch.setattr(
+            main.app.state.resources.postgres_db,
+            question,
+            AsyncMock(return_value=answer),
+        )
 
 
 def _thread(*, workspace: bool = False, **updates):

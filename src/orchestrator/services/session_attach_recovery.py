@@ -62,6 +62,8 @@ from dataclasses import dataclass
 from typing import Any, Awaitable, Callable
 from uuid import UUID
 
+from fastapi import HTTPException
+
 from orchestrator.services import session_lifecycle
 from orchestrator.services.container_provisioner import (
     WORKSPACE_RUNTIME_INCARNATION_KEY,
@@ -106,6 +108,7 @@ class SessionAttachRecoveryDependencies:
     * ``reconcile_attach_abort_successor`` — main's own bridge, injected so a
       patch there steers the scheduled task body. Signature
       ``(candidate) -> Awaitable[bool]``.
+    * ``end_thread_flow`` — the one End, which also puts a Session to sleep.
     * ``successor_tasks`` — the in-flight task registry ``orchestrator.main``
       owns, keyed by ``(thread_id, retired_runtime_generation,
       retired_attach_token, retired_agent_id)``. Handed in rather than created
@@ -120,6 +123,7 @@ class SessionAttachRecoveryDependencies:
     thread_project_ids: Callable[[str], Awaitable[list[str]]]
     reconcile_attach_abort_successor: Callable[..., Awaitable[bool]]
     provision_or_assign: Callable[..., Awaitable[None]]
+    end_thread_flow: Callable[..., Awaitable[Any]]
     successor_tasks: dict[AttachAbortSuccessorTaskKey, "asyncio.Task[None]"]
 
 
@@ -471,6 +475,36 @@ async def reconcile_attach_abort_successor(
         return False
 
     if str(candidate.get("quiescence_protocol") or "") == "workspace_process_zero_v1":
+        # Only this Pod may have what somebody saved in its IDE. A sleep saves it as
+        # an End does, keeps the Pod until that has worked, and brings it back when
+        # the Session is opened. A new Pod would lose it without a word.
+        pod_uid = str(candidate.get("workspace_runtime_incarnation"))
+        if await store.ide_was_open_on_the_only_copy(thread_id, pod_uid=pod_uid):
+            provisioner = dependencies.container_provisioner
+            pod = await provisioner.workspace_pod_authority(
+                WorkspaceOwner.session(thread_id), expected_runtime_incarnation=pod_uid
+            )
+            if pod == "exact_live" and provisioner.snapshot_store_configured:
+                try:
+                    await dependencies.end_thread_flow(
+                        thread_id,
+                        await store.get_thread(thread_id),
+                        permanent=False,
+                        force=True,
+                        settle_status="suspended",
+                        expected_runtime_generation=successor_generation,
+                    )
+                except HTTPException as exc:
+                    # The Pod stays. Either the sweep of the Ends finishes this sleep,
+                    # or it has not begun and the next sweep asks again.
+                    logger.warning(
+                        "Session %s is not asleep: %s", thread_id, exc.detail
+                    )
+                return False
+            if pod not in {"exact_live", "exact_terminal", "exact_absent"}:
+                return False
+            # Nobody can save this one, so the Session gets a new Pod as without an IDE.
+            await store.tell_files_lost_with_the_pod(thread_id, pod_uid=pod_uid)
         # A new Pod may be planned under the lock below, where the planner
         # only reads: the session's cloud is prepared first (its one-time
         # conversion, outbox, root, grants; a protected grant landed), as

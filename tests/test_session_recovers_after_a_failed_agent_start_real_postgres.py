@@ -126,7 +126,9 @@ async def agent_start_fails(db, ids):
     assert await db.delete_agent(agent)
 
 
-def recovery_of(db, provisioner, *, ensure=ensure_session_workspace):
+def recovery_of(
+    db, provisioner, *, ensure=ensure_session_workspace, end_thread_flow=None
+):
     """The recovery as the orchestrator wires it; the agent starts at once."""
 
     async def an_agent_starts(_user, thread_id, *_, runtime_generation):
@@ -153,6 +155,7 @@ def recovery_of(db, provisioner, *, ensure=ensure_session_workspace):
         thread_project_ids=AsyncMock(return_value=[]),
         reconcile_attach_abort_successor=reconcile,
         provision_or_assign=AsyncMock(side_effect=an_agent_starts),
+        end_thread_flow=end_thread_flow,
         successor_tasks={},
     )
     return dependencies
