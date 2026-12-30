@@ -91,6 +91,18 @@ export default defineConfig({
         locale: 'locale' in size ? size.locale : 'en-US',
       },
     })),
+    // The search dialog, over the New chat screen and a session.
+    ...LIVE_SIZES.map((size) => ({
+      name: `search-${size.name}`,
+      testMatch: ['search-dialog.spec.ts'],
+      use: {
+        ...devices['Desktop Chrome'],
+        viewport: size.viewport,
+        hasTouch: 'touch' in size,
+        isMobile: 'touch' in size,
+        locale: 'locale' in size ? size.locale : 'en-US',
+      },
+    })),
     // A live session's composer and header (WP5): the Settings button beside the
     // projected Canvas and browser toggles, ⋮ and Disconnect, at the widest
     // and the narrowest size, in English and in German.

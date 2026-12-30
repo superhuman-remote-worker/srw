@@ -1,0 +1,135 @@
+<app-dialog
+  size="lg"
+  placement="top"
+  [open]="shown()"
+  [closable]="false"
+  [autoFocus]="false"
+  [returnFocus]="returnFocus()"
+  [fullHeight]="viewport.isMobile()"
+  [flushBody]="true"
+  [ariaLabel]="'search.label' | transloco"
+  (openChange)="!$event && close()"
+>
+  @if (shown()) {
+    <!-- tabindex -1: a click between the rows keeps the keys in here. -->
+    <div class="search" tabindex="-1" (keydown)="onKey($event)" (mousedown)="keepFieldFocused($event)">
+      <div class="field">
+        @if (results.busy()) {
+          <app-spinner size="sm" tone="muted" class="field-icon" />
+        } @else {
+          <app-icon size="md" class="field-icon">search</app-icon>
+        }
+        <input
+          #field
+          type="text"
+          inputmode="search"
+          enterkeyhint="go"
+          role="combobox"
+          aria-autocomplete="list"
+          autocomplete="off"
+          autocapitalize="off"
+          autocorrect="off"
+          spellcheck="false"
+          [attr.maxlength]="maxLength"
+          [placeholder]="'search.placeholder' | transloco"
+          [attr.aria-label]="'search.label' | transloco"
+          [attr.aria-expanded]="listShown() && results.keys().length > 0"
+          [attr.aria-controls]="listId"
+          [attr.aria-activedescendant]="activeId()"
+          [value]="results.text()"
+          (input)="onInput(field.value)"
+        />
+        <button type="button" class="close" [attr.aria-label]="'common.close' | transloco" (click)="close()">
+          <app-icon size="md">close</app-icon>
+        </button>
+      </div>
+
+      <p class="status" role="status">{{ statusText() }}</p>
+
+      @if (listShown()) {
+        @if (results.nothingFound()) {
+          <!-- The status line above says it to a screen reader. -->
+          <p class="empty" aria-hidden="true">{{ 'search.nothing' | transloco: {text: results.query()} }}</p>
+        }
+        <div
+          #list
+          class="results"
+          role="listbox"
+          [id]="listId"
+          [attr.aria-label]="'search.results' | transloco"
+          [attr.aria-busy]="results.busy() || null"
+          (pointercancel)="hideKeyboard($event)"
+        >
+          @for (group of results.groups(); track group.id) {
+            <div class="group" role="group" [attr.aria-label]="heading(group.id) | transloco" [attr.data-group]="group.id">
+              @if (group.id !== 'start') {
+                <h3 class="heading" aria-hidden="true">{{ heading(group.id) | transloco }}</h3>
+              }
+              @for (row of group.rows; track row.key) {
+                <a
+                  class="row"
+                  role="option"
+                  tabindex="-1"
+                  [id]="optionId(row.key)"
+                  [attr.href]="row.href"
+                  [attr.aria-selected]="results.activeKey() === row.key"
+                  (click)="onRowClick($event, row)"
+                  (mousemove)="onPoint(row.key)"
+                >
+                  <app-icon size="md" class="row-icon">{{ row.icon }}</app-icon>
+                  <span class="row-main">
+                    <span class="title">@for (part of row.title; track $index) {@if (part.hit) {<mark>{{ part.text }}</mark>} @else {{{ part.text }}}}</span>
+                    @if (row.passage; as passage) {
+                      <span class="passage">@for (part of passage; track $index) {@if (part.hit) {<mark>{{ part.text }}</mark>} @else {{{ part.text }}}}</span>
+                    }
+                    @if (row.person || row.detail) {
+                      <span class="meta">
+                        @if (row.person; as person) {
+                          <span class="person"><span class="dot" [style.background]="person.color"></span>{{ person.name }}</span>
+                        }
+                        @if (row.detail) {
+                          <span class="detail">{{ row.detail }}</span>
+                        }
+                      </span>
+                    }
+                  </span>
+                  @if (row.date) {
+                    <span class="date">{{ row.date | translocoDate: dateFormat(row.date) }}</span>
+                  }
+                </a>
+              }
+              @if (group.tooMany) {
+                <p class="note">{{ 'search.tooMany' | transloco: {count: mostSessions} }}</p>
+              }
+              @if (group.action; as action) {
+                <div
+                  class="row action"
+                  role="option"
+                  [id]="optionId(action.key)"
+                  [attr.aria-selected]="results.activeKey() === action.key"
+                  [attr.aria-busy]="action.busy || null"
+                  (click)="results.act(action.key)"
+                  (mousemove)="onPoint(action.key)"
+                >
+                  @if (group.failed; as failed) {
+                    <span class="failed">{{ (failed === 'slow' ? 'search.tooSlow' : 'search.failed') | transloco }}</span>
+                  }
+                  <span class="action-label">{{ (action.kind === 'more' ? 'search.more' : 'search.retry') | transloco }}</span>
+                  @if (action.busy) {
+                    <app-spinner size="xs" tone="muted" />
+                  }
+                </div>
+              }
+            </div>
+          }
+        </div>
+      }
+
+      <div class="hints" aria-hidden="true">
+        <span><kbd>↑</kbd><kbd>↓</kbd> {{ 'search.hint.select' | transloco }}</span>
+        <span><kbd>↵</kbd> {{ 'search.hint.open' | transloco }}</span>
+        <span><kbd>Esc</kbd> {{ 'search.hint.close' | transloco }}</span>
+      </div>
+    </div>
+  }
+</app-dialog>

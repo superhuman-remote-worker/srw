@@ -7,20 +7,15 @@ import {expect, fixtureState, type Frame, open, resetFixture, type Scenario, sen
  * the middle of the screen, whatever hid them, and stay there while the page
  * still changes.
  *
- * The words travel through SearchTargetService, never in the address. Until
- * the search dialog exists, only a development build lets a test hand them
- * over (`window.ng`), so the cases with words skip themselves on a production
- * build:
- *
- *   npx ng build --configuration development --output-path <dir>
- *   LEGION_E2E_DIST=<dir>/browser npx playwright test \
- *     --config=e2e/legion/playwright.config.ts --project='open-at-message*'
+ * The words travel beside the address, never in it. So the cases with words
+ * click a result in the search dialog; what the server finds comes from here.
  *
  * OPEN_AT_MESSAGE_SHOTS=<dir> keeps a picture of every case.
  */
 
 const THREAD = '00000005-0000-4000-8000-000000000008';
 const PATH = `/sessions/${THREAD}`;
+const SEARCH = '**/api/sessions/search';
 
 interface Target {
   message: string;
@@ -51,23 +46,29 @@ function conversation(count: number, at: Record<number, Row[]> = {}): Row[] {
   ]);
 }
 
-const isDevelopmentBuild = (page: Page) => page.evaluate(() => 'ng' in window);
-
-/** What the search dialog does on a click: hand the words over, then navigate. */
+/** Search for the words and click the one result, which is that message. */
 async function clickResult(page: Page, {message, turn, words = []}: Target): Promise<void> {
-  await page.evaluate(({thread, message, turn, words}) => {
-    const debug = (window as any).ng;
-    const chatPage = debug.getComponent(document.querySelector('app-chat-page'));
-    chatPage.searchTargets.hand({threadId: thread, messageId: message, turnNumber: turn ?? null, words});
-    void chatPage.router.navigate(['/sessions', thread], {queryParams: {message, turn}});
-  }, {thread: THREAD, message, turn, words});
+  const match = {message_id: message, turn_number: turn ?? null, role: 'ai', passage: words.join(' ')};
+  const session = {
+    id: THREAD, user_id: null, title: 'The session', project_id: null, status: 'active',
+    shown_at: '2026-12-03T07:00:00Z', match,
+  };
+  await page.unroute(SEARCH);
+  await page.route(SEARCH, (route) => {
+    const mine = (route.request().postDataJSON() as {scope: string}).scope === 'mine';
+    return route.fulfill({json: {words, sessions: mine ? [session] : [], has_more: false}});
+  });
+  await page.keyboard.press('Control+k');
+  const dialog = page.locator('app-search-dialog');
+  await dialog.getByRole('combobox').fill(words.join(' ') || 'anything');
+  await dialog.locator('[data-group="own"] a').click();
+  await page.locator('.messages').waitFor({state: 'attached'});
 }
 
 /** Start on the New chat screen and open a result from there. */
 async function openResult(page: Page, scenario: Scenario, target: Target, theme?: 'senate'): Promise<void> {
   await open(page, {scenario, theme});
   await expect(page.locator('.empty-title')).toBeVisible();
-  test.skip(!(await isDevelopmentBuild(page)), 'the words can only be handed over in a development build');
   await clickResult(page, target);
 }
 

@@ -14,6 +14,7 @@ import {RailTakeoverService} from '../../core/services/rail-takeover.service';
 import {ErrorMessageService} from '../../core/services/error-message.service';
 import {CapabilitiesService} from '../../core/services/capabilities.service';
 import {AppToastService} from '../../ui/toast';
+import {SearchDialogService} from '../search/search-dialog.service';
 import {environment} from '../../core/environment';
 import type {Thread} from '../../core/models/api.model';
 
@@ -32,9 +33,6 @@ function create(opts: {
   /** What the browser's address bar holds (Location.path()). Defaults to
    *  `url`; a cold boot is where the two differ — router.url is still '/'. */
   locationPath?: string;
-  /** SidebarService.collapsed's initial value. Defaults to false (expanded) —
-   *  the ⌘K collapse-then-focus test sets it explicitly. */
-  collapsed?: boolean;
   /** Server counts per notification category, as the action center holds them. */
   byCategory?: Record<string, {pending: number; unseen: number}>;
   /** ViewportService.isMobile's initial value. Defaults to false (desktop). */
@@ -62,12 +60,13 @@ function create(opts: {
   const sidebarService = {
     collapse: vi.fn(),
     expand: vi.fn(),
-    collapsed: signal(opts.collapsed ?? false),
+    collapsed: signal(false),
   };
   const counts = signal({notifications: 0, unseen: 0, total: 0, byCategory: opts.byCategory ?? {}});
   const takeover = new RailTakeoverService();
   const chat = {threadId: signal(null), renameThread: vi.fn().mockResolvedValue(undefined)};
   const toast = {danger: vi.fn()};
+  const search = {open: vi.fn()};
   const injector = Injector.create({
     providers: [
       {provide: Router, useValue: router},
@@ -83,6 +82,7 @@ function create(opts: {
       {provide: PersistentChatService, useValue: chat},
       {provide: ActionCenterService, useValue: {counts}},
       {provide: AppToastService, useValue: toast},
+      {provide: SearchDialogService, useValue: search},
       {provide: ErrorMessageService, useValue: {translate: (_e: unknown, key: string) => key}},
       {
         provide: CapabilitiesService,
@@ -91,7 +91,7 @@ function create(opts: {
     ],
   });
   const component = runInInjectionContext(injector, () => new SidebarComponent());
-  return {component, router, sessions, sidebarService, counts, takeover, chat, toast};
+  return {component, router, sessions, sidebarService, counts, takeover, chat, toast, search};
 }
 
 function navigate(router: ReturnType<typeof create>['router'], url: string): void {
@@ -398,139 +398,20 @@ describe('SidebarComponent session list', () => {
   });
 });
 
-describe('SidebarComponent session filter', () => {
-  it('filters the session list case-insensitively', () => {
-    const {component} = create({url: '/', threads: [
-      {id: 'a', title: 'Comparing take-home pay', last_activity: new Date().toISOString()},
-      {id: 'b', title: 'Kubernetes manifest review', last_activity: new Date().toISOString()},
-    ]});
-    component.filterText.set('TAKE-HOME');
-    expect(component.sessionGroups()[0].threads.map((t) => t.id)).toEqual(['a']);
+describe('SidebarComponent search', () => {
+  it('opens the dialog and leaves the rail as it is on a desktop', () => {
+    const {component, sidebarService, search} = create({url: '/'});
+    component.openSearch();
+    expect(search.open).toHaveBeenCalledOnce();
+    expect(sidebarService.collapse).not.toHaveBeenCalled();
   });
 
-  it('an empty filter shows every session', () => {
-    const {component} = create({url: '/', threads: [
-      {id: 'a', title: 'Comparing take-home pay', last_activity: new Date().toISOString()},
-      {id: 'b', title: 'Kubernetes manifest review', last_activity: new Date().toISOString()},
-    ]});
-    component.filterText.set('');
-    expect(component.sessionGroups()[0].threads).toHaveLength(2);
-  });
-
-  it('drops a group whose every thread was filtered out', () => {
-    const {component} = create({url: '/', threads: [
-      {id: 'a', title: 'Comparing take-home pay', last_activity: new Date().toISOString()},
-    ]});
-    component.filterText.set('nothing matches this');
-    expect(component.sessionGroups()).toEqual([]);
-  });
-});
-
-describe('SidebarComponent ⌘K shortcut', () => {
-  // filterInput is a @ViewChild, only ever resolved by rendering the real
-  // template — this spec never does (see the dynamic-query note on the
-  // field). Stand in for it directly; onKeydown only ever reads
-  // `.nativeElement.focus()` off it.
-  function stubFilterInput(component: ReturnType<typeof create>['component']) {
-    const focus = vi.fn();
-    (component as any).filterInput = {nativeElement: {focus}};
-    return focus;
-  }
-
-  function cmdK(): KeyboardEvent {
-    return new KeyboardEvent('keydown', {key: 'k', metaKey: true});
-  }
-
-  // Regression guard for F1: the rail can be collapsed (width: 0, overflow:
-  // hidden) while the filter stays mounted — mobile's default state after
-  // every navigation (SidebarService.collapsed defaults true at <=768px, and
-  // the rail auto-collapses post-navigation on mobile). Focusing straight
-  // into that would strand focus on an invisible control while having
-  // already swallowed the browser's own Ctrl+K/⌘K. Asserting call ORDER
-  // (not just that both were called) is deliberate: the fix expands before
-  // it focuses, and a version that focused first would still pass a looser
-  // "both were called" assertion.
-  it('expands a collapsed rail before focusing the filter, and swallows the browser shortcut', () => {
-    const {component, sidebarService} = create({url: '/', collapsed: true});
-    const focus = stubFilterInput(component);
-    const event = cmdK();
-    const preventDefault = vi.spyOn(event, 'preventDefault');
-
-    component.onKeydown(event);
-
-    expect(preventDefault).toHaveBeenCalled();
-    expect(sidebarService.expand).toHaveBeenCalledTimes(1);
-    expect(focus).toHaveBeenCalledTimes(1);
-    const expandOrder = sidebarService.expand.mock.invocationCallOrder[0];
-    const focusOrder = focus.mock.invocationCallOrder[0];
-    expect(expandOrder).toBeLessThan(focusOrder);
-  });
-
-  it('does not expand an already-expanded rail, but still focuses the filter', () => {
-    const {component, sidebarService} = create({url: '/', collapsed: false});
-    const focus = stubFilterInput(component);
-
-    component.onKeydown(cmdK());
-
-    expect(sidebarService.expand).not.toHaveBeenCalled();
-    expect(focus).toHaveBeenCalledTimes(1);
-  });
-
-  // Settings and a page's list replace the main rail, so filterInput is
-  // never set there (the @switch in the template), and the browser's own
-  // Ctrl+K must survive.
-  it('leaves the browser shortcut alone when the filter is not on screen', () => {
-    const {component, sidebarService} = create({url: '/settings/general', collapsed: true});
-    const event = cmdK();
-    const preventDefault = vi.spyOn(event, 'preventDefault');
-
-    component.onKeydown(event);
-
-    expect(preventDefault).not.toHaveBeenCalled();
-    expect(sidebarService.expand).not.toHaveBeenCalled();
-  });
-});
-
-// The "See all sessions" row and the empty-state copy are template-only (a
-// static routerLink and an @if on sessionGroups().length) — this component's
-// spec never renders the template (see the dynamic-query note on
-// filterInput). hasSessions() and clearFilter() are component-level logic,
-// so those get real cases.
-describe('SidebarComponent rail empty state', () => {
-  it('hasSessions reflects the UNFILTERED list, not the filtered one — this is what tells "no sessions yet" apart from "no matches"', () => {
-    const {component} = create({url: '/', threads: [
-      {id: 'a', title: 'Comparing take-home pay', last_activity: new Date().toISOString()},
-    ]});
-    component.filterText.set('nothing matches this');
-
-    expect(component.sessionGroups()).toEqual([]);
-    expect(component.hasSessions()).toBe(true);
-  });
-
-  it('hasSessions is false for a genuinely empty account', () => {
-    const {component} = create({url: '/', threads: []});
-    expect(component.hasSessions()).toBe(false);
-  });
-});
-
-describe('SidebarComponent clearFilter', () => {
-  it('resets filterText and returns focus to the input', () => {
-    const {component} = create({url: '/'});
-    component.filterText.set('something');
-    const focus = vi.fn();
-    (component as any).filterInput = {nativeElement: {focus}};
-
-    component.clearFilter();
-
-    expect(component.filterText()).toBe('');
-    expect(focus).toHaveBeenCalledTimes(1);
-  });
-
-  it('does not throw when the filter input is not resolved', () => {
-    const {component} = create({url: '/'});
-    component.filterText.set('something');
-    expect(() => component.clearFilter()).not.toThrow();
-    expect(component.filterText()).toBe('');
+  it('closes the phone drawer, after the dialog has the focus', () => {
+    const {component, sidebarService, search} = create({url: '/', mobile: true});
+    component.openSearch();
+    expect(sidebarService.collapse).toHaveBeenCalledOnce();
+    expect(search.open.mock.invocationCallOrder[0])
+      .toBeLessThan(sidebarService.collapse.mock.invocationCallOrder[0]);
   });
 });
 

@@ -12,7 +12,6 @@ import {classifyResumeError} from '../../core/services/resume-error';
 import {SessionListService} from '../../core/services/session-list.service';
 import {AppToastService} from '../../ui/toast';
 import {ErrorMessageService} from '../../core/services/error-message.service';
-import {UserService} from '../../core/services/user.service';
 import {Thread} from '../../core/models/api.model';
 import {VMCreationWaitComponent} from '../../core/components/vm-creation-wait.component';
 import {
@@ -24,6 +23,7 @@ import {
   officerJobsQuestion,
 } from '../../core/util/cloud-uploads';
 import {newestSessionFirst, sessionDate} from '../../core/util/session-recency';
+import {type PersonLabel, injectOtherPerson} from '../../core/util/person-label';
 import {workspaceCreationMessageKey, workspaceCreationMessageParams} from '../../core/util/workspace-creation';
 import {
     sessionFilesNotSaved,
@@ -32,6 +32,7 @@ import {
     workspaceLifecycleReasonKey,
     workspaceStorageLost,
 } from '../../core/util/vm-lifecycle';
+import {SearchDialogService} from '../../shell/search/search-dialog.service';
 import {SidebarToggleComponent} from '../../shell/sidebar-toggle/sidebar-toggle.component';
 import {TranslocoPipe, TranslocoService} from '@jsverse/transloco';
 import {AppBadgeComponent} from '../../ui/badge';
@@ -90,6 +91,9 @@ interface FurtherPages {
           <app-sidebar-toggle />
           <h2>{{ 'sessions.title' | transloco }}</h2>
         </div>
+        <app-button variant="secondary" size="sm" (clicked)="searchDialog.open()">
+          <app-icon size="sm">search</app-icon> {{ 'search.label' | transloco }}
+        </app-button>
       </div>
 
       <!-- Active session banner (hidden when filtering to ended sessions) -->
@@ -576,7 +580,8 @@ export class SessionsPageComponent implements OnInit {
     private readonly router = inject(Router);
     private readonly toast = inject(AppToastService);
     private readonly errors = inject(ErrorMessageService);
-    private readonly userService = inject(UserService);
+    private readonly otherPerson = injectOtherPerson();
+    protected readonly searchDialog = inject(SearchDialogService);
     readonly chat = inject(PersistentChatService);
     private readonly transloco = inject(TranslocoService);
     private readonly sessionList = inject(SessionListService);
@@ -915,14 +920,8 @@ export class SessionsPageComponent implements OnInit {
      * views all users' data gets everyone's sessions here. Null for the
      * viewer's own sessions and for one with no owner on record.
      */
-    ownerOf(thread: Thread): {name: string; color: string | null} | null {
-        const ownerId = thread.user_id;
-        if (!ownerId || ownerId === this.userService.currentUserId()) return null;
-        const user = this.userService.users().find(u => u.id === ownerId);
-        return {
-            name: user?.display_name || user?.email || this.transloco.translate('sessions.ownerUnknown'),
-            color: user?.avatar_color || null,
-        };
+    ownerOf(thread: Thread): PersonLabel | null {
+        return this.otherPerson(thread.user_id);
     }
 
     openSession(thread: Thread): void {

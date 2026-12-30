@@ -5,6 +5,7 @@ import {TranslocoPipe} from '@jsverse/transloco';
 import {ActivatedRoute, NavigationEnd, Router, RouterOutlet} from '@angular/router';
 import {filter} from 'rxjs';
 import {SidebarComponent} from './shell/sidebar/sidebar.component';
+import {SearchDialogComponent} from './shell/search/search-dialog.component';
 import {SidebarResizerComponent} from './shell/sidebar-resizer/sidebar-resizer.component';
 import {AppToastContainerComponent} from './ui/toast';
 import {ComponentRegistryService} from './core/services/component-registry.service';
@@ -25,6 +26,7 @@ import {AppIconComponent} from './ui/icon';
     RouterOutlet,
     SidebarComponent,
     SidebarResizerComponent,
+    SearchDialogComponent,
     AppToastContainerComponent,
     EmptyCatalogBannerComponent,
     ReadinessGateBannerComponent,
@@ -85,6 +87,11 @@ import {AppIconComponent} from './ui/icon';
         }
       </div>
     </div>
+    <!-- Out here and not in the rail: the phone's drawer has a transform,
+         and a fixed dialog in it would cover the drawer alone. -->
+    @if (showSidebar()) {
+      <app-search-dialog />
+    }
     <app-toast-container />
   `,
   styles: [

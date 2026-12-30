@@ -1,0 +1,254 @@
+@use '../../../styles/variables' as v;
+@use '../../../styles/shape-recipes' as shape;
+@use '../../../styles/mixins' as m;
+
+// The width of a row's icon (app-icon, md): the field's text, the titles and
+// "Show more" stand on one line down the dialog.
+$icon: 16px;
+
+.search {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+
+  // One height for every state, so that the field and the rows stay in place
+  // while results come and go.
+  height: min(560px, calc(100dvh - 160px));
+  outline: none;
+}
+
+.field {
+  display: flex;
+  align-items: center;
+  gap: v.$space-12;
+  padding: v.$space-sm v.$space-sm v.$space-sm v.$space-md;
+  border-bottom: 1px solid var(--border-color);
+  flex-shrink: 0;
+
+  input {
+    flex: 1;
+    min-width: 0;
+    padding: v.$space-sm 0;
+    border: none;
+    outline: none;
+    background: transparent;
+    color: var(--text-primary);
+    font: inherit;
+    font-size: v.$font-size-base;
+    text-overflow: ellipsis;
+
+    &::placeholder { color: var(--text-muted); }
+
+    // The one text field of the dialog: its cursor shows that it has the focus.
+    &:focus-visible {
+      outline: none;
+      box-shadow: none;
+    }
+  }
+}
+
+.field-icon {
+  // The spinner takes the magnifier's place without moving the text.
+  width: $icon;
+  height: $icon;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  color: var(--text-muted);
+}
+
+.close {
+  @include shape.control;
+  @include m.focus-visible-only;
+
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+  flex-shrink: 0;
+
+  &:hover {
+    background: var(--hover);
+    color: var(--text-primary);
+  }
+}
+
+.status { @include m.visually-hidden; }
+
+.empty {
+  margin: 0;
+  padding: v.$space-xl v.$space-lg;
+  color: var(--text-secondary);
+  text-align: center;
+  overflow-wrap: anywhere;
+}
+
+.results {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: v.$space-xs v.$space-sm v.$space-sm;
+
+  &:empty { display: none; }
+}
+
+.heading {
+  margin: 0;
+  padding: v.$space-12 v.$space-sm v.$space-xs;
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--text-muted);
+}
+
+.row {
+  @include shape.control;
+
+  display: flex;
+  align-items: flex-start;
+  gap: v.$space-12;
+  padding: v.$space-sm;
+  color: var(--text-primary);
+  text-decoration: none;
+  cursor: pointer;
+
+  &[aria-selected='true'] { background: var(--surface-0); }
+}
+
+.row-icon {
+  flex-shrink: 0;
+  margin-top: 3px;
+  color: var(--text-muted);
+}
+
+.row-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.title { @include m.truncate; }
+
+.passage {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  font-size: v.$font-size-control;
+  color: var(--text-secondary);
+}
+
+mark {
+  background: none;
+  color: var(--text-primary);
+  font-weight: v.$font-weight-bold;
+}
+
+.meta {
+  display: flex;
+  align-items: center;
+  gap: v.$space-sm;
+  min-width: 0;
+  font-size: v.$font-size-xs;
+  color: var(--text-muted);
+}
+
+.person {
+  @include m.truncate;
+
+  flex: 0 1 auto;
+  min-width: 0;
+}
+
+.dot {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  margin-right: 6px;
+  border-radius: 50%;
+  background: var(--text-muted);
+}
+
+.detail {
+  @include m.truncate;
+
+  min-width: 0;
+}
+
+.date {
+  flex-shrink: 0;
+  padding-top: 2px;
+  font-size: v.$font-size-xs;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.action {
+  flex-wrap: wrap;
+  align-items: center;
+  gap: v.$space-xs v.$space-sm;
+
+  // Under the titles, not under the icons.
+  padding-left: calc(#{v.$space-sm} + #{$icon} + #{v.$space-12});
+  font-size: v.$font-size-control;
+}
+
+.action-label { color: var(--accent-color); }
+.failed { color: var(--text-secondary); }
+
+.note {
+  margin: 0;
+  padding: v.$space-sm v.$space-sm v.$space-sm calc(#{v.$space-sm} + #{$icon} + #{v.$space-12});
+  font-size: v.$font-size-control;
+  color: var(--text-muted);
+}
+
+.hints {
+  display: flex;
+  gap: v.$space-md;
+  margin-top: auto;
+  padding: v.$space-sm v.$space-md;
+  border-top: 1px solid var(--border-hairline);
+  font-size: v.$font-size-xs;
+  color: var(--text-muted);
+  flex-shrink: 0;
+
+  kbd {
+    display: inline-block;
+    min-width: 18px;
+    margin-right: 2px;
+    padding: 0 v.$space-xs;
+    border: 1px solid var(--border-color);
+    border-radius: var(--radius-tag);
+    font-family: inherit;
+    text-align: center;
+  }
+}
+
+@media (hover: none), (max-width: v.$breakpoint-md) {
+  .hints { display: none; }
+
+  .row { min-height: v.$touch-target-min; }
+  .close { @include m.touch-target; }
+}
+
+@media (max-width: v.$breakpoint-md) {
+  .search {
+    flex: 1;
+    height: auto;
+  }
+
+  .results { padding-bottom: calc(#{v.$space-sm} + env(safe-area-inset-bottom, 0px)); }
+}

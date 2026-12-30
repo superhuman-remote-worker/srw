@@ -557,6 +557,31 @@
     "noKey": "(no key)",
     "modelNotAvailable": "{{model}} — not available to you"
   },
+  "search": {
+    "label": "Search",
+    "placeholder": "Search sessions, jobs and projects",
+    "results": "Results",
+    "group": {
+      "recent": "Recent sessions",
+      "sessions": "Sessions",
+      "others": "Other people's sessions",
+      "jobs": "Jobs",
+      "projects": "Projects"
+    },
+    "more": "Show more",
+    "retry": "Try again",
+    "failed": "Search failed.",
+    "tooSlow": "The search took too long.",
+    "tooMany": "More than {{count}} sessions match. Add a word.",
+    "nothing": "Nothing found for “{{text}}”",
+    "count": "{{count}} results",
+    "countOne": "1 result",
+    "hint": {
+      "select": "Select",
+      "open": "Open",
+      "close": "Close"
+    }
+  },
   "externalImage": {
     "title": "External image blocked",
     "host": "Destination: {{host}}",
@@ -578,10 +603,7 @@
     "cockpit": "Cockpit",
     "builder": "Builder",
     "newChat": "New chat",
-    "searchSessions": "Search sessions",
-    "clearFilter": "Clear filter",
     "noSessionsYet": "No sessions yet",
-    "noMatches": "No matches",
     "seeAllSessions": "See all sessions",
     "sessions": "Sessions",
     "jobs": "Jobs",

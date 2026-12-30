@@ -23,6 +23,7 @@ import {SettingsService} from '../../core/services/settings.service';
 import {AppToastService} from '../../ui/toast';
 import {ErrorMessageService} from '../../core/services/error-message.service';
 import {UserService} from '../../core/services/user.service';
+import {SearchDialogService} from '../../shell/search/search-dialog.service';
 
 /**
  * The page's collaborators as mocks, plus the providers that wire them. Shared
@@ -76,6 +77,7 @@ function createMocks() {
         {provide: AppToastService, useValue: mockToast},
         {provide: ErrorMessageService, useValue: {translate: (_e: unknown, fallback: string) => fallback}},
         {provide: UserService, useValue: mockUserService},
+        {provide: SearchDialogService, useValue: {open: vi.fn()}},
         {provide: SettingsService, useValue: mockSettings},
         {provide: TranslocoService, useValue: {translate: (key: string) => key, getActiveLang: () => 'en'}},
         // Real service, not a hand-rolled mock: it has no logic of its own

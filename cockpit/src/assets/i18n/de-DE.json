@@ -557,6 +557,31 @@
     "noKey": "(kein Schlüssel)",
     "modelNotAvailable": "{{model}} — für Sie nicht verfügbar"
   },
+  "search": {
+    "label": "Suchen",
+    "placeholder": "Sitzungen, Aufträge, Projekte",
+    "results": "Ergebnisse",
+    "group": {
+      "recent": "Letzte Sitzungen",
+      "sessions": "Sitzungen",
+      "others": "Sitzungen anderer Personen",
+      "jobs": "Aufträge",
+      "projects": "Projekte"
+    },
+    "more": "Mehr anzeigen",
+    "retry": "Erneut versuchen",
+    "failed": "Die Suche ist fehlgeschlagen.",
+    "tooSlow": "Die Suche hat zu lange gedauert.",
+    "tooMany": "Mehr als {{count}} Sitzungen passen. Fügen Sie ein Wort hinzu.",
+    "nothing": "Nichts gefunden für „{{text}}“",
+    "count": "{{count}} Ergebnisse",
+    "countOne": "1 Ergebnis",
+    "hint": {
+      "select": "Auswählen",
+      "open": "Öffnen",
+      "close": "Schließen"
+    }
+  },
   "externalImage": {
     "title": "Externes Bild blockiert",
     "host": "Ziel: {{host}}",
@@ -578,10 +603,7 @@
     "cockpit": "Cockpit",
     "builder": "Builder",
     "newChat": "Neuer Chat",
-    "searchSessions": "Sitzungen durchsuchen",
-    "clearFilter": "Filter löschen",
     "noSessionsYet": "Noch keine Sitzungen",
-    "noMatches": "Keine Treffer",
     "seeAllSessions": "Alle Sitzungen anzeigen",
     "sessions": "Sitzungen",
     "jobs": "Aufträge",
