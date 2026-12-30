@@ -1,4 +1,5 @@
-"""A Session with its own agent and no volume keeps its files over End and Resume.
+"""A Session with its own agent and no volume keeps its files over End and Resume,
+and over its sleep.
 
 End saves the files of its Pod and removes the Pod. Resume must bring a new Pod
 with those files in it, and nobody may see that Pod before they are there: a
@@ -26,12 +27,14 @@ from uuid import UUID, uuid4
 import pytest
 from fastapi import HTTPException
 
+from agent.api import persistent_app
 from orchestrator import main
 from orchestrator.application import controls, lifecycle
 from orchestrator.database.session_end_snapshot_hold import session_end_snapshot_name
 from orchestrator.routers import sessions as sessions_router
-from orchestrator.services import stale_agent_detector
+from orchestrator.services import session_attention, stale_agent_detector
 from orchestrator.services.container_provisioner import ContainerProvisioner
+from orchestrator.services.pinned_saved_files import RESTORE_FAILED
 from orchestrator.services.session_attach_binding import release_session_attach_binding
 from orchestrator.services.session_provisioner import ensure_session_workspace
 from orchestrator.services.session_runtime_admission import thread_runtime_authority
@@ -889,10 +892,6 @@ UNPROVEN = {
         "UPDATE thread_runtime_retirement_outcomes SET outcome='deleted' "
         "WHERE thread_id=$1::uuid"
     ),
-    "it_was_put_to_sleep": (
-        "UPDATE thread_runtime_retirement_outcomes SET disposition='suspended' "
-        "WHERE thread_id=$1::uuid"
-    ),
     "its_creation_was_given_up": (
         "UPDATE thread_workspace_provision_intents SET status='retired',"
         "fence_pod_uid='x',fenced_at=now(),gc_after=now()+interval '10 minutes' "
@@ -1463,6 +1462,8 @@ async def test_the_agent_starts_after_the_files_are_back(db, monkeypatch, how):
 
     assert told == []
     await assert_its_files_are_there(session, pods=2)
+    # Only so can the server take back a start that fails.
+    assert (await session.row())["status"] == "created"
 
 
 @pytest.mark.asyncio
@@ -1540,3 +1541,365 @@ async def test_a_restore_that_failed_for_good_can_be_deleted_at_once(db, monkeyp
     await the_person_ends_it(session, permanent=True)
 
     assert await session.row() is None
+
+
+async def it_falls_asleep(session):
+    """Its agent puts it to sleep, as after a long time without a message: it stops
+    everything and says so, and the server saves and deletes the Pod."""
+    retirement = await session.db.begin_pinned_thread_retirement(
+        session.id, permanent=False, settle_status="suspended"
+    )
+    assert retirement["state"] == "pending", retirement
+    await deletes.authority._authorize_and_ack(
+        session.db, session.agents[-1], retirement, settle_status="suspended"
+    )
+    operations = controls.pinned_retirement_operations(main.app.state.resources)
+    await operations.cleanup_pinned_thread_retirement(
+        retirement, cleanup_agent_pod=False
+    )
+    assert await session.db.settle_pinned_thread_retirement(
+        session.id,
+        token=retirement["token"],
+        generation=retirement["generation"],
+        final_status="suspended",
+    )
+    await session.the_agent_exits()
+    assert (await session.row())["status"] == "suspended"
+    assert "pod" not in session.workspaces.objects
+
+
+@pytest.mark.asyncio
+async def test_a_session_that_slept_works_with_its_files(db, monkeypatch):
+    session = await a_session_at_work(db, monkeypatch)
+    await it_falls_asleep(session)
+    told = []
+
+    assert await prepare_with_an_agent(session, told, monkeypatch) == ["ready"]
+
+    assert told == []
+    await assert_its_files_are_there(session, pods=2)
+    # The next sleep, and then an End, save what is newer.
+    newest = FILES
+    for rests, returns in ((it_falls_asleep, ensure), (deletes.Session.end, resume)):
+        await session.an_agent_starts()
+        newest = {**newest, f"workspace/{rests.__name__}.md": "newer"}
+        session.store.files[session.store.pod_uid] = newest
+        await rests(session)
+        await returns(session)
+        assert session.store.files_in_the_pod() == newest
+
+
+@pytest.mark.asyncio
+@FAILED_STARTS
+async def test_a_session_whose_start_failed_sleeps_and_wakes(db, monkeypatch, failed):
+    session = await a_session_at_work(db, monkeypatch, failed=failed)
+    if failed[-1] == deletes.WORKSPACE_STOPPED:
+        await session.an_agent_starts()
+    await it_falls_asleep(session)
+
+    await ensure(session)
+
+    await assert_its_files_are_there(session, pods=2)
+
+
+@pytest.mark.asyncio
+async def test_a_session_that_slept_gets_its_volume_again(db, monkeypatch):
+    session = await a_session_at_work(db, monkeypatch, volume=True)
+    volume = (await recovers.session(db, session.id))[2]["backing_id"]
+    assert volume.startswith("k8s-pvc:")
+    await it_falls_asleep(session)
+
+    await ensure(session)
+
+    _, workspace, binding = await recovers.session(db, session.id)
+    assert (workspace["status"], binding["backing_id"]) == ("ready", volume)
+    assert session.store.extracts == []
+    await session.an_agent_starts()
+    await session.end()
+    await session.delete()
+    await session.assert_nothing_is_left()
+
+
+@pytest.mark.asyncio
+async def test_a_sleeping_session_ends_with_its_files(db, monkeypatch):
+    session = await a_session_at_work(db, monkeypatch)
+    await it_falls_asleep(session)
+
+    await the_person_ends_it(session, permanent=False)
+
+    assert (await session.row())["status"] == "ended"
+    await resume(session)
+    await assert_its_files_are_there(session, pods=2)
+
+
+@pytest.mark.asyncio
+async def test_a_sleeping_session_is_deleted(db, monkeypatch):
+    session = await a_session_at_work(db, monkeypatch)
+    await it_falls_asleep(session)
+
+    await the_person_ends_it(session, permanent=True)
+
+    assert await session.row() is None
+
+
+@pytest.mark.asyncio
+async def test_no_empty_workspace_wakes_in_place_of_lost_files(db, monkeypatch):
+    session = await a_session_at_work(db, monkeypatch)
+    await it_falls_asleep(session)
+    session.store.loses_everything()
+    told = []
+
+    assert await prepare_with_an_agent(session, told, monkeypatch) == []
+
+    assert GONE in told[0]
+    assert (await session.row())["status"] == "suspended"
+    await the_person_ends_it(session, permanent=True)
+    assert await session.row() is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("deleted", [False, True])
+async def test_a_sleep_that_can_not_save_keeps_the_pod(db, monkeypatch, deleted):
+    session = await a_session_at_work(db, monkeypatch)
+    session.store.capture_answers = [False]
+    with pytest.raises(RuntimeError, match="cleanup is retryable"):
+        await it_falls_asleep(session)
+    assert session.store.files_in_the_pod() == FILES
+    await its_agent_is_gone(session)
+
+    if deleted:
+        session.store.capture_answers = [False] * 5
+        await the_person_ends_it(session, permanent=True)
+        assert await session.row() is None
+        return
+    await the_sweep_goes_on(session)
+
+    assert (await session.row())["status"] == "suspended"
+    await ensure(session)
+    await assert_its_files_are_there(session, pods=2)
+
+
+WITH_A_VOLUME_TOO = pytest.mark.parametrize("volume", [False, True])
+
+
+async def its_agent_takes_messages(session, monkeypatch):
+    """The agent starts, and asks itself whether it may."""
+    await session.an_agent_starts(status=(await session.row())["status"])
+    agent = session.agents[-1]
+    with monkeypatch.context() as patch:
+        patch.setattr(persistent_app, "_session", NS(postgres_conn=session.db))
+        identity = NS(
+            thread_id=session.id,
+            session_generation=agent["generation"],
+            attach_token=agent["attach_token"],
+        )
+        patch.setattr(persistent_app, "_session_identity", identity)
+        return await persistent_app._set_pinned_control_admission(
+            agent_id=agent["agent"], open_for_admission=True
+        )
+
+
+async def a_decision_by_mail(session):
+    """Somebody clicked the link in the mail; returns the agents that it started."""
+    started = []
+
+    async def create_agent_pod(thread_id, **_):
+        started.append((await recovers.session(session.db, thread_id))[1]["status"])
+        return NS(usable=True)
+
+    before = asyncio.all_tasks()
+    await session_attention.wake_after_permission_decision(
+        session.id,
+        dependencies=NS(
+            store=session.db,
+            container_provisioner=session.workspace_provisioner,
+            workspace_suspension=session.suspension,
+            persistent_provisioner=NS(create_agent_pod=create_agent_pod),
+            persistent_thread_recycler=lambda: None,
+            emit_session_provisioning_failure=AsyncMock(),
+        ),
+    )
+    await asyncio.gather(*asyncio.all_tasks() - before)
+    return started
+
+
+async def woken(session, how, monkeypatch, told):
+    if how == "mail":
+        return await a_decision_by_mail(session)
+    return await prepare_with_an_agent(session, told, monkeypatch)
+
+
+HOW_IT_IS_WOKEN = pytest.mark.parametrize("how", ["page", "mail"])
+
+
+@pytest.mark.asyncio
+@HOW_IT_IS_WOKEN
+@WITH_A_VOLUME_TOO
+async def test_a_session_that_is_woken_takes_messages(db, monkeypatch, how, volume):
+    session = await a_session_at_work(db, monkeypatch, volume=volume)
+    await it_falls_asleep(session)
+    told = []
+
+    assert await woken(session, how, monkeypatch, told) == ["ready"]
+
+    assert ((await session.row())["status"], told) == ("created", [])
+    assert await its_agent_takes_messages(session, monkeypatch)
+    assert await db.mark_orphaned_threads_suspended() == []
+
+
+@pytest.mark.asyncio
+@HOW_IT_IS_WOKEN
+@WITH_A_VOLUME_TOO
+async def test_a_start_that_fails_after_the_wake_is_followed_by_another(
+    db, monkeypatch, how, volume
+):
+    session = await a_session_at_work(db, monkeypatch, volume=volume)
+    await it_falls_asleep(session)
+    await woken(session, how, monkeypatch, [])
+
+    await session.an_agent_starts(status=(await session.row())["status"])
+    await session.the_start_fails(deletes.WORKSPACE_STOPPED)
+    assert await db.mark_orphaned_threads_ended() == []
+    dependencies = recovers.recovery_of(db, session.workspace_provisioner)
+    dependencies.provision_or_assign.side_effect = None
+    assert await recovers.one_pass(db, dependencies) == 1
+
+    dependencies.provision_or_assign.assert_awaited_once()
+    if volume:
+        assert (await recovers.session(db, session.id))[1]["status"] == "ready"
+    else:
+        await assert_its_files_are_there(session, pods=3)
+
+
+@pytest.mark.asyncio
+@HOW_IT_IS_WOKEN
+@WITH_A_VOLUME_TOO
+async def test_a_session_sleeps_on_while_its_workspace_does_not_come(
+    db, monkeypatch, how, volume
+):
+    """An agent would find it open and nothing in it."""
+    session = await a_session_at_work(db, monkeypatch, volume=volume)
+    await it_falls_asleep(session)
+    told = []
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            session.workspace_provisioner,
+            "create_pinned_thread_workspace",
+            AsyncMock(return_value=False),
+        )
+        assert await woken(session, how, monkeypatch, told) == []
+
+    assert (await session.row())["status"] == "suspended"
+    assert told == ([RESTORE_FAILED] if how == "page" else [])
+    # The next try has the workspace.
+    assert await woken(session, how, monkeypatch, told) == ["ready"]
+    assert (await session.row())["status"] == "created"
+
+
+@pytest.mark.asyncio
+@HOW_IT_IS_WOKEN
+async def test_a_session_that_needs_no_pod_any_more_wakes(db, monkeypatch, how):
+    session = await a_session_at_work(db, monkeypatch, volume=True)
+    await it_falls_asleep(session)
+    await db.execute(
+        "UPDATE threads SET metadata=jsonb_set(metadata,'{config_override}',"
+        """'{"workspace":{"backend":"none"}}') WHERE id=$1::uuid""",
+        session.id,
+    )
+    told = []
+
+    assert len(await woken(session, how, monkeypatch, told)) == 1
+
+    assert ((await session.row())["status"], told) == ("created", [])
+
+
+@pytest.mark.asyncio
+async def test_only_the_life_that_sleeps_is_woken(db, monkeypatch):
+    session = await a_session_at_work(db, monkeypatch)
+    await it_falls_asleep(session)
+    generation = str((await session.row())["runtime_generation"])
+
+    async def wake(life):
+        await session_attention.wake_pinned_session(db, session.id, generation=life)
+        return (await session.row())["status"]
+
+    assert await wake(str(uuid4())) == "suspended"
+    begun = await db.begin_pinned_thread_retirement(session.id, permanent=False)
+    assert begun["state"] == "pending", begun
+    assert await wake(generation) == "suspended"
+    assert await db.abort_pinned_thread_retirement(
+        session.id, token=begun["token"], generation=generation
+    )
+    assert await wake(generation) == "created"
+    await the_person_ends_it(session, permanent=False)
+    assert await wake(generation) == "ended"
+
+
+@pytest.mark.asyncio
+async def test_a_session_that_waits_with_its_agent_goes_on(db, monkeypatch):
+    """No other agent comes that would open it."""
+    session = await a_session_at_work(db, monkeypatch)
+    await db.execute(
+        "UPDATE threads SET status='awaiting_user' WHERE id=$1::uuid", session.id
+    )
+    generation = str((await session.row())["runtime_generation"])
+
+    await session_attention.wake_pinned_session(db, session.id, generation=generation)
+
+    assert (await session.row())["status"] == "active"
+
+
+@pytest.mark.asyncio
+async def test_a_session_that_sleeps_is_not_put_to_sleep_again(db, monkeypatch):
+    """The database lets no second sleep over the first one end, so it must not
+    begin: neither End nor Delete would get such a Session out."""
+    session = await a_session_at_work(db, monkeypatch)
+    await it_falls_asleep(session)
+
+    again = await db.begin_pinned_thread_retirement(
+        session.id, permanent=False, settle_status="suspended"
+    )
+
+    assert again == {"state": "conflict", "reason": "already_suspended"}
+    await the_person_ends_it(session, permanent=False)
+    assert (await session.row())["status"] == "ended"
+
+
+@pytest.mark.asyncio
+@WITH_A_VOLUME_TOO
+async def test_a_session_that_an_older_version_opened_in_its_sleep_ends(
+    db, monkeypatch, volume
+):
+    """That version started an agent and left the Session asleep. The agent gave up."""
+    session = await a_session_at_work(db, monkeypatch, volume=volume)
+    await it_falls_asleep(session)
+    await ensure(session)
+    await session.an_agent_starts(status="suspended")
+    await its_agent_is_gone(session)
+    asked = []
+
+    async def end_thread_flow(thread_id, _thread, **how):
+        asked.append(how["settle_status"])
+        begun = await db.begin_pinned_thread_retirement(
+            thread_id, permanent=False, settle_status=how["settle_status"]
+        )
+        assert begun["state"] == "pending", begun
+
+    (candidate,) = await db.mark_orphaned_threads_suspended()
+    assert await stale_agent_detector.retire_orphaned_pinned_runtime(
+        candidate,
+        dependencies=NS(
+            store=db,
+            thread_retirement_operations=lambda: NS(end_thread_flow=end_thread_flow),
+        ),
+    )
+
+    assert asked == ["ended"]
+    await session.end()
+    assert (await session.row())["status"] == "ended"
+    await resume(session)
+    await ensure(session)
+    if volume:
+        assert (await recovers.session(db, session.id))[1]["status"] == "ready"
+    else:
+        await assert_its_files_are_there(session, pods=3)

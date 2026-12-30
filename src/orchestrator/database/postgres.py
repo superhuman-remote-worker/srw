@@ -2871,8 +2871,8 @@ async def _settled_pinned_workspace_predecessor_generation(
 ) -> str | None:
     """Prove one retained-PVC workspace shell belongs to a retired generation.
 
-    Soft pinned retirement deletes the exact Pod and Service but deliberately
-    keeps the PVC binding for Resume. Its terminal context retains the former
+    Soft pinned retirement (an End, or a sleep) deletes the exact Pod and Service
+    but deliberately keeps the PVC binding for Resume. Its terminal context retains the former
     stable endpoint strings while clearing the Pod UID. A successor create may
     discard those strings only when the published provision intent and the
     append-only soft-retirement outcome agree on that exact predecessor.
@@ -2903,7 +2903,7 @@ async def _settled_pinned_workspace_predecessor_generation(
            AND intent.pvc_uid = $5
            AND intent.status = 'published'
            AND intent.runtime_generation <> $6::uuid
-           AND outcome.disposition = 'ended'
+           AND outcome.disposition IN ('ended', 'suspended')
            AND outcome.permanent = false
            AND outcome.outcome = 'settled'
          ORDER BY intent.resolved_at DESC NULLS LAST, intent.created_at DESC
@@ -2955,11 +2955,11 @@ async def _pod_stopped_by_an_earlier_end(
 ) -> dict[str, Any] | None:
     """The Pod without a volume that the row still names, proven to be gone.
 
-    A soft End deletes such a Pod and leaves its name and binding on the row:
-    they say which life the saved files are from. After Resume the row names it
-    until the next Pod is planned. The published creation, the settled End of a
-    life in that Pod, the binding and the process-zero receipt have to agree on
-    one Pod UID. With ``before`` that life is an earlier one than this: of the Pod of its
+    A soft End, or a sleep, deletes such a Pod and leaves its name and binding on
+    the row: they say which life the saved files are from. After Resume the row
+    names it until the next Pod is planned. The published creation, the settled End of
+    a life in that Pod, the binding and the process-zero receipt have to agree on one
+    Pod UID. With ``before`` that life is an earlier one than this: of the Pod of its
     own life an ended Session needs more proof
     (:func:`_settled_pinned_workspace_current_generation`).
     """
@@ -2994,7 +2994,7 @@ async def _pod_stopped_by_an_earlier_end(
            AND intent.pod_uid = $4
            AND intent.pvc_name IS NULL
            AND intent.status = 'published'
-           AND outcome.disposition = 'ended'
+           AND outcome.disposition IN ('ended', 'suspended')
            AND outcome.permanent = false
            AND outcome.outcome = 'settled'
            AND EXISTS (
@@ -49130,6 +49130,10 @@ class PostgresDB:
                         "state": "conflict",
                         "reason": "retirement_disposition_changed",
                     }
+                if status == settle_status == "suspended":
+                    # enforce_thread_ended_transition() lets no second sleep over
+                    # the first one finish, nor anything else end it.
+                    return {"state": "conflict", "reason": "already_suspended"}
                 if status not in {
                     "created",
                     "active",
@@ -57347,7 +57351,8 @@ class PostgresDB:
         The retirement funnel settles these crash-orphaned runtimes back to
         ``suspended`` only after exact cleanup and atomically rotates their
         runtime generation. Automatic wake can therefore resume G2 without
-        exposing it to any delayed G1 continuation.
+        exposing it to any delayed G1 continuation. One that is ``suspended``
+        already settles as ``ended``.
         """
         async with self.acquire() as conn:
             rows = await conn.fetch(

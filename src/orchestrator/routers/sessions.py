@@ -44,6 +44,7 @@ from orchestrator.services.agent_pod_entrypoint import (
     validate_config_name,
 )
 from orchestrator.services.pinned_saved_files import files_come_before_the_agent
+from orchestrator.services.session_attention import wake_pinned_session
 from orchestrator.services.session_lifecycle import emit as lifecycle_emit
 from orchestrator.services.session_lifecycle import (
     probe_ready,
@@ -611,6 +612,10 @@ async def _do_prepare(
                         reason=endpoint_violations_detail(_ep_violations),
                     )
                     return
+
+                await wake_pinned_session(
+                    db, thread_id, generation=runtime_authority.generation
+                )
 
                 # Re-provisioning the agent (cold start / reopen): also reconcile
                 # the session workspace. ensure_workspace's drift probe recreates

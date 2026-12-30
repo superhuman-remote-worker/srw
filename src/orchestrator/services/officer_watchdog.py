@@ -135,10 +135,11 @@ async def stand_down_self_retired_officer(
     an agent image from before 2026-11-06 does on every drain and SIGTERM. Its
     first recycle (the upgrade itself) left the officer suspended behind a
     hold nothing could release, waking every two hours to an authorization
-    error (Better Resavio on main dev, 2026-08-30 to 2026-11-06). No path
-    revives a suspended pinned officer, so the post is stood down the way
-    decommission does it, his history is retained, and the owner is
-    directed to the Officers tab. Returns True when the stand-down ran.
+    error (Better Resavio on main dev, 2026-08-30 to 2026-11-06). Nothing
+    revives a suspended pinned officer by itself, only a person who opens him,
+    so the post is stood down the way decommission does it, his history is
+    retained, and the owner is directed to the Officers tab. Returns True when
+    the stand-down ran.
     """
     thread_id = str(officer_row["id"])
     if dependencies.stand_down_officer is None:

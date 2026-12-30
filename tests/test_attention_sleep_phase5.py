@@ -20,6 +20,7 @@ from orchestrator.routers import thread_permissions
 from orchestrator.routers.thread_permissions import ThreadPermissionDependencies
 from orchestrator.services import magic_link_pages, session_attention
 from orchestrator.services.session_attention import SessionAttentionDependencies
+from orchestrator.services.workspace_lifecycle import EnsureOutcome
 from orchestrator.application import transport as transport_composition
 
 
@@ -1364,9 +1365,7 @@ class TestPhase5WakeIfSuspended:
 
         svc = MagicMock()
         svc.is_enabled = True
-        self.ensure_workspace.return_value = MagicMock(
-            outcome=session_attention.EnsureOutcome.READY
-        )
+        self.ensure_workspace.return_value = MagicMock(outcome=EnsureOutcome.READY)
 
         prov = MagicMock()
         prov.create_agent_pod = AsyncMock(return_value=MagicMock(usable=True))
@@ -1393,7 +1392,7 @@ class TestPhase5WakeIfSuspended:
             expected_runtime_generation=str(thread["runtime_generation"]),
         )
         wake_sql = " ".join(db_inner._fake_conn.fetchval.await_args.args[0].split())
-        assert "status = 'active'" in wake_sql
+        assert "WHEN 'suspended' THEN 'created' ELSE 'active' END" in wake_sql
         assert "runtime_generation=$2::uuid" in wake_sql
         assert "runtime_retirement_token IS NULL" in wake_sql
         assert "control_admission_agent_id = NULL" in wake_sql

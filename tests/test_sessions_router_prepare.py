@@ -1285,6 +1285,7 @@ async def test_do_prepare_reconciles_workspace_on_cold_start(monkeypatch):
     monkeypatch.setattr(
         sessions_mod, "_provision_agent_for_thread", AsyncMock(), raising=True
     )
+    monkeypatch.setattr(sessions_mod, "wake_pinned_session", AsyncMock())
 
     async def _bound(*a, **k):
         return True
@@ -1366,6 +1367,11 @@ async def test_do_prepare_waits_for_cloud_folder_before_binding_an_agent(monkeyp
         sessions_mod, "_provision_agent_for_thread", _provision, raising=True
     )
 
+    async def _wake(*_args, **_kwargs):
+        calls.append("wake")
+
+    monkeypatch.setattr(sessions_mod, "wake_pinned_session", _wake)
+
     async def _bound(*a, **k):
         return True
 
@@ -1403,8 +1409,8 @@ async def test_do_prepare_waits_for_cloud_folder_before_binding_an_agent(monkeyp
 
     # Gate first, and OUTSIDE the advisory lock — holding it across the wait
     # would stall the fresh pod's own POST /api/agents/register, which takes
-    # that same lock.
-    assert calls == ["cloud_gate", "lock_enter", "provision"]
+    # that same lock. The agent takes no message in a Session that still sleeps.
+    assert calls == ["cloud_gate", "lock_enter", "wake", "provision"]
 
 
 @pytest.mark.asyncio

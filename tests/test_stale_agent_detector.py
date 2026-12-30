@@ -1531,7 +1531,8 @@ def _offline_candidate(**overrides):
         ("active", "ended"),
         ("created", "ended"),
         ("awaiting_user", "suspended"),
-        ("suspended", "suspended"),
+        # The database lets no second sleep over the first one finish.
+        ("suspended", "ended"),
     ],
 )
 async def test_retire_orphaned_runtime_ends_the_exact_offline_incarnation(

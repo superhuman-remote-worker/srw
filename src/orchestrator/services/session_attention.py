@@ -48,6 +48,7 @@ from orchestrator.services.container_idle_settings import (
 )
 from orchestrator.services.env_int import env_int
 from orchestrator.services.persistent_recycler import read_recycle_record
+from orchestrator.services.pinned_saved_files import files_come_before_the_agent
 from orchestrator.services.session_class_policy import require_stateless_workspace
 from orchestrator.services.session_provisioner import ensure_session_workspace
 from orchestrator.services.session_runtime_admission import (
@@ -57,7 +58,6 @@ from orchestrator.services.session_runtime_admission import (
 from orchestrator.services.session_runtime_identity import (
     thread_uses_pinned_execution,
 )
-from orchestrator.services.workspace_lifecycle import EnsureOutcome
 from shared.runtime.core.loader import canonical_config_name
 from shared.session_submission_guard import PENDING_STATES
 from shared.thread_presence import promote_expired_stateless_pauses
@@ -279,6 +279,35 @@ async def wake_stateless_after_permission_decision(
     )
 
 
+async def wake_pinned_session(store: Any, thread_id: str, *, generation: str) -> None:
+    """Open a sleeping Session with its own agent for the agent that comes next.
+
+    An agent takes no message in a ``suspended`` one. It is ``created`` then, as after a
+    Resume: only from there can a start that fails be taken back and followed by the
+    next (:func:`release_session_attach_binding`). One that waits for its person has
+    its agent still. Its workspace comes before this
+    (:func:`files_come_before_the_agent`). Only the exact life after the sleep is woken:
+    a restore that is late, across another End and Resume, cannot wake the next one."""
+    async with store.acquire() as conn:
+        await conn.fetchval(
+            "UPDATE threads "
+            "SET status = CASE status "
+            "        WHEN 'suspended' THEN 'created' ELSE 'active' "
+            "    END, "
+            "    awaiting_user_since = NULL, "
+            "    extend_count = 0, "
+            "    control_admission_agent_id = NULL "
+            "WHERE id = $1::uuid "
+            "  AND execution_lane='pinned' "
+            "  AND runtime_generation=$2::uuid "
+            "  AND runtime_retirement_token IS NULL "
+            "  AND status IN ('suspended', 'awaiting_user') "
+            "RETURNING id",
+            thread_id,
+            generation,
+        )
+
+
 async def wake_after_permission_decision(
     thread_id: str,
     *,
@@ -342,51 +371,28 @@ async def wake_after_permission_decision(
                     ),
                 )
             return
-        suspension = dependencies.workspace_suspension
-        ws_ctx = metadata.get("workspace_container") or {}
-        ws_status = ws_ctx.get("status")
-        if ws_status == "suspended" and suspension.is_enabled:
-            logger.info(
-                "magic-link wake: restoring suspended workspace for thread %s",
-                thread_id,
-            )
-            restored = await ensure_session_workspace(
+        why = await files_come_before_the_agent(
+            store,
+            dependencies.container_provisioner,
+            thread,
+            lambda: ensure_session_workspace(
                 thread_id,
                 db=store,
                 provisioner=dependencies.container_provisioner,
-                suspension=suspension,
+                suspension=dependencies.workspace_suspension,
                 expected_runtime_generation=wake_authority.generation,
-            )
-            if restored is None or restored.outcome is EnsureOutcome.FAILED:
-                logger.warning(
-                    "magic-link wake: workspace restore failed or lost authority "
-                    "for thread %s",
-                    thread_id,
-                )
-                return
-
-        # Publish wake only to the exact post-suspension generation. A G2
-        # restore delayed across another End/Resume cannot wake G3.
-        async with store.acquire() as conn:
-            woke = await conn.fetchval(
-                "UPDATE threads "
-                "SET status = 'active', "
-                "    awaiting_user_since = NULL, "
-                "    extend_count = 0, "
-                "    control_admission_agent_id = NULL "
-                "WHERE id = $1::uuid "
-                "  AND execution_lane='pinned' "
-                "  AND runtime_generation=$2::uuid "
-                "  AND runtime_retirement_token IS NULL "
-                "  AND status IN ('suspended', 'awaiting_user') "
-                "RETURNING id",
+            ),
+        )
+        if why is not None:
+            logger.warning(
+                "magic-link wake: thread %s sleeps on without its workspace: %s",
                 thread_id,
-                wake_authority.generation,
+                why,
             )
-        if woke is None and not same_thread_runtime_authority(
-            await store.get_thread(thread_id), wake_authority
-        ):
             return
+        await wake_pinned_session(
+            store, thread_id, generation=wake_authority.generation
+        )
 
         # Agent pod may also have been deleted on suspension
         # (workspace_suspension.py:502-504). Re-provision if a persistent

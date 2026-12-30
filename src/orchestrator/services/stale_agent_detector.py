@@ -142,10 +142,10 @@ async def retire_orphaned_pinned_runtime(
         return False
     if _offline_retirement_backed_off(thread_id, generation):
         return False
+    # One that sleeps already cannot be put to sleep again (its agent was started by a
+    # version that did not wake it): it ends, with its files saved.
     settle_status: Literal["ended", "suspended"] = (
-        "suspended"
-        if str(candidate.get("status") or "") in {"awaiting_user", "suspended"}
-        else "ended"
+        "suspended" if candidate.get("status") == "awaiting_user" else "ended"
     )
 
     thread = await dependencies.store.get_thread(thread_id)

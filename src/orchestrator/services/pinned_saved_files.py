@@ -25,6 +25,7 @@ from orchestrator.database.session_end_snapshot_hold import (
 from orchestrator.services.job_vm_final_save import store_is_configured
 from orchestrator.services.snapshot_service import SnapshotStoreUnreachable
 from orchestrator.services.stateless_workspace_gate import thread_metadata_object
+from orchestrator.services.workspace_lifecycle import EnsureOutcome
 
 STORAGE_IS_GONE = (
     "The storage of this Session is gone, so it can't be resumed; start a new Session"
@@ -155,8 +156,17 @@ async def files_come_before_the_agent(
     person.
 
     An agent waits two minutes for its workspace and gives up then, and an archive can
-    take longer. Called without the lock of the Session, which the ensure takes."""
-    if not pod_has_the_only_copy(thread_metadata_object(thread)):
+    take longer. A Session that sleeps gets its workspace first also if that has a
+    volume: it is open again after this (:func:`session_attention.wake_pinned_session`).
+    Called without the lock of the Session, which the ensure takes."""
+    metadata = thread_metadata_object(thread)
+    if not pod_has_the_only_copy(metadata):
+        workspace = (metadata.get("workspace_container") or {}).get("status")
+        if workspace and "suspended" in (workspace, thread.get("status")):
+            # None: it needs no Pod any more, or this is not its life any more.
+            result = await ensure()
+            if result is not None and result.outcome is EnsureOutcome.FAILED:
+                return RESTORE_FAILED
         return None
     thread_id = str(thread["id"])
     if await store.pinned_session_files(thread_id) is None:
