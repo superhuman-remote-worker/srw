@@ -676,8 +676,8 @@ class TestListThreadsSessionGate:
         db = _orchestrator_db(conn)
         await db.list_threads()
         sql = _compact(conn.fetch.call_args[0][0])
-        assert "FROM threads WHERE kind = 'session' ORDER BY created_at DESC" in sql
-        assert conn.fetch.call_args[0][1:] == ()
+        assert "WHERE kind = 'session' ORDER BY" in sql
+        assert conn.fetch.call_args[0][1:] == (51,)
 
     @pytest.mark.asyncio
     async def test_the_kind_gate_precedes_every_caller_filter(self):
@@ -690,7 +690,7 @@ class TestListThreadsSessionGate:
             "WHERE kind = 'session' AND user_id = $1 "
             "AND project_id = $2 AND status = $3" in sql
         )
-        assert conn.fetch.call_args[0][1:] == ("u1", "p1", "active")
+        assert conn.fetch.call_args[0][1:] == ("u1", "p1", "active", 51)
 
 
 class TestDeleteJobEndsLiveChildren:

@@ -496,7 +496,7 @@ def _mock_db():
     db.merge_thread_workspace_context = AsyncMock()
     db.merge_thread_metadata_config_override = AsyncMock()
     db.end_thread = AsyncMock()
-    db.list_threads = AsyncMock(return_value=[])
+    db.list_threads = AsyncMock(return_value={"threads": [], "next_cursor": None})
     db.get_thread_messages_history = AsyncMock(return_value=[])
     db.get_thread_message_count = AsyncMock(return_value=0)
     db.acquire = MagicMock()
@@ -1390,10 +1390,12 @@ class TestListThreads:
     @pytest.mark.asyncio
     async def test_returns_threads_for_user(self):
         db = _mock_db()
-        db.list_threads = AsyncMock(return_value=[{"id": "t1"}, {"id": "t2"}])
+        db.list_threads = AsyncMock(
+            return_value={"threads": [{"id": "t1"}, {"id": "t2"}], "next_cursor": None}
+        )
 
-        threads = await db.list_threads(user_id="user-1", project_id=None, status=None)
-        assert len(threads) == 2
+        page = await db.list_threads(user_id="user-1", project_id=None, status=None)
+        assert len(page["threads"]) == 2
 
     @pytest.mark.asyncio
     async def test_supports_project_id_filter(self):

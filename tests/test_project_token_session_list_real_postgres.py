@@ -177,6 +177,11 @@ async def _session(
     return str(thread_id)
 
 
+async def _listed(db, owner, **filters) -> list[dict]:
+    """The first page of the owner's sessions."""
+    return (await db.list_threads(user_id=str(owner), **filters))["threads"]
+
+
 @pytest.mark.asyncio
 async def test_the_list_agrees_with_the_rule_for_one_session(db, owner):
     ids = {
@@ -185,8 +190,7 @@ async def test_the_list_agrees_with_the_rule_for_one_session(db, owner):
     }
 
     listed = {
-        str(row["id"])
-        for row in await db.list_threads(user_id=str(owner), token_project_id=str(MINE))
+        str(row["id"]) for row in await _listed(db, owner, token_project_id=str(MINE))
     }
     by_rule = {
         name
@@ -203,7 +207,7 @@ async def test_without_such_a_token_every_session_is_listed(db, owner):
     for project, mounts, metadata, _inside in SHAPES.values():
         await _session(db, owner, project, mounts, metadata)
 
-    assert len(await db.list_threads(user_id=str(owner))) == len(SHAPES)
+    assert len(await _listed(db, owner)) == len(SHAPES)
 
 
 @pytest.mark.asyncio
@@ -212,7 +216,7 @@ async def test_newer_sessions_elsewhere_do_not_use_up_the_page(db, owner):
     for minute in range(1, 61):
         await _session(db, owner, OTHER, [], {}, minute)
 
-    rows = await db.list_threads(user_id=str(owner), token_project_id=str(MINE))
+    rows = await _listed(db, owner, token_project_id=str(MINE))
 
     assert [str(row["id"]) for row in rows] == [mine]
 
@@ -222,14 +226,10 @@ async def test_the_other_filters_still_narrow(db, owner):
     ended = await _session(db, owner, MINE, [], {}, 1, status="ended")
     await _session(db, owner, MINE, [], {}, 2)
 
-    rows = await db.list_threads(
-        user_id=str(owner), status="ended", token_project_id=str(MINE)
-    )
+    rows = await _listed(db, owner, status="ended", token_project_id=str(MINE))
     assert [str(row["id"]) for row in rows] == [ended]
     assert (
-        await db.list_threads(
-            user_id=str(owner), project_id=str(OTHER), token_project_id=str(MINE)
-        )
+        await _listed(db, owner, project_id=str(OTHER), token_project_id=str(MINE))
         == []
     )
 
