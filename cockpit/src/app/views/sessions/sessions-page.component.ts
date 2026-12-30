@@ -2,6 +2,7 @@ import {Component, computed, DestroyRef, inject, linkedSignal, OnInit, signal} f
 import {Router} from '@angular/router';
 import {HttpClient} from '@angular/common/http';
 import {TitleCasePipe} from '@angular/common';
+import {takeUntilDestroyed} from '@angular/core/rxjs-interop';
 import {TranslocoDatePipe} from '@jsverse/transloco-locale';
 import {firstValueFrom} from 'rxjs';
 import {environment} from '../../core/environment';
@@ -22,6 +23,7 @@ import {
   lostUploadsMessage,
   officerJobsQuestion,
 } from '../../core/util/cloud-uploads';
+import {newestSessionFirst, sessionDate} from '../../core/util/session-recency';
 import {workspaceCreationMessageKey, workspaceCreationMessageParams} from '../../core/util/workspace-creation';
 import {
     sessionFilesNotSaved,
@@ -51,6 +53,17 @@ import {AppIconComponent} from '../../ui/icon';
  */
 const ENDING_POLL_INITIAL_MS = 2_000;
 const ENDING_POLL_MAX_MS = 15_000;
+
+/** What "Show more" adds, the size of the shared list's page; and the most one
+ *  request may ask for. */
+const PAGE_SIZE = 50;
+const READ_LIMIT_MAX = 200;
+
+/** The pages after the shared list, and where the next one begins. */
+interface FurtherPages {
+    threads: Thread[];
+    nextCursor: string | null;
+}
 
 @Component({
     selector: 'app-sessions-page',
@@ -103,14 +116,17 @@ const ENDING_POLL_MAX_MS = 15_000;
         } @else {
           <!-- Filter tabs -->
           <app-tab-bar class="filter-tabs" [value]="statusFilter()" (valueChange)="statusFilter.set($event)">
-            <app-tab [value]="null">{{ 'sessions.filter.all' | transloco:{ count: threads().length } }}</app-tab>
-            <app-tab [value]="'active'">{{ 'sessions.filter.active' | transloco:{ count: activeCount() } }}</app-tab>
-            <app-tab [value]="'ended'">{{ 'sessions.filter.ended' | transloco:{ count: endedCount() } }}</app-tab>
+            <app-tab [value]="null">{{ 'sessions.filter.all' | transloco:{ count: countLabel(threads().length) } }}</app-tab>
+            <app-tab [value]="'active'">{{ 'sessions.filter.active' | transloco:{ count: countLabel(activeCount()) } }}</app-tab>
+            <app-tab [value]="'ended'">{{ 'sessions.filter.ended' | transloco:{ count: countLabel(endedCount()) } }}</app-tab>
           </app-tab-bar>
 
           @if (filteredThreads().length === 0) {
             <div class="filter-empty">
-              @if (statusFilter() === 'active') {
+              @if (nextCursor()) {
+                <!-- Older sessions may well match; only the shown ones do not. -->
+                <p>{{ 'sessions.emptyFilterSoFar' | transloco:{ count: threads().length } }}</p>
+              } @else if (statusFilter() === 'active') {
                 <app-icon size="inherit" class="empty-icon">check_circle</app-icon>
                 <p>{{ 'sessions.emptyFilterActive' | transloco }}</p>
               } @else if (statusFilter() === 'ended') {
@@ -161,7 +177,7 @@ const ENDING_POLL_MAX_MS = 15_000;
                   }}</span>
                 }
                 <span class="meta-item">{{ thread.total_turns || 0 }} {{ ((thread.total_turns || 0) === 1 ? 'sessions.turnsOne' : 'sessions.turnsMany') | transloco }}</span>
-                <span class="meta-item">{{ thread.last_activity | translocoDate:{dateStyle:'short', timeStyle:'short'} }}</span>
+                <span class="meta-item">{{ sessionDate(thread) | translocoDate:{dateStyle:'short', timeStyle:'short'} }}</span>
               </div>
               @if (thread.vm_creation; as creation) {
                 @if (creation.wait) { <app-vm-creation-wait [creation]="creation" /> }
@@ -229,6 +245,15 @@ const ENDING_POLL_MAX_MS = 15_000;
                   <app-icon size="sm">delete</app-icon>
                 </app-icon-button>
               </div>
+            </div>
+          }
+
+          @if (nextCursor()) {
+            <div class="show-more">
+              <app-button variant="secondary" size="sm" data-testid="sessions-show-more"
+                          [loading]="loadingMore()" (clicked)="showMore()">
+                {{ 'sessions.showMore' | transloco }}
+              </app-button>
             </div>
           }
         }
@@ -481,6 +506,12 @@ const ENDING_POLL_MAX_MS = 15_000;
       justify-self: end;
     }
 
+    .show-more {
+      display: flex;
+      justify-content: center;
+      padding: 8px 0 16px;
+    }
+
     /* Empty / loading */
     .loading, .empty-state {
       text-align: center;
@@ -540,6 +571,7 @@ export class SessionsPageComponent implements OnInit {
     readonly workspaceLifecycleReasonKey = workspaceLifecycleReasonKey;
     readonly workspaceStorageLost = workspaceStorageLost;
     readonly sessionFilesNotSaved = sessionFilesNotSaved;
+    readonly sessionDate = sessionDate;
     private readonly http = inject(HttpClient);
     private readonly router = inject(Router);
     private readonly toast = inject(AppToastService);
@@ -550,13 +582,32 @@ export class SessionsPageComponent implements OnInit {
     private readonly sessionList = inject(SessionListService);
 
     /**
-     * The shared list, as this page shows it. Linked rather than copied: the
-     * rail's session menu ends, renames and deletes sessions too and refreshes
-     * only the shared list, so a copy kept cards for sessions already gone.
-     * Still writable, for this page's optimistic edits.
+     * What "Show more" added to the shared list; null before the first click.
+     * It lives here: the rail replaces the shared list on every navigation.
+     */
+    private readonly further = signal<FurtherPages | null>(null);
+    /** How many pages "Show more" asked for. */
+    private furtherPages = 0;
+    /** Only the newest read of further pages counts. */
+    private furtherSerial = 0;
+    /** The read that a refresh of the shared list began; never rejects. */
+    private furtherRead: Promise<void> = Promise.resolve();
+    readonly loadingMore = signal(false);
+    /** Where the next page begins; null when every session is shown. */
+    readonly nextCursor = computed(() => {
+        const further = this.further();
+        return further ? further.nextCursor : this.sessionList.nextCursor();
+    });
+
+    /**
+     * The shared list, as this page shows it, and the pages after it. Linked
+     * rather than copied: the rail's session menu ends, renames and deletes
+     * sessions too and refreshes only the shared list, so a copy kept cards
+     * for sessions already gone. Still writable, for this page's optimistic
+     * edits.
      */
     threads = linkedSignal<Thread[]>(() =>
-        this.sessionList.threads()
+        this.withFurther(this.sessionList.threads())
             // The server filters children, but keep the mutation-heavy
             // session controls fail-closed against an older/cached list.
             .filter(thread => thread.kind !== 'subagent')
@@ -612,6 +663,23 @@ export class SessionsPageComponent implements OnInit {
             this.destroyed = true;
             this.cancelEndingPoll();
         });
+        this.sessionList.changes.pipe(takeUntilDestroyed()).subscribe(change => {
+            switch (change.kind) {
+                case 'refreshed':
+                    this.furtherRead = this.rereadFurther();
+                    break;
+                case 'removed':
+                    // A read under way may still have the row: drop its answer.
+                    // The re-read that follows a removal brings the pages back.
+                    this.furtherSerial++;
+                    this.patchFurther(threads => threads.filter(t => t.id !== change.id));
+                    break;
+                case 'renamed':
+                    this.patchFurther(threads =>
+                        threads.map(t => (t.id === change.id ? {...t, title: change.title} : t)));
+                    break;
+            }
+        });
     }
 
     ngOnInit(): void {
@@ -635,9 +703,99 @@ export class SessionsPageComponent implements OnInit {
         // way (a failed fetch leaves sessionList.threads() as whatever it
         // already had, so the steps below are safe on either outcome).
         await this.sessionList.refresh();
+        // The further pages too: a card on one of them is not settled only
+        // because its old copy does not say `ending` yet.
+        await this.furtherRead;
+        this.followEndingCards();
+    }
+
+    private followEndingCards(): void {
         if (this.destroyed) return;
         this.dropSettledDeleteRetries();
         this.syncEndingPoll();
+    }
+
+    /** A tab's count: "50+" while there are sessions this page has not read. */
+    countLabel(count: number): string {
+        return this.nextCursor() ? `${count}+` : `${count}`;
+    }
+
+    /**
+     * The shared list and the further pages as one, each session once. The
+     * shared list's row wins: it is read again on every navigation. Sorted,
+     * because an admin's page holds two lists (their own sessions and everyone
+     * else's), so the next page of one can be newer than the end of the other.
+     */
+    private withFurther(first: Thread[]): Thread[] {
+        const further = this.further()?.threads ?? [];
+        if (further.length === 0) return first;
+        const byId = new Map([...further, ...first].map(t => [t.id, t]));
+        return [...byId.values()].sort(newestSessionFirst);
+    }
+
+    /** "Show more": the next page, below the ones shown. */
+    async showMore(): Promise<void> {
+        if (this.loadingMore() || !this.nextCursor()) return;
+        this.loadingMore.set(true);
+        this.furtherPages++;
+        try {
+            await this.readFurther({threads: this.further()?.threads ?? [], nextCursor: this.nextCursor()}, 1);
+            this.followEndingCards();
+        } catch (e) {
+            this.furtherPages--;
+            if ((e as {status?: number})?.status === 400) {
+                // The place is one in another list: an admin turned "All data"
+                // on or off since this one was read. Begin again.
+                this.furtherPages = 0;
+                this.further.set(null);
+                await this.loadThreads();
+            } else {
+                this.toast.danger(this.errors.translate(e, 'errors.sessions.loadMoreFailed'));
+            }
+        }
+        this.loadingMore.set(false);
+    }
+
+    /**
+     * Read as many further pages again as are shown, from the end of the new
+     * shared list. Without it a session deleted here or in the rail would stay
+     * as an old card, a card would stay `ending`, and a session that a newer
+     * one pushed off the shared list would be on neither. A failed read leaves
+     * the cards as they are, like a failed refresh of the shared list.
+     */
+    private async rereadFurther(): Promise<void> {
+        if (this.furtherPages === 0) return;
+        try {
+            await this.readFurther({threads: [], nextCursor: this.sessionList.nextCursor()}, this.furtherPages);
+        } catch {
+            return;
+        }
+        this.followEndingCards();
+    }
+
+    /** Add `pages` pages to `from`. A newer read replaces this one: it reads
+     *  every page asked for by then, so nothing is lost with this answer. */
+    private async readFurther(from: FurtherPages, pages: number): Promise<void> {
+        const serial = ++this.furtherSerial;
+        let {threads, nextCursor} = from;
+        for (let left = pages * PAGE_SIZE; left > 0 && nextCursor; left -= READ_LIMIT_MAX) {
+            let page: FurtherPages;
+            try {
+                page = await firstValueFrom(
+                    this.sessionList.readAfter(nextCursor, Math.min(left, READ_LIMIT_MAX)));
+            } catch (e) {
+                if (serial !== this.furtherSerial) return;
+                throw e;
+            }
+            if (serial !== this.furtherSerial) return;
+            threads = [...threads, ...page.threads];
+            nextCursor = page.nextCursor;
+        }
+        this.further.set({threads, nextCursor});
+    }
+
+    private patchFurther(change: (threads: Thread[]) => Thread[]): void {
+        this.further.update(further => further && {...further, threads: change(further.threads)});
     }
 
     /**
