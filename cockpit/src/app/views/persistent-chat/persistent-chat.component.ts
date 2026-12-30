@@ -118,6 +118,7 @@ import {AttachmentThumbComponent, canThumbnail} from './attachment-thumb.compone
 import {SessionFollowupsComponent} from './session-followups.component';
 import {SessionHelpComponent, type SlashCommand} from './session-help.component';
 import {atRecallBoundary, RecalledPrompt, recallPrompts} from './prompt-recall';
+import {MessageJump} from './message-jump';
 import {FollowUpAction, resolveFollowUp, SessionSubmission} from '../../core/models/session-submission.model';
 import {SettingsService} from '../../core/services/settings.service';
 import {ModelService} from '../../core/services/model.service';
@@ -1789,6 +1790,7 @@ export function draftDefaultsRetryShown(isDraftSession: boolean, defaultsError: 
               @let stalled = queued && chat.outboxStalled();
               <div class="message message-user"
                    data-testid="chat-message-user"
+                   [attr.data-turn-id]="turn.id"
                    [class.historical]="turn.historical"
                    [class.queued]="queued"
                    [class.stalled]="stalled"
@@ -1919,6 +1921,7 @@ export function draftDefaultsRetryShown(isDraftSession: boolean, defaultsError: 
               @let streaming = turn.status === 'streaming';
               <div class="message message-assistant turn-bubble"
                    data-testid="chat-message-assistant"
+                   [attr.data-turn-id]="turn.id"
                    [class.historical]="turn.historical"
                    [class.streaming]="streaming"
                    [class.collapsed]="isCollapsed"
@@ -2043,7 +2046,8 @@ export function draftDefaultsRetryShown(isDraftSession: boolean, defaultsError: 
                             <ng-container [ngTemplateOutlet]="thoughtCard" [ngTemplateOutletContext]="{ $implicit: group.event, turn: turn }"></ng-container>
                           }
                           @case ('text') {
-                            <div class="event-text" [class.streaming-block]="group.event.status === 'streaming'">
+                            <div class="event-text" [attr.data-event-id]="group.event.id"
+                                 [class.streaming-block]="group.event.status === 'streaming'">
                               <markdown appCitationRef appKatex appWorkspaceFileLink
                                         [data]="holdBackPartialHandle(group.event.content, group.event.status === 'streaming')"
                                         [citationScope]="citationScopeFor(turn)"
@@ -2052,7 +2056,8 @@ export function draftDefaultsRetryShown(isDraftSession: boolean, defaultsError: 
                             </div>
                           }
                           @case ('correction') {
-                            <div class="turn-correction" data-testid="chat-correction">
+                            <div class="turn-correction" data-testid="chat-correction"
+                                 [attr.data-event-id]="group.event.id">
                               <strong>{{ 'chat.followUp.included' | transloco }}</strong>
                               <span>{{ group.event.content }}</span>
                             </div>
@@ -2529,12 +2534,13 @@ export function draftDefaultsRetryShown(isDraftSession: boolean, defaultsError: 
         </div><!-- /.messages-inner -->
 
         <!-- Jump-to-latest pill: appears when the user has scrolled up while
-             new messages arrive. Sticky-positioned so it floats over the stream
+             new messages arrive, or came to an older message through a link.
+             Sticky-positioned so it floats over the stream
              without needing a wrapper element. -->
         @if (showJumpToLatest()) {
           <button class="jump-latest" type="button" (click)="jumpToLatest()">
             <app-icon size="sm">arrow_downward</app-icon>
-            <span>{{ 'chat.jumpToLatest' | transloco: { count: newMessageCount() } }}</span>
+            <span>{{ (newMessageCount() ? 'chat.jumpToLatest' : 'chat.jumpToLatestPlain') | transloco: { count: newMessageCount() } }}</span>
           </button>
         }
       </div>
@@ -3748,6 +3754,17 @@ export class PersistentChatComponent implements OnInit, AfterViewChecked, OnDest
     private lastSeenMessageCount = 0;
     /** Suppresses the scroll handler while restoring position after prepending older turns. */
     private isRestoringScroll = false;
+    /** Opens the session at the message a search result names. */
+    private readonly jump = new MessageJump({
+        scroller: () => this.messagesContainer.nativeElement,
+        stopFollowing: () => this.autoScroll = false,
+        reveal: (turn) => this.revealTurn(turn),
+        placed: () => {
+            this.cameToMessage.set(true);
+            this.noteDistance();
+        },
+        toLatest: () => this.jumpToLatest(),
+    });
 
     constructor() {
         if (!this.models.loaded() && !this.models.loading()) this.models.load();
@@ -3774,6 +3791,18 @@ export class PersistentChatComponent implements OnInit, AfterViewChecked, OnDest
             this.chat.conversationRevision();
             this.recall.set(null);
             this.savingEdit.set(false);
+        });
+
+        // Another session opens at its end. The scroll handler alone would not
+        // see to that: a session that fits on the screen never scrolls, so a
+        // message shown there would leave the next session at its top.
+        effect(() => {
+            this.chat.threadId();
+            if (this.jump.holds) return;
+            this.autoScroll = true;
+            this.scrolledAway.set(false);
+            this.cameToMessage.set(false);
+            this.revealedTurnId.set(null);
         });
 
         // Restore a persisted composer draft when a thread loads (e.g. after an
@@ -3881,6 +3910,9 @@ export class PersistentChatComponent implements OnInit, AfterViewChecked, OnDest
                 // current one paints 160px stale. That IS the historic
                 // up-then-down jump, and it's what the deleted setTimeout(0)
                 // hooks were doing.
+                if (this.jump.holds) return this.jump.place();
+                // The end can move away under a reader who does not scroll.
+                if (!this.autoScroll && this.cameToMessage()) this.noteDistance();
                 if (!shouldPin(this.autoScroll, this.isRestoringScroll)) return;
                 container.scrollTop = pinTarget(container.scrollHeight, container.clientHeight);
             });
@@ -4107,8 +4139,10 @@ export class PersistentChatComponent implements OnInit, AfterViewChecked, OnDest
 
     readonly scrolledAway = signal(false);
     readonly newMessageCount = signal(0);
+    /** A link led to a message, and the reader has not been at the end since. */
+    readonly cameToMessage = signal(false);
     readonly showJumpToLatest = computed(
-        () => this.scrolledAway() && this.newMessageCount() > 0,
+        () => this.scrolledAway() && (this.newMessageCount() > 0 || this.cameToMessage()),
     );
 
     // Let the template pipe update when a newly selected language finishes loading.
@@ -4233,8 +4267,11 @@ export class PersistentChatComponent implements OnInit, AfterViewChecked, OnDest
         // `scrollHeight` read forces layout, then the next line restores the height),
         // so .messages ends the task at the size RO last reported. RO fires on
         // observed *change*; it never sees a transient. Only re-pin when the user was
-        // already following the bottom.
-        if (shouldPin(this.autoScroll, this.isRestoringScroll)) {
+        // already following the bottom. A message that is being held needs the
+        // same: the clamp moves it too.
+        if (this.jump.holds) {
+            this.jump.place();
+        } else if (shouldPin(this.autoScroll, this.isRestoringScroll)) {
             this.scrollToBottom();
         }
     }
@@ -4287,6 +4324,7 @@ export class PersistentChatComponent implements OnInit, AfterViewChecked, OnDest
         const revision = this.chat.conversationRevision();
         const draftRevision = this.composerDraftRevision;
         this.clearSentPrompt(draftSlot);
+        this.jump.release();
         this.autoScroll = true;
         // Fire-and-forget. On a hard send failure the service rolls back the
         // optimistic bubble; restore the draft so the user can retry (unless
@@ -4730,6 +4768,7 @@ export class PersistentChatComponent implements OnInit, AfterViewChecked, OnDest
         if (!el) return;
         // Ignore the programmatic scroll we trigger while restoring position.
         if (this.isRestoringScroll) return;
+        if (this.jump.ownsScroll()) return;
         // Near the top → widen the window toward older history (scroll-preserving).
         if (el.scrollTop < 120 && this.chat.hasOlderTurns()) {
             this.loadOlderHistory();
@@ -4740,11 +4779,19 @@ export class PersistentChatComponent implements OnInit, AfterViewChecked, OnDest
         this.scrolledAway.set(!nearBottom);
         if (nearBottom) {
             this.newMessageCount.set(0);
+            this.cameToMessage.set(false);
             this.chat.resetWindow(); // re-bound the DOM once back at the bottom
         }
     }
 
+    private noteDistance(): void {
+        const {scrollTop, scrollHeight, clientHeight} = this.messagesContainer.nativeElement;
+        this.scrolledAway.set(!isNearBottom(scrollTop, scrollHeight, clientHeight));
+    }
+
     jumpToLatest(): void {
+        this.jump.release();
+        this.cameToMessage.set(false);
         this.autoScroll = true;
         this.scrolledAway.set(false);
         this.newMessageCount.set(0);
@@ -5464,11 +5511,19 @@ export class PersistentChatComponent implements OnInit, AfterViewChecked, OnDest
         return countEvents(turn);
     }
 
+    /** The turn a link led to: its quiet wake is drawn in full. */
+    private readonly revealedTurnId = signal<string | null>(null);
+
+    private revealTurn(turn: Turn): void {
+        this.revealedTurnId.set(turn.id);
+        if (isAssistantTurn(turn) && this.isTurnCollapsed(turn)) this.toggleTurnCollapse(turn);
+    }
+
     /** Officer lens (§3.2): fold quiet wake cycles on officer threads unless the user asked for everything. */
     readonly turnViews = computed<TurnView[]>(() => {
         const turns = this.chat.visibleTurns();
         if (this.chat.isOfficerThread() && this.chatPrefs.officerLensFolded()) {
-            return foldWakeCycles(turns);
+            return foldWakeCycles(turns, this.revealedTurnId());
         }
         return turns.map((turn) => ({kind: 'turn' as const, id: turn.id, turn}));
     });

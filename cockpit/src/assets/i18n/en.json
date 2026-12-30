@@ -3135,6 +3135,8 @@
       "reconnect": "Reconnect"
     },
     "jumpToLatest": "Jump to latest · {{count}} new",
+    "jumpToLatestPlain": "Jump to latest",
+    "messageGone": "This message is no longer in the session",
     "header": {
       "settings": "Settings",
       "settingsTooltip": "Session settings",

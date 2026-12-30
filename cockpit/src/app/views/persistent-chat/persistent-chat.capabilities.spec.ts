@@ -1920,6 +1920,49 @@ describe('the header and the input', () => {
   });
 });
 
+describe('opened at a message', () => {
+  beforeAll(async () => {
+    HTMLElement.prototype.scrollTo = vi.fn();
+    await ɵresolveComponentResources(() => Promise.resolve(''));
+  });
+
+  it('offers the way to the end without a new message, and forgets it in the next session', async () => {
+    const chat = sessionState();
+    const fixture = await mountChat(chat, {
+      getMyCapabilities: () => of(null), getThreadIdeStatus: () => of(null),
+      getSshHostKeys: () => of({hostname: 'ssh.example.test', host_keys: []}),
+    }, false);
+    try {
+      const component = fixture.componentInstance;
+      const following = () => (component as unknown as {autoScroll: boolean}).autoScroll;
+      const pill = () => (fixture.nativeElement as HTMLElement).querySelector('.jump-latest');
+      const arrive = () => {
+        (component as unknown as {autoScroll: boolean}).autoScroll = false;
+        component.cameToMessage.set(true);
+        component.scrolledAway.set(true);
+        fixture.detectChanges();
+      };
+      expect(pill()).toBeNull();
+      arrive();
+      expect(component.newMessageCount()).toBe(0);
+      expect(pill()?.textContent).toContain('chat.jumpToLatestPlain');
+      component.jumpToLatest();
+      fixture.detectChanges();
+      expect(pill()).toBeNull();
+      expect(following()).toBe(true);
+
+      arrive();
+      chat.threadId.set('next-thread');
+      fixture.detectChanges();
+      expect(pill()).toBeNull();
+      expect(following(), 'the next session opens at its end').toBe(true);
+    } finally {
+      fixture.destroy();
+      TestBed.resetTestingModule();
+    }
+  });
+});
+
 describe('running session follow-ups', () => {
   beforeAll(async () => {
     HTMLElement.prototype.scrollTo = vi.fn();
