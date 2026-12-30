@@ -618,6 +618,7 @@ GET    /api/session-runtime/peers                                               
 POST   /api/session-runtime/peers/messages                                              pat=refused         internal:require_internal_service
 GET    /api/session-runtime/personal-memory                                             pat=refused         internal:require_internal_service
 POST   /api/session-runtime/personal-memory/edits                                       pat=refused         internal:require_internal_service
+POST   /api/sessions/search                                                             pat=chat:read       gated:require_approved_user
 GET    /api/sessions/{thread_id}/connection                                             pat=chat:write      gated:require_approved_user
 POST   /api/sessions/{thread_id}/prepare                                                pat=chat:write      gated:require_approved_user
 GET    /api/settings/preferences                                                        pat=jobs:read       gated:require_approved_user

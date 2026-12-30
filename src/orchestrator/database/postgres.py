@@ -168,6 +168,7 @@ from orchestrator.database.repositories.past_sessions import (
     PastSessionsRepository,
 )
 from orchestrator.database.repositories.memory_review import MemoryReviewRepository
+from orchestrator.database.repositories.session_search import SessionSearchRepository
 from orchestrator.database.repositories import legion as legion_store
 from orchestrator.database.repositories import officers as officers_store
 from orchestrator.database.repositories import (
@@ -4474,6 +4475,7 @@ class PostgresDB:
         self._personal_memory = PersonalMemoryRepository(lambda: self.acquire())
         self._agent_memories = AgentMemoryRepository(lambda: self.acquire())
         self._past_sessions = PastSessionsRepository(lambda: self.acquire())
+        self._session_search = SessionSearchRepository(lambda: self.acquire())
         self._memory_review = MemoryReviewRepository(lambda: self.acquire())
         self._account_retirement = AccountRetirementRepository(lambda: self.acquire())
         self._queries: Dict[str, str] = {}  # Cache for loaded queries
@@ -67753,6 +67755,13 @@ class PostgresDB:
         self, scope: PastSessionScope, session_id: str, seqs: list[int]
     ) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
         return await self._past_sessions.past_session_messages(scope, session_id, seqs)
+
+    # -- Session search (features/session_search.md §5.2) --
+
+    async def search_sessions(
+        self, user_id: str, words: Sequence[str], **options: Any
+    ) -> list[dict[str, Any]]:
+        return await self._session_search.search_sessions(user_id, words, **options)
 
     # -- The legion read (features/legion_view_on_the_new_chat_landing.md) --
     # Every get_legion_* read takes the connection legion_snapshot() yields:
