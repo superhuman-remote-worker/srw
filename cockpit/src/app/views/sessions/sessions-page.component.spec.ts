@@ -1207,6 +1207,31 @@ describe('SessionsPageComponent (rendered): a fenced permanent delete', () => {
         expect(creating.textContent).not.toContain('jobs.lifecycle.state.waking');
     });
 
+    it('says that the files of an ending session are not saved, and lets it be deleted', async () => {
+        const ending = {status: 'active', execution_lane: 'pinned', runtime_retirement_pending: true} as const;
+        serveThreadLists(mocks.mockHttp, [
+            makeThread({...ending, id: 't-unsaved',
+                container_lifecycle: containerView({state: 'unsaved', reason_code: 'session_files_not_saved'})}),
+            makeThread({...ending, id: 't-ending', container_lifecycle: null}),
+        ]);
+        const fixture = TestBed.createComponent(SessionsPageComponent);
+        fixture.detectChanges();
+        await settle(fixture);
+        const host = fixture.nativeElement as HTMLElement;
+        const mayDelete = (id: string) =>
+            !card(host, id).querySelector<HTMLButtonElement>('[aria-label="sessions.tooltip.delete"]')!.disabled;
+
+        const line = card(host, 't-unsaved').querySelector('[data-testid="session-container-lifecycle"]')!;
+        expect(line).not.toBeNull();
+        expect(line.textContent).toContain('jobs.lifecycle.state.unsaved');
+        expect(line.textContent).toContain('jobs.lifecycle.reason.sessionFilesNotSaved');
+        expect(line.classList.contains('attention')).toBe(true);
+        expect(mayDelete('t-unsaved')).toBe(true);
+
+        expect(card(host, 't-ending').querySelector('[data-testid="session-container-lifecycle"]')).toBeNull();
+        expect(mayDelete('t-ending')).toBe(false);
+    });
+
     it('shows the reworded readiness deadline copy on a Session', async () => {
         serveThreadLists(mocks.mockHttp, [makeThread({
             id: 't-deadline', status: 'created',

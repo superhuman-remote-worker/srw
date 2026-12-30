@@ -52,6 +52,10 @@ class SavedFilesLost(RuntimeError):
         super().__init__(detail if isinstance(detail, str) else detail["message"])
 
 
+class FilesNotSaved(RuntimeError):
+    """The Pod of an ending Session stays: it has the only copy of the files."""
+
+
 async def saved_files(
     store: Any, snapshots: Any, thread_id: str, *, read_it: bool = True
 ) -> dict[str, Any] | None:

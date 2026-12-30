@@ -81,6 +81,7 @@ __all__ = [
     "held_as",
     "held_end",
     "hold_the_end_at_its_pod",
+    "pod_files_not_saved",
     "how_it_may_stop",
     "its_disk_is_in_the_way",
     "its_disk_still_goes",
@@ -109,6 +110,7 @@ DISK_GOES_KEY = "disk_goes"
 SILENT_GAP_S = STOP_WITHOUT_GUEST_SETTLE_S / 2
 
 _NOT_SAVED = "not_saved"
+_POD_NOT_SAVED = "pod_not_saved"
 _SILENT = "silent"
 #: Without a store: silent since a short time, or until a person ends the Session.
 _NO_ANSWER = "no_answer"
@@ -120,7 +122,8 @@ _SAVED = "saved"
 
 
 class SessionVMSaveDue(RuntimeError):
-    """The VM of an ending Session stays for now. The text is for the person."""
+    """The VM, or the Pod, of an ending Session stays for now. The text is for the
+    person."""
 
 
 #: The outcome of a release after which the End waits for the disk.
@@ -340,9 +343,23 @@ def vm_files_not_saved(thread: Mapping[str, Any] | None) -> str | None:
     return None
 
 
-async def hold_the_end_at_its_pod(store: Any, thread_id: str, token: str) -> None:
-    """The Pod could not go yet, most likely because its files are not saved."""
-    await _note(store, thread_id, token, HELD_END_KEY, {})
+async def hold_the_end_at_its_pod(
+    store: Any, thread_id: str, token: str, *, not_saved: bool
+) -> None:
+    """The Pod could not go yet. Raises :class:`SessionVMSaveDue` when that is because
+    its files are not saved."""
+    why = {"why": _POD_NOT_SAVED} if not_saved else {}
+    await _note(store, thread_id, token, HELD_END_KEY, why)
+    if not_saved:
+        raise SessionVMSaveDue(_message(thread_id, _POD_NOT_SAVED))
+
+
+def pod_files_not_saved(thread: Mapping[str, Any] | None) -> bool:
+    """Whether its End, or its sleep, waits until the files in its Pod are saved."""
+    held = _held(thread)
+    return held.get("why") == _POD_NOT_SAVED and not files_were_given_up(
+        thread, held["retirement"]
+    )
 
 
 def held_end(thread: Mapping[str, Any] | None) -> str | None:
@@ -372,6 +389,11 @@ def why_it_is_held(thread: Mapping[str, Any] | None) -> str | None:
 def _message(thread_id: str, why: str) -> str:
     if why == _NOT_ITS_DISK:
         return VM_TAKES_DISK_ALONG_MESSAGE
+    if why == _POD_NOT_SAVED:
+        return (
+            "The session is still ending: the files in its workspace are not saved yet. "
+            "The server tries it again. To give the files up, delete the session."
+        )
     name = f"agent-vm-{thread_id}"
     if why == _DISK_UNKNOWN:
         return (

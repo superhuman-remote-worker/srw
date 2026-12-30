@@ -2721,7 +2721,8 @@ export interface WorkspaceUpgradeView {
 
 /** Workspace compute state beside the human wait or Job/session status. */
 export interface WorkspaceLifecycleView {
-  /** `unsaved`: the job is finished, but its files could not be saved, so its workspace is kept. */
+  /** `unsaved`: the job is finished, or the session ends, but its files could not be saved, so its
+   *  workspace is kept. */
   state: 'warm' | 'releasing' | 'release_held' | 'suspended' | 'waking' | 'wake_held' | 'ready' | 'unsupported' | 'unsaved';
   /** When the state began; null when it is not known. */
   since?: string | null;

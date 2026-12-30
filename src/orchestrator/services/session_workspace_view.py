@@ -45,6 +45,10 @@ REASON_RELEASE_FAILED = "release_failed"
 #: The same, when its last failure was the snapshot store's.
 REASON_STORE_UNREACHABLE = "store_unreachable"
 
+#: An End, or a sleep, of a Session with its own agent and no volume waits: the
+#: Pod has the only copy of the files, and the snapshot store has not got them.
+REASON_FILES_NOT_SAVED = "session_files_not_saved"
+
 #: The release's record of its failures past its point of no return
 #: (``PostgresDB.count_stateless_thread_idle_release_failure``).
 _IDLE_RELEASE_KEY = "idle_release"
@@ -184,6 +188,12 @@ def session_container_lifecycle(thread: Mapping[str, Any]) -> dict[str, Any] | N
         if asleep:
             return _view("waking", reason_code=wake_volume_reason(workspace))
     return None
+
+
+def files_not_saved_view() -> dict[str, Any]:
+    """The state of a Session whose End waits for the save of its Pod
+    (``session_vm_final_save.pod_files_not_saved``)."""
+    return _view("unsaved", reason_code=REASON_FILES_NOT_SAVED)
 
 
 def _held_release(record: Any) -> dict[str, Any] | None:
@@ -327,11 +337,13 @@ def _view(
 
 __all__ = [
     "REASON_CLUSTER_REFUSED",
+    "REASON_FILES_NOT_SAVED",
     "REASON_RELEASE_FAILED",
     "REASON_START_TIMED_OUT",
     "REASON_STORE_UNREACHABLE",
     "REASON_VOLUME_MISSING",
     "REASON_VOLUME_REPLACED",
+    "files_not_saved_view",
     "projected_idle_release",
     "session_container_lifecycle",
 ]

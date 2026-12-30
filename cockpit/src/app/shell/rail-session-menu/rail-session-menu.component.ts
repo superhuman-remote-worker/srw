@@ -27,7 +27,7 @@ import {
 import {PersistentChatService} from '../../core/services/persistent-chat.service';
 import {classifyResumeError} from '../../core/services/resume-error';
 import {SessionListService} from '../../core/services/session-list.service';
-import {vmCheckFailedMessage, waitingMessageQuestionKey} from '../../core/util/vm-lifecycle';
+import {sessionFilesNotSaved, vmCheckFailedMessage, waitingMessageQuestionKey} from '../../core/util/vm-lifecycle';
 import {
   type CloudUploads,
   cloudUploadsFrom,
@@ -66,8 +66,8 @@ export function sessionMenuActions(thread: Thread): SessionMenuActions {
     return {end: thread.retirement_permanent !== true, resume: false, delete: true};
   }
   if (thread.status === 'ending' || pending) {
-    // A pinned retirement settles by itself.
-    return NO_ACTIONS;
+    // A pinned retirement settles by itself, unless its files cannot be saved.
+    return {...NO_ACTIONS, delete: sessionFilesNotSaved(thread.container_lifecycle)};
   }
   const ended = thread.status === 'ended';
   return {end: !ended, resume: ended, delete: true};

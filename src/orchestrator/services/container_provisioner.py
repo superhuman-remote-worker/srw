@@ -160,7 +160,11 @@ from orchestrator.services.job_final_save import (
     volume_waited_too_long,
 )
 from orchestrator.services.job_vm_final_save import store_is_configured
-from orchestrator.services.pinned_saved_files import SavedFilesLost, saved_files
+from orchestrator.services.pinned_saved_files import (
+    FilesNotSaved,
+    SavedFilesLost,
+    saved_files,
+)
 from orchestrator.services.job_workspace_quiesce import quiesce_job_workspace
 from orchestrator.services.job_workspace_restore_record import (
     VOLUME_REPLACED_MESSAGE,
@@ -14398,7 +14402,8 @@ class ContainerProvisioner:
             pinned_retirement: Exact Begin context and G/T for the pinned End
                 flow, which holds the thread advisory lock through settlement.
                 Uses pinned process-zero cleanup. The snapshot is best-effort,
-                except for a soft End of a Pod without a volume.
+                except for a soft End of a Pod without a volume: that raises
+                ``FilesNotSaved`` and keeps the Pod.
             keep_unsaved: With a captured identity of a live Pod, asked with
                 the reason when the snapshot this release was to take does not
                 exist in the end. True keeps the workspace: nothing is
@@ -14699,7 +14704,7 @@ class ContainerProvisioner:
                             retirement_started_at=authority["started_at"],
                         )
                     ):
-                        return False
+                        raise FilesNotSaved(owner.id)
                 elif (
                     capture_snapshot
                     and self._snapshot_service

@@ -23,7 +23,13 @@ import {
   officerJobsQuestion,
 } from '../../core/util/cloud-uploads';
 import {workspaceCreationMessageKey, workspaceCreationMessageParams} from '../../core/util/workspace-creation';
-import {vmCheckFailedMessage, waitingMessageQuestionKey, workspaceLifecycleReasonKey, workspaceStorageLost} from '../../core/util/vm-lifecycle';
+import {
+    sessionFilesNotSaved,
+    vmCheckFailedMessage,
+    waitingMessageQuestionKey,
+    workspaceLifecycleReasonKey,
+    workspaceStorageLost,
+} from '../../core/util/vm-lifecycle';
 import {SidebarToggleComponent} from '../../shell/sidebar-toggle/sidebar-toggle.component';
 import {TranslocoPipe, TranslocoService} from '@jsverse/transloco';
 import {AppBadgeComponent} from '../../ui/badge';
@@ -170,11 +176,12 @@ const ENDING_POLL_MAX_MS = 15_000;
                   {{ workspaceCreationMessageKey(creation) | transloco: workspaceCreationMessageParams(creation) }}
                 </div>
               } @else if (thread.container_lifecycle; as lifecycle) {
-                <!-- Asleep is the tag above; a wake or a held release is a line.
-                     Without its storage nothing starts: the reason alone. -->
-                @if (lifecycle.state === 'waking' || lifecycle.state === 'release_held') {
+                <!-- Asleep is the tag above; a wake, a held release or files that
+                     are not saved are a line. Without its storage nothing starts:
+                     the reason alone. -->
+                @if (['waking', 'release_held', 'unsaved'].includes(lifecycle.state)) {
                   <div class="session-workspace-creation" data-testid="session-container-lifecycle" role="status"
-                       [class.attention]="lifecycle.state === 'release_held' || workspaceStorageLost(lifecycle)">
+                       [class.attention]="lifecycle.state !== 'waking' || workspaceStorageLost(lifecycle)">
                     @if (!workspaceStorageLost(lifecycle)) {
                       {{ ('jobs.lifecycle.state.' + lifecycle.state) | transloco }}
                       @if (lifecycle.reason_code) { · }
@@ -216,7 +223,7 @@ const ENDING_POLL_MAX_MS = 15_000;
                   variant="danger"
                   [ariaLabel]="(isDeleteRetry(thread) ? 'sessions.tooltip.retryDelete' : 'sessions.tooltip.delete') | transloco"
                   [tooltip]="(isDeleteRetry(thread) ? 'sessions.tooltip.retryDelete' : 'sessions.tooltip.delete') | transloco"
-                  [disabled]="thread.status === 'ending' && !isDeleteRetry(thread)"
+                  [disabled]="thread.status === 'ending' && !isDeleteRetry(thread) && !sessionFilesNotSaved(thread.container_lifecycle)"
                   (clicked)="deleteSession(thread)"
                 >
                   <app-icon size="sm">delete</app-icon>
@@ -532,6 +539,7 @@ export class SessionsPageComponent implements OnInit {
     readonly workspaceCreationMessageParams = workspaceCreationMessageParams;
     readonly workspaceLifecycleReasonKey = workspaceLifecycleReasonKey;
     readonly workspaceStorageLost = workspaceStorageLost;
+    readonly sessionFilesNotSaved = sessionFilesNotSaved;
     private readonly http = inject(HttpClient);
     private readonly router = inject(Router);
     private readonly toast = inject(AppToastService);

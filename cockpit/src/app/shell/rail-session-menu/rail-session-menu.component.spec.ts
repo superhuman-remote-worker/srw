@@ -102,6 +102,16 @@ describe('sessionMenuActions', () => {
     });
   });
 
+  it('offers Delete while the End of a pinned session waits for its files', () => {
+    const t = thread({
+      status: 'ending',
+      execution_lane: 'pinned',
+      runtime_retirement_pending: true,
+      container_lifecycle: {state: 'unsaved', reason_code: 'session_files_not_saved'},
+    });
+    expect(sessionMenuActions(t)).toEqual({end: false, resume: false, delete: true});
+  });
+
   it('offers End again as the retry of a fenced stateless End', () => {
     const t = thread({status: 'ending', execution_lane: 'stateless', runtime_retirement_pending: true});
     expect(sessionMenuActions(t)).toEqual({end: true, resume: false, delete: true});

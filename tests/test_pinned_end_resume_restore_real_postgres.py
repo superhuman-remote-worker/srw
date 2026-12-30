@@ -38,8 +38,13 @@ from orchestrator.services.pinned_saved_files import RESTORE_FAILED
 from orchestrator.services.session_attach_binding import release_session_attach_binding
 from orchestrator.services.session_provisioner import ensure_session_workspace
 from orchestrator.services.session_runtime_admission import thread_runtime_authority
-from orchestrator.services.session_vm_final_save import VM_END_KEY
+from orchestrator.services.session_vm_final_save import (
+    VM_END_KEY,
+    SessionVMSaveDue,
+    give_the_files_up,
+)
 from orchestrator.services.snapshot_service import SnapshotStoreUnreachable
+from orchestrator.services.thread_projection import redact_thread_metadata
 from orchestrator.services.thread_resume import ThreadResumeDependencies, resume_thread
 from orchestrator.services.workspace_lifecycle import WorkspaceOwner
 from orchestrator.services.workspace_suspension import (
@@ -736,7 +741,7 @@ UNSAVED = {
 async def an_end_that_can_not_save(session, monkeypatch, why):
     with monkeypatch.context() as patch:
         UNSAVED[why](session.store, patch)
-        with pytest.raises(RuntimeError, match="cleanup is retryable"):
+        with pytest.raises(SessionVMSaveDue, match="are not saved yet"):
             await session.end()
     row = await session.row()
     assert row["status"] == "active" and row["runtime_retirement_token"]
@@ -783,11 +788,67 @@ async def test_a_workspace_that_can_not_be_read_is_not_deleted_by_end(
 
     with monkeypatch.context() as patch:
         patch.setattr(provisioner, "get_workspace_status", what_is_seen)
-        with pytest.raises(RuntimeError, match="cleanup is retryable"):
+        with pytest.raises(SessionVMSaveDue, match="are not saved yet"):
             await session.end()
 
     assert session.store.captures == []
     assert session.store.files_in_the_pod() == FILES
+
+
+NOT_SAVED = (
+    "The session is still ending: the files in its workspace are not saved yet. The "
+    "server tries it again. To give the files up, delete the session."
+)
+
+
+async def what_the_page_shows(session):
+    return redact_thread_metadata(dict(await session.row()))["container_lifecycle"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ends_as", ["ended", "suspended"])
+async def test_the_person_is_told_why_the_end_waits(db, monkeypatch, ends_as):
+    session = await a_session_at_work(db, monkeypatch)
+    assert await what_the_page_shows(session) is None
+    session.store.capture_answers = [False] * 2
+    with pytest.raises(SessionVMSaveDue):
+        await (session.end() if ends_as == "ended" else it_falls_asleep(session))
+
+    shown = await what_the_page_shows(session)
+    assert shown["state"] == "unsaved"
+    assert shown["reason_code"] == "session_files_not_saved"
+    with pytest.raises(HTTPException) as refused:
+        await resume(session)
+    assert refused.value.detail == {"code": "session_ending", "message": NOT_SAVED}
+    await its_agent_is_gone(session)
+    with pytest.raises(HTTPException) as refused:
+        await the_person_ends_it(session, permanent=False, by_a_person=True)
+    assert refused.value.status_code == 503
+    assert refused.value.detail["message"] == NOT_SAVED
+
+    # From here on nobody waits for a save.
+    row = await session.row()
+    assert await give_the_files_up(
+        db, row, str(row["runtime_retirement_token"]), then_delete=False
+    )
+    assert await what_the_page_shows(session) is None
+
+
+@pytest.mark.asyncio
+async def test_an_end_that_waits_for_something_else_names_no_files(db, monkeypatch):
+    session = await a_session_at_work(db, monkeypatch)
+    await an_end_that_can_not_save(session, monkeypatch, "the_capture_fails")
+    await its_agent_is_gone(session)
+    stays = AsyncMock(return_value=False)
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            session.workspace_provisioner, "_delete_pinned_workspace_legacy", stays
+        )
+        await the_sweep_goes_on(session)
+
+    stays.assert_awaited_once()
+    assert (await session.row())["runtime_retirement_token"]
+    assert await what_the_page_shows(session) is None
 
 
 @pytest.mark.asyncio
@@ -1662,7 +1723,7 @@ async def test_no_empty_workspace_wakes_in_place_of_lost_files(db, monkeypatch):
 async def test_a_sleep_that_can_not_save_keeps_the_pod(db, monkeypatch, deleted):
     session = await a_session_at_work(db, monkeypatch)
     session.store.capture_answers = [False]
-    with pytest.raises(RuntimeError, match="cleanup is retryable"):
+    with pytest.raises(SessionVMSaveDue, match="are not saved yet"):
         await it_falls_asleep(session)
     assert session.store.files_in_the_pod() == FILES
     await its_agent_is_gone(session)

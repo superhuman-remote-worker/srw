@@ -28,6 +28,7 @@ from orchestrator.services.pinned_agent_authority import (
     reconcile_legacy_pinned_agent_authority,
     release_pinned_warm_binding_protection,
 )
+from orchestrator.services.pinned_saved_files import FilesNotSaved
 from orchestrator.services.session_vm_disk_delete import (
     say_what_is_left,
     takes_the_disk,
@@ -3339,21 +3340,30 @@ class PinnedRetirementOperations:
                 # retryable; pinned release rechecks Pod absence and
                 # never adopts a deterministic-name successor.
                 raise RuntimeError("workspace PVC identity changed before retirement")
-            released = await self.dependencies.container_provisioner.release_workspace(
-                WorkspaceOwner.session(thread_id),
-                reclaim_volume=permanent,
-                capture_snapshot=not files_were_given_up(
-                    await self.dependencies.store.get_thread(thread_id),
-                    retirement.get("token"),
-                ),
-                strict=True,
-                teardown_identity=workspace_identity,
-                pinned_retirement=retirement,
-            )
+            released = not_saved = False
+            try:
+                released = (
+                    await self.dependencies.container_provisioner.release_workspace(
+                        WorkspaceOwner.session(thread_id),
+                        reclaim_volume=permanent,
+                        capture_snapshot=not files_were_given_up(
+                            await self.dependencies.store.get_thread(thread_id),
+                            retirement.get("token"),
+                        ),
+                        strict=True,
+                        teardown_identity=workspace_identity,
+                        pinned_retirement=retirement,
+                    )
+                )
+            except FilesNotSaved:
+                not_saved = True
             if not released:
                 if not permanent and captured_backing.startswith("k8s-pod:"):
                     await hold_the_end_at_its_pod(
-                        self.dependencies.store, thread_id, str(retirement["token"])
+                        self.dependencies.store,
+                        thread_id,
+                        str(retirement["token"]),
+                        not_saved=not_saved,
                     )
                 raise RuntimeError("exact Kubernetes workspace cleanup is retryable")
             completed_quiescence_protocol = "sandbox_actuator_zero_v1"
