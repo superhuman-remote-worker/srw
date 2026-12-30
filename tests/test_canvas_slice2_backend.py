@@ -708,6 +708,55 @@ async def test_pinned_only_session_or_workspace_class_blocks_canvas_writer(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "backing,lane,agent,status,saved",
+    [
+        ("k8s-pod", "pinned", None, "created", False),
+        ("k8s-pod", "pinned", None, "active", False),
+        ("k8s-pod", "pinned", "agent", "created", False),
+        ("k8s-pod", "pinned", "agent", "active", True),
+        ("k8s-pod", "pinned", "agent", "awaiting_user", True),
+        ("k8s-pvc", "pinned", None, "created", True),
+        ("k8s-pod", "stateless", None, "active", True),
+    ],
+    ids=["waits", "lost_agent", "agent_starts", "works", "asks", "volume", "shared"],
+)
+async def test_an_edit_waits_for_the_agent_if_only_the_pod_would_have_it(
+    backing, lane, agent, status, saved
+) -> None:
+    """A failed start replaces that Pod, and nobody would save the edit before."""
+    db = _EditDB()
+    db.thread.update(execution_lane=lane, agent_id=agent, status=status)
+    binding = db.thread["metadata"]["_workspace_binding"]
+    binding["backing_id"] = f"{backing}:srw:test"
+    written = []
+
+    async def writer(*_args) -> str:
+        written.append(1)
+        return "sha256:" + "f" * 64
+
+    record = _record()
+    edit = CanvasService(db).edit_file(
+        THREAD_ID,
+        expected_presentation_revision=record.presentation_revision,
+        expected_source_fingerprint=record.source_fingerprint,
+        expected_source_version=record.source_version,
+        expected_thread_user_id=USER_ID,
+        writer=writer,
+    )
+    if saved:
+        assert (await edit).changed and written
+        return
+    with pytest.raises(CanvasEditError) as refused:
+        await edit
+    assert (refused.value.status_code, refused.value.code) == (
+        409,
+        "canvas_editing_unavailable",
+    )
+    assert not written and db.row["presentation_revision"] == 1
+
+
+@pytest.mark.asyncio
 async def test_pinned_terminal_markers_do_not_change_canvas_writer_semantics() -> None:
     """The new lifecycle policy is scoped strictly to the stateless lane."""
 

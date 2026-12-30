@@ -36,8 +36,10 @@ from pydantic import (
     model_validator,
 )
 
+from orchestrator.database.session_end_snapshot_hold import pod_has_the_only_copy
 from orchestrator.services.stateless_workspace_gate import (
     stateless_session_workspace_check,
+    thread_metadata_object,
 )
 
 logger = logging.getLogger(__name__)
@@ -367,6 +369,20 @@ def _require_stateless_canvas_workspace_writer(thread: Any) -> None:
             409,
             "canvas_editing_unavailable",
             "This stateless session is not accepting Canvas workspace writes",
+        )
+
+
+def _require_a_started_agent(thread: Any) -> None:
+    """Without a volume, a failed agent start takes the Pod away with the edit in it."""
+    if (
+        thread.get("execution_lane") == "pinned"
+        and (thread.get("agent_id") is None or thread.get("status") == "created")
+        and pod_has_the_only_copy(thread_metadata_object(thread))
+    ):
+        raise CanvasEditError(
+            409,
+            "canvas_editing_unavailable",
+            "This session waits for its agent. Save again when that has started.",
         )
 
 
@@ -931,7 +947,8 @@ class CanvasService:
                     async with conn.transaction():
                         thread_row = await conn.fetchrow(
                             """
-                            SELECT id, user_id, status, execution_lane, metadata
+                            SELECT id, user_id, status, execution_lane, metadata,
+                                   agent_id
                             FROM threads
                             WHERE id = $1
                             FOR SHARE
@@ -947,6 +964,7 @@ class CanvasService:
                                 "Canvas thread authorization changed",
                             )
                         _require_stateless_canvas_workspace_writer(thread_row)
+                        _require_a_started_agent(thread_row)
                         row = await conn.fetchrow(
                             """
                             SELECT thread_id, canvas_id, source, title, renderer,
