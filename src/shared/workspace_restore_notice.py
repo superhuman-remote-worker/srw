@@ -82,15 +82,27 @@ WITHOUT_REPOS_NOTICE = (
 )
 
 
-def session_notice(snapshot: Mapping[str, Any]) -> str:
-    """The line for a Session whose files came back without ``repos/``. ``snapshot`` is
-    the record of the archive (``threads.metadata.snapshot``)."""
+#: The Pod of a Session stopped before its End could save it. An older archive is left.
+WITHOUT_LATER_WORK_NOTICE = (
+    " Work after that is lost: the workspace stopped before it could be saved again."
+)
+
+
+def session_notice(
+    snapshot: Mapping[str, Any], *, without_repos: bool, without_later_work: bool
+) -> str:
+    """The line for a Session that did not get everything back. ``snapshot`` is the
+    record of the archive (``threads.metadata.snapshot``)."""
     try:
         saved = datetime.fromisoformat(snapshot["created_at"]).astimezone(timezone.utc)
         when = f", as they were saved on {saved:%Y-%m-%d at %H:%M} UTC"
     except (KeyError, TypeError, ValueError):
         when = ""
-    return f"The files of this session are back{when}.{WITHOUT_REPOS_NOTICE}"
+    return (
+        f"The files of this session are back{when}."
+        + WITHOUT_LATER_WORK_NOTICE * without_later_work
+        + WITHOUT_REPOS_NOTICE * without_repos
+    )
 
 
 def workspace_notice(
@@ -131,6 +143,7 @@ __all__ = [
     "RESTORED_NOTICE",
     "SAVED_COPY_NOTICE",
     "VOLUME_NOTICE",
+    "WITHOUT_LATER_WORK_NOTICE",
     "WITHOUT_REPOS_NOTICE",
     "session_notice",
     "workspace_notice",

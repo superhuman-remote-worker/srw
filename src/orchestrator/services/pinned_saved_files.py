@@ -87,6 +87,28 @@ async def saved_files(
             "ssh_host_key_fingerprint": pod["ssh_host_key_fingerprint"],
             "checksum_sha256": None,
         }
+    return await _proven(
+        snapshots,
+        thread_id,
+        record,
+        pod=pod,
+        snapshot=snapshot,
+        before=files.get("before"),
+        read_it=read_it,
+    )
+
+
+async def _proven(
+    snapshots: Any,
+    thread_id: str,
+    record: Mapping[str, Any],
+    *,
+    pod: Mapping[str, Any] | None,
+    snapshot: Mapping[str, Any],
+    before: Mapping[str, Any] | None,
+    read_it: bool,
+) -> dict[str, Any]:
+    """The record, once the store has that archive and it is the right one."""
     if record["terminal_generation"] is not None:
         prove = (
             snapshots.reconcile_terminal_snapshot_generation
@@ -101,23 +123,35 @@ async def saved_files(
             entity_type="threads",
         )
         if found and not read_it:
-            return record
+            return dict(record)
         if not found:
             if why.startswith("partial"):
                 raise SavedFilesLost(STORAGE_IS_GONE)
             if why != "missing":
                 raise SnapshotStoreUnreachable(why)
             if pod is None or not _is_of_that_life(snapshot, pod):
-                raise SavedFilesLost(STORAGE_IS_GONE)
+                if before is None:
+                    raise SavedFilesLost(STORAGE_IS_GONE)
+                # That Pod stopped before it was saved. What it had got is still there.
+                return await _proven(
+                    snapshots,
+                    thread_id,
+                    before,
+                    pod=None,
+                    snapshot=snapshot,
+                    before=None,
+                    read_it=read_it,
+                )
             # An older version has ended it: its archive has no name of its own.
-            record = record | {
+            record = {
+                **record,
                 "terminal_generation": None,
                 "checksum_sha256": snapshot.get("checksum_sha256"),
             }
     checksum = await _checksum(snapshots, thread_id)
     if checksum is None or record["checksum_sha256"] not in (None, checksum):
         raise SavedFilesLost(STORAGE_IS_GONE)
-    return record | {"checksum_sha256": checksum}
+    return {**record, "checksum_sha256": checksum}
 
 
 async def _checksum(snapshots: Any, thread_id: str) -> str | None:

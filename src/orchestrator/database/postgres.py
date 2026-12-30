@@ -3043,6 +3043,8 @@ async def _pinned_session_files(
     None: there is nothing to bring back. ``pod`` is the stopped Pod that the row
     still names. ``record`` is the archive that was named for a Pod after it. With
     neither of them nothing is proven, and no empty Pod may take the place.
+    ``before`` is the archive that the stopped Pod had got itself: all there is if that
+    one stopped before it was saved, and it says so.
     """
 
     if workspace.get("_runtime_incarnation") is not None:
@@ -3058,7 +3060,11 @@ async def _pinned_session_files(
             binding=binding,
             before=before,
         )
-        return {"pod": stopped, "record": None}
+        older = workspace.get(_FILES_BROUGHT_BACK_KEY)
+        if stopped is None or not isinstance(older, dict):
+            return {"pod": stopped, "record": None, "before": None}
+        older = {**older, "unsaved_runtime_incarnation": stopped["pod_uid"]}
+        return {"pod": stopped, "record": None, "before": older}
     for key in (_FILES_DUE_KEY, _FILES_BROUGHT_BACK_KEY):
         record = workspace.get(key)
         if record is not None and record is not False:
@@ -3069,19 +3075,26 @@ async def _pinned_session_files(
 async def _tell_what_did_not_come_back(
     conn, thread_id: UUID, files: Mapping[str, Any], snapshot: Any
 ) -> None:
-    """Say it once for each archive, also when it is unpacked into another Pod.
+    """Say it once for each archive, also when it is unpacked into another Pod, and
+    again for each Pod whose work it does not have.
 
     One without a name of its own was not made by an End that saves everything. The line
     is history: it starts no turn, and the agent reads it when it starts."""
 
-    if files["terminal_generation"] is not None:
+    without_repos = files["terminal_generation"] is None
+    unsaved = files.get("unsaved_runtime_incarnation")
+    if not without_repos and unsaved is None:
         return
     await conn.execute(
         "INSERT INTO thread_messages (id,thread_id,role,content,turn_number) "
         "VALUES ($1::uuid,$2::uuid,'event',$3,NULL) ON CONFLICT (id) DO NOTHING",
-        uuid5(thread_id, f"restored-from:{files['checksum_sha256']}"),
+        uuid5(thread_id, f"restored-from:{files['checksum_sha256']}:{unsaved}"),
         thread_id,
-        session_notice(_strict_json_object(snapshot or {}, label="snapshot")),
+        session_notice(
+            _strict_json_object(snapshot or {}, label="snapshot"),
+            without_repos=without_repos,
+            without_later_work=unsaved is not None,
+        ),
     )
 
 
@@ -29900,9 +29913,9 @@ class PostgresDB:
                 elif due["record"] is not None:
                     if due["record"] != files:
                         return None
-                elif (
-                    due["pod"] is None
-                    or due["pod"]["pod_uid"] != files["runtime_incarnation"]
+                elif due["pod"] is None or (
+                    due["pod"]["pod_uid"] != files["runtime_incarnation"]
+                    and due["before"] != files
                 ):
                     return None
                 if due is None and any(

@@ -135,7 +135,9 @@ class SnapshotStore:
         self.read.append(terms["terminal_generation"])
         if self.damaged:
             return False, "partial: sha256 mismatch"
-        self.archive = self.named[terms["terminal_generation"]]["files"]
+        found = self.named[terms["terminal_generation"]]
+        self.archive = found["files"]
+        await self.is_on_record(thread_id, found["created_at"])
         return True, "complete"
 
     async def get_manifest(self, _thread_id, *, entity_type, raise_unreachable):
@@ -170,17 +172,23 @@ class SnapshotStore:
         if not answer or not self.is_available:
             return False
         self.archive = dict(self.files_in_the_pod())
+        now = datetime.now(timezone.utc).isoformat()
+        created_at = terms.get("terminal_created_at") or now
         self.named[terms.get("terminal_generation")] = {
             "of": (self.pod_uid, terms["expected_host_key_fingerprint"]),
             "files": self.archive,
+            "created_at": created_at,
         }
+        await self.is_on_record(job_id, created_at)
+        return True
+
+    async def is_on_record(self, thread_id, created_at):
         await self.record(
-            job_id,
+            thread_id,
             status="available",
-            created_at=datetime.now(timezone.utc).isoformat(),
+            created_at=created_at,
             checksum_sha256=self.checksum(),
         )
-        return True
 
     def checksum(self):
         return hashlib.sha256(repr(sorted(self.archive.items())).encode()).hexdigest()
@@ -1402,13 +1410,22 @@ async def told_in_the_chat(session):
     return [row["content"] for row in rows]
 
 
+async def when_it_was_saved(session):
+    snapshot = json.loads((await session.row())["metadata"])["snapshot"]
+    saved = datetime.fromisoformat(snapshot["created_at"])
+    return f", as they were saved on {saved:%Y-%m-%d at %H:%M} UTC."
+
+
+BACK = "The files of this session are back"
 NO_REPOS = (
-    "The files of this session are back, as they were saved on {saved:%Y-%m-%d at %H:%M} "
-    "UTC. The saved copy is of an older kind, without the folder repos/: clones there "
-    "have to be made again, and work in them that was never pushed is lost. Git does not "
+    " The saved copy is of an older kind, without the folder repos/: clones there have "
+    "to be made again, and work in them that was never pushed is lost. Git does not "
     "work in the workspace itself: commits and pushes fail, there is no history, and a "
     "rewind brings no files back. What was pushed before is still in the session's "
     "repository. If you need Git, start a new session and take the files along."
+)
+LATER_WORK = (
+    " Work after that is lost: the workspace stopped before it could be saved again."
 )
 
 
@@ -1423,12 +1440,11 @@ async def test_an_archive_without_the_repositories_is_told_once(
     else:
         await session.end()
     session.store.an_older_version_made_it()
-    snapshot = json.loads((await session.row())["metadata"])["snapshot"]
-    saved = datetime.fromisoformat(snapshot["created_at"])
+    saved = await when_it_was_saved(session)
     await (ensure if asleep else resume)(session)
 
     await assert_its_files_are_there(session, pods=2)
-    told = [NO_REPOS.format(saved=saved)]
+    told = [BACK + saved + NO_REPOS]
     assert await told_in_the_chat(session) == told
 
     if asleep:
@@ -1455,6 +1471,82 @@ async def test_an_archive_with_everything_needs_no_words(db, monkeypatch):
     await resume(session)
     await assert_its_files_are_there(session, pods=2)
     assert await told_in_the_chat(session) == []
+
+
+async def ends_after_its_pod_died(session, monkeypatch):
+    """Nobody could read the files of that Pod any more."""
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            session.workspace_provisioner,
+            "workspace_pod_authority",
+            AsyncMock(return_value="exact_terminal"),
+        )
+        await session.end()
+    assert (await session.row())["status"] == "ended"
+
+
+async def works_after_a_resume(session):
+    await resume(session)
+    await session.an_agent_starts()
+    later = {**FILES, "workspace/later.md": "from the second life"}
+    session.store.files[session.store.pod_uid] = later
+    return later
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("version", ["this_version", "an_older_one"])
+async def test_a_restored_pod_that_dies_leaves_the_archive_from_before(
+    db, monkeypatch, version
+):
+    session = await a_session_at_work(db, monkeypatch)
+    await session.end()
+    told = []
+    if version == "an_older_one":
+        session.store.an_older_version_made_it()
+        told.append(BACK + await when_it_was_saved(session) + NO_REPOS)
+    without = NO_REPOS if told else ""
+    saved = await when_it_was_saved(session)
+    await works_after_a_resume(session)
+    # Each Pod that dies loses other work.
+    for pods in (3, 4):
+        await ends_after_its_pod_died(session, monkeypatch)
+        await resume(session)
+        await assert_its_files_are_there(session, pods=pods)
+        told.append(BACK + saved + LATER_WORK + without)
+        assert await told_in_the_chat(session) == told
+        await session.an_agent_starts()
+
+
+@pytest.mark.asyncio
+async def test_a_later_archive_goes_before_that_from_before(db, monkeypatch):
+    """Something saved the restored Pod while it ran."""
+    session = await a_session_at_work(db, monkeypatch)
+    await session.end()
+    later = await works_after_a_resume(session)
+    session.store.archive = later
+    await session.store.is_on_record(session.id, datetime.now(timezone.utc).isoformat())
+    saved = await when_it_was_saved(session)
+    await ends_after_its_pod_died(session, monkeypatch)
+
+    await resume(session)
+
+    assert session.store.files_in_the_pod() == later
+    assert await told_in_the_chat(session) == [BACK + saved + NO_REPOS]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("why", ["gone", "cut_short"])
+async def test_an_archive_from_before_has_to_be_proven_too(db, monkeypatch, why):
+    session = await a_session_at_work(db, monkeypatch)
+    await session.end()
+    await works_after_a_resume(session)
+    await ends_after_its_pod_died(session, monkeypatch)
+    if why == "gone":
+        session.store.loses_everything()
+    else:
+        session.store.cut_short = True
+
+    await assert_resume_is_refused(session, 409, GONE)
 
 
 OF_AN_OLDER_VERSION = {
@@ -1709,8 +1801,17 @@ async def test_the_database_plans_a_pod_only_with_the_right_archive(db, monkeypa
         return intent is not None
 
     assert not await plan(None)
-    assert not await plan({**right, "runtime_incarnation": str(uuid4())})
+    another = {**right, "runtime_incarnation": str(uuid4())}
+    assert not await plan(another)
     assert not await plan(right, pvc_name="a-new-volume")
+    # That the Pod had got another archive before is told, and not passed over.
+    await db.execute(
+        "UPDATE threads SET metadata=jsonb_set(metadata,"
+        "'{workspace_container,_restored_snapshot}',$2::jsonb) WHERE id=$1::uuid",
+        session.id,
+        json.dumps(another),
+    )
+    assert not await plan(another)
     # The names are gone after a failed agent start; the record demands them still.
     await db.execute(
         "UPDATE threads SET metadata=jsonb_set(metadata,'{workspace_container}',"

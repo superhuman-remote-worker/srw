@@ -181,7 +181,7 @@ def test_pending_notice_fields_are_the_two_keys_an_agent_reads():
     ],
 )
 def test_the_line_of_a_session_says_when_its_files_were_saved(snapshot, when):
-    line = session_notice(snapshot)
+    line = session_notice(snapshot, without_repos=True, without_later_work=False)
     assert line.startswith(f"The files of this session are back{when}. The saved copy")
 
 

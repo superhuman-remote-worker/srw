@@ -880,6 +880,19 @@ removes the pod first and then the session's old snapshots. While the store is
 down it therefore answers 503 although the pod is gone; the orchestrator
 finishes it when the store answers again.
 
+What follows about pods that have stopped is for sessions on the shared pool. If
+the pod of a session with its own agent stops, End goes on without the files, as
+long as the cluster still shows the stopped pod. Resume then answers **The
+storage of this Session is gone**. If the session had been resumed before, it
+gets the files of the End before that again, and its chat says that later work
+is lost.
+
+If the cluster does not show that pod any more, for example after a node drain or
+a forced deletion, SRW has no proof that its processes have stopped. End then
+stays open, and so does a Delete. SRW has no way out of that state yet. So do not
+drain the node of such a pod, and do not delete the pod by hand, before the End
+is done.
+
 A pod that has stopped (an eviction, a node drain) has lost its home folder at
 once, so it is not kept, except while an End is still at work: that End may
 have read the home folder already. If End was cut off after it stored the
