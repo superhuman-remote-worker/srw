@@ -101,6 +101,11 @@ export class CapabilitiesService {
     return g['public_datasources'] === true;
   });
 
+  /** False only for a caller known to lack the grant to create connectors.
+   * Everyone else, also on an older server that does not send the key, is let
+   * through to the server, which decides and says why. */
+  readonly canCreateDatasources = computed(() => this.grants()?.['create_datasources'] !== false);
+
   /** Whether the project Loop and Centurion tabs may render. FAILS CLOSED
    * while loading and on fetch error, same posture as `canPublishDatasources`
    * — an unattended loop or officer is unbounded token spend, so the surface

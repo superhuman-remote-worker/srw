@@ -139,7 +139,9 @@
               @if (!connectorsLoading() && !connectorsError() && !liveConnectors().length) {
                 <p>{{ (ed.mode === 'create' && !ed.projectId && projectChoices().length
                   ? 'automations.editor.noLiveConnectorsChooseProject'
-                  : 'automations.editor.noLiveConnectors') | transloco }}</p>
+                  : capabilities.canCreateDatasources()
+                    ? 'automations.editor.noLiveConnectors'
+                    : 'automations.editor.noLiveConnectorsLocked') | transloco }}</p>
               }
               <label class="field">
                 <span class="field-label">{{ 'automations.editor.primaryConnector' | transloco }}</span>

@@ -18,6 +18,7 @@ import {
   mayEditAutomation,
 } from './automations-page.component';
 import {ApiService} from '../../core/services/api.service';
+import {CapabilitiesService} from '../../core/services/capabilities.service';
 import {LiveTalkService} from '../../core/services/live-talk.service';
 import {AutomationsService} from '../../core/services/automations.service';
 import {UserService} from '../../core/services/user.service';
@@ -30,6 +31,9 @@ const VOICES = [
   {id: 'v-warm', name: 'warm-1', display_name: 'Warm and slow', engine: {model: 'gpt-live-1.1'}},
   {id: 'v-brisk', name: 'brisk-1', display_name: 'Brisk', engine: {model: 'cascade-gpu'}},
 ];
+
+const capabilitiesMock = {canCreateDatasources: signal(true)};
+beforeEach(() => capabilitiesMock.canCreateDatasources.set(true));
 
 /**
  * Construct the component in a minimal injection context with mocked
@@ -93,6 +97,7 @@ function createComponent(queryParams: Record<string, string> = {}) {
     providers: [
       {provide: AutomationsService, useValue: automationsServiceMock},
       {provide: ApiService, useValue: apiServiceMock},
+      {provide: CapabilitiesService, useValue: capabilitiesMock},
       {provide: Router, useValue: routerMock},
       {provide: ActivatedRoute, useValue: routeMock},
       {provide: TranslocoService, useValue: translocoMock},
@@ -1037,6 +1042,7 @@ describe('live automation rendering', () => {
       TranslocoTestingModule.forRoot({langs: {en}, translocoConfig: {availableLangs: ['en'], defaultLang: 'en'}, preloadLangs: true})],
       providers: [
         {provide: AutomationsService, useValue: service}, {provide: ApiService, useValue: api},
+        {provide: CapabilitiesService, useValue: capabilitiesMock},
         {provide: UserService, useValue: users}, {provide: ViewModeService, useValue: viewModeMock},
         {provide: LiveTalkService, useValue: liveTalks},
         {provide: ViewportService, useValue: viewportMock},
@@ -1409,6 +1415,12 @@ describe('live automation rendering', () => {
     fixture.detectChanges();
     expect(host.textContent).not.toContain(en.automations.editor.noLiveConnectorsChooseProject);
     expect(host.textContent).toContain(en.automations.editor.noLiveConnectors);
+
+    // Who may not create a connector is not sent off to add one.
+    capabilitiesMock.canCreateDatasources.set(false);
+    fixture.detectChanges();
+    expect(host.textContent).toContain(en.automations.editor.noLiveConnectorsLocked);
+    expect(host.textContent).not.toContain(en.automations.editor.noLiveConnectors);
   });
 });
 
@@ -1471,6 +1483,7 @@ describe('the workspace of a live automation, with the real picker', () => {
       TranslocoTestingModule.forRoot({langs: {en}, translocoConfig: {availableLangs: ['en'], defaultLang: 'en'}, preloadLangs: true})],
       providers: [
         {provide: AutomationsService, useValue: service}, {provide: ApiService, useValue: api},
+        {provide: CapabilitiesService, useValue: capabilitiesMock},
         {provide: UserService, useValue: mocks.userServiceMock}, {provide: ViewModeService, useValue: mocks.viewModeMock},
         {provide: LiveTalkService, useValue: mocks.liveTalkMock}, {provide: ViewportService, useValue: mocks.viewportMock},
         provideRouter([]), {provide: ActivatedRoute, useValue: {snapshot: {queryParamMap: convertToParamMap({})}}},
@@ -1829,6 +1842,7 @@ describe('a linked automation, rendered', () => {
       TranslocoTestingModule.forRoot({langs: {en}, translocoConfig: {availableLangs: ['en'], defaultLang: 'en'}, preloadLangs: true})],
       providers: [
         {provide: AutomationsService, useValue: service}, {provide: ApiService, useValue: api},
+        {provide: CapabilitiesService, useValue: capabilitiesMock},
         {provide: UserService, useValue: users}, {provide: ViewModeService, useValue: viewModeMock},
         {provide: LiveTalkService, useValue: liveTalks},
         {provide: ViewportService, useValue: viewportMock},

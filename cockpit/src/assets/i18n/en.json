@@ -670,6 +670,7 @@
       "shell_tools": "Shell tools require the shell_tools grant.",
       "delegation": "Delegation requires the delegation grant.",
       "datasource_tools": "Connector tools require the datasource_tools grant.",
+      "create_datasources": "Creating connectors requires the create_datasources grant. Ask an administrator for it. The connectors you have keep working.",
       "browser": "Browser tools require the browser grant.",
       "model_selection": "Your administrator limits which models you may select.",
       "autonomy_ceiling": "Autonomy above your ceiling requires a grant.",
@@ -742,6 +743,7 @@
       "loading": "Loading connectors…",
       "adoptHint": "The connector becomes this project's knowledge base: it is managed by the project from then on and is no longer available to others.",
       "noConnectors": "You don't have a knowledge base connector yet. Create one for the repository first, then attach it here.",
+      "noConnectorsLocked": "You don't have a knowledge base connector yet, and creating connectors requires the create_datasources grant. Ask an administrator for it.",
       "createConnector": "Create a connector"
     }
   },
@@ -827,6 +829,7 @@
       "primaryConnector": "Primary connector",
       "additionalConnectors": "Additional connectors (optional)",
       "noLiveConnectors": "No eligible live connectors. Add a voice line under Connectors.",
+      "noLiveConnectorsLocked": "No eligible live connectors. Adding a voice line requires the create_datasources grant. Ask an administrator for it.",
       "noLiveConnectorsChooseProject": "No eligible live connectors. Voice lines that belong to a project appear once you choose that project above.",
       "liveConnectorRequired": "Select a primary live connector.",
       "project": "Project",
@@ -2897,6 +2900,7 @@
       "attachHint": "This project has no knowledge repository yet. Attach a knowledge base connector to keep its notes in your own private GitHub repository.",
       "attachSelectPlaceholder": "Choose a knowledge base connector…",
       "attachNoConnectors": "No knowledge base connector yet. Create one for the repository first, then attach it here.",
+      "attachNoConnectorsLocked": "No knowledge base connector yet, and creating connectors requires the create_datasources grant. Ask an administrator for it.",
       "attachCreateConnector": "Create a connector",
       "attachAdoptHint": "The connector becomes this project's knowledge base: it is managed by the project from then on and is no longer available to others.",
       "attachSubmit": "Attach",
@@ -2931,7 +2935,8 @@
         },
         "linked": {
           "title": "Linked connectors",
-          "hint": "Databases, repositories and services this project's jobs and sessions may use. New ones are created under Customize → Connectors."
+          "hint": "Databases, repositories and services this project's jobs and sessions may use. New ones are created under Customize → Connectors.",
+          "hintLocked": "Databases, repositories and services this project's jobs and sessions may use. Creating new ones requires the create_datasources grant."
         }
       },
       "picker": {

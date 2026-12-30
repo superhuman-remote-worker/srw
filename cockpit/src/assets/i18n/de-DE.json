@@ -670,6 +670,7 @@
       "shell_tools": "Shell-Tools erfordern die Freigabe „shell_tools“.",
       "delegation": "Delegation erfordert die Freigabe „delegation“.",
       "datasource_tools": "Konnektor-Tools erfordern die Freigabe „datasource_tools“.",
+      "create_datasources": "Das Anlegen von Konnektoren erfordert die Freigabe „create_datasources“. Fragen Sie einen Administrator danach. Ihre vorhandenen Konnektoren funktionieren weiter.",
       "browser": "Browser-Tools erfordern die Freigabe „browser“.",
       "model_selection": "Ihr Administrator schränkt ein, welche Modelle Sie auswählen können.",
       "autonomy_ceiling": "Autonomie über Ihrer Obergrenze erfordert eine Freigabe.",
@@ -742,6 +743,7 @@
       "loading": "Konnektoren werden geladen…",
       "adoptHint": "Der Konnektor wird zur Wissensdatenbank dieses Projekts: Er wird fortan vom Projekt verwaltet und steht anderen nicht mehr zur Verfügung.",
       "noConnectors": "Sie haben noch keinen Wissensdatenbank-Konnektor. Legen Sie zuerst einen für das Repository an und hängen Sie ihn dann hier an.",
+      "noConnectorsLocked": "Sie haben noch keinen Wissensdatenbank-Konnektor, und das Anlegen von Konnektoren erfordert die Freigabe „create_datasources“. Fragen Sie einen Administrator danach.",
       "createConnector": "Konnektor anlegen"
     }
   },
@@ -827,6 +829,7 @@
       "primaryConnector": "Primärer Connector",
       "additionalConnectors": "Weitere Connectors (optional)",
       "noLiveConnectors": "Keine verfügbaren Live-Connectors. Unter Connectors eine Sprachleitung hinzufügen.",
+      "noLiveConnectorsLocked": "Keine verfügbaren Live-Konnektoren. Das Hinzufügen einer Sprachleitung erfordert die Freigabe „create_datasources“. Fragen Sie einen Administrator danach.",
       "noLiveConnectorsChooseProject": "Keine verfügbaren Live-Connectors. Sprachleitungen eines Projekts erscheinen, sobald Sie oben dieses Projekt auswählen.",
       "liveConnectorRequired": "Einen primären Live-Connector auswählen.",
       "project": "Projekt",
@@ -2897,6 +2900,7 @@
       "attachHint": "Dieses Projekt hat noch kein Wissens-Repository. Hängen Sie einen Wissensdatenbank-Konnektor an, um die Notizen in Ihrem eigenen privaten GitHub-Repository abzulegen.",
       "attachSelectPlaceholder": "Wissensdatenbank-Konnektor auswählen…",
       "attachNoConnectors": "Noch kein Wissensdatenbank-Konnektor vorhanden. Legen Sie zuerst einen für das Repository an und hängen Sie ihn dann hier an.",
+      "attachNoConnectorsLocked": "Noch kein Wissensdatenbank-Konnektor vorhanden, und das Anlegen von Konnektoren erfordert die Freigabe „create_datasources“. Fragen Sie einen Administrator danach.",
       "attachCreateConnector": "Konnektor anlegen",
       "attachAdoptHint": "Der Konnektor wird zur Wissensdatenbank dieses Projekts: Er wird fortan vom Projekt verwaltet und steht anderen nicht mehr zur Verfügung.",
       "attachSubmit": "Anhängen",
@@ -2931,7 +2935,8 @@
         },
         "linked": {
           "title": "Verknüpfte Konnektoren",
-          "hint": "Datenbanken, Repositories und Dienste, die die Jobs und Sitzungen dieses Projekts nutzen dürfen. Neue werden unter Anpassen → Konnektoren angelegt."
+          "hint": "Datenbanken, Repositories und Dienste, die die Jobs und Sitzungen dieses Projekts nutzen dürfen. Neue werden unter Anpassen → Konnektoren angelegt.",
+          "hintLocked": "Datenbanken, Repositories und Dienste, die die Jobs und Sitzungen dieses Projekts nutzen dürfen. Das Anlegen neuer erfordert die Freigabe „create_datasources“."
         }
       },
       "picker": {
