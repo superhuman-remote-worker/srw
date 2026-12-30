@@ -51,6 +51,7 @@ async function settle(times = 6): Promise<void> {
 }
 
 const THREAD_ID = 't-slow-create';
+const OWN_AGENT_LIFE = '22222222-2222-4222-8222-222222222222';
 const USER_TEXT = 'first message through the live application';
 const REPLY_TEXT = 'E2E_REPLY:48ce31b2';
 
@@ -154,6 +155,8 @@ function createHarness() {
         connectionPending: false,
         /** No agent is bound yet: `/connection` answers 425. */
         noAgent: false,
+        /** The Session has an agent of its own, reached over a WebSocket. */
+        ownAgent: false,
     };
 
     const createSubject = new Subject<{thread_id: string}>();
@@ -172,6 +175,12 @@ function createHarness() {
             }
             if (isConnection(url)) {
                 if (server.noAgent) return throwError(() => ({status: 425}));
+                if (server.ownAgent) {
+                    return of({
+                        ...statelessConnection(null), control_socket: 'websocket', ws_url: 'ws://agent/', token: 't',
+                        session_runtime_generation: OWN_AGENT_LIFE,
+                    });
+                }
                 return server.connectionPending
                     ? connectionSubject.asObservable()
                     : of(statelessConnection(server.queue));
@@ -475,7 +484,7 @@ describe('PersistentChatService — the start panel and a completed first turn',
         it('connects to an agent that comes after the page has stopped asking', async () => {
             vi.useFakeTimers();
             const ctx = createHarness();
-            ctx.server.noAgent = true;
+            ctx.server.noAgent = ctx.server.ownAgent = true;
             void ctx.service.connect(THREAD_ID);
             // The pauses grow to 15 minutes; the page asks for about 25.
             await vi.advanceTimersByTimeAsync(40 * 60_000);
@@ -487,6 +496,27 @@ describe('PersistentChatService — the start panel and a completed first turn',
             ctx.server.noAgent = false;
             ctx.mockNotifications.lifecycleEvent.set({thread_id: THREAD_ID, state: 'ready'});
             await vi.advanceTimersByTimeAsync(1_000);
+
+            expect(ctx.connectionReads()).toBe(asked + 1);
+            expect(ctx.service.sessionReady()).toBe(true);
+        });
+
+        it('opens one connection when the agent comes just before the last attempt', async () => {
+            vi.useFakeTimers();
+            const ctx = createHarness();
+            ctx.server.noAgent = ctx.server.ownAgent = true;
+            void ctx.service.connect(THREAD_ID);
+            const page = ctx.service as unknown as {
+                controlWsReconnectAttempt: number; controlWsReconnectTimer: unknown;
+            };
+            const lastIsPlanned = () => page.controlWsReconnectAttempt === 8 && !!page.controlWsReconnectTimer;
+            for (let i = 0; i < 30 * 600 && !lastIsPlanned(); i++) await vi.advanceTimersByTimeAsync(100);
+            expect(lastIsPlanned()).toBe(true);
+
+            const asked = ctx.connectionReads();
+            ctx.server.noAgent = false;
+            ctx.mockNotifications.lifecycleEvent.set({thread_id: THREAD_ID, state: 'ready'});
+            await vi.advanceTimersByTimeAsync(10_000);
 
             expect(ctx.connectionReads()).toBe(asked + 1);
             expect(ctx.service.sessionReady()).toBe(true);

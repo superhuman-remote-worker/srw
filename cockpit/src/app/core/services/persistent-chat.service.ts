@@ -5465,6 +5465,9 @@ export class PersistentChatService {
     }
     if (this.controlWs?.readyState === WebSocket.CONNECTING) return;
     if (this.controlWsOpening) return;
+    // Else the attempt that is planned opens a second socket beside this one.
+    if (this.controlWsReconnectTimer) clearTimeout(this.controlWsReconnectTimer);
+    this.controlWsReconnectTimer = null;
     this.controlWsReconnectAttempt = 0;
     void this._openControlWs(tid);
   }
