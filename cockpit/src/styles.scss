@@ -11,6 +11,7 @@
 @use 'styles/workspace-file-link'; // Inert workspace-path controls in untrusted Markdown
 @use 'styles/citation-chips';     // Citation chips and their popover in rendered Markdown
 @use 'styles/chat-queued';        // Retry/discard affordances on a stalled chat send
+@use 'styles/search-target';      // The message, and the words in it, a search result led to
 @use 'styles/app-table';          // Shared data-table look (class="app-table" on <table>)
 
 // --- Theme classes (body-class swap) ---

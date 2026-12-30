@@ -3133,6 +3133,8 @@
       "reconnect": "Erneut verbinden"
     },
     "jumpToLatest": "Zum Aktuellen · {{count}} neu",
+    "jumpToLatestPlain": "Zum Aktuellen",
+    "messageGone": "Diese Nachricht ist nicht mehr in der Sitzung",
     "header": {
       "settings": "Einstellungen",
       "settingsTooltip": "Sitzungseinstellungen",
