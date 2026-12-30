@@ -36,6 +36,8 @@ from orchestrator.services.session_vm_disk_delete import (
 from orchestrator.services.session_vm_final_save import (
     DISK_STILL_GOES,
     SessionDiskStillGoes,
+    files_were_given_up,
+    hold_the_end_at_its_pod,
     how_it_may_stop,
     its_disk_still_goes,
     its_guest_did_not_stop,
@@ -3340,12 +3342,19 @@ class PinnedRetirementOperations:
             released = await self.dependencies.container_provisioner.release_workspace(
                 WorkspaceOwner.session(thread_id),
                 reclaim_volume=permanent,
-                capture_snapshot=True,
+                capture_snapshot=not files_were_given_up(
+                    await self.dependencies.store.get_thread(thread_id),
+                    retirement.get("token"),
+                ),
                 strict=True,
                 teardown_identity=workspace_identity,
                 pinned_retirement=retirement,
             )
             if not released:
+                if not permanent and captured_backing.startswith("k8s-pod:"):
+                    await hold_the_end_at_its_pod(
+                        self.dependencies.store, thread_id, str(retirement["token"])
+                    )
                 raise RuntimeError("exact Kubernetes workspace cleanup is retryable")
             completed_quiescence_protocol = "sandbox_actuator_zero_v1"
             completed_external_cleanup_protocol = "sandbox_actuator_zero_v1"

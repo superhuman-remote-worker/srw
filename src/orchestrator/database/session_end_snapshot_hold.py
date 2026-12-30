@@ -59,6 +59,15 @@ def _plain_alias(alias: str) -> str:
     return alias
 
 
+def pod_has_the_only_copy(metadata: Mapping[str, Any]) -> bool:
+    """Whether the workspace of this Session is a Pod without a volume."""
+
+    binding = metadata.get("_workspace_binding")
+    return isinstance(binding, Mapping) and str(binding.get("backing_id")).startswith(
+        "k8s-pod:"
+    )
+
+
 def session_end_needs_snapshot_sql(thread: str) -> str:
     """SQL that is TRUE while the pending End of the Session ``thread`` still
     needs a snapshot of its home folder; never NULL."""
@@ -102,7 +111,7 @@ def session_end_cleanup_hold_sql(alias: str) -> str:
 
 
 def session_end_snapshot_name(
-    thread_id: UUID, *, terminal_token: int, runtime_incarnation: str
+    thread_id: UUID, *, terminal_token: int | str, runtime_incarnation: str
 ) -> str:
     """The name of the snapshot that the End ``terminal_token`` stores of the
     Pod ``runtime_incarnation``: the same for each try, so that an End that was

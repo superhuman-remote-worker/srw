@@ -1905,8 +1905,8 @@ class SnapshotService:
                     # A strict capture keeps repos/, where a token-in-URL
                     # clone holds its token in .git/config: strip it first.
                     # Three captures reach here without the job quiesce: a
-                    # stateless Session's End, a Session's idle release and,
-                    # with completion commands on (S36), the end of a job
+                    # Session's End, on both lanes, a Session's idle release
+                    # and, with completion commands on (S36), the end of a job
                     # without a volume. Every other end of a job and its idle
                     # release ran it, and this strip finds nothing. A failed
                     # strip exits before tar starts, and the capture fails as

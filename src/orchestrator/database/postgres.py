@@ -19942,6 +19942,7 @@ class PostgresDB:
                 SELECT metadata, runtime_retirement_context AS context,
                        runtime_retirement_local_quiescence AS local_quiescence,
                        runtime_retirement_permanent AS permanent,
+                       runtime_retirement_started_at AS started_at,
                        EXISTS (
                            SELECT 1 FROM managed_repository_process_zero_receipts r
                             WHERE r.owner_kind='thread' AND r.owner_id=threads.id

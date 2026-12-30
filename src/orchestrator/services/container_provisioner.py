@@ -63,6 +63,7 @@ from orchestrator.database.container_startup_stage import (
 from orchestrator.database.session_creation_candidates import SessionCreationCandidate
 from orchestrator.database.session_end_snapshot_hold import (
     session_end_snapshot_generation,
+    session_end_snapshot_name,
 )
 from orchestrator.services.container_startup_config import (
     startup_stage_activation_enabled,
@@ -14314,7 +14315,8 @@ class ContainerProvisioner:
                 supplies 45 seconds around its explicit 10-second grace.
             pinned_retirement: Exact Begin context and G/T for the pinned End
                 flow, which holds the thread advisory lock through settlement.
-                Uses pinned process-zero cleanup and best-effort snapshots.
+                Uses pinned process-zero cleanup. The snapshot is best-effort,
+                except for a soft End of a Pod without a volume.
             keep_unsaved: With a captured identity of a live Pod, asked with
                 the reason when the snapshot this release was to take does not
                 exist in the end. True keeps the workspace: nothing is
@@ -14598,7 +14600,25 @@ class ContainerProvisioner:
                 ):
                     return False
             else:
-                if (
+                holds_the_files = not reclaim_volume and str(
+                    binding.get("backing_id") or ""
+                ).startswith("k8s-pod:")
+                if holds_the_files and self.snapshot_store_configured:
+                    if (
+                        capture_snapshot
+                        and pod_authority == "exact_live"
+                        and not await self._save_pinned_pod_before_it_goes(
+                            owner,
+                            runtime_incarnation=runtime,
+                            host_key_fingerprint=binding.get(
+                                "ssh_host_key_fingerprint"
+                            ),
+                            retirement_token=str(retirement["token"]),
+                            retirement_started_at=authority["started_at"],
+                        )
+                    ):
+                        return False
+                elif (
                     capture_snapshot
                     and self._snapshot_service
                     and self._snapshot_service.is_available
@@ -14671,6 +14691,65 @@ class ContainerProvisioner:
         )
         await workspace_metering.close_interval(self._db, owner)
         return cleared
+
+    async def _save_pinned_pod_before_it_goes(
+        self,
+        owner: WorkspaceOwner,
+        *,
+        runtime_incarnation: str,
+        host_key_fingerprint: Any,
+        retirement_token: str,
+        retirement_started_at: datetime,
+    ) -> bool:
+        """Whether the files of a Pod without a volume are in the snapshot store.
+
+        The archive is their only copy once the Pod is gone, so it is the strict
+        one, as at the End of a Session of the shared pool. Its name is made of
+        this End and this Pod: each new try finds what an earlier one stored, and
+        Resume finds the archive of exactly this End. False keeps the Pod, and
+        the End is tried again.
+        """
+
+        status = await self.get_workspace_status(owner)
+        if (
+            not status
+            or status.get("runtime_incarnation") != runtime_incarnation
+            or not status.get("ready")
+            or not status.get("pod_ip")
+        ):
+            logger.warning(
+                "The workspace of session %s can't be read, so its End waits: its "
+                "Pod has the only copy of the files",
+                owner.id,
+            )
+            return False
+        try:
+            saved = await self._snapshot_service.capture_vm_snapshot(
+                job_id=owner.id,
+                ssh_host=status["pod_ip"],
+                ssh_port=30022,
+                source_type="pod",
+                entity_type="threads",
+                expected_host_key_fingerprint=host_key_fingerprint,
+                strict_terminal=True,
+                terminal_generation=session_end_snapshot_name(
+                    UUID(owner.id),
+                    terminal_token=retirement_token,
+                    runtime_incarnation=runtime_incarnation,
+                ),
+                terminal_created_at=retirement_started_at.isoformat(),
+                expected_runtime_incarnation=runtime_incarnation,
+            )
+        except Exception:
+            logger.exception("Saving the files of session %s failed", owner.id)
+            return False
+        if not saved:
+            logger.warning(
+                "The files of session %s are not saved, so its End waits and its "
+                "Pod is kept",
+                owner.id,
+            )
+        return bool(saved)
 
     async def _release_captured_workspace(
         self,

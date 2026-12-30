@@ -20,6 +20,10 @@ Everything that an End notes is in ``metadata.vm_end``, under its own token. The
 of the VM stays as Begin has captured it: the database compares the two.
 
 The save holds what that of an ended Job holds (``job_vm_final_save.save_job_vm``).
+
+A Pod without a volume has the only copy of the files, too. Its release saves them
+(``container_provisioner``), and here is only what a Delete needs: the note that the End
+is held at that Pod, and the one that a person has given the files up.
 """
 
 from __future__ import annotations
@@ -36,6 +40,7 @@ from uuid import UUID, uuid4
 
 from fastapi import HTTPException
 
+from orchestrator.database.session_end_snapshot_hold import pod_has_the_only_copy
 from orchestrator.services.job_vm_final_save import (
     END_SAVE_TIMEOUT_S,
     FINAL_SAVE_KEY,
@@ -75,6 +80,7 @@ __all__ = [
     "give_the_files_up",
     "held_as",
     "held_end",
+    "hold_the_end_at_its_pod",
     "how_it_may_stop",
     "its_disk_is_in_the_way",
     "its_disk_still_goes",
@@ -141,6 +147,11 @@ def _noted(thread: Mapping[str, Any] | None, key: str) -> dict[str, Any]:
     return _object(
         _object(_object((thread or {}).get("metadata")).get(VM_END_KEY)).get(key)
     )
+
+
+def _takes_files_along(thread: Mapping[str, Any]) -> bool:
+    """Whether its End can take the only copy: in a VM, or in a Pod without a volume."""
+    return bool(_vm(thread)) or pod_has_the_only_copy(_object(thread.get("metadata")))
 
 
 def _of_this_end(
@@ -329,8 +340,14 @@ def vm_files_not_saved(thread: Mapping[str, Any] | None) -> str | None:
     return None
 
 
+async def hold_the_end_at_its_pod(store: Any, thread_id: str, token: str) -> None:
+    """The Pod could not go yet, most likely because its files are not saved."""
+    await _note(store, thread_id, token, HELD_END_KEY, {})
+
+
 def held_end(thread: Mapping[str, Any] | None) -> str | None:
-    """The token of an open End that waits for a VM which takes its disk along."""
+    """The token of an open End that waits for a VM which takes its disk along, or for
+    a Pod without a volume."""
     return _held(thread).get("retirement")
 
 
@@ -393,9 +410,9 @@ async def give_the_files_up(
     store: Any, thread: Mapping[str, Any] | None, token: str, *, then_delete: bool
 ) -> bool:
     """The next pass of this End saves nothing and stops a silent VM from outside.
-    False: it is not open any more, or has no VM."""
+    False: it is not open any more, or there is nothing to give up."""
     before = _of_this_end(thread, FILES_GIVEN_UP_KEY, token)
-    if thread is None or not _vm(thread):
+    if thread is None or not _takes_files_along(thread):
         return False
     if before and (before.get("then_delete") or not then_delete):
         return True

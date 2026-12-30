@@ -2944,7 +2944,8 @@ def _is_of_this_life(thread: Mapping[str, Any], life: str) -> None:
 
 async def _delete_comes_after_its_end(store: Any, thread_id: str, life: str) -> bool:
     """That End is authorized, so it is finished first. From now on it saves nothing,
-    and the detector goes on with both. False: there is no such End, or no VM."""
+    and the detector goes on with both. False: there is no such End, or it has no files
+    to give up."""
     thread = await store.get_thread(thread_id)
     if (
         thread is None
