@@ -1162,6 +1162,29 @@ class TestPreparePinnedK8sThreadUpload:
             == "replacement"
         )
 
+    @pytest.mark.asyncio
+    async def test_an_upload_waits_for_an_agent_that_still_starts(self, monkeypatch):
+        """If that start fails, a Pod without a volume goes, and the file with it."""
+        thread, attestation = self._server_made(volume=False)
+        thread["status"] = "created"
+
+        with pytest.raises(ThreadUploadError) as exc:
+            await self._probe_of(monkeypatch, thread, attestation)
+
+        assert exc.value.status_code == 409
+        assert exc.value.detail == (
+            "This session waits for its agent. Try again when that has started."
+        )
+
+    @pytest.mark.asyncio
+    async def test_a_volume_takes_uploads_while_the_agent_still_starts(
+        self, monkeypatch
+    ):
+        thread, attestation = self._server_made(volume=True)
+        thread["status"] = "created"
+
+        assert await self._probe_of(monkeypatch, thread, attestation) == "exact_live"
+
 
 # =============================================================================
 # Dependency resolution
