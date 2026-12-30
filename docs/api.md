@@ -89,7 +89,7 @@ A token with the `admin` scope can be rotated only while you are an admin.
 | `jobs:read` | Listing and reading jobs and automations, including a job's run record and a project's run record export; reading your [legion](#your-legion); reading projects, experts, skills, connectors, models and manifests; reading your own preferences, with your default models; validating, previewing and exporting manifests. |
 | `jobs:write` | Creating, renaming, pausing, resuming, cancelling, approving and deleting jobs; creating and changing automations. |
 | `live:start` | Starting [a talk on a live automation](#talk-to-an-automation-from-a-page), and nothing else. `jobs:write` does not include it. |
-| `chat:read` | Reading sessions, their message history and their run records; with `jobs:read`, your sessions in the legion and the archived model requests of your sessions. |
+| `chat:read` | Reading and [searching](#search-your-sessions) sessions, their message history and their run records; with `jobs:read`, your sessions in the legion and the archived model requests of your sessions. |
 | `chat:write` | Starting sessions and sending messages. |
 | `knowledge:read` | Listing, reading and searching [knowledge notes](#knowledge-bases), reading their [history](#history-and-undo), listing deleted notes, reading [files](#files-and-pictures), and reading sources and citations. |
 | `knowledge:write` | [Creating, changing, moving and deleting notes](#write-notes) and [files](#files-and-pictures), [several changes at once](#several-changes-at-once), [restoring notes](#history-and-undo) and rebuilding the index. |
@@ -260,7 +260,7 @@ For work that repeats, use an [automation](#automations).
 
 | Request | Does |
 |---|---|
-| `GET /api/jobs` | Lists the jobs you can see. Filter with `status`, `origin` or `project_id` (each can repeat); `search` matches the task text, the name and the start of the ID. Each job has `held_by` and `held_by_job_id`, as in its progress below, and `freeze_type`, the kind of stop it is at (for example `project_archived`) or `null`. |
+| `GET /api/jobs` | Lists the jobs you can see. Filter with `status`, `origin` or `project_id` (each can repeat); `search` finds the jobs that have every word of it in the task text or the name, in any order; words in quotation marks are one phrase, and a word can also be the start of the ID. Each job has `held_by` and `held_by_job_id`, as in its progress below, and `freeze_type`, the kind of stop it is at (for example `project_archived`) or `null`. |
 | `GET /api/jobs/{id}` | Returns one job, including its `status`, its network (`network_tier`) and where that came from (`network_tier_source`, see [Network](#network)). `model` and `model_source` name the model it runs on, `expert_display_name` its expert, and `admission_model_notices` the default models its creation skipped. `review_skipped` is `true` for a completed job that was set to be reviewed by a critic and never was, for example because it was approved by hand before a critic started. `pending_approval_request_id` is the open request for a root command or a VM that the job waits for, or `null`. `cancelled_by` says who cancelled a `cancelled` job: `kind` is `person` (with `user_id` and `name`) or `agent` (an officer or another job that acted by itself, with its `job_id` or `thread_id`), and `at` is when. It is `null` for a job that is not cancelled, for one the platform cancelled, for example at its time limit, and for one cancelled before this was kept. The complete configuration the job was admitted with, `resolved_config`, can be several hundred kilobytes and is left out; add `?include=resolved_config` to get it (without credentials). |
 | `GET /api/jobs/{id}/run-record` | Downloads the job's run record: its configuration, each start's software and connectors, and what the model received, as one JSON document with a digest. See [Reproducing a job](reproducing-a-job.md). |
 | `GET /api/jobs/{id}/progress` | Returns the job's progress and `status`. `held_by` says what holds a `paused` job, and is `null` for any other. `completion_report_parked`: the server could not process the job's last report, and a resume is refused until an administrator releases it. `worker_execution_outcome_unknown`: a command was interrupted and nobody knows whether it finished, so a resume is refused. Any other value, such as `public_pause`, waits for a resume. `held_by_job_id` is the parent job (or one further up) that is paused, failed or cancelled; this job goes on when that one does. It is only given for a `created` or `paused` job, and only when `held_by` is `null`. A `paused` job with neither is picked up again by itself, unless it is frozen (`freeze_data` in `GET /api/jobs/{id}`, `freeze_type` in the list): then it can wait for a resume or a decision. `tasks` is the list of steps the agent keeps for itself (`id`, `description`, `status`, `priority`, `notes`, `created_at`, `completed_at`), current while the job runs and empty for a job that keeps none. |
@@ -1054,6 +1054,37 @@ account's use like those of a test in writing.
 
 A token needs the scope `admin`, the same as for saving a voice.
 `GET` needs `jobs:read`.
+
+## Search your sessions
+
+`POST /api/sessions/search` finds sessions by their title and by what the user
+or the agent said in them. It needs `chat:read`, and a token that is not
+limited to a project.
+
+```bash
+curl -sS -X POST "https://api.example.com/api/sessions/search" \
+  -H "Authorization: Bearer $SRW_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"query": "invoice \"csv export\"", "limit": 10}'
+```
+
+| Field | Meaning |
+|---|---|
+| `query` | Up to 200 characters. Every word must occur in the title or in some message of the session, in any order and in any case. Words in quotation marks are one phrase. |
+| `scope` | `mine` (the default): your own sessions. `others`: everyone else's, for an admin whose token has the scope `admin`; otherwise `403`. |
+| `limit` | 1 to 100, 10 by default. |
+
+The answer has `words`, what was searched for in lower case, `sessions`, and
+`has_more`. Each session has its `id`, `title`, `user_id`, `project_id` and
+`status`, and `match`: the `message_id`, `turn_number`, `role` and a `passage`
+of plain text around the first word, or `null` when only the title matched.
+`shown_at` is the time of that message, or of the session's newest one.
+Sessions with every word in the title come first, then those with every word
+in one message, then the rest, each by the newest message.
+
+Tool output, the agent's thoughts, notices and subagents' conversations are
+not searched. A search that takes longer than 5 seconds ends with `503` and the
+code `session_search_too_slow`.
 
 ## Project officers
 

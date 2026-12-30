@@ -112,7 +112,7 @@ async def list_jobs(
             planned lists only the jobs that wait for their time
         limit: Maximum jobs to return (1-500, default 20)
         offset: Jobs to skip, to read the next page (default 0)
-        search: Text in the title or description, or the start of a job ID
+        search: Words that must all occur in the title or description, or the start of a job ID
         project_id: Only this project's jobs (UUID), or none for jobs without a project
         origin: Only jobs that came from here (wake_check is an officer's scheduled check)
 

@@ -1016,7 +1016,7 @@ class AsyncCockpitClient:
                 blocked_undelivered
             limit: Maximum number of jobs to return (1-500)
             offset: Jobs to skip
-            search: Text in the title or description, or the start of a job ID
+            search: Words that must all occur in the title or description, or the start of a job ID
             project_id: Project UUID, or ``none`` for jobs without a project
             origin: Where the job came from (user, session, subjob, ...)
 
