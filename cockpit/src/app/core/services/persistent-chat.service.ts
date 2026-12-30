@@ -62,7 +62,7 @@ import {
 import { choiceBackend, choiceRequestFields } from '../../views/workspaces/workspace-template-utils';
 import { ApiService } from './api.service';
 import type { SessionQueueState, SessionUnknownToolResultDecision } from '../models/api.model';
-import { vmCheckFailedMessage, waitingMessageQuestionKey } from '../util/vm-lifecycle';
+import { sessionFilesNotSaved, vmCheckFailedMessage, waitingMessageQuestionKey } from '../util/vm-lifecycle';
 import { ErrorMessageService } from './error-message.service';
 import { SessionSubmissions } from './session-submissions';
 import { projectSubmissions, restoredPrompt } from './submission-history';
@@ -2847,6 +2847,8 @@ export class PersistentChatService {
     if (this.threadId() !== threadId || this.threadStatus() === 'ended') return;
     this.threadStatus.set('suspended');
     this.endedAt.set(null);
+    // It sleeps only after its files are saved, and nothing reads it again.
+    if (sessionFilesNotSaved(this.containerLifecycle())) this.containerLifecycle.set(null);
   }
 
   private _reopenTerminalControl(threadId: string): void {

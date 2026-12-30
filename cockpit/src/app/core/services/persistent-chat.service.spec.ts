@@ -2419,6 +2419,25 @@ describe('PersistentChatService — SSE event dispatch', () => {
     expect(service.isWaitingForInput()).toBe(false);
   });
 
+  it('no longer says that files are not saved once the session is asleep', async () => {
+    // It falls asleep only after its files are saved, and the page does not
+    // read it again. The line tells the person to delete the session.
+    const { service, es } = await setup();
+    const view = (state: 'unsaved' | 'suspended', reason: string | null) => ({
+      state, since: null, reason_code: reason, idle_expires_at: null, next_retry_at: null,
+    });
+    service.threadStatus.set('ending');
+    service.containerLifecycle.set(view('unsaved', 'session_files_not_saved'));
+    fireSseMessage(es, { method: 'session.suspended', params: {} }, '1:1');
+    expect(service.threadStatus()).toBe('suspended');
+    expect(service.containerLifecycle()).toBeNull();
+
+    // Any other state of the workspace still holds for a session that sleeps.
+    service.containerLifecycle.set(view('suspended', null));
+    fireSseMessage(es, { method: 'session.suspended', params: {} }, '1:2');
+    expect(service.containerLifecycle()).toEqual(view('suspended', null));
+  });
+
   it('generation-fences delayed suspend frames after the same thread reconnects', async () => {
     const { service, es } = await setup();
     const generation2 = '66666666-6666-4666-8666-666666666666';
