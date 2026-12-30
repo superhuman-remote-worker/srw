@@ -51,6 +51,7 @@ from agent.api import session_workspace as _session_workspace
 from agent.api.session_attach import (
     SessionAttachCoordinator,
     SessionAttachPorts,
+    build_session_auxiliary_llm,
 )
 from agent.api.session_contract import (
     EventJournalUnavailable,
@@ -11809,50 +11810,20 @@ async def _handle_config_update(
         # fan-out mode the runtime enforces: reload when it changed.
         _session.refresh_delegation_description()
 
-        # Rebuild auxiliary LLM if auxiliary settings changed. Symmetric to
-        # the chat-side rebuild — the boot-time singleton on _agent doesn't
-        # carry the new credentials, so we replace _session.auxiliary_llm
-        # with a session-scoped instance.
-        if effective_override.get("auxiliary"):
-            from shared.runtime.core.loader import (
-                create_auxiliary_llms,
-                resolve_model_settings,
-            )
-            from shared.runtime.services.auxiliary import AuxiliaryLLM
-
-            aux_cfg = new_config.auxiliary
-            model_settings = resolve_model_settings(
-                aux_cfg.model, new_config._deployment_dir
-            )
-            aux_structured_output_method = model_settings.get(
-                "structured_output_method", "json_schema"
-            )
-            fallback_model = new_config.llm.model
-            fallback_settings = resolve_model_settings(
-                fallback_model, new_config._deployment_dir
-            )
-            aux_clients = create_auxiliary_llms(
-                aux_cfg, model_settings, new_config.limits
-            )
-            _session.auxiliary_llm = AuxiliaryLLM(
-                llm=aux_clients.llm,
-                summarization_llm=aux_clients.summarization_llm,
-                max_iterations=aux_cfg.max_iterations,
-                timeout=aux_cfg.timeout,
-                max_context_tokens=model_settings.get("model_max_context_tokens"),
-                structured_output_method=aux_structured_output_method,
-                # Fall back to the (possibly just-rebuilt) main session model when
-                # the dedicated aux model is unreachable.
-                fallback_llm=_session._llm,
-                fallback_structured_output_method=fallback_settings.get(
-                    "structured_output_method", "json_schema"
-                ),
+        # Rebuild the auxiliary LLM when its own settings or the main model
+        # changed: the main model stands in for it, and does its work in a
+        # session without one. The boot-time singleton on _agent doesn't carry
+        # the new credentials, so the session gets an instance of its own.
+        if llm_changed or effective_override.get("auxiliary"):
+            _session.auxiliary_llm = build_session_auxiliary_llm(
+                new_config, _session._llm
             )
             logger.info(
                 "Auxiliary hot-swapped: model=%s, base_url=%s",
-                aux_cfg.model,
-                aux_cfg.base_url or "default",
+                new_config.auxiliary.model or "the main model",
+                new_config.auxiliary.base_url or "default",
             )
+            _session.refresh_citation_verifier()
 
         # Re-resolve the memory-extraction prompt: its prompt-matrix family
         # follows the auxiliary/summarization/main model that may have just

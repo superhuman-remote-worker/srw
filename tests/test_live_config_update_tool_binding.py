@@ -12,6 +12,7 @@ name resolution (every other category is stubbed). The handler-level ones are
 the suite port of the bound-set assertion that issue's k3d gate ran by hand.
 """
 
+import asyncio
 import dataclasses
 import uuid
 from contextlib import ExitStack
@@ -437,6 +438,164 @@ class TestLiveConfigUpdateReachesSubagents:
         send.assert_not_awaited()
         broadcast.assert_called_once()
         assert session.tool_context._llm_config.model == "gpt-5.6-sol"
+
+
+def _client(cfg, *_args, **_kwargs):
+    client = MagicMock()
+    client.model_name = cfg.model
+    return client
+
+
+@pytest.mark.asyncio
+class TestLiveModelChangeReachesTheHelper:
+    """The auxiliary model does the session's side work, stands on the main
+    model when it cannot answer, and checks citations. A change of the main
+    model alone left all three on the model the session started with."""
+
+    OWN_HELPER = "gpt-5.6-luna"
+
+    def _session(self, helper):
+        """A session as its start leaves it, with or without a helper model."""
+        from shared.runtime.services.auxiliary import AuxiliaryLLM
+
+        session = _boot(_config(override={"auxiliary": {"model": helper}}))
+        session._llm = _client(session.config.llm)
+        session.auxiliary_llm = AuxiliaryLLM(
+            llm=_client(session.config.auxiliary) if helper else session._llm,
+            fallback_llm=session._llm,
+        )
+        session.citation_verify_aux = session.auxiliary_llm
+        session.tool_context.verify_aux = session.auxiliary_llm
+        session.tool_context.auxiliary_llm = session.auxiliary_llm
+        session.tool_context.vector_db = MagicMock()
+        return session
+
+    async def _update(self, monkeypatch, session, fragment):
+        mod, _broadcast, send = _handler_patches(monkeypatch, session)
+        monkeypatch.setattr("shared.runtime.core.loader.create_llm", _client)
+        with _binding_patches():
+            await mod._handle_config_update(MagicMock(), fragment)
+        send.assert_not_awaited()
+
+    async def _checked_by(self, session):
+        """The helper a citation check runs on, through the session's engine."""
+        engine = session.tool_context.get_citation_engine()
+        with (
+            patch(
+                "shared.runtime.services.auxiliary.verify_and_store_citation",
+                AsyncMock(),
+            ) as check,
+            patch.object(engine, "_emit", AsyncMock()),
+        ):
+            engine._schedule_verification(7)
+            await engine.await_pending_verifications()
+        return check.await_args.args[0]
+
+    async def test_the_new_main_model_stands_in_for_the_helper(self, monkeypatch):
+        session = self._session(self.OWN_HELPER)
+        assert session.auxiliary_llm.fallback_llm is session._llm
+
+        await self._update(monkeypatch, session, {"llm": {"model": "gpt-5.6-sol"}})
+
+        assert session._llm.model_name == "gpt-5.6-sol"
+        assert session.auxiliary_llm.llm.model_name == self.OWN_HELPER
+        assert session.auxiliary_llm.fallback_llm is session._llm
+
+    async def test_without_a_helper_the_new_main_model_does_its_work(self, monkeypatch):
+        session = self._session(None)
+        assert session.auxiliary_llm.llm is session._llm
+
+        await self._update(monkeypatch, session, {"llm": {"model": "gpt-5.6-sol"}})
+
+        assert session._llm.model_name == "gpt-5.6-sol"
+        assert session.auxiliary_llm.llm is session._llm
+        assert session.auxiliary_llm.fallback_llm is None
+        assert session.auxiliary_llm.max_context_tokens == (
+            session.config.limits.model_max_context_tokens
+        )
+
+    async def test_a_removed_helper_leaves_its_work_to_the_main_model(
+        self, monkeypatch
+    ):
+        session = self._session(self.OWN_HELPER)
+
+        await self._update(monkeypatch, session, {"auxiliary": {"model": None}})
+
+        assert session.auxiliary_llm.llm is session._llm
+
+    @pytest.mark.parametrize(
+        ("helper", "fragment", "checker"),
+        [
+            (OWN_HELPER, {"auxiliary": {"model": "gpt-5.6-terra"}}, "gpt-5.6-terra"),
+            (OWN_HELPER, {"llm": {"model": "gpt-5.6-sol"}}, OWN_HELPER),
+            (None, {"llm": {"model": "gpt-5.6-sol"}}, "gpt-5.6-sol"),
+        ],
+        ids=["new-helper", "own-helper-new-main", "no-helper-new-main"],
+    )
+    async def test_citations_are_checked_by_the_new_helper_after_the_first_check(
+        self, monkeypatch, helper, fragment, checker
+    ):
+        session = self._session(helper)
+        assert await self._checked_by(session) is session.auxiliary_llm
+
+        await self._update(monkeypatch, session, fragment)
+
+        used = await self._checked_by(session)
+        assert used is session.auxiliary_llm
+        assert used.llm.model_name == checker
+        assert session.citation_verify_aux is session.auxiliary_llm
+        assert session.tool_context.verify_aux is session.auxiliary_llm
+
+    async def test_a_running_citation_check_keeps_its_helper_and_its_verdict(
+        self, monkeypatch
+    ):
+        session = self._session(None)
+        before = session.auxiliary_llm
+        engine = session.tool_context.get_citation_engine()
+        started, release = asyncio.Event(), asyncio.Event()
+        finished = []
+
+        async def check(aux, *_args):
+            started.set()
+            await release.wait()
+            finished.append(aux)
+
+        with (
+            patch("shared.runtime.services.auxiliary.verify_and_store_citation", check),
+            patch.object(engine, "_emit", AsyncMock()) as emit,
+        ):
+            engine._schedule_verification(7)
+            await started.wait()
+            await self._update(monkeypatch, session, {"llm": {"model": "gpt-5.6-sol"}})
+            release.set()
+            await (
+                session.tool_context.get_citation_engine().await_pending_verifications()
+            )
+
+        assert finished == [before]
+        emit.assert_awaited_once_with("citation.verdict", 7)
+
+    async def test_a_session_that_checks_no_citations_still_checks_none(
+        self, monkeypatch
+    ):
+        session = self._session(None)
+        session.config.auxiliary.tasks["verify_citations"].enabled = False
+        session.citation_verify_aux = session.tool_context.verify_aux = None
+
+        await self._update(monkeypatch, session, {"llm": {"model": "gpt-5.6-sol"}})
+
+        assert session.citation_verify_aux is None
+        assert session.tool_context.verify_aux is None
+
+    async def test_a_change_of_neither_model_keeps_the_helper(self, monkeypatch):
+        session = self._session(self.OWN_HELPER)
+        before = session.auxiliary_llm
+
+        await self._update(
+            monkeypatch, session, {"tools": {"shell": list(SHELL_GROUP)}}
+        )
+
+        assert session.auxiliary_llm is before
 
 
 class TestClaimAdvertisementReachesAWarmSession:

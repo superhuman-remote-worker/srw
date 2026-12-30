@@ -8411,13 +8411,14 @@ class TestHandleConfigUpdateEnrichmentGate:
         """When auxiliary section is in the enriched override, a session-
         scoped AuxiliaryLLM is constructed from new_config.auxiliary —
         rather than passing through _agent._auxiliary_llm. Pinning the
-        landmark `_session.auxiliary_llm = AuxiliaryLLM(` assignment so
-        the rebuild path can't silently regress to the singleton."""
+        landmark `_session.auxiliary_llm = build_session_auxiliary_llm(`
+        assignment so the rebuild path can't silently regress to the
+        singleton."""
         from inspect import getsource
         from agent.api.persistent_app import _handle_config_update
 
         src = getsource(_handle_config_update)
-        assert "_session.auxiliary_llm = AuxiliaryLLM(" in src
+        assert "_session.auxiliary_llm = build_session_auxiliary_llm(" in src
 
     def test_resets_embedding_singleton(self, monkeypatch):
         """Embedding hot-swap must clear ``embedding_service._embedding_service``
@@ -8770,7 +8771,7 @@ class TestAttachSessionRebinds:
         src = getsource(SessionAttachCoordinator._attach_inner)
         # Auxiliary rebuild branch
         assert 'config_override.get("auxiliary", {}).get("model")' in src
-        assert "AuxiliaryLLM(" in src
+        assert "auxiliary_llm = build_session_auxiliary_llm(" in src
         # Pass session-scoped instance, not _agent._auxiliary_llm
         assert "auxiliary_llm=auxiliary_llm" in src
 
