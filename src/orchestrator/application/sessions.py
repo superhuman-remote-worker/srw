@@ -513,6 +513,9 @@ def thread_config_update_dependencies(
             resources,
         ),
         log_security_event=access.log_security_event,
+        resolve_model_grants=preparation_composition.dispatch_credential_dependencies(
+            resources
+        ).resolve_model_grants,
     )
 
 
