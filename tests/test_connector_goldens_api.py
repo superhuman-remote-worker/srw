@@ -90,6 +90,7 @@ class ApiCase:
     user: dict[str, Any] = field(default_factory=lambda: dict(USER))
     authenticated: bool = True
     mcp: bool = True
+    can_create: bool = True
     can_publish: bool = True
     can_send: bool = False
     linked_project_ids: tuple[str, ...] = ()
@@ -292,6 +293,7 @@ CASES: dict[str, ApiCase] = {
     "create/job_id_refused_before_auth": _create(
         _with(GENERIC, job_id=DATASOURCE_ID), authenticated=False
     ),
+    "create/without_capability": _create(GENERIC, can_create=False),
     "create/publish_without_capability": _create(
         _with(POSTGRESQL, is_global=True), can_publish=False
     ),
@@ -1265,6 +1267,13 @@ class GoldenStore:
         failure = self.case.fail.get(call)
         if failure:
             raise STORE_FAILURES[failure]()
+
+    async def list_member_project_ids(self, _user_id):
+        return [PROJECT_ID]
+
+    async def user_can_create_datasource(self, _user, _project_ids):
+        self._record("user_can_create_datasource")
+        return self.case.can_create
 
     async def user_can_publish_datasource(self, _user):
         self._record("user_can_publish_datasource")

@@ -211,6 +211,9 @@ class TestProjectCreationProvisioning:
         # The project's memory connector, which is made beside this one.
         db.get_datasource_by_managed_key = AsyncMock(return_value={"id": "memory"})
         db.get_user = AsyncMock(return_value={"email": "owner@example.test"})
+        # An external vault given with a token is a new connector.
+        db.list_member_project_ids = AsyncMock(return_value=[])
+        db.user_can_create_datasource = AsyncMock(return_value=True)
         db.create_datasource = AsyncMock(
             return_value={"id": DATASOURCE_ID, "name": "Better Resavio Knowledge"}
         )
@@ -483,7 +486,11 @@ class TestExternalProjectKnowledgeProvisioning(TestProjectCreationProvisioning):
             await provision_external_project_knowledge_repo(
                 {"id": PROJECT_ID, "name": "Better Resavio"},
                 OWNER_ID,
-                await plan_external_kb_vault(self.EXTERNAL, dependencies=provisioning),
+                await plan_external_kb_vault(
+                    self.EXTERNAL,
+                    caller={"id": OWNER_ID, "is_admin": False},
+                    dependencies=provisioning,
+                ),
                 dependencies=provisioning,
             )
 

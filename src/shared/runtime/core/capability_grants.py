@@ -41,6 +41,8 @@ _DATASOURCE_TOOL_CATEGORIES = tool_categories()
 #: harness image (custom_harness_images), which only builders of one need.
 #: An administrator restores a stricter posture with a global grant: every
 #: key is restrict-only, so a global cap binds every project and user.
+#: create_datasources is the one key that is denied here and still allowed for
+#: everyone: migration 0650 ships a global grant for it (see its entry).
 CATALOG: dict[str, dict[str, Any]] = {
     # Lets a user fork/set a personal worker/session default.  Clearing an
     # existing pointer remains allowed even when this grant is later revoked;
@@ -104,6 +106,24 @@ CATALOG: dict[str, dict[str, Any]] = {
         "description": (
             "Publish a datasource to every user. Their agents then connect with "
             "the publisher's stored credentials."
+        ),
+    },
+    # Create a connector. The default is no, and migration 0650 writes one
+    # global row that allows it, so everybody may until an administrator says
+    # otherwise. A default of yes could not be limited to some people: every
+    # key is restrict-only, so a global deny also beats the grants below it.
+    # Removing the global row leaves the default, and a user or project grant
+    # then allows single people. Read directly by user_can_create_datasource,
+    # never through evaluate(). Changing or deleting a connector never asks.
+    "create_datasources": {
+        "type": "bool",
+        "default": False,
+        "restrict_only": True,
+        "description": (
+            "Create connectors. At first Global is set to Allow, so everybody "
+            "may. To limit it to some people, set Global to Inherit, not to "
+            "Deny, and allow them one by one. Connectors that exist keep "
+            "working."
         ),
     },
     # Unattended email send: allows setting unattended_send=true on an email

@@ -81,6 +81,7 @@ from orchestrator.services.connector_drivers.saved_secret import (
 )
 from orchestrator.services.cloud_user_root import never_connected
 from orchestrator.services.connector_access import access_choice, strict_spec_row
+from orchestrator.services.connector_creation import require_connector_creation
 from orchestrator.services.datasource_policy import (
     access_ceiling_for,
     execution_kind_refuses,
@@ -476,7 +477,8 @@ async def create_datasource(
 
     The connector's driver validates and normalizes what is stored; this
     function owns the order around it: type and pre-authentication checks,
-    authentication, project and publish authority, then the driver.
+    authentication, the right to create connectors, project and publish
+    authority, then the driver.
     """
     driver = dependencies.connector_drivers.for_type(body.type)
     if driver is None:
@@ -510,6 +512,7 @@ async def create_datasource(
 
     user = await require_approved_user()
     user_id = str(user["id"])
+    await require_connector_creation(user, dependencies.store)
 
     # Project scope is an execution boundary, so UUID knowledge or ordinary
     # membership is insufficient to add a link. Creation needs management

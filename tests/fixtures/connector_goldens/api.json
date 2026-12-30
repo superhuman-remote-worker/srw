@@ -38,6 +38,33 @@
     },
     "calls": []
   },
+  "create/without_capability": {
+    "request": {
+      "method": "POST",
+      "path": "/api/datasources",
+      "body": {
+        "name": "Billing API",
+        "type": "generic",
+        "description": "Billing REST API",
+        "connection_url": "https://billing.example.test/api",
+        "cli_hint": "curl $BILLING_URL",
+        "credentials": {
+          "env_vars": {
+            "BILLING_TOKEN": "billing-secret"
+          }
+        }
+      }
+    },
+    "status": 403,
+    "body": {
+      "detail": "Creating connectors requires the 'create_datasources' capability grant. Ask an administrator to grant it (Settings → Grants)."
+    },
+    "calls": [
+      {
+        "call": "user_can_create_datasource"
+      }
+    ]
+  },
   "create/publish_without_capability": {
     "request": {
       "method": "POST",
@@ -54,6 +81,9 @@
       "detail": "Publishing public connectors requires the 'public_datasources' capability"
     },
     "calls": [
+      {
+        "call": "user_can_create_datasource"
+      },
       {
         "call": "user_can_publish_datasource"
       }
@@ -80,7 +110,11 @@
     "body": {
       "detail": "Access denied by MCP token scope"
     },
-    "calls": []
+    "calls": [
+      {
+        "call": "user_can_create_datasource"
+      }
+    ]
   },
   "create/scoped_token_in_its_project": {
     "request": {
@@ -127,6 +161,9 @@
       ]
     },
     "calls": [
+      {
+        "call": "user_can_create_datasource"
+      },
       {
         "call": "require_project_owner",
         "args": [
@@ -213,6 +250,9 @@
     },
     "calls": [
       {
+        "call": "user_can_create_datasource"
+      },
+      {
         "call": "require_project_owner",
         "args": [
           "00000000-0000-0000-0000-0000000000b1"
@@ -282,6 +322,9 @@
     },
     "calls": [
       {
+        "call": "user_can_create_datasource"
+      },
+      {
         "call": "require_project_owner",
         "args": [
           "00000000-0000-0000-0000-0000000000b1"
@@ -340,6 +383,9 @@
     },
     "calls": [
       {
+        "call": "user_can_create_datasource"
+      },
+      {
         "call": "create_datasource",
         "kwargs": {
           "name": "Billing API",
@@ -389,6 +435,9 @@
       "detail": "store exploded"
     },
     "calls": [
+      {
+        "call": "user_can_create_datasource"
+      },
       {
         "call": "create_datasource",
         "kwargs": {
@@ -456,6 +505,9 @@
       "project_ids": []
     },
     "calls": [
+      {
+        "call": "user_can_create_datasource"
+      },
       {
         "call": "create_datasource",
         "kwargs": {
@@ -525,6 +577,9 @@
     },
     "calls": [
       {
+        "call": "user_can_create_datasource"
+      },
+      {
         "call": "user_can_publish_datasource"
       },
       {
@@ -577,7 +632,11 @@
     "body": {
       "detail": "Environment names must contain letters, digits or underscores and cannot start with a digit"
     },
-    "calls": []
+    "calls": [
+      {
+        "call": "user_can_create_datasource"
+      }
+    ]
   },
   "create/generic/code_hook_refused": {
     "request": {
@@ -600,7 +659,11 @@
     "body": {
       "detail": "NODE_OPTIONS is not a variable a connector may set: tools read it to run code or load their config"
     },
-    "calls": []
+    "calls": [
+      {
+        "call": "user_can_create_datasource"
+      }
+    ]
   },
   "create/generic/proxy_and_ca_bundle_allowed": {
     "request": {
@@ -642,6 +705,9 @@
       "project_ids": []
     },
     "calls": [
+      {
+        "call": "user_can_create_datasource"
+      },
       {
         "call": "create_datasource",
         "kwargs": {
@@ -695,7 +761,11 @@
     "body": {
       "detail": "Connector config is only supported for OKF Knowledge Bases and email connectors"
     },
-    "calls": []
+    "calls": [
+      {
+        "call": "user_can_create_datasource"
+      }
+    ]
   },
   "create/credentials/valid": {
     "request": {
@@ -739,6 +809,9 @@
     },
     "calls": [
       {
+        "call": "user_can_create_datasource"
+      },
+      {
         "call": "create_datasource",
         "kwargs": {
           "name": "Vendor login",
@@ -780,7 +853,11 @@
     "body": {
       "detail": "Add at least one credential environment variable"
     },
-    "calls": []
+    "calls": [
+      {
+        "call": "user_can_create_datasource"
+      }
+    ]
   },
   "create/credentials/empty_env": {
     "request": {
@@ -798,7 +875,11 @@
     "body": {
       "detail": "Add at least one credential environment variable"
     },
-    "calls": []
+    "calls": [
+      {
+        "call": "user_can_create_datasource"
+      }
+    ]
   },
   "create/credentials/env_not_an_object": {
     "request": {
@@ -818,7 +899,11 @@
     "body": {
       "detail": "Environment variables must be a name/value object"
     },
-    "calls": []
+    "calls": [
+      {
+        "call": "user_can_create_datasource"
+      }
+    ]
   },
   "create/credentials/invalid_name": {
     "request": {
@@ -838,7 +923,11 @@
     "body": {
       "detail": "Environment names must contain letters, digits or underscores and cannot start with a digit"
     },
-    "calls": []
+    "calls": [
+      {
+        "call": "user_can_create_datasource"
+      }
+    ]
   },
   "create/credentials/reserved_name": {
     "request": {
@@ -858,7 +947,11 @@
     "body": {
       "detail": "Environment name PATH is reserved by the workspace"
     },
-    "calls": []
+    "calls": [
+      {
+        "call": "user_can_create_datasource"
+      }
+    ]
   },
   "create/credentials/reserved_prefix": {
     "request": {
@@ -878,7 +971,11 @@
     "body": {
       "detail": "Environment name SRW_TOKEN is reserved by the workspace"
     },
-    "calls": []
+    "calls": [
+      {
+        "call": "user_can_create_datasource"
+      }
+    ]
   },
   "create/credentials/code_hook_refused": {
     "request": {
@@ -898,7 +995,11 @@
     "body": {
       "detail": "GIT_SSH_COMMAND is not a variable a connector may set: tools read it to run code or load their config"
     },
-    "calls": []
+    "calls": [
+      {
+        "call": "user_can_create_datasource"
+      }
+    ]
   },
   "create/credentials/non_string_value": {
     "request": {
@@ -918,7 +1019,11 @@
     "body": {
       "detail": "Environment variable KEY must be a string without NUL bytes"
     },
-    "calls": []
+    "calls": [
+      {
+        "call": "user_can_create_datasource"
+      }
+    ]
   },
   "create/credentials/published": {
     "request": {
@@ -941,6 +1046,9 @@
       "detail": "Credential connectors cannot be published"
     },
     "calls": [
+      {
+        "call": "user_can_create_datasource"
+      },
       {
         "call": "user_can_publish_datasource"
       }
@@ -967,6 +1075,9 @@
       "detail": "Publishing public connectors requires the 'public_datasources' capability"
     },
     "calls": [
+      {
+        "call": "user_can_create_datasource"
+      },
       {
         "call": "user_can_publish_datasource"
       }
@@ -1012,7 +1123,11 @@
     "body": {
       "detail": "Connector config is only supported for OKF Knowledge Bases and email connectors"
     },
-    "calls": []
+    "calls": [
+      {
+        "call": "user_can_create_datasource"
+      }
+    ]
   },
   "create/generic_file/valid": {
     "request": {
@@ -1061,6 +1176,9 @@
       "project_ids": []
     },
     "calls": [
+      {
+        "call": "user_can_create_datasource"
+      },
       {
         "call": "create_datasource",
         "kwargs": {
@@ -1114,7 +1232,11 @@
     "body": {
       "detail": "credentials.files[] is required for credential-file connector types"
     },
-    "calls": []
+    "calls": [
+      {
+        "call": "user_can_create_datasource"
+      }
+    ]
   },
   "create/generic_file/no_files": {
     "request": {
@@ -1132,7 +1254,11 @@
     "body": {
       "detail": "credentials.files must be a non-empty list of file entries"
     },
-    "calls": []
+    "calls": [
+      {
+        "call": "user_can_create_datasource"
+      }
+    ]
   },
   "create/generic_file/too_many_files": {
     "request": {
@@ -1175,7 +1301,11 @@
     "body": {
       "detail": "At most 5 files per connector, got 6"
     },
-    "calls": []
+    "calls": [
+      {
+        "call": "user_can_create_datasource"
+      }
+    ]
   },
   "create/generic_file/entry_not_an_object": {
     "request": {
@@ -1195,7 +1325,11 @@
     "body": {
       "detail": "files[0] must be an object, got str"
     },
-    "calls": []
+    "calls": [
+      {
+        "call": "user_can_create_datasource"
+      }
+    ]
   },
   "create/generic_file/missing_contents": {
     "request": {
@@ -1217,7 +1351,11 @@
     "body": {
       "detail": "files[0]: contents is required"
     },
-    "calls": []
+    "calls": [
+      {
+        "call": "user_can_create_datasource"
+      }
+    ]
   },
   "create/generic_file/contents_too_large": {
     "request": {
@@ -1240,7 +1378,11 @@
     "body": {
       "detail": "files[0]: contents exceed 65536 bytes"
     },
-    "calls": []
+    "calls": [
+      {
+        "call": "user_can_create_datasource"
+      }
+    ]
   },
   "create/generic_file/missing_target_path": {
     "request": {
@@ -1280,6 +1422,9 @@
       "project_ids": []
     },
     "calls": [
+      {
+        "call": "user_can_create_datasource"
+      },
       {
         "call": "create_datasource",
         "kwargs": {
@@ -1334,7 +1479,11 @@
     "body": {
       "detail": "target_path must be absolute or ~-rooted, got: 'data/x'"
     },
-    "calls": []
+    "calls": [
+      {
+        "call": "user_can_create_datasource"
+      }
+    ]
   },
   "create/generic_file/blocked_root": {
     "request": {
@@ -1357,7 +1506,11 @@
     "body": {
       "detail": "target_path '/etc/hosts' is outside the home: credential files go under ~/.kube/, ~/.aws/, ~/.azure/, ~/.docker/, ~/.srw-files/, ~/.config/doctl/, ~/.config/gcloud/, ~/.config/hcloud/, ~/.config/helm/, ~/.config/sops/, ~/.netrc, ~/.pgpass"
     },
-    "calls": []
+    "calls": [
+      {
+        "call": "user_can_create_datasource"
+      }
+    ]
   },
   "create/generic_file/traversal_into_blocked_root": {
     "request": {
@@ -1380,7 +1533,11 @@
     "body": {
       "detail": "target_path '~/../../etc/passwd' is outside the home: credential files go under ~/.kube/, ~/.aws/, ~/.azure/, ~/.docker/, ~/.srw-files/, ~/.config/doctl/, ~/.config/gcloud/, ~/.config/hcloud/, ~/.config/helm/, ~/.config/sops/, ~/.netrc, ~/.pgpass"
     },
-    "calls": []
+    "calls": [
+      {
+        "call": "user_can_create_datasource"
+      }
+    ]
   },
   "create/generic_file/outside_writable_roots": {
     "request": {
@@ -1403,7 +1560,11 @@
     "body": {
       "detail": "target_path '/opt/x' is outside the home: credential files go under ~/.kube/, ~/.aws/, ~/.azure/, ~/.docker/, ~/.srw-files/, ~/.config/doctl/, ~/.config/gcloud/, ~/.config/hcloud/, ~/.config/helm/, ~/.config/sops/, ~/.netrc, ~/.pgpass"
     },
-    "calls": []
+    "calls": [
+      {
+        "call": "user_can_create_datasource"
+      }
+    ]
   },
   "create/generic_file/reserved_file": {
     "request": {
@@ -1426,7 +1587,11 @@
     "body": {
       "detail": "target_path '~/.bashrc' is not a credential-file location: credential files go under ~/.kube/, ~/.aws/, ~/.azure/, ~/.docker/, ~/.srw-files/, ~/.config/doctl/, ~/.config/gcloud/, ~/.config/hcloud/, ~/.config/helm/, ~/.config/sops/, ~/.netrc, ~/.pgpass"
     },
-    "calls": []
+    "calls": [
+      {
+        "call": "user_can_create_datasource"
+      }
+    ]
   },
   "create/generic_file/bad_mode": {
     "request": {
@@ -1450,7 +1615,11 @@
     "body": {
       "detail": "mode must be a 4-digit octal string like '0600', got '600'"
     },
-    "calls": []
+    "calls": [
+      {
+        "call": "user_can_create_datasource"
+      }
+    ]
   },
   "create/generic_file/bad_env_var": {
     "request": {
@@ -1474,7 +1643,11 @@
     "body": {
       "detail": "env_var must be a POSIX identifier ([A-Za-z_][A-Za-z0-9_]*), got 'BAD-NAME'"
     },
-    "calls": []
+    "calls": [
+      {
+        "call": "user_can_create_datasource"
+      }
+    ]
   },
   "create/generic_file/ssh_config_refused": {
     "request": {
@@ -1497,7 +1670,11 @@
     "body": {
       "detail": "target_path '~/.ssh/config' is not a credential-file location: credential files go under ~/.kube/, ~/.aws/, ~/.azure/, ~/.docker/, ~/.srw-files/, ~/.config/doctl/, ~/.config/gcloud/, ~/.config/hcloud/, ~/.config/helm/, ~/.config/sops/, ~/.netrc, ~/.pgpass"
     },
-    "calls": []
+    "calls": [
+      {
+        "call": "user_can_create_datasource"
+      }
+    ]
   },
   "create/generic_file/path_binary_refused": {
     "request": {
@@ -1520,7 +1697,11 @@
     "body": {
       "detail": "target_path '~/.local/bin/git' is not a credential-file location: credential files go under ~/.kube/, ~/.aws/, ~/.azure/, ~/.docker/, ~/.srw-files/, ~/.config/doctl/, ~/.config/gcloud/, ~/.config/hcloud/, ~/.config/helm/, ~/.config/sops/, ~/.netrc, ~/.pgpass"
     },
-    "calls": []
+    "calls": [
+      {
+        "call": "user_can_create_datasource"
+      }
+    ]
   },
   "create/generic_file/tmp_target_refused": {
     "request": {
@@ -1543,7 +1724,11 @@
     "body": {
       "detail": "target_path '/tmp/x' is outside the home: credential files go under ~/.kube/, ~/.aws/, ~/.azure/, ~/.docker/, ~/.srw-files/, ~/.config/doctl/, ~/.config/gcloud/, ~/.config/hcloud/, ~/.config/helm/, ~/.config/sops/, ~/.netrc, ~/.pgpass"
     },
-    "calls": []
+    "calls": [
+      {
+        "call": "user_can_create_datasource"
+      }
+    ]
   },
   "create/generic_file/executable_mode_refused": {
     "request": {
@@ -1567,7 +1752,11 @@
     "body": {
       "detail": "mode 0755 is refused: a credential file is never executable (use 0600 or 0644)"
     },
-    "calls": []
+    "calls": [
+      {
+        "call": "user_can_create_datasource"
+      }
+    ]
   },
   "create/generic_file/reserved_env_var_refused": {
     "request": {
@@ -1591,7 +1780,11 @@
     "body": {
       "detail": "env_var KUBECONFIG is reserved: it names the merged kubeconfig"
     },
-    "calls": []
+    "calls": [
+      {
+        "call": "user_can_create_datasource"
+      }
+    ]
   },
   "create/generic_file/code_hook_env_var_refused": {
     "request": {
@@ -1615,7 +1808,11 @@
     "body": {
       "detail": "env_var NODE_OPTIONS is not a variable a connector may set: tools read it to run code or load their config"
     },
-    "calls": []
+    "calls": [
+      {
+        "call": "user_can_create_datasource"
+      }
+    ]
   },
   "create/generic_file/config_refused": {
     "request": {
@@ -1649,7 +1846,11 @@
     "body": {
       "detail": "Connector config is only supported for OKF Knowledge Bases and email connectors"
     },
-    "calls": []
+    "calls": [
+      {
+        "call": "user_can_create_datasource"
+      }
+    ]
   },
   "create/kubeconfig/valid_defaults": {
     "request": {
@@ -1689,6 +1890,9 @@
       "project_ids": []
     },
     "calls": [
+      {
+        "call": "user_can_create_datasource"
+      },
       {
         "call": "create_datasource",
         "kwargs": {
@@ -1765,6 +1969,9 @@
     },
     "calls": [
       {
+        "call": "user_can_create_datasource"
+      },
+      {
         "call": "create_datasource",
         "kwargs": {
           "name": "Staging Cluster",
@@ -1821,7 +2028,11 @@
     "body": {
       "detail": "kubeconfig connector must have exactly one file"
     },
-    "calls": []
+    "calls": [
+      {
+        "call": "user_can_create_datasource"
+      }
+    ]
   },
   "create/kubeconfig/unnamed_slug": {
     "request": {
@@ -1861,6 +2072,9 @@
       "project_ids": []
     },
     "calls": [
+      {
+        "call": "user_can_create_datasource"
+      },
       {
         "call": "create_datasource",
         "kwargs": {
@@ -1932,6 +2146,9 @@
       "project_ids": []
     },
     "calls": [
+      {
+        "call": "user_can_create_datasource"
+      },
       {
         "call": "create_datasource",
         "kwargs": {
@@ -2008,6 +2225,9 @@
     },
     "calls": [
       {
+        "call": "user_can_create_datasource"
+      },
+      {
         "call": "create_datasource",
         "kwargs": {
           "name": "Deploy Key",
@@ -2066,7 +2286,11 @@
     "body": {
       "detail": "Invalid SSH key: expected an unencrypted OpenSSH or PEM private key"
     },
-    "calls": []
+    "calls": [
+      {
+        "call": "user_can_create_datasource"
+      }
+    ]
   },
   "create/ssh_key/three_files": {
     "request": {
@@ -2094,7 +2318,11 @@
     "body": {
       "detail": "ssh_key connector has at most two files (private + optional public)"
     },
-    "calls": []
+    "calls": [
+      {
+        "call": "user_can_create_datasource"
+      }
+    ]
   },
   "create/ssh_key/top_level_ssh_key_is_validated": {
     "request": {
@@ -2113,7 +2341,11 @@
     "body": {
       "detail": "Invalid ssh_key: SSH private key is too short — expected BEGIN/body/END lines"
     },
-    "calls": []
+    "calls": [
+      {
+        "call": "user_can_create_datasource"
+      }
+    ]
   },
   "create/repository/token_github_forge_inferred": {
     "request": {
@@ -2154,6 +2386,9 @@
       "project_ids": []
     },
     "calls": [
+      {
+        "call": "user_can_create_datasource"
+      },
       {
         "call": "create_datasource",
         "kwargs": {
@@ -2222,6 +2457,9 @@
       "project_ids": []
     },
     "calls": [
+      {
+        "call": "user_can_create_datasource"
+      },
       {
         "call": "create_datasource",
         "kwargs": {
@@ -2296,6 +2534,9 @@
     },
     "calls": [
       {
+        "call": "user_can_create_datasource"
+      },
+      {
         "call": "create_datasource",
         "kwargs": {
           "name": "Widgets",
@@ -2344,7 +2585,11 @@
     "body": {
       "detail": "Repository connectors on a self-hosted host must declare 'forge' explicitly (one of ['gitea', 'github', 'gitlab']) — a self-hosted Gitea and GitLab cannot be told apart by URL"
     },
-    "calls": []
+    "calls": [
+      {
+        "call": "user_can_create_datasource"
+      }
+    ]
   },
   "create/repository/unsupported_forge": {
     "request": {
@@ -2368,7 +2613,11 @@
     "body": {
       "detail": "Unsupported forge 'bitbucket'; expected one of ['gitea', 'github', 'gitlab']"
     },
-    "calls": []
+    "calls": [
+      {
+        "call": "user_can_create_datasource"
+      }
+    ]
   },
   "create/repository/no_url_without_forge": {
     "request": {
@@ -2388,7 +2637,11 @@
     "body": {
       "detail": "Repository connectors on a self-hosted host must declare 'forge' explicitly (one of ['gitea', 'github', 'gitlab']) — a self-hosted Gitea and GitLab cannot be told apart by URL"
     },
-    "calls": []
+    "calls": [
+      {
+        "call": "user_can_create_datasource"
+      }
+    ]
   },
   "create/repository/url_required_with_declared_forge": {
     "request": {
@@ -2411,7 +2664,11 @@
     "body": {
       "detail": "Repository connectors require a repository URL"
     },
-    "calls": []
+    "calls": [
+      {
+        "call": "user_can_create_datasource"
+      }
+    ]
   },
   "create/repository/credentials_not_validated": {
     "request": {
@@ -2451,6 +2708,9 @@
       "project_ids": []
     },
     "calls": [
+      {
+        "call": "user_can_create_datasource"
+      },
       {
         "call": "create_datasource",
         "kwargs": {
@@ -2522,6 +2782,9 @@
     },
     "calls": [
       {
+        "call": "user_can_create_datasource"
+      },
+      {
         "call": "create_datasource",
         "kwargs": {
           "name": "Gadgets",
@@ -2571,7 +2834,11 @@
     "body": {
       "detail": "Invalid ssh_key: SSH private key is too short — expected BEGIN/body/END lines"
     },
-    "calls": []
+    "calls": [
+      {
+        "call": "user_can_create_datasource"
+      }
+    ]
   },
   "create/repository/scp_url_without_forge": {
     "request": {
@@ -2592,7 +2859,11 @@
     "body": {
       "detail": "Repository connectors on a self-hosted host must declare 'forge' explicitly (one of ['gitea', 'github', 'gitlab']) — a self-hosted Gitea and GitLab cannot be told apart by URL"
     },
-    "calls": [],
+    "calls": [
+      {
+        "call": "user_can_create_datasource"
+      }
+    ],
     "pinned_defect": "an scp-style URL has no parsable host, so github.com is not inferred and the create is refused"
   },
   "create/repository/scp_url_with_forge": {
@@ -2636,6 +2907,9 @@
       "project_ids": []
     },
     "calls": [
+      {
+        "call": "user_can_create_datasource"
+      },
       {
         "call": "create_datasource",
         "kwargs": {
@@ -2699,6 +2973,9 @@
     },
     "calls": [
       {
+        "call": "user_can_create_datasource"
+      },
+      {
         "call": "create_datasource",
         "kwargs": {
           "name": "Orders DB",
@@ -2756,6 +3033,9 @@
       "connection_url_redacted": true
     },
     "calls": [
+      {
+        "call": "user_can_create_datasource"
+      },
       {
         "call": "user_can_publish_datasource"
       },
@@ -2819,6 +3099,9 @@
     },
     "calls": [
       {
+        "call": "user_can_create_datasource"
+      },
+      {
         "call": "user_can_publish_datasource"
       },
       {
@@ -2862,7 +3145,11 @@
     "body": {
       "detail": "Connector config is only supported for OKF Knowledge Bases and email connectors"
     },
-    "calls": []
+    "calls": [
+      {
+        "call": "user_can_create_datasource"
+      }
+    ]
   },
   "create/postgresql/no_url_accepted": {
     "request": {
@@ -2895,6 +3182,9 @@
       "project_ids": []
     },
     "calls": [
+      {
+        "call": "user_can_create_datasource"
+      },
       {
         "call": "create_datasource",
         "kwargs": {
@@ -2956,6 +3246,9 @@
     },
     "calls": [
       {
+        "call": "user_can_create_datasource"
+      },
+      {
         "call": "create_datasource",
         "kwargs": {
           "name": "Supply Graph",
@@ -3003,7 +3296,11 @@
     "body": {
       "detail": "Connector config is only supported for OKF Knowledge Bases and email connectors"
     },
-    "calls": []
+    "calls": [
+      {
+        "call": "user_can_create_datasource"
+      }
+    ]
   },
   "create/mongodb/valid": {
     "request": {
@@ -3038,6 +3335,9 @@
       "connection_url_redacted": true
     },
     "calls": [
+      {
+        "call": "user_can_create_datasource"
+      },
       {
         "call": "create_datasource",
         "kwargs": {
@@ -3079,7 +3379,11 @@
     "body": {
       "detail": "Connector config is only supported for OKF Knowledge Bases and email connectors"
     },
-    "calls": []
+    "calls": [
+      {
+        "call": "user_can_create_datasource"
+      }
+    ]
   },
   "create/webdav/valid": {
     "request": {
@@ -3117,6 +3421,9 @@
       "project_ids": []
     },
     "calls": [
+      {
+        "call": "user_can_create_datasource"
+      },
       {
         "call": "create_datasource",
         "kwargs": {
@@ -3165,7 +3472,11 @@
     "body": {
       "detail": "Connector config is only supported for OKF Knowledge Bases and email connectors"
     },
-    "calls": []
+    "calls": [
+      {
+        "call": "user_can_create_datasource"
+      }
+    ]
   },
   "create/email/draft_defaults": {
     "request": {
@@ -3219,6 +3530,9 @@
       "project_ids": []
     },
     "calls": [
+      {
+        "call": "user_can_create_datasource"
+      },
       {
         "call": "create_datasource",
         "kwargs": {
@@ -3325,6 +3639,9 @@
     },
     "calls": [
       {
+        "call": "user_can_create_datasource"
+      },
+      {
         "call": "create_datasource",
         "kwargs": {
           "name": "Support inbox",
@@ -3407,6 +3724,9 @@
     },
     "calls": [
       {
+        "call": "user_can_create_datasource"
+      },
+      {
         "call": "user_can_autonomous_send"
       }
     ]
@@ -3470,6 +3790,9 @@
       "project_ids": []
     },
     "calls": [
+      {
+        "call": "user_can_create_datasource"
+      },
       {
         "call": "user_can_autonomous_send"
       },
@@ -3548,7 +3871,11 @@
     "body": {
       "detail": "access='send' requires a non-empty folder allowlist (folders): the allowlist is the share boundary for a mailbox the agent can send from"
     },
-    "calls": []
+    "calls": [
+      {
+        "call": "user_can_create_datasource"
+      }
+    ]
   },
   "create/email/send_without_smtp": {
     "request": {
@@ -3580,7 +3907,11 @@
     "body": {
       "detail": "access='send' requires an smtp block in credentials (host/port/security for the submission server)"
     },
-    "calls": []
+    "calls": [
+      {
+        "call": "user_can_create_datasource"
+      }
+    ]
   },
   "create/email/bad_access": {
     "request": {
@@ -3605,7 +3936,11 @@
     "body": {
       "detail": "email config access must be one of: read, read_write, draft, send"
     },
-    "calls": []
+    "calls": [
+      {
+        "call": "user_can_create_datasource"
+      }
+    ]
   },
   "create/email/unknown_config_field": {
     "request": {
@@ -3630,7 +3965,11 @@
     "body": {
       "detail": "Unknown email config field(s): tier"
     },
-    "calls": []
+    "calls": [
+      {
+        "call": "user_can_create_datasource"
+      }
+    ]
   },
   "create/email/bad_folders": {
     "request": {
@@ -3655,7 +3994,11 @@
     "body": {
       "detail": "email config folders must be a list of non-empty strings"
     },
-    "calls": []
+    "calls": [
+      {
+        "call": "user_can_create_datasource"
+      }
+    ]
   },
   "create/email/missing_credentials": {
     "request": {
@@ -3675,7 +4018,11 @@
     "body": {
       "detail": "email credentials are required: username, password (app password) and an imap server block"
     },
-    "calls": []
+    "calls": [
+      {
+        "call": "user_can_create_datasource"
+      }
+    ]
   },
   "create/email/unknown_credential_field": {
     "request": {
@@ -3703,7 +4050,11 @@
     "body": {
       "detail": "Unknown email credentials field(s): token"
     },
-    "calls": []
+    "calls": [
+      {
+        "call": "user_can_create_datasource"
+      }
+    ]
   },
   "create/email/missing_password": {
     "request": {
@@ -3729,7 +4080,11 @@
     "body": {
       "detail": "email credentials password is required"
     },
-    "calls": []
+    "calls": [
+      {
+        "call": "user_can_create_datasource"
+      }
+    ]
   },
   "create/email/bad_imap_block": {
     "request": {
@@ -3756,7 +4111,11 @@
     "body": {
       "detail": "email credentials imap.host is required"
     },
-    "calls": []
+    "calls": [
+      {
+        "call": "user_can_create_datasource"
+      }
+    ]
   },
   "create/email/bad_imap_security": {
     "request": {
@@ -3784,7 +4143,11 @@
     "body": {
       "detail": "email credentials imap.security must be one of: ssl, starttls"
     },
-    "calls": []
+    "calls": [
+      {
+        "call": "user_can_create_datasource"
+      }
+    ]
   },
   "create/email/bad_backend": {
     "request": {
@@ -3812,7 +4175,11 @@
     "body": {
       "detail": "email credentials backend must be 'imap_smtp' or 'microsoft_graph'"
     },
-    "calls": []
+    "calls": [
+      {
+        "call": "user_can_create_datasource"
+      }
+    ]
   },
   "create/email/published": {
     "request": {
@@ -3841,6 +4208,9 @@
       "detail": "Email connectors cannot be published (is_global)"
     },
     "calls": [
+      {
+        "call": "user_can_create_datasource"
+      },
       {
         "call": "user_can_publish_datasource"
       }
@@ -3890,6 +4260,9 @@
       "project_ids": []
     },
     "calls": [
+      {
+        "call": "user_can_create_datasource"
+      },
       {
         "call": "create_datasource",
         "kwargs": {
@@ -3981,6 +4354,9 @@
     },
     "calls": [
       {
+        "call": "user_can_create_datasource"
+      },
+      {
         "call": "user_can_publish_datasource"
       },
       {
@@ -4052,7 +4428,11 @@
     "body": {
       "detail": "Knowledge-base connectors are always read-only"
     },
-    "calls": []
+    "calls": [
+      {
+        "call": "user_can_create_datasource"
+      }
+    ]
   },
   "create/kb/missing_url": {
     "request": {
@@ -4076,7 +4456,11 @@
     "body": {
       "detail": "OKF Knowledge Base connectors require a repository URL"
     },
-    "calls": []
+    "calls": [
+      {
+        "call": "user_can_create_datasource"
+      }
+    ]
   },
   "create/kb/url_with_credentials": {
     "request": {
@@ -4101,7 +4485,11 @@
     "body": {
       "detail": "Git remote credentials must not be embedded in the URL"
     },
-    "calls": []
+    "calls": [
+      {
+        "call": "user_can_create_datasource"
+      }
+    ]
   },
   "create/kb/local_url_refused": {
     "request": {
@@ -4126,7 +4514,11 @@
     "body": {
       "detail": "Git remote must use https://, http://, ssh://, or user@host:path"
     },
-    "calls": []
+    "calls": [
+      {
+        "call": "user_can_create_datasource"
+      }
+    ]
   },
   "create/kb/untrusted_host": {
     "request": {
@@ -4151,7 +4543,11 @@
     "body": {
       "detail": "Git connector host/port is not trusted"
     },
-    "calls": []
+    "calls": [
+      {
+        "call": "user_can_create_datasource"
+      }
+    ]
   },
   "create/kb/unknown_config_field": {
     "request": {
@@ -4175,7 +4571,11 @@
     "body": {
       "detail": "Unknown KB config field(s): branch"
     },
-    "calls": []
+    "calls": [
+      {
+        "call": "user_can_create_datasource"
+      }
+    ]
   },
   "create/kb/root_path_escape": {
     "request": {
@@ -4199,7 +4599,11 @@
     "body": {
       "detail": "KB root_path must not contain '..'"
     },
-    "calls": []
+    "calls": [
+      {
+        "call": "user_can_create_datasource"
+      }
+    ]
   },
   "create/kb/root_path_absolute": {
     "request": {
@@ -4223,7 +4627,11 @@
     "body": {
       "detail": "KB root_path must be a relative repository path"
     },
-    "calls": []
+    "calls": [
+      {
+        "call": "user_can_create_datasource"
+      }
+    ]
   },
   "create/kb/unsupported_forge": {
     "request": {
@@ -4247,7 +4655,11 @@
     "body": {
       "detail": "Unsupported KB forge 'svn'; expected one of ['gitea', 'github', 'gitlab']"
     },
-    "calls": []
+    "calls": [
+      {
+        "call": "user_can_create_datasource"
+      }
+    ]
   },
   "create/kb/token_over_http": {
     "request": {
@@ -4272,7 +4684,11 @@
     "body": {
       "detail": "Token/password authentication requires an HTTPS URL"
     },
-    "calls": []
+    "calls": [
+      {
+        "call": "user_can_create_datasource"
+      }
+    ]
   },
   "create/kb/ssh_url_without_key": {
     "request": {
@@ -4294,7 +4710,11 @@
     "body": {
       "detail": "SSH repository access requires an explicit deploy key"
     },
-    "calls": []
+    "calls": [
+      {
+        "call": "user_can_create_datasource"
+      }
+    ]
   },
   "create/kb/public_without_credentials": {
     "request": {
@@ -4337,6 +4757,9 @@
       "project_ids": []
     },
     "calls": [
+      {
+        "call": "user_can_create_datasource"
+      },
       {
         "call": "create_datasource",
         "kwargs": {
@@ -4442,6 +4865,9 @@
     },
     "calls": [
       {
+        "call": "user_can_create_datasource"
+      },
+      {
         "call": "create_datasource",
         "kwargs": {
           "name": "Docs MCP",
@@ -4511,6 +4937,9 @@
       "project_ids": []
     },
     "calls": [
+      {
+        "call": "user_can_create_datasource"
+      },
       {
         "call": "create_datasource",
         "kwargs": {
@@ -4658,6 +5087,9 @@
     },
     "calls": [
       {
+        "call": "user_can_create_datasource"
+      },
+      {
         "call": "create_datasource",
         "kwargs": {
           "name": "Docs MCP",
@@ -4722,6 +5154,9 @@
       "project_ids": []
     },
     "calls": [
+      {
+        "call": "user_can_create_datasource"
+      },
       {
         "call": "create_datasource",
         "kwargs": {
@@ -4962,7 +5397,11 @@
     "body": {
       "detail": "An MCP connector's config holds only server_questions (decline or accept)"
     },
-    "calls": []
+    "calls": [
+      {
+        "call": "user_can_create_datasource"
+      }
+    ]
   },
   "create/mcp/server_questions_accept": {
     "request": {
@@ -5008,6 +5447,9 @@
       "project_ids": []
     },
     "calls": [
+      {
+        "call": "user_can_create_datasource"
+      },
       {
         "call": "create_datasource",
         "kwargs": {
@@ -5080,6 +5522,9 @@
     },
     "calls": [
       {
+        "call": "user_can_create_datasource"
+      },
+      {
         "call": "create_datasource",
         "kwargs": {
           "name": "Docs MCP",
@@ -5133,7 +5578,11 @@
     "body": {
       "detail": "config server_questions must be one of decline, accept"
     },
-    "calls": []
+    "calls": [
+      {
+        "call": "user_can_create_datasource"
+      }
+    ]
   },
   "create/mcp/stdio_refused": {
     "request": {
@@ -5185,6 +5634,9 @@
     },
     "calls": [
       {
+        "call": "user_can_create_datasource"
+      },
+      {
         "call": "create_datasource",
         "kwargs": {
           "name": "Billing API",
@@ -5232,6 +5684,9 @@
       "detail": "A connector named 'Vendor login' of type 'credentials' already exists"
     },
     "calls": [
+      {
+        "call": "user_can_create_datasource"
+      },
       {
         "call": "create_datasource",
         "kwargs": {
@@ -5291,6 +5746,9 @@
       "detail": "A connector named 'Service account' of type 'generic_file' already exists"
     },
     "calls": [
+      {
+        "call": "user_can_create_datasource"
+      },
       {
         "call": "create_datasource",
         "kwargs": {
@@ -5353,6 +5811,9 @@
     },
     "calls": [
       {
+        "call": "user_can_create_datasource"
+      },
+      {
         "call": "create_datasource",
         "kwargs": {
           "name": "Staging Cluster",
@@ -5407,6 +5868,9 @@
     },
     "calls": [
       {
+        "call": "user_can_create_datasource"
+      },
+      {
         "call": "create_datasource",
         "kwargs": {
           "name": "Deploy Key",
@@ -5460,6 +5924,9 @@
     },
     "calls": [
       {
+        "call": "user_can_create_datasource"
+      },
+      {
         "call": "create_datasource",
         "kwargs": {
           "name": "Widgets",
@@ -5504,6 +5971,9 @@
     },
     "calls": [
       {
+        "call": "user_can_create_datasource"
+      },
+      {
         "call": "create_datasource",
         "kwargs": {
           "name": "Orders DB",
@@ -5547,6 +6017,9 @@
     },
     "calls": [
       {
+        "call": "user_can_create_datasource"
+      },
+      {
         "call": "create_datasource",
         "kwargs": {
           "name": "Supply Graph",
@@ -5588,6 +6061,9 @@
       "detail": "A connector named 'Events' of type 'mongodb' already exists"
     },
     "calls": [
+      {
+        "call": "user_can_create_datasource"
+      },
       {
         "call": "create_datasource",
         "kwargs": {
@@ -5631,6 +6107,9 @@
       "detail": "A connector named 'Team files' of type 'webdav' already exists"
     },
     "calls": [
+      {
+        "call": "user_can_create_datasource"
+      },
       {
         "call": "create_datasource",
         "kwargs": {
@@ -5684,6 +6163,9 @@
       "detail": "A connector named 'Support inbox' of type 'email' already exists"
     },
     "calls": [
+      {
+        "call": "user_can_create_datasource"
+      },
       {
         "call": "create_datasource",
         "kwargs": {
@@ -5751,6 +6233,9 @@
     },
     "calls": [
       {
+        "call": "user_can_create_datasource"
+      },
+      {
         "call": "create_datasource",
         "kwargs": {
           "name": "Handbook",
@@ -5802,6 +6287,9 @@
       "detail": "A connector named 'Docs MCP' of type 'mcp' already exists"
     },
     "calls": [
+      {
+        "call": "user_can_create_datasource"
+      },
       {
         "call": "create_datasource",
         "kwargs": {

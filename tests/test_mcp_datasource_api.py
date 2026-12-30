@@ -182,6 +182,8 @@ async def test_remote_mcp_create_passes_credentials_to_encrypted_db_path(monkeyp
         "auth": {"type": "bearer", "token": "secret"},
     }
     db = MagicMock()
+    db.list_member_project_ids = AsyncMock(return_value=[])
+    db.user_can_create_datasource = AsyncMock(return_value=True)
     db.create_datasource = AsyncMock(
         return_value={
             "id": datasource_id,

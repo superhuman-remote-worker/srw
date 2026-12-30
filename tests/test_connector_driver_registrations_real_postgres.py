@@ -188,6 +188,12 @@ async def db(pg_dsn, _schema_applied):
             "srw_resource_secrets, srw_resources, datasources, jobs, threads, "
             "project_members, projects, users CASCADE"
         )
+        # The dump holds no data, so it lacks the row that lets everybody
+        # create connectors (0650).
+        await conn.execute(
+            "INSERT INTO capability_grants(scope_kind, key, value_json) "
+            "VALUES('global', 'create_datasources', 'true'::jsonb)"
+        )
     try:
         yield store
     finally:

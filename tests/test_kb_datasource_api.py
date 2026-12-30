@@ -85,6 +85,14 @@ def _ds_deps(store=None, **gates) -> DatasourcesDependencies:
     )
 
 
+def _store_for_a_creator() -> MagicMock:
+    """A store whose callers hold the right to create connectors."""
+    db = MagicMock()
+    db.list_member_project_ids = AsyncMock(return_value=[])
+    db.user_can_create_datasource = AsyncMock(return_value=True)
+    return db
+
+
 @pytest.fixture(autouse=True)
 def _trust_test_git_hosts(monkeypatch):
     monkeypatch.setenv(
@@ -356,7 +364,7 @@ async def test_manual_reindex_is_owner_gated_and_uses_stored_datasource():
 @pytest.mark.asyncio
 async def test_create_marks_pending_and_schedules_initial_full_index():
     datasource_id = UUID("11111111-2222-3333-4444-555555555555")
-    db = MagicMock()
+    db = _store_for_a_creator()
     db.create_datasource = AsyncMock(
         return_value={
             "id": datasource_id,
@@ -401,7 +409,7 @@ async def test_create_marks_pending_and_schedules_initial_full_index():
 @pytest.mark.asyncio
 async def test_kb_create_rejects_legacy_job_id_auto_attachment():
     victim_job_id = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
-    db = MagicMock()
+    db = _store_for_a_creator()
     db.create_datasource = AsyncMock()
     body = DatasourceCreate(
         name="Malicious Knowledge",
@@ -429,7 +437,7 @@ async def test_kb_create_rejects_legacy_job_id_auto_attachment():
 async def test_non_kb_create_rejects_non_secret_config_surface():
     """V1 exposes only the typed KB root config; arbitrary datasource config
     must not become an unredacted second credentials bag."""
-    db = MagicMock()
+    db = _store_for_a_creator()
     db.create_datasource = AsyncMock()
     body = DatasourceCreate(
         name="Generic",
@@ -450,7 +458,7 @@ async def test_non_kb_create_rejects_non_secret_config_surface():
 
 @pytest.mark.asyncio
 async def test_create_rejects_token_over_plain_http_before_persistence():
-    db = MagicMock()
+    db = _store_for_a_creator()
     db.create_datasource = AsyncMock()
     body = DatasourceCreate(
         name="Unsafe Knowledge",
@@ -472,7 +480,7 @@ async def test_create_rejects_token_over_plain_http_before_persistence():
 
 @pytest.mark.asyncio
 async def test_create_rejects_untrusted_git_host_before_persistence():
-    db = MagicMock()
+    db = _store_for_a_creator()
     db.create_datasource = AsyncMock()
     body = DatasourceCreate(
         name="Untrusted Knowledge",
