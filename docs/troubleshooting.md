@@ -446,6 +446,33 @@ kubectl -n srw logs deploy/srw-orchestrator | grep -i provision
 kubectl -n srw get secret srw-session-jwt
 ```
 
+## A session says that the agent could not start several times
+
+**Symptom.** The page of a session shows **The agent could not start several times.
+SRW tries again in N minutes.**
+
+**Cause.** The session has its own agent (`execution_lane: pinned`). The agent starts,
+but something it needs for the session is missing, is set wrong or does not answer:
+for example the model or the memory endpoint, or the prompt or a tool of the expert.
+SRW restarts such an agent at once twice. Then it waits 2 minutes, 5 minutes, and from
+then on 15 minutes before each further try.
+
+**Fix.** Read why the last starts failed. The orchestrator keeps the end of each
+agent's log when it removes the pod, about a minute after the failed start:
+
+```bash
+kubectl -n srw logs deploy/srw-orchestrator \
+  | grep -oi 'session attach failed for thread.\{0,250\}'
+```
+
+Repair the cause. The next try then comes by itself. To start at once, end the session
+and resume it.
+
+The files of the workspace are kept. If the session has no volume
+(`workspace.pvcEnabled: false`) and somebody opened its IDE while SRW waited, the
+session goes to sleep after the next failed start, with its files saved. Open it again
+to go on.
+
 ## A session never starts, and End and Delete answer 503
 
 **Symptom.** A new session never starts. **End** and **Delete** answer `503` with
