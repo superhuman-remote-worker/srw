@@ -2383,6 +2383,12 @@ class ContainerProvisioner:
         try:
             requested = await check(self._db, owner.id, runtime_generation=generation)
         except Exception as exc:
+            logger.warning(
+                "Session %s gets its workspace later: SRW could not check whether it "
+                "is being ended: %r",
+                owner.id,
+                exc,
+            )
             raise SessionWorkspaceObservationYielded(
                 "workspace observation scheduling unavailable"
             ) from exc
@@ -7467,7 +7473,15 @@ class ContainerProvisioner:
                     body=patch,
                 )
             return True
-        except Exception:
+        except Exception as exc:
+            if getattr(exc, "status", None) != 404:
+                logger.warning(
+                    "SRW could not let go of the stopped Pod %s of %s %s: %r",
+                    pod_name,
+                    owner.kind,
+                    owner.id,
+                    exc,
+                )
             return False
 
     async def _wait_for_exact_workspace_pod_absent(
@@ -7488,6 +7502,12 @@ class ContainerProvisioner:
             except Exception as exc:
                 if getattr(exc, "status", None) == 404:
                     return True
+                logger.warning(
+                    "SRW could not check whether the deleted Pod of %s %s is gone: %r",
+                    owner.kind,
+                    owner.id,
+                    exc,
+                )
                 return False
             observed = str(getattr(getattr(pod, "metadata", None), "uid", "") or "")
             if observed != expected_runtime_incarnation:

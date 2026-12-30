@@ -250,6 +250,43 @@ async def test_the_recovery_starts_an_agent_on_a_new_workspace(
     assert await one_pass(db, dependencies) == 0
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("where", ["at_the_old_pod", "at_its_absence", "at_the_check"])
+async def test_a_recovery_that_stops_says_why(db, monkeypatch, caplog, where):
+    """The old Pod is deleted and no new one is there. The next sweep makes it."""
+    ids, cluster, provisioner = await new_session(db, monkeypatch, volume=False)
+    await agent_start_fails(db, ids)
+    dependencies = recovery_of(db, provisioner)
+    lost = ConnectionError("the connection is lost")
+    with monkeypatch.context() as patch:
+        if where == "at_its_absence":
+            read = cluster.read_namespaced_pod
+
+            def read_namespaced_pod(**kwargs):
+                if "pod" not in cluster.objects:
+                    raise lost
+                return read(**kwargs)
+
+            patch.setattr(cluster, "read_namespaced_pod", read_namespaced_pod)
+        else:
+            step = {
+                "at_the_old_pod": "record_managed_repository_workspace_process_zero",
+                "at_the_check": "session_workspace_observation_yield_requested",
+            }[where]
+            patch.setattr(type(db), step, AsyncMock(side_effect=lost))
+        assert await one_pass(db, dependencies) == 1
+
+    assert len(cluster.created) == 1 and cluster.pod_deletes == 1
+    dependencies.provision_or_assign.assert_not_awaited()
+    said = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+    (why,) = [line for line in said if ids["thread"] in line]
+    assert "the connection is lost" in why
+
+    assert await one_pass(db, dependencies) == 1
+    dependencies.provision_or_assign.assert_awaited_once()
+    assert len(cluster.created) == 2
+
+
 NEW_POD = {
     "status": "ready",
     "_runtime_incarnation": "5d0f6a35-7a4c-4b0e-9d43-0f2f1c3f8a11",
