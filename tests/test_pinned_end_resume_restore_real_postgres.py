@@ -97,6 +97,7 @@ class SnapshotStore:
         self.damaged = self.cut_short = self.unreachable = False
         self.captures, self.extracts, self.read = [], [], []
         self.capture_answers, self.extract_answers = [], []
+        self.deletions = 0
 
     @property
     def pod_uid(self):
@@ -149,6 +150,14 @@ class SnapshotStore:
     def loses_everything(self):
         self.named.clear()
         self.archive = None
+
+    async def delete_snapshot(self, _thread_id, *, entity_type):
+        assert entity_type == "threads"
+        self.deletions += 1
+        if self.unreachable:
+            return False
+        self.loses_everything()
+        return True
 
     async def capture_vm_snapshot(self, *, job_id, **terms):
         limit = snapshot_limit_seconds("A_LIMIT_THAT_NOBODY_SET")
@@ -244,6 +253,7 @@ async def a_session_at_work(db, monkeypatch, *, volume=False, failed=()):
     session.suspension = WorkspaceSuspensionService()
     session.suspension.connect(db, store, session.workspace_provisioner)
     session.workspace_provisioner._extract_snapshot = store.extract
+    monkeypatch.setattr(controls.snapshot_service_module, "snapshot_service", store)
     return session
 
 
@@ -525,6 +535,23 @@ async def test_the_files_come_back_after_failed_agent_starts(db, monkeypatch, fa
     assert len(session.workspaces.created) == 3
 
 
+async def a_failed_start_took_the_restored_pod(session, *, lost=False):
+    """Only the record of its archive is left, and the store does not answer."""
+    await session.end()
+    await resume(session)
+    await session.an_agent_starts(status="created")
+    await session.the_start_fails(deletes.WORKSPACE_STOPPED)
+    if lost:
+        session.store.loses_everything()
+    else:
+        session.store.unreachable = True
+    dependencies = recovers.recovery_of(session.db, session.workspace_provisioner)
+    dependencies.provision_or_assign.side_effect = None
+    await recovers.one_pass(session.db, dependencies)
+    dependencies.provision_or_assign.assert_not_awaited()
+    assert (await recovers.session(session.db, session.id))[1]["pod_name"] is None
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("why", ["the_store_is_down", "the_archive_is_gone"])
 @END_OR_DELETE
@@ -533,21 +560,19 @@ async def test_a_restored_session_ends_after_a_failed_start_took_its_pod(
 ):
     """The Pod's name goes with it. What is left is the record of the archive."""
     session = await a_session_at_work(db, monkeypatch)
-    await session.end()
-    await resume(session)
-    await session.an_agent_starts(status="created")
-    await session.the_start_fails(deletes.WORKSPACE_STOPPED)
-    if why == "the_store_is_down":
-        session.store.unreachable = True
-    else:
-        session.store.loses_everything()
-    dependencies = recovers.recovery_of(db, session.workspace_provisioner)
-    dependencies.provision_or_assign.side_effect = None
-    await recovers.one_pass(db, dependencies)
-    dependencies.provision_or_assign.assert_not_awaited()
-    assert (await recovers.session(db, session.id))[1]["pod_name"] is None
+    await a_failed_start_took_the_restored_pod(
+        session, lost=why == "the_archive_is_gone"
+    )
 
-    await the_person_ends_it(session, permanent=permanent)
+    if permanent and why == "the_store_is_down":
+        # Everything but the archive goes now.
+        with pytest.raises(HTTPException) as refused:
+            await the_person_ends_it(session, permanent=True)
+        assert refused.value.status_code == 503
+        session.store.unreachable = False
+        await the_sweep_goes_on(session)
+    else:
+        await the_person_ends_it(session, permanent=permanent)
 
     if permanent:
         assert await session.row() is None
@@ -732,6 +757,66 @@ async def test_end_saves_all_files_and_names_the_pod_they_are_from(db, monkeypat
         terminal_token=str(outcome["retirement_token"]),
         runtime_incarnation=pod,
     )
+
+
+async def after_an_end(session):
+    await session.end()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("who", ["person", "account"])
+@pytest.mark.parametrize(
+    "it_was_saved",
+    [after_an_end, a_failed_start_took_the_restored_pod],
+    ids=["ended", "restored"],
+)
+async def test_a_delete_takes_the_archives_along(db, monkeypatch, it_was_saved, who):
+    session = await a_session_at_work(db, monkeypatch)
+    await it_was_saved(session)
+    assert session.store.named and session.store.archive
+    of_an_account = {"leave_another_claim": True, "abandon_uploads": True}
+    how = of_an_account if who == "account" else {}
+
+    # Its row alone says whose archives they are.
+    session.store.unreachable = True
+    with pytest.raises(HTTPException) as refused:
+        await the_person_ends_it(session, permanent=True, **how)
+    assert refused.value.status_code == 503
+    assert await session.row() is not None
+
+    session.store.unreachable = False
+    await the_sweep_goes_on(session)
+    assert await session.row() is None
+    assert not session.store.named and not session.store.archive
+
+
+@pytest.mark.asyncio
+async def test_a_delete_of_a_session_on_a_volume_does_not_wait_for_the_store(
+    db, monkeypatch
+):
+    session = await a_session_at_work(db, monkeypatch, volume=True)
+    await session.end()
+    assert session.store.archive
+    session.store.unreachable = True
+
+    await the_person_ends_it(session, permanent=True)
+
+    assert await session.row() is None
+    assert session.store.deletions == 1
+
+
+@pytest.mark.asyncio
+async def test_a_delete_that_gives_the_files_up_does_not_wait_for_the_store(
+    db, monkeypatch
+):
+    session = await a_session_at_work(db, monkeypatch)
+    await an_end_that_can_not_save(session, monkeypatch, "the_capture_fails")
+    await its_agent_is_gone(session)
+    session.store.unreachable = True
+
+    await the_person_ends_it(session, permanent=True)
+
+    assert await session.row() is None
 
 
 UNSAVED = {

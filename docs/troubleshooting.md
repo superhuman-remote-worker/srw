@@ -946,7 +946,7 @@ A delete does not need the store, unless it already has an archive of the VM: th
 session, or the account it belongs to, is deleted once the store answers again.
 
 If a save was started but none is recorded, the session is deleted even while the store
-does not answer. The orchestrator then warns `Archives of its VM may be left under
+does not answer. The orchestrator then warns `Archives of its files may be left under
 threads/<id>/ in the snapshot store`. SRW never removes these: the session that knew
 them is gone. Once the store answers, look into that folder of the bucket and delete it.
 

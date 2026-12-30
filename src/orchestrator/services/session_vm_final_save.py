@@ -23,7 +23,8 @@ The save holds what that of an ended Job holds (``job_vm_final_save.save_job_vm`
 
 A Pod without a volume has the only copy of the files, too. Its release saves them
 (``container_provisioner``), and here is only what a Delete needs: the note that the End
-is held at that Pod, and the one that a person has given the files up.
+is held at that Pod, the one that a person has given the files up, and the deletion of
+the archives.
 """
 
 from __future__ import annotations
@@ -883,23 +884,30 @@ async def _deleted_in_time(snapshots: Any, thread_id: str) -> bool:
 async def delete_the_archive_of_the_end(
     store: Any, snapshots: Any, thread_id: str
 ) -> None:
-    """Before the row of a Session goes, which alone knows its archive.
+    """Before the row of a Session goes, which alone knows its archives.
 
-    A save that only began may have left one too. A Delete does not wait for the store
-    because of that: it is the way out of an End which that store holds."""
+    A save that only began, or failed, may have left one too, and a Session on a volume
+    has them from before. A Delete does not wait for the store because of those: it is
+    the way out of an End which that store holds."""
     thread = await store.get_thread(thread_id)
     snapshot = _object(_object((thread or {}).get("metadata")).get("snapshot"))
-    has_an_archive = snapshot.get("source_type") == "vm"
-    if not has_an_archive and not _noted(thread, FINAL_SAVE_KEY):
+    if not snapshot and not _noted(thread, FINAL_SAVE_KEY):
         return
+    context = _object((thread or {}).get("runtime_retirement_context"))
+    backing = str(_object(context.get("workspace_binding")).get("backing_id"))
+    has_an_archive = snapshot.get("source_type") == "vm" or (
+        snapshot.get("source_type") == "pod"
+        and snapshot.get("status") == "available"
+        and not backing.startswith("k8s-pvc:")
+    )
     configured = store_is_configured(snapshots)
     if configured and await _deleted_in_time(snapshots, thread_id):
         return
     if configured and has_an_archive:
-        raise RuntimeError("the archive of the session's VM is not deleted yet")
+        raise RuntimeError("the archive of the session is not deleted yet")
     logger.warning(
-        "Session %s is deleted. Archives of its VM may be left under threads/%s/ in the "
-        "snapshot store%s",
+        "Session %s is deleted. Archives of its files may be left under threads/%s/ in "
+        "the snapshot store%s",
         thread_id,
         thread_id,
         ", which does not answer" if configured else " that was configured before",
