@@ -50,6 +50,7 @@ import posixpath
 import re
 import secrets
 import stat as stat_module
+import unicodedata
 import zipfile
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -295,8 +296,12 @@ def _connect_pinned_sftp(client: Any, target: _SshTarget) -> None:
 
 
 def _sanitize_filename(filename: str) -> str:
-    """Strip path components and dangerous characters from an upload name."""
-    filename = PurePosixPath(filename).name
+    """Strip path components and dangerous characters from an upload name.
+
+    A Mac may write ``ü`` as two characters. As one it is what the agent and
+    the session search type.
+    """
+    filename = unicodedata.normalize("NFC", PurePosixPath(filename).name)
     filename = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", filename)
     filename = filename.strip(". ")
     if len(filename) > 200:
