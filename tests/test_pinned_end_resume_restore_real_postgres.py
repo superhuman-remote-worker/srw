@@ -2038,6 +2038,7 @@ async def prepare_with_an_agent(session, told, monkeypatch):
     monkeypatch.setattr(sessions_router, "_provision_agent_for_thread", provision)
     monkeypatch.setattr(sessions_router, "lifecycle_emit", emit)
     row = await session.row()
+    before = asyncio.all_tasks()
     await sessions_router._do_prepare(
         session.id,
         str(row["user_id"]),
@@ -2055,6 +2056,9 @@ async def prepare_with_an_agent(session, told, monkeypatch):
             session_endpoint_violations=AsyncMock(return_value=[]),
         ),
     )
+    # It leaves an ensure behind, which holds the lock of the Session for a while.
+    # The sweep comes again then, and a test calls it only once.
+    await asyncio.gather(*asyncio.all_tasks() - before)
     return seen
 
 
