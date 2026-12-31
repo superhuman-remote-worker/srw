@@ -11,7 +11,8 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Any, Literal, Protocol
 
@@ -27,13 +28,16 @@ Scope = Literal["mine", "others"]
 LIMIT_DEFAULT = 10
 LIMIT_MAX = 100
 
-#: A search ends after this long and answers 503.
+#: A search ends after this long and answers 503, and so does the wait for its
+#: turn.
 STATEMENT_TIMEOUT_MS = 5000
 
 TOO_SLOW = {
     "code": "session_search_too_slow",
     "message": "The search took too long. Add a word to narrow it, or try again.",
 }
+#: Nobody reads this answer (nginx's number for it).
+CLIENT_LEFT = 499
 OTHERS_REFUSED = 'Only an admin with "All data" on can search other people\'s sessions.'
 
 # How many searches one orchestrator runs at once; the rest wait their turn.
@@ -43,6 +47,18 @@ _SLOTS: dict[str, asyncio.Semaphore] = {
     "mine": asyncio.Semaphore(2),
     "others": asyncio.Semaphore(1),
 }
+
+
+@asynccontextmanager
+async def _turn(scope: Scope) -> AsyncIterator[None]:
+    """One of the scope's slots, or ``TimeoutError`` when none gets free."""
+    slots = _SLOTS[scope]
+    async with asyncio.timeout(STATEMENT_TIMEOUT_MS / 1000):
+        await slots.acquire()
+    try:
+        yield
+    finally:
+        slots.release()
 
 
 class SessionSearchStore(Protocol):
@@ -142,12 +158,16 @@ async def search_sessions(
     scope: Scope = "mine",
     limit: int = LIMIT_DEFAULT,
     dependencies: SessionSearchDependencies,
+    hung_up: Callable[[], Awaitable[bool]] | None = None,
 ) -> dict[str, Any]:
     """The answer of ``POST /api/sessions/search``.
 
     ``user`` is the request's own view of the caller: ``is_admin`` is already
     off for an admin on "Only my data" and for a token without the ``admin``
     scope, so neither reaches other people's sessions.
+
+    ``hung_up`` says that nobody listens any more: the Cockpit drops a request
+    when the text changes, and dropped ones must not keep others waiting.
     """
     if scope == "others" and user.get("is_admin") is not True:
         raise HTTPException(status_code=403, detail=OTHERS_REFUSED)
@@ -155,7 +175,9 @@ async def search_sessions(
     if not words:
         raise HTTPException(status_code=422, detail="Type something to search for.")
     try:
-        async with _SLOTS[scope]:
+        async with _turn(scope):
+            if hung_up is not None and await hung_up():
+                raise HTTPException(status_code=CLIENT_LEFT, detail="Nobody listens.")
             rows = await dependencies.store.search_sessions(
                 str(user["id"]),
                 words,
@@ -163,7 +185,7 @@ async def search_sessions(
                 limit=limit + 1,
                 timeout_ms=STATEMENT_TIMEOUT_MS,
             )
-    except asyncpg.QueryCanceledError as error:
+    except (asyncpg.QueryCanceledError, TimeoutError) as error:
         # Never the words: they are what somebody wrote in private.
         logger.warning(
             "a session search (%s) took longer than %s ms", scope, STATEMENT_TIMEOUT_MS

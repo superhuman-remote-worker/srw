@@ -92,4 +92,5 @@ async def search_sessions(
         scope=body.scope,
         limit=body.limit,
         dependencies=dependencies.search,
+        hung_up=request.is_disconnected,
     )
