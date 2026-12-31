@@ -2,7 +2,7 @@ import {readFileSync} from 'node:fs';
 import {CUSTOM_ELEMENTS_SCHEMA, Pipe, PipeTransform, computed, signal} from '@angular/core';
 import {TestBed} from '@angular/core/testing';
 import {NavigationStart, Router} from '@angular/router';
-import {TranslocoService} from '@jsverse/transloco';
+import {DefaultTranspiler, TranslocoService} from '@jsverse/transloco';
 import {Subject} from 'rxjs';
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
 import {SearchTargetService} from '../../core/services/search-target.service';
@@ -36,6 +36,9 @@ describe('SearchDialogComponent', () => {
   let router: {events: Subject<unknown>; navigateByUrl: ReturnType<typeof vi.fn>};
   let hand: ReturnType<typeof vi.fn>;
   const mobile = signal(false);
+  const query = signal('text');
+  const nothingFound = signal(false);
+  let translate: (key: string, params?: Record<string, unknown>) => string;
 
   function mount() {
     groups = signal<ResultGroup[]>([group({rows: [row('a'), row('b')]})]);
@@ -45,11 +48,14 @@ describe('SearchDialogComponent', () => {
     router = {events: new Subject(), navigateByUrl: vi.fn()};
     hand = vi.fn();
     mobile.set(false);
+    query.set('text');
+    nothingFound.set(false);
+    translate = (key) => key;
     TestBed.configureTestingModule({
       providers: [
         {provide: Router, useValue: router},
         {provide: ViewportService, useValue: {isMobile: mobile}},
-        {provide: TranslocoService, useValue: {translate: (key: string) => key}},
+        {provide: TranslocoService, useValue: {translate: (key: string, params?: Record<string, unknown>) => translate(key, params)}},
         {provide: SearchTargetService, useValue: {hand}},
       ],
     });
@@ -58,8 +64,8 @@ describe('SearchDialogComponent', () => {
         template: TEMPLATE, templateUrl: undefined, styleUrl: undefined, styles: [],
         imports: [TestTranslocoPipe, TestDatePipe], schemas: [CUSTOM_ELEMENTS_SCHEMA],
         providers: [{provide: SearchResults, useValue: {
-          ...results, groups, activeKey: active, text: signal(''), query: signal('text'), busy: signal(false),
-          nothingFound: signal(false),
+          ...results, groups, activeKey: active, text: signal(''), query, busy: signal(false),
+          nothingFound,
           count: computed(() => groups().flatMap((g) => g.rows).length),
           keys: computed(() => groups().flatMap((g) => [...g.rows.map((r) => r.key), ...(g.action ? [g.action.key] : [])])),
           activeRow: computed(() => groups().flatMap((g) => g.rows).find((r) => r.key === active()) ?? null),
@@ -276,6 +282,25 @@ describe('SearchDialogComponent', () => {
       expect(root.querySelector('a.row')!.getAttribute('aria-selected')).toBe('true');
       expect(field()!.getAttribute('aria-controls')).toBe(root.querySelector('[role="listbox"]')!.id);
       expect(root.querySelector('[role="status"]')!.textContent).toBe('search.count');
+    });
+
+    it.each(['{{text}}', '{{ .Values.image }}', '$& $1', 'plain'])('nothing found names the text as it was typed: %s', (text) => {
+      const {root, open} = mount();
+      const transpiler = TestBed.runInInjectionContext(() => new DefaultTranspiler());
+      let rounds = 0;
+      translate = (key, params = {}) => {
+        // Transloco fills in placeholders until none is left; `{{text}}` as the text never ends.
+        if (String(params['text'] ?? '').includes('{{') || ++rounds > 50) throw new Error('would never return');
+        return key === 'search.nothing'
+          ? String(transpiler.transpile({value: 'Nothing for “{{text}}”', params, translation: {}, key}))
+          : key;
+      };
+      groups.set([]);
+      query.set(text);
+      nothingFound.set(true);
+      open();
+      expect(root.querySelector('.empty')!.textContent).toBe(`Nothing for “${text}”`);
+      expect(root.querySelector('[role="status"]')!.textContent).toBe(`Nothing for “${text}”`);
     });
 
     it('a failed group says so in the row that tries again', () => {

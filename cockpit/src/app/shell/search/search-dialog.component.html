@@ -49,7 +49,7 @@
       @if (listShown()) {
         @if (results.nothingFound()) {
           <!-- The status line above says it to a screen reader. -->
-          <p class="empty" aria-hidden="true">{{ 'search.nothing' | transloco: {text: results.query()} }}</p>
+          <p class="empty" aria-hidden="true">{{ nothingText() }}</p>
         }
         <div
           #list

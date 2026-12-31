@@ -36,6 +36,9 @@ const HEADINGS: Readonly<Record<GroupId, string>> = {
   projects: 'search.group.projects',
 };
 
+/** Stands for the searched text in a translation: a character no keyboard types. */
+const TEXT_GOES_HERE = '\uE000';
+
 /** Android's back button, where the browser offers it to a page. */
 type CloseWatcherLike = EventTarget & {destroy(): void};
 
@@ -82,6 +85,10 @@ export class SearchDialogComponent {
     return key === null ? null : this.optionId(key);
   });
 
+  /** The text goes in last: Transloco would read `{{…}}` in it as a placeholder of its own. */
+  protected readonly nothingText = computed(() =>
+    this.transloco.translate('search.nothing', {text: TEXT_GOES_HERE}).replace(TEXT_GOES_HERE, () => this.results.query()));
+
   protected readonly statusText = computed(() => {
     const text = this.results.query();
     if (!text || this.results.busy()) return '';
@@ -89,7 +96,7 @@ export class SearchDialogComponent {
     if (count === 1) return this.transloco.translate('search.countOne');
     if (count > 1) return this.transloco.translate('search.count', {count});
     return this.results.nothingFound()
-      ? this.transloco.translate('search.nothing', {text})
+      ? this.nothingText()
       : this.transloco.translate('search.failed');
   });
 

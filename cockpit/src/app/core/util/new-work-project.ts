@@ -16,6 +16,12 @@ export type RecentSession = Pick<
   'user_id' | 'project_id' | 'last_message_at' | 'created_at' | 'retirement_permanent' | 'metadata'
 >;
 
+/** The project whose page `url` is; null for any other page. New chat from there names it. */
+export function projectOfPage(url: string): string | null {
+  const id = /^\/projects\/([^/?#]+)/.exec(url)?.[1];
+  return id ? decodeURIComponent(id) : null;
+}
+
 /**
  * The project new work starts in: New chat, the New Session form and the New
  * Job form all ask here, so they agree. In this order:

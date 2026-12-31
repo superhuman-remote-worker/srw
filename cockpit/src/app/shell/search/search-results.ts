@@ -1,4 +1,5 @@
 import {Injectable, OnDestroy, computed, inject, signal} from '@angular/core';
+import {Router} from '@angular/router';
 import {TranslocoService} from '@jsverse/transloco';
 import {type Observable, Subscription, map} from 'rxjs';
 import type {Project, Thread} from '../../core/models/api.model';
@@ -12,6 +13,7 @@ import {SessionSearchService} from '../../core/services/session-search.service';
 import {ViewModeService} from '../../core/services/view-mode.service';
 import {jobHeading} from '../../core/util/job-name';
 import {type TextPart, hasEveryWord, markedText, passageAround} from '../../core/util/marked-text';
+import {projectOfPage} from '../../core/util/new-work-project';
 import {type PersonLabel, injectOtherPerson} from '../../core/util/person-label';
 import {sessionDate} from '../../core/util/session-recency';
 
@@ -91,6 +93,7 @@ export class SearchResults implements OnDestroy {
   private readonly sessionList = inject(SessionListService);
   private readonly viewMode = inject(ViewModeService);
   private readonly transloco = inject(TranslocoService);
+  private readonly router = inject(Router);
   private readonly projectName = injectProjectName();
   private readonly otherPerson = injectOtherPerson();
 
@@ -100,6 +103,8 @@ export class SearchResults implements OnDestroy {
   private readonly answers = signal(NO_ANSWERS);
   private readonly projects = signal<readonly Project[]>([]);
   private readonly chosen = signal<string | null>(null);
+  /** As the rail's New chat: from a project's page, in that project. */
+  private readonly newChat = signal('/');
 
   private readonly requests = new Map<AskedGroup, Subscription>();
   private projectRequest: Subscription | null = null;
@@ -158,6 +163,8 @@ export class SearchResults implements OnDestroy {
   start(): void {
     this.stop();
     this.reset();
+    const project = projectOfPage(this.router.url);
+    this.newChat.set(project ? `/?project=${encodeURIComponent(project)}` : '/');
     // Without them the projects and their names are missing, and the search still works.
     this.projectRequest = this.api.getProjects(undefined, ['active', 'archived']).subscribe({
       next: (projects) => this.projects.set(Array.isArray(projects) ? projects : []),
@@ -213,7 +220,8 @@ export class SearchResults implements OnDestroy {
   /** "Show more" or "Try again". */
   act(key: string): void {
     const id = ASKED.find((group) => key === moreKey(group) || key === retryKey(group));
-    if (!id || this.answers()[id].busy) return;
+    // Text typed since: its own requests are about to go out.
+    if (!id || this.answers()[id].busy || this.asked() !== this.query()) return;
     const {limit} = this.answers()[id];
     this.fetch(id, key === retryKey(id) ? limit : limit < MORE ? MORE : MOST_SESSIONS);
   }
@@ -323,7 +331,7 @@ export class SearchResults implements OnDestroy {
       plainGroup('start', [{
         key: 'new-chat',
         icon: 'edit_square',
-        href: '/',
+        href: this.newChat(),
         title: [{text: this.transloco.translate('nav.newChat'), hit: false}],
         passage: null, detail: null, person: null, date: null, target: null,
       }]),

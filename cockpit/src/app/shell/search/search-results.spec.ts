@@ -1,5 +1,6 @@
 import {signal} from '@angular/core';
 import {TestBed} from '@angular/core/testing';
+import {Router} from '@angular/router';
 import {TranslocoService} from '@jsverse/transloco';
 import {Subject, of, throwError} from 'rxjs';
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
@@ -37,6 +38,7 @@ describe('SearchResults', () => {
   let projects: Project[];
   let recent: Thread[];
   const mode = signal<'me' | 'all'>('me');
+  const router = {url: '/'};
 
   beforeEach(() => {
     vi.useFakeTimers();
@@ -45,6 +47,7 @@ describe('SearchResults', () => {
     projects = [];
     recent = [];
     mode.set('me');
+    router.url = '/';
   });
   afterEach(() => vi.useRealTimers());
 
@@ -72,6 +75,7 @@ describe('SearchResults', () => {
           currentUserId: () => ME,
           users: signal([{id: 'bob', display_name: 'Bob', avatar_color: 'teal'}]),
         }},
+        {provide: Router, useValue: router},
         {provide: TranslocoService, useValue: {translate: (key: string) => key}},
       ],
     });
@@ -101,6 +105,15 @@ describe('SearchResults', () => {
       expect(results.activeRow()?.href).toBe('/');
       expect(results.groups()[1].rows[0]).toMatchObject({href: '/sessions/t0', date: '2026-12-02T10:00:00Z', target: null});
       expect(sessions).toEqual([]);
+    });
+
+    it('starts the new chat in the project whose page is open, as the rail does', () => {
+      router.url = '/projects/p%201/jobs?tab=x';
+      const results = create();
+      expect(results.activeRow()?.href).toBe('/?project=p%201');
+      router.url = '/jobs';
+      results.start();
+      expect(results.activeRow()?.href).toBe('/');
     });
 
     it('is nothing to search for: spaces and quotation marks alone', () => {
@@ -358,6 +371,20 @@ describe('SearchResults', () => {
       results.act('more:own');
       own().answer.next(answer(many(50), {has_more: true}));
       expect(results.activeKey()).toBe('own:s10');
+    });
+
+    it('waits its turn when the text has changed since', () => {
+      const results = create();
+      search(results, 'inv');
+      own().answer.next(answer([hit('old')], {has_more: true}));
+      const before = sessions.length;
+      results.type('invoice');
+      results.act('more:own');
+      expect(sessions).toHaveLength(before);
+      vi.advanceTimersByTime(SEARCH_DELAY_MS);
+      own().answer.next(answer([hit('new')]));
+      expect(keys(results, 'own')).toEqual(['own:new']);
+      expect(results.activeKey()).toBe('own:new');
     });
 
     it('that fails becomes Try again, with the rows and the limit it had', () => {

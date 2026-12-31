@@ -21,6 +21,7 @@ import {RailSessionMenuComponent} from '../rail-session-menu/rail-session-menu.c
 import {AppToastService} from '../../ui/toast';
 import {ErrorMessageService} from '../../core/services/error-message.service';
 import {commandKeyLabel} from '../../core/util/platform-keys';
+import {projectOfPage} from '../../core/util/new-work-project';
 import {SearchDialogService} from '../search/search-dialog.service';
 import type {Thread} from '../../core/models/api.model';
 
@@ -714,8 +715,8 @@ export class SidebarComponent {
 
   /** The project whose page is open, for New chat; null anywhere else. */
   readonly newChatParams = computed(() => {
-    const project = /^\/projects\/([^/]+)/.exec(this.currentPath())?.[1];
-    return project ? {project: decodeURIComponent(project)} : null;
+    const project = projectOfPage(this.currentPath());
+    return project ? {project} : null;
   });
 
   readonly railView = computed(() => railViewFor(this.currentPath(), this.viewport.isMobile()));
