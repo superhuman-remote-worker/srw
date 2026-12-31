@@ -214,6 +214,13 @@ class TestFormatPersistentThreads:
         assert "[active]" in result
         assert "defaults" in result
 
+    def test_says_when_something_was_last_said(self):
+        said = {**_make_thread(), "last_message_at": "2026-12-05T10:00:00+00:00"}
+        empty = {**_make_thread(), "last_message_at": None}
+        result = self.fmt([said, empty])
+        assert "Last message: 2026-12-05T10:00:00+00:00 |" in result
+        assert "Last message: none |" in result
+
     def test_multiple_threads(self):
         threads = [
             _make_thread(status="active"),
@@ -733,6 +740,17 @@ class TestAsyncCockpitClientPersistentThreads:
             assert params["status"] == "active"
 
     @pytest.mark.asyncio
+    async def test_list_persistent_threads_next_page(self, client):
+        """GET with a page size and the cursor of the page before."""
+        resp = _mock_response({"threads": [], "next_cursor": "third"})
+
+        with patch.object(client._client, "get", AsyncMock(return_value=resp)) as mock:
+            result = await client.list_persistent_threads(limit=10, cursor="second")
+
+            assert mock.call_args[1]["params"] == {"limit": 10, "cursor": "second"}
+            assert result["next_cursor"] == "third"
+
+    @pytest.mark.asyncio
     async def test_get_persistent_thread(self, client):
         """GET /api/persistent/threads/{id}."""
         thread = _make_thread(thread_id="tid-1")
@@ -1244,9 +1262,25 @@ class TestMcpPersistentThreadTools:
         result = await list_persistent_threads(status="active")
 
         mock_client.list_persistent_threads.assert_awaited_once_with(
-            project_id=None, status="active"
+            project_id=None, status="active", limit=50, cursor=None
         )
         assert "2 session(s)" in result
+        assert result.endswith("Next cursor: none")
+
+    @pytest.mark.asyncio
+    async def test_list_persistent_threads_pages(self, mock_client):
+        """The answer names the next cursor, and takes the one before."""
+        mock_client.list_persistent_threads.return_value = {
+            "threads": [_make_thread()],
+            "next_cursor": "third",
+        }
+
+        result = await _mcp_server_mod.list_persistent_threads(limit=1, cursor="second")
+
+        mock_client.list_persistent_threads.assert_awaited_once_with(
+            project_id=None, status=None, limit=1, cursor="second"
+        )
+        assert result.endswith("Next cursor: third")
 
     @pytest.mark.asyncio
     async def test_list_persistent_threads_empty(self, mock_client):

@@ -499,7 +499,7 @@ async def _oracle_sessions(db: PostgresDB, user: dict) -> set[str]:
     if _scope(user) is not None:
         return set()
     hidden = await _hidden_projects(db)
-    threads = await db.list_threads(user_id=str(user["id"]))
+    threads = (await db.list_threads(user_id=str(user["id"])))["threads"]
     async with db.acquire() as conn:
         in_window = {
             str(row["id"])

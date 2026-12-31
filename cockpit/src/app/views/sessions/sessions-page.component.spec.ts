@@ -13,7 +13,7 @@ import {ComponentFixture, TestBed} from '@angular/core/testing';
 import {TitleCasePipe} from '@angular/common';
 import {HttpClient, HttpErrorResponse} from '@angular/common/http';
 import {Router} from '@angular/router';
-import {Observable, of, Subject, throwError} from 'rxjs';
+import {delay, Observable, of, Subject, throwError} from 'rxjs';
 import {SessionsPageComponent} from './sessions-page.component';
 import en from '../../../assets/i18n/en.json';
 import {SessionListService} from '../../core/services/session-list.service';
@@ -23,6 +23,7 @@ import {SettingsService} from '../../core/services/settings.service';
 import {AppToastService} from '../../ui/toast';
 import {ErrorMessageService} from '../../core/services/error-message.service';
 import {UserService} from '../../core/services/user.service';
+import {SearchDialogService} from '../../shell/search/search-dialog.service';
 
 /**
  * The page's collaborators as mocks, plus the providers that wire them. Shared
@@ -76,6 +77,7 @@ function createMocks() {
         {provide: AppToastService, useValue: mockToast},
         {provide: ErrorMessageService, useValue: {translate: (_e: unknown, fallback: string) => fallback}},
         {provide: UserService, useValue: mockUserService},
+        {provide: SearchDialogService, useValue: {open: vi.fn()}},
         {provide: SettingsService, useValue: mockSettings},
         {provide: TranslocoService, useValue: {translate: (key: string) => key, getActiveLang: () => 'en'}},
         // Real service, not a hand-rolled mock: it has no logic of its own
@@ -147,6 +149,58 @@ function threadListReads(mockHttp: any): number {
     ).length;
 }
 
+
+/** `count` sessions, the one with the newest message first: s000, s001, … */
+function manySessions(count: number, overrides: Partial<any> = {}): any[] {
+    return Array.from({length: count}, (_, n) => makeThread({
+        id: `s${String(n).padStart(3, '0')}`,
+        title: `Session ${n}`,
+        last_message_at: new Date(Date.UTC(2026, 11, 1) - n * 60_000).toISOString(),
+        ...overrides,
+    }));
+}
+
+/**
+ * A session list that pages like the server's: newest message first, `limit`
+ * rows after `cursor`. `sessions` is the installation, for a test to change;
+ * `before` can fail or hold back a read.
+ */
+class PagingServer {
+    readonly reads: Array<{cursor: string | null; limit: number}> = [];
+    before: (read: {cursor: string | null; limit: number}) => Observable<unknown> | null = () => null;
+
+    constructor(mockHttp: any, public sessions: any[]) {
+        mockHttp.get.mockImplementation((url: string, options?: any) => {
+            if (!String(url).includes('/persistent/threads')) return of([]);
+            const read = {cursor: options?.params?.cursor ?? null, limit: options?.params?.limit ?? 50};
+            this.reads.push(read);
+            return this.before(read) ?? of(this.page(read));
+        });
+    }
+
+    page({cursor, limit}: {cursor: string | null; limit: number}) {
+        const place = (t: any) => `${t.last_message_at ?? t.created_at} ${t.id}`;
+        const after = this.sessions
+            .map(t => ({...t}))
+            .sort((a, b) => (place(a) < place(b) ? 1 : -1))
+            .filter(t => cursor === null || place(t) < cursor);
+        const threads = after.slice(0, limit);
+        return {threads, next_cursor: after.length > limit ? place(threads[limit - 1]) : null};
+    }
+
+    /** Something is said in this session now. */
+    say(id: string, minute = 1): void {
+        this.patch(id, {last_message_at: new Date(Date.UTC(2026, 11, 2) + minute * 60_000).toISOString()});
+    }
+
+    patch(id: string, change: Partial<any>): void {
+        this.sessions = this.sessions.map(t => (t.id === id ? {...t, ...change} : t));
+    }
+
+    remove(id: string): void {
+        this.sessions = this.sessions.filter(t => t.id !== id);
+    }
+}
 
 describe('SessionsPageComponent', () => {
     let component: SessionsPageComponent;
@@ -366,6 +420,267 @@ describe('SessionsPageComponent', () => {
             await sessionList.refresh();
 
             expect(component.threads()[0].status).toBe('ended');
+        });
+    });
+
+    describe('showMore()', () => {
+        const ids = () => component.threads().map(t => t.id);
+        const once = () => expect(new Set(ids()).size).toBe(ids().length);
+
+        it('adds the next page below, until every session is shown', async () => {
+            const server = new PagingServer(mockHttp, manySessions(120));
+            await component.loadThreads();
+            expect(component.threads()).toHaveLength(50);
+            expect(component.nextCursor()).not.toBeNull();
+
+            await component.showMore();
+            expect(component.threads()).toHaveLength(100);
+            await component.showMore();
+
+            expect(ids()).toEqual(server.sessions.map(t => t.id));
+            expect(component.nextCursor()).toBeNull();
+            // One page per click, and the rail's list stays the first page.
+            expect(server.reads.map(read => read.limit)).toEqual([50, 50, 50]);
+            expect(sessionList.threads()).toHaveLength(50);
+
+            await component.showMore();
+            expect(server.reads).toHaveLength(3);
+        });
+
+        it('says "50+" in the tabs while more sessions exist, and a total after that', async () => {
+            const server = new PagingServer(mockHttp, manySessions(70));
+            server.patch('s001', {status: 'ended'});
+            server.patch('s060', {status: 'ended'});
+            await component.loadThreads();
+            const labels = () =>
+                [component.threads().length, component.activeCount(), component.endedCount()].map(n =>
+                    component.countLabel(n));
+            expect(labels()).toEqual(['50+', '49+', '1+']);
+
+            await component.showMore();
+
+            expect(labels()).toEqual(['70', '68', '2']);
+        });
+
+        it('shows a session once when it moved up into the shared list, as the shared list has it', async () => {
+            const server = new PagingServer(mockHttp, manySessions(80));
+            await component.loadThreads();
+            await component.showMore();
+            // The further pages keep their old copy of s070: the read fails.
+            server.before = read => (read.cursor ? throwError(() => new Error('down')) : null);
+            server.say('s070');
+            server.patch('s070', {title: 'Went on', status: 'ended'});
+
+            await sessionList.refresh();
+
+            expect(ids()[0]).toBe('s070');
+            once();
+            expect(component.threads()[0]).toMatchObject({title: 'Went on', status: 'ended'});
+        });
+
+        it('keeps a session that newer ones pushed off the shared list', async () => {
+            const server = new PagingServer(mockHttp, manySessions(80));
+            await component.loadThreads();
+            await component.showMore();
+            expect(sessionList.threads().at(-1)!.id).toBe('s049');
+
+            server.say('s070');
+            await sessionList.refresh();
+            await vi.waitFor(() => expect(component.threads()).toHaveLength(80));
+
+            expect(sessionList.threads().map(t => t.id)).not.toContain('s049');
+            expect(ids()).toContain('s049');
+            once();
+        });
+
+        it('does not bring back a session the rail deleted', async () => {
+            const server = new PagingServer(mockHttp, manySessions(80));
+            await component.loadThreads();
+            await component.showMore();
+            server.before = read => (read.cursor ? throwError(() => new Error('down')) : null);
+            // On the shared list now, and still in the old copy of page two.
+            server.say('s070');
+            await sessionList.refresh();
+            expect(ids()).toContain('s070');
+
+            server.remove('s070');
+            sessionList.removeLocal('s070');
+            expect(ids()).not.toContain('s070');
+            await sessionList.refresh();
+
+            expect(ids()).not.toContain('s070');
+        });
+
+        it('drops the answer of a read that began before a deletion, and reads its page again', async () => {
+            const server = new PagingServer(mockHttp, manySessions(80));
+            await component.loadThreads();
+            const late = new Subject<unknown>();
+            server.before = read => (read.cursor ? late : null);
+            const click = component.showMore();
+            const stale = server.page(server.reads.at(-1)!);
+            expect(stale.threads.map((t: any) => t.id)).toContain('s070');
+
+            server.remove('s070');
+            sessionList.removeLocal('s070');
+            late.next(stale);
+            late.complete();
+            await click;
+            expect(ids()).not.toContain('s070');
+
+            server.before = () => null;
+            await sessionList.refresh();
+            await vi.waitFor(() => expect(component.threads()).toHaveLength(79));
+            expect(ids()).not.toContain('s070');
+        });
+
+        it('takes a session of a further page off once it is deleted here', async () => {
+            const server = new PagingServer(mockHttp, manySessions(80));
+            mockHttp.delete.mockImplementation((url: string) => {
+                server.remove(/threads\/(\w+)/.exec(url)![1]);
+                return of({status: 'deleted'});
+            });
+            await component.loadThreads();
+            await component.showMore();
+
+            component.deleteSession(component.threads().find(t => t.id === 's070')!);
+            await component.confirmDelete();
+
+            expect(component.threads()).toHaveLength(79);
+            expect(ids()).not.toContain('s070');
+        });
+
+        it('keeps the retry of a fenced delete on a further page', async () => {
+            const server = new PagingServer(mockHttp, manySessions(80));
+            // The re-read of the further pages lands after the shared list's.
+            server.before = read => (read.cursor ? of(server.page(read)).pipe(delay(1)) : null);
+            mockHttp.delete.mockImplementation(() => {
+                server.patch('s070', {runtime_retirement_pending: true});
+                return throwError(() => new HttpErrorResponse({status: 503, error: {detail: 'retry retirement'}}));
+            });
+            await component.loadThreads();
+            await component.showMore();
+
+            component.deleteSession(component.threads().find(t => t.id === 's070')!);
+            await component.confirmDelete();
+
+            const card = component.threads().find(t => t.id === 's070')!;
+            expect(card.status).toBe('ending');
+            expect(component.isDeleteRetry(card)).toBe(true);
+        });
+
+        it('renames a session of a further page, and reverts it when the server refuses', async () => {
+            new PagingServer(mockHttp, manySessions(80));
+            await component.loadThreads();
+            await component.showMore();
+            const title = () => component.threads().find(t => t.id === 's070')!.title;
+
+            await component.onRenameThread(component.threads().find(t => t.id === 's070')!, 'New title');
+            expect(title()).toBe('New title');
+
+            mockChat.renameThread.mockRejectedValueOnce(new Error('boom'));
+            await component.onRenameThread(component.threads().find(t => t.id === 's070')!, 'Another');
+            expect(title()).toBe('New title');
+        });
+
+        it('reads again as many sessions as are shown, at most 200 at a time', async () => {
+            const server = new PagingServer(mockHttp, manySessions(400));
+            await component.loadThreads();
+            for (let click = 0; click < 5; click++) await component.showMore();
+            server.reads.length = 0;
+
+            await component.loadThreads();
+
+            expect(server.reads.map(read => read.limit)).toEqual([50, 200, 50]);
+            expect(component.threads()).toHaveLength(300);
+            once();
+        });
+
+        it('keeps the page asked for when the list is read again meanwhile', async () => {
+            const server = new PagingServer(mockHttp, manySessions(120));
+            await component.loadThreads();
+            const slow = new Subject<unknown>();
+            server.before = read => (read.cursor ? slow : null);
+            const click = component.showMore();
+            server.before = () => null;
+
+            await component.loadThreads();
+            expect(component.threads()).toHaveLength(100);
+            slow.next({threads: [], next_cursor: null});
+            slow.complete();
+            await click;
+
+            expect(component.threads()).toHaveLength(100);
+            expect(component.nextCursor()).not.toBeNull();
+        });
+
+        it('says so when a page cannot be read, and the next click reads that page', async () => {
+            const server = new PagingServer(mockHttp, manySessions(120));
+            await component.loadThreads();
+            server.before = read => (read.cursor ? throwError(() => new Error('down')) : null);
+
+            await component.showMore();
+            expect(mockToast.danger).toHaveBeenCalledWith('errors.sessions.loadMoreFailed');
+            expect(component.threads()).toHaveLength(50);
+            expect(component.loadingMore()).toBe(false);
+
+            server.before = () => null;
+            await component.showMore();
+            expect(component.threads()).toHaveLength(100);
+            // The failed click counts for nothing: a re-read asks for one page.
+            await component.loadThreads();
+            expect(server.reads.at(-1)!.limit).toBe(50);
+        });
+
+        it('begins again when the place belongs to another list', async () => {
+            // An admin chose "Only my data" in the banner above this page.
+            const server = new PagingServer(mockHttp, manySessions(120));
+            await component.loadThreads();
+            await component.showMore();
+            server.sessions = manySessions(60).slice(40);
+            server.before = read => (read.cursor
+                ? throwError(() => new HttpErrorResponse({status: 400, error: {detail: 'Invalid pagination cursor'}}))
+                : null);
+
+            await component.showMore();
+
+            expect(ids()).toEqual(server.sessions.map(t => t.id));
+            expect(component.nextCursor()).toBeNull();
+            expect(component.loading()).toBe(false);
+            expect(mockToast.danger).not.toHaveBeenCalled();
+        });
+
+        it('puts an admin\'s two lists in one order', async () => {
+            const at = (id: string, minute: number, user_id: string) =>
+                makeThread({id, user_id, last_message_at: new Date(Date.UTC(2026, 11, 1, 0, minute)).toISOString()});
+            mockHttp.get
+                .mockReturnValueOnce(of({threads: [at('theirs-1', 50, 'alice'), at('mine-1', 10, 'me')], next_cursor: 'n'}))
+                .mockReturnValueOnce(of({threads: [at('theirs-2', 40, 'alice'), at('mine-2', 5, 'me')], next_cursor: null}));
+            await component.loadThreads();
+
+            await component.showMore();
+
+            expect(ids()).toEqual(['theirs-1', 'theirs-2', 'mine-1', 'mine-2']);
+        });
+
+        it('follows an ending card of a further page until the server is done with it', async () => {
+            vi.useFakeTimers();
+            try {
+                const server = new PagingServer(mockHttp, manySessions(80));
+                server.patch('s070', {status: 'ending'});
+                await component.loadThreads();
+                expect(vi.getTimerCount()).toBe(0);
+                await component.showMore();
+                server.remove('s070');
+
+                await vi.advanceTimersByTimeAsync(ENDING_POLL_GAPS_MS[0]);
+
+                expect(component.threads()).toHaveLength(79);
+                expect(ids()).not.toContain('s070');
+                expect(vi.getTimerCount()).toBe(0);
+            } finally {
+                destroyPage();
+                vi.useRealTimers();
+            }
         });
     });
 
@@ -1037,6 +1352,104 @@ class TranslocoDateStubPipe implements PipeTransform {
         return String(value ?? '');
     }
 }
+
+/** The key with its parameters, to see what a text is given. */
+@Pipe({name: 'transloco', standalone: true})
+class TranslocoParamsStubPipe implements PipeTransform {
+    transform(key: string, params: Record<string, unknown> = {}): string {
+        return [key, ...Object.values(params)].join(' ');
+    }
+}
+
+describe('SessionsPageComponent (rendered): more than one page', () => {
+    let mocks: ReturnType<typeof createMocks>;
+
+    beforeAll(async () => {
+        await ɵresolveComponentResources(() => Promise.resolve(''));
+    });
+
+    beforeEach(() => {
+        mocks = createMocks();
+        TestBed.configureTestingModule({imports: [SessionsPageComponent], providers: mocks.providers});
+        TestBed.overrideComponent(SessionsPageComponent, {
+            set: {
+                imports: [TranslocoParamsStubPipe, TranslocoDateStubPipe, TitleCasePipe],
+                schemas: [CUSTOM_ELEMENTS_SCHEMA],
+            },
+        });
+    });
+
+    afterEach(() => {
+        TestBed.resetTestingModule();
+        vi.clearAllMocks();
+    });
+
+    async function open() {
+        const fixture = TestBed.createComponent(SessionsPageComponent);
+        const host = fixture.nativeElement as HTMLElement;
+        const settle = async () => {
+            await new Promise(resolve => setTimeout(resolve, 0));
+            fixture.detectChanges();
+        };
+        fixture.detectChanges();
+        await settle();
+        return {
+            component: fixture.componentInstance, host, settle,
+            more: () => host.querySelector('[data-testid="sessions-show-more"]'),
+            cards: () => host.querySelectorAll('[data-testid="session-card"]').length,
+            tabs: () => Array.from(host.querySelectorAll('app-tab')).map(tab => tab.textContent!.trim()),
+        };
+    }
+
+    it('offers "Show more" under the list while there is more, and counts with a plus until then', async () => {
+        new PagingServer(mocks.mockHttp, manySessions(70));
+        const page = await open();
+        expect(page.cards()).toBe(50);
+        expect(page.more()!.textContent!.trim()).toBe('sessions.showMore');
+        expect(page.tabs()).toEqual(
+            ['sessions.filter.all 50+', 'sessions.filter.active 50+', 'sessions.filter.ended 0+']);
+
+        page.more()!.dispatchEvent(new CustomEvent('clicked'));
+        await page.settle();
+
+        expect(page.cards()).toBe(70);
+        expect(page.more()).toBeNull();
+        expect(page.tabs()).toEqual(
+            ['sessions.filter.all 70', 'sessions.filter.active 70', 'sessions.filter.ended 0']);
+    });
+
+    it('does not say that there are no ended sessions before it has read them all', async () => {
+        const server = new PagingServer(mocks.mockHttp, manySessions(70));
+        server.patch('s060', {status: 'ended'});
+        const page = await open();
+        page.component.statusFilter.set('ended');
+        await page.settle();
+        expect(page.cards()).toBe(0);
+        expect(page.host.querySelector('.filter-empty')!.textContent!.trim()).toBe('sessions.emptyFilterSoFar 50');
+
+        page.more()!.dispatchEvent(new CustomEvent('clicked'));
+        await page.settle();
+
+        expect(page.cards()).toBe(1);
+        expect(page.host.querySelector('.filter-empty')).toBeNull();
+    });
+
+    it('dates a card by its newest message, or by its creation when nothing was said', async () => {
+        const created_at = '2026-11-01T00:00:00Z';
+        const last_activity = '2026-12-24T00:00:00Z';
+        new PagingServer(mocks.mockHttp, [
+            makeThread({id: 'said', created_at, last_activity, last_message_at: '2026-12-05T00:00:00Z'}),
+            makeThread({id: 'empty', created_at, last_activity, last_message_at: null}),
+        ]);
+        const page = await open();
+        const date = (id: string) =>
+            Array.from(page.host.querySelectorAll(`[data-thread-id="${id}"] .meta-item`)).at(-1)!.textContent!.trim();
+
+        expect(date('said')).toBe('2026-12-05T00:00:00Z');
+        expect(date('empty')).toBe(created_at);
+        expect(page.more()).toBeNull();
+    });
+});
 
 // =============================================================================
 // R1.B12: a permanent Delete fenced by a retryable 503 keeps a retry path on

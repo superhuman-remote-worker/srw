@@ -11,6 +11,7 @@ import {citationExtension} from './core/markdown/citation-extension';
 import {mathExtension} from './core/markdown/math-extension';
 import {externalImageExtension} from './core/markdown/external-image-extension';
 import {markdownLinkExtension} from './core/markdown/link-extension';
+import {skipFadeWithinSession} from './core/routing/message-transition';
 import {sanitizeMarkdownHtml} from './core/markdown/markdown-sanitizer';
 import {UserService} from './core/services/user.service';
 import {SettingsService} from './core/services/settings.service';
@@ -59,7 +60,7 @@ export function authBootstrap(
 export const appConfig: ApplicationConfig = {
   providers: [
     provideBrowserGlobalErrorListeners(),
-    provideRouter(routes, withViewTransitions()),
+    provideRouter(routes, withViewTransitions({onViewTransitionCreated: skipFadeWithinSession})),
     provideClientHydration(withEventReplay()),
     // No withFetch(): Angular's FetchBackend emits no UploadProgress events at
     // all (@angular/common/fesm2022/_module-chunk.mjs — the package's only

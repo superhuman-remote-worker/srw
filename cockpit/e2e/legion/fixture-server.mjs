@@ -71,6 +71,12 @@ if (!existsSync(resolve(DIST_ROOT, 'index.html'))) {
 /**
  * @typedef {object} Scenario
  * @property {string} [turnStartedAt]  ISO time of the running third turn, omitted when idle
+ * @property {object[]} [messages]     the live session's stored rows, instead of its two turns
+ * @property {number} [messagesDelayMs]  how long the history read takes
+ * @property {boolean} [messagesFail]  the history read is a 503
+ * @property {boolean} [officer]       the live session is an officer's
+ * @property {number} [threadDelayMs]  how long the read of the live session itself takes
+ * @property {number} [pictureDelayMs] how long a file of the live session takes
  * @property {'fixture'|'empty'|'queued1000'|'projects12'|'failing'|'html'|'missing'} legion
  * @property {Record<string, unknown>} preferences  the body of GET /api/settings/preferences
  * @property {'ok'|'refuse'} create                  POST /api/persistent/threads
@@ -100,6 +106,17 @@ function freshState(scenario = {}) {
     creates: [],
   };
 }
+
+/** Open event streams of the live session, for POST /__e2e/frames. Not in
+ *  `state`, which the specs read as JSON. */
+const liveStreams = new Set();
+let liveSeq = 0;
+function sendFrame(res, frame) {
+  res.write(`id: 0:${++liveSeq}\ndata: ${JSON.stringify(frame)}\n\n`);
+}
+const pause = (ms) => new Promise((done) => setTimeout(done, ms));
+/** Any picture: its arrival makes the message above it higher. */
+const PICTURE = readFileSync(resolve(COCKPIT_ROOT, 'public/favicon-48.png'));
 
 function json(res, status, body, headers = {}) {
   const payload = JSON.stringify(body);
@@ -138,6 +155,11 @@ const server = createServer(async (req, res) => {
       return json(res, 200, {ok: true});
     }
     if (pathname === '/__e2e/state') return json(res, 200, state);
+    if (pathname === '/__e2e/frames' && method === 'POST') {
+      const frames = (await readJson(req)) ?? [];
+      for (const stream of liveStreams) for (const frame of frames) sendFrame(stream, frame);
+      return json(res, 200, {streams: liveStreams.size});
+    }
 
     // Runtime config: the built app defaults apiUrl to localhost:8085, so
     // without this every call leaves the fixture.
@@ -493,6 +515,7 @@ async function answerLiveSession(req, res, method, base, rest, query) {
   if (base !== 'persistent/threads') return false;
   const started = state.scenario.turnStartedAt;
   if (rest === '' && method === 'GET') {
+    if (state.scenario.threadDelayMs) await pause(state.scenario.threadDelayMs);
     return json(res, 200, {
       id: LIVE_THREAD_ID,
       thread_id: LIVE_THREAD_ID,
@@ -505,7 +528,9 @@ async function answerLiveSession(req, res, method, base, rest, query) {
       total_turns: 2,
       config_name: 'session_base',
       session_runtime_generation: LIVE_RUNTIME_GENERATION,
-      metadata: {config_override: {llm: {model: LIVE_MODEL}}},
+      metadata: {
+        config_override: {llm: {model: LIVE_MODEL}, ...(state.scenario.officer ? {officer: {enabled: true}} : {})},
+      },
       created_at: '2026-12-03T07:30:00Z',
       last_activity: '2026-12-03T07:59:00Z',
     });
@@ -544,7 +569,19 @@ async function answerLiveSession(req, res, method, base, rest, query) {
     });
   }
   if (rest === '/messages' && method === 'GET') {
+    const {messages, messagesDelayMs, messagesFail} = state.scenario;
+    if (messagesDelayMs) await pause(messagesDelayMs);
+    if (messagesFail) return json(res, 503, {detail: 'No database'});
+    // The fence makes the page keep the rows for its next visit.
+    if (messages) {
+      return json(res, 200, {messages, total: messages.length, events_epoch: 0, conversation_revision: 0});
+    }
     return json(res, 200, {messages: LIVE_MESSAGES, total: LIVE_MESSAGES.length, citations: []});
+  }
+  if (rest.startsWith('/files/') && method === 'GET') {
+    if (state.scenario.pictureDelayMs) await pause(state.scenario.pictureDelayMs);
+    res.writeHead(200, {'Cache-Control': 'private, no-store', 'Content-Type': 'image/png'});
+    return res.end(PICTURE);
   }
   if (rest === '/citations' && method === 'GET') return json(res, 200, {citations: []});
   // A virtual workspace: no IDE to offer.
@@ -588,6 +625,9 @@ async function answerLiveSession(req, res, method, base, rest, query) {
       };
       res.write(`id: 0:1\ndata: ${JSON.stringify({method: 'turn.started', params})}\n\n`);
     }
+    liveSeq = started ? 1 : 0;
+    liveStreams.add(res);
+    res.on('close', () => liveStreams.delete(res));
     return true;
   }
   return false;

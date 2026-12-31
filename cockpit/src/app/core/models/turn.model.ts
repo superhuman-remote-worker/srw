@@ -43,6 +43,12 @@ export interface ThoughtEvent {
 export interface TextEvent {
     kind: 'text';
     id: string;
+    /**
+     * Id of the stored AI message (the thread_messages row id), set by REST
+     * history. Absent on text that streamed into this tab: its frames carry no
+     * message id, and the replay of a turn drops the one history had set.
+     */
+    messageId?: string;
     content: string;
     status: TextStatus;
     startedAt: number;
@@ -752,13 +758,15 @@ export type TurnView = {kind: 'turn'; id: string; turn: Turn} | WakeCycle;
 /**
  * Fold each `[SITREP]` + quiet-wake pair into a `WakeCycle`; every other turn
  * passes through untouched and in order. Pure and cheap — safe in a computed.
+ * The wake `openId` stays unfolded: a folded one draws only its closing text,
+ * so what was said before that is not in the page even when it is opened.
  */
-export function foldWakeCycles(turns: readonly Turn[]): TurnView[] {
+export function foldWakeCycles(turns: readonly Turn[], openId: string | null = null): TurnView[] {
     const out: TurnView[] = [];
     for (let i = 0; i < turns.length; i++) {
         const t = turns[i];
         const next = turns[i + 1];
-        if (isSitrepTurn(t) && next !== undefined && isQuietWakeTurn(next)) {
+        if (isSitrepTurn(t) && next !== undefined && isQuietWakeTurn(next) && next.id !== openId) {
             const {minutes, reason} = sleepRequest(next);
             out.push({kind: 'wake_cycle', id: t.id, sitrep: t, wake: next, minutes, reason});
             i++;

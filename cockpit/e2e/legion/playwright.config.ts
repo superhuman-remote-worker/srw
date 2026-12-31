@@ -70,9 +70,31 @@ export default defineConfig({
       testMatch: ['legion-touch.spec.ts'],
       use: {...devices['Desktop Chrome'], viewport: {width: 390, height: 844}, hasTouch: true, isMobile: true},
     },
+    // Opening the live session at the message of a search result: where the
+    // words stand on the screen, which jsdom cannot tell.
+    ...[
+      {name: 'open-at-message', viewport: {width: 1280, height: 800}, touch: false},
+      {name: 'open-at-message-phone', viewport: {width: 390, height: 844}, touch: true},
+    ].map(({name, viewport, touch}) => ({
+      name,
+      testMatch: ['open-at-message.spec.ts'],
+      use: {...devices['Desktop Chrome'], viewport, hasTouch: touch, isMobile: touch},
+    })),
     ...SIZES.map((size) => ({
       name: `layout-${size.name}`,
       testMatch: ['legion-layout.spec.ts'],
+      use: {
+        ...devices['Desktop Chrome'],
+        viewport: size.viewport,
+        hasTouch: 'touch' in size,
+        isMobile: 'touch' in size,
+        locale: 'locale' in size ? size.locale : 'en-US',
+      },
+    })),
+    // The search dialog, over the New chat screen and a session.
+    ...LIVE_SIZES.map((size) => ({
+      name: `search-${size.name}`,
+      testMatch: ['search-dialog.spec.ts'],
       use: {
         ...devices['Desktop Chrome'],
         viewport: size.viewport,

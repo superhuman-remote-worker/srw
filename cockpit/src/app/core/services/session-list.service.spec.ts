@@ -6,16 +6,18 @@ import {SessionListService} from './session-list.service';
 import {VIEW_AS_OVERRIDE} from '../interceptors/view-as.interceptor';
 import {UserService} from './user.service';
 import type {Thread} from '../models/api.model';
+import type {SessionListChange} from './session-list.service';
 
-function thread(id: string, lastActivity: string): Thread {
+function thread(id: string, lastMessage: string): Thread {
   return {
     id, title: `Session ${id}`, status: 'active', config_name: 'session_base',
-    permission_mode: 'autonomous', created_at: lastActivity, last_activity: lastActivity,
+    permission_mode: 'autonomous', created_at: '2025-06-01T00:00:00Z', last_message_at: lastMessage,
+    last_activity: '2025-06-01T00:00:00Z',
   } as Thread;
 }
 
-function create(threads: Thread[], viewerId: string | null = 'me') {
-  const http = {get: vi.fn(() => of({threads}))};
+function create(threads: Thread[], viewerId: string | null = 'me', nextCursor: string | null = null) {
+  const http = {get: vi.fn(() => of({threads, next_cursor: nextCursor}))};
   const users = {currentUserId: signal(viewerId)};
   const injector = Injector.create({
     providers: [
@@ -59,6 +61,23 @@ describe('SessionListService', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('groups by the newest message, or by the creation of a session without one, never by last_activity', async () => {
+    const now = new Date().toISOString();
+    const longAgo = '2025-06-01T00:00:00Z';
+    const {service} = create([
+      {...thread('said-today', now), created_at: longAgo, last_activity: longAgo},
+      {...thread('new-and-empty', now), last_message_at: null, created_at: now, last_activity: longAgo},
+      // The system touched it today; nobody said anything.
+      {...thread('touched', longAgo), created_at: longAgo, last_activity: now},
+      {...thread('old-and-empty', longAgo), last_message_at: null, created_at: longAgo, last_activity: now},
+    ]);
+    await service.refresh();
+    expect(service.grouped().map((g) => [g.label, g.threads.map((t) => t.id)])).toEqual([
+      ['today', ['said-today', 'new-and-empty']],
+      ['earlier', ['touched', 'old-and-empty']],
+    ]);
   });
 
   it('omits a group with no threads', async () => {
@@ -133,7 +152,7 @@ describe('SessionListService', () => {
     expect(service.grouped()).toEqual([]);
   });
 
-  it('a malformed last_activity falls through to earlier rather than throwing', async () => {
+  it('a malformed date falls through to earlier rather than throwing', async () => {
     const {service} = create([thread('bad', 'not-a-date')]);
     await service.refresh();
     expect(service.grouped().map((g) => g.label)).toEqual(['earlier']);
@@ -167,6 +186,63 @@ describe('SessionListService.renameLocal', () => {
     service.renameLocal('does-not-exist', 'Renamed session');
 
     expect(service.threads().map((t) => t.title)).toEqual(['Session a']);
+  });
+});
+
+describe('SessionListService beyond the first page', () => {
+  const now = new Date().toISOString();
+
+  it('says where the next page begins, and forgets it when there is none', async () => {
+    const {service, http} = create([thread('a', now)], 'me', 'page-2');
+    expect(service.nextCursor()).toBeNull();
+    await service.refresh();
+    expect(service.nextCursor()).toBe('page-2');
+
+    http.get.mockReturnValueOnce(throwError(() => new Error('blip')));
+    await service.refresh();
+    expect(service.nextCursor()).toBe('page-2');
+
+    // An orchestrator without paging answers no such key.
+    http.get.mockReturnValueOnce(of({threads: [thread('a', now)]}) as never);
+    await service.refresh();
+    expect(service.nextCursor()).toBeNull();
+  });
+
+  it('reads the sessions after a cursor and leaves the shared list alone', async () => {
+    const {service, http} = create([thread('a', now)], 'me', 'page-2');
+    await service.refresh();
+    http.get.mockReturnValueOnce(of({threads: [thread('b', now)], next_cursor: 'page-3'}));
+
+    const page = await firstValueFrom(service.readAfter('page-2', 100));
+
+    expect(page.threads.map((t) => t.id)).toEqual(['b']);
+    expect(page.nextCursor).toBe('page-3');
+    const [url, {params}] = http.get.mock.calls.at(-1) as unknown as [string, {params: unknown}];
+    expect(url).toMatch(/\/persistent\/threads$/);
+    expect(params).toEqual({cursor: 'page-2', limit: 100});
+    expect(service.threads().map((t) => t.id)).toEqual(['a']);
+    expect(service.nextCursor()).toBe('page-2');
+
+    http.get.mockReturnValueOnce(throwError(() => new Error('boom')));
+    await expect(firstValueFrom(service.readAfter('page-2', 50))).rejects.toThrow('boom');
+  });
+
+  it('tells a page that shows more rows what happened to the list', async () => {
+    const {service, http} = create([thread('a', now)]);
+    const changes: SessionListChange[] = [];
+    service.changes.subscribe((change) => changes.push(change));
+
+    await service.refresh();
+    service.renameLocal('b', 'New title');
+    service.removeLocal('b');
+    http.get.mockReturnValueOnce(throwError(() => new Error('blip')));
+    await service.refresh();
+
+    expect(changes).toEqual([
+      {kind: 'refreshed'},
+      {kind: 'renamed', id: 'b', title: 'New title'},
+      {kind: 'removed', id: 'b'},
+    ]);
   });
 });
 

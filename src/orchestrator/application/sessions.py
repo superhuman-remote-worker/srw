@@ -54,6 +54,7 @@ from orchestrator.services import (
     protected_cloud_engage,
     provision_or_assign as provision_or_assign_service,
     run_queue_admin as run_queue_admin_service,
+    session_search as session_search_service,
     runtime_actor,
     runtime_actor_verification,
     session_attach_binding as session_attach_binding_service,
@@ -745,6 +746,13 @@ def unit_claim_bundle_dependencies(
         ),
         completion_commands_enabled=lambda: resources.settings.completion_commands_enabled,
     )
+
+
+def session_search_dependencies(
+    resources: ApplicationResources,
+) -> session_search_service.SessionSearchDependencies:
+    """``POST /api/sessions/search``: one read of the store."""
+    return session_search_service.SessionSearchDependencies(store=resources.postgres_db)
 
 
 def run_queue_admin_dependencies(

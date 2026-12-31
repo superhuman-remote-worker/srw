@@ -791,6 +791,8 @@ export class InboxPageComponent implements OnInit, OnDestroy {
   // --- Keyboard navigation ---
   @HostListener('document:keydown', ['$event'])
   onKeydown(e: KeyboardEvent): void {
+    // Ctrl K, ⌘1 and the like belong to the app or the browser.
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
     // Ignore when typing in inputs
     const tag = (e.target as HTMLElement).tagName;
     const isInput = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';

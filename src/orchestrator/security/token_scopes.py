@@ -88,6 +88,7 @@ _KNOWLEDGE = _Family("knowledge:read", "knowledge:write")
 _MEMORY = _Family("memory:read", "memory:write")
 # A search uses POST and needs only read access.
 _KNOWLEDGE_READ = _Family("knowledge:read", "knowledge:read")
+_CHAT_READ = _Family("chat:read", "chat:read")
 # What a job is created against (projects, experts, skills, models,
 # datasources, manifests): readable by a job reader, changed only as the
 # design's "user/project admin, datasource admin". The manifest rules below
@@ -295,6 +296,7 @@ _RULES: tuple[_Rule, ...] = (
     _prefix("/api/persistent/threads/{thread_id}/memory-review", _MEMORY),
     _exact(f"{_PROJECT}/officers/{{name}}/talk", _CHAT),
     _prefix("/api/persistent", _CHAT),
+    _exact("/api/sessions/search", _CHAT_READ, "POST"),
     _prefix("/api/sessions", _CHAT),
     # That review's deprecated alias under the agent prefix (one release):
     # the same decision as the moved routes.
@@ -304,6 +306,7 @@ _RULES: tuple[_Rule, ...] = (
     # Everything else under /api/agents is the agent runtime's.
     _prefix("/api/agents", _REFUSED),
     # -- Jobs ---------------------------------------------------------------
+    _exact("/api/jobs/search", _Family("jobs:read", "jobs:read"), "POST"),
     _prefix("/api/jobs", _JOBS),
     _prefix(f"{_PROJECT}/jobs", _JOBS),
     _prefix(f"{_PROJECT}/job-records", _JOBS),

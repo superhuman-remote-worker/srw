@@ -3683,12 +3683,16 @@ def format_persistent_threads(threads: list[dict[str, Any]]) -> str:
         mode = normalize_permission_mode(t.get("permission_mode", "N/A"))
         created = t.get("created_at", "")
         last_activity = t.get("last_activity", "")
+        last_message = t.get("last_message_at") or "none"
         turns = t.get("total_turns", 0)
         tokens = t.get("total_tokens", 0)
 
         lines.append(f"  [{status}] {tid}: {title}")
         lines.append(f"    Config: {config} | Mode: {mode}")
-        lines.append(f"    Created: {created} | Last activity: {last_activity}")
+        lines.append(
+            f"    Created: {created} | Last message: {last_message} "
+            f"| Last activity: {last_activity}"
+        )
         lines.append(f"    Turns: {turns} | Tokens: {tokens}")
 
     return "\n".join(lines)

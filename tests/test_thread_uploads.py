@@ -497,6 +497,14 @@ class TestExpandPayloadsForExtraction:
         assert expanded == [("notes.md", b"hi", "text/markdown")]
         assert taken == {"notes.md"}
 
+    def test_a_name_from_a_mac_is_kept_as_it_is_typed(self):
+        # "U" and a separate diaeresis, as macOS writes it.
+        expanded = _expand_payloads_for_extraction(
+            [("U\u0308bersicht.pdf", b"hi", "application/pdf")], set()
+        )
+
+        assert [name for name, _, _ in expanded] == ["\u00dcbersicht.pdf"]
+
     def test_regular_payload_collision_resolves_like_before(self):
         taken = {"notes.md"}
 

@@ -1,5 +1,6 @@
 import type {ProjectMemberRole, Thread} from '../models/api.model';
 import {pickOwnDefaultProject} from './own-default-project';
+import {newestSessionFirst} from './session-recency';
 
 /** What the choice reads of a project. */
 export interface NewWorkProject {
@@ -10,14 +11,24 @@ export interface NewWorkProject {
 }
 
 /** What the choice reads of a Session. */
-export type RecentSession = Pick<Thread, 'user_id' | 'project_id' | 'last_activity' | 'retirement_permanent' | 'metadata'>;
+export type RecentSession = Pick<
+  Thread,
+  'user_id' | 'project_id' | 'last_message_at' | 'created_at' | 'retirement_permanent' | 'metadata'
+>;
+
+/** The project whose page `url` is; null for any other page. New chat from there names it. */
+export function projectOfPage(url: string): string | null {
+  const id = /^\/projects\/([^/?#]+)/.exec(url)?.[1];
+  return id ? decodeURIComponent(id) : null;
+}
 
 /**
  * The project new work starts in: New chat, the New Session form and the New
  * Job form all ask here, so they agree. In this order:
  *
  * 1. the project the caller names (`/?project=<id>`);
- * 2. the project of the user's most recent Session;
+ * 2. the project of the user's most recent Session, the first one in the rail
+ *    (core/util/session-recency.ts);
  * 3. their only project besides the personal one;
  * 4. their personal project.
  *
@@ -40,7 +51,7 @@ export function pickNewWorkProject<T extends NewWorkProject>(
 
   const last = [...(from.sessions ?? [])]
     .filter((session) => isOwnSession(session, from.userId))
-    .sort((a, b) => time(b.last_activity) - time(a.last_activity))
+    .sort(newestSessionFirst)
     .map((session) => (session.project_id ? byId.get(session.project_id) : undefined))
     .find((project) => project !== undefined);
   if (last) return last;
@@ -62,9 +73,4 @@ function isOwnSession(session: RecentSession, userId: string | null | undefined)
   const officer = (session.metadata as {config_override?: {officer?: {enabled?: unknown}}} | undefined)
     ?.config_override?.officer?.enabled;
   return officer !== true && officer !== 'true';
-}
-
-function time(iso: string): number {
-  const value = Date.parse(iso);
-  return Number.isFinite(value) ? value : 0;
 }

@@ -2901,24 +2901,33 @@ async def create_persistent_thread(
 async def list_persistent_threads(
     project_id: str | None = None,
     status: Literal["created", "active", "ended"] | None = None,
+    limit: int = 50,
+    cursor: str | None = None,
 ) -> str:
     """List the authenticated user's sessions; an admin sees every user's.
 
-    Returns every session with its status, config, and activity info: the
-    caller's 50 newest and, for an admin, other users' 50 newest too. A token
-    restricted to one project lists the caller's sessions of that project.
-    Use filters to narrow results.
+    The session with the newest message comes first. One page has up to
+    ``limit`` of the caller's sessions and, for an admin, up to ``limit`` of
+    other users' too, each with its status, config, and activity info.
+    Pagination is cursor-based; pass the reported next cursor unchanged, with
+    the same filters, to continue. A token restricted to one project lists the
+    caller's sessions of that project.
 
     Args:
         project_id: Filter by project UUID
         status: Filter by thread status (created, active, ended)
+        limit: Page size from 1 to 200 (default 50)
+        cursor: Opaque next cursor from the previous page
 
     Returns:
-        Formatted list of sessions
+        Formatted list of sessions and the next cursor
     """
     client = _get_client()
-    data = await client.list_persistent_threads(project_id=project_id, status=status)
-    return fmt.format_persistent_threads(data.get("threads", []))
+    data = await client.list_persistent_threads(
+        project_id=project_id, status=status, limit=limit, cursor=cursor
+    )
+    rendered = fmt.format_persistent_threads(data.get("threads", []))
+    return f"{rendered}\n\nNext cursor: {data.get('next_cursor') or 'none'}"
 
 
 @mcp_tool

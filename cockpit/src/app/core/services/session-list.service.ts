@@ -1,9 +1,10 @@
 import {Injectable, computed, inject, signal} from '@angular/core';
 import {HttpClient, HttpContext} from '@angular/common/http';
-import {type Observable, catchError, firstValueFrom, map, of} from 'rxjs';
+import {type Observable, Subject, catchError, firstValueFrom, map, of} from 'rxjs';
 import {environment} from '../environment';
 import {VIEW_AS_OVERRIDE} from '../interceptors/view-as.interceptor';
 import type {Thread} from '../models/api.model';
+import {sessionDate} from '../util/session-recency';
 import {UserService} from './user.service';
 
 export type RecencyLabel = 'today' | 'yesterday' | 'earlier';
@@ -12,9 +13,26 @@ export interface ThreadGroup {
   threads: Thread[];
 }
 
+/** One page of the list as the server answers it. */
+interface ThreadPage {
+  threads?: Thread[];
+  /** Null on the last page; absent on orchestrators predating the paging. */
+  next_cursor?: string | null;
+}
+
+/** What happened to the shared list, for a page that shows more rows than it. */
+export type SessionListChange =
+  | {kind: 'refreshed'}
+  | {kind: 'removed'; id: string}
+  | {kind: 'renamed'; id: string; title: string};
+
 /**
  * Single owner of the session list. Both the rail and /sessions read from
  * here — previously the page fetched inline and the rail had no access.
+ *
+ * It holds the first page: the sessions with the newest messages. The pages
+ * after it belong to /sessions, since the rail replaces this list on every
+ * navigation.
  */
 @Injectable({providedIn: 'root'})
 export class SessionListService {
@@ -22,10 +40,15 @@ export class SessionListService {
   private readonly userService = inject(UserService);
 
   private readonly _threads = signal<Thread[]>([]);
+  private readonly _nextCursor = signal<string | null>(null);
   private readonly _loading = signal(false);
+  private readonly _changes = new Subject<SessionListChange>();
   private refreshSerial = 0;
 
   readonly threads = this._threads.asReadonly();
+  /** Where the page after `threads` begins; null when there is none. */
+  readonly nextCursor = this._nextCursor.asReadonly();
+  readonly changes = this._changes.asObservable();
   readonly loading = this._loading.asReadonly();
 
   /**
@@ -44,7 +67,7 @@ export class SessionListService {
     for (const t of this._threads()) {
       if (t.retirement_permanent === true) continue;
       if (me && t.user_id && t.user_id !== me) continue;
-      buckets[recency(t.last_activity)].push(t);
+      buckets[recency(sessionDate(t))].push(t);
     }
     return (['today', 'yesterday', 'earlier'] as const)
       .map((label) => ({label, threads: buckets[label]}))
@@ -63,11 +86,24 @@ export class SessionListService {
     this._threads.update((threads) =>
       threads.map((t) => (t.id === id ? {...t, title} : t)),
     );
+    this._changes.next({kind: 'renamed', id, title});
   }
 
   /** Drop a thread the owner just deleted, ahead of the re-read that confirms it. */
   removeLocal(id: string): void {
     this._threads.update((threads) => threads.filter((t) => t.id !== id));
+    this._changes.next({kind: 'removed', id});
+  }
+
+  /**
+   * The `limit` sessions after `cursor` (at most 200; for an admin on "All
+   * data" as many of everyone else's). Leaves the shared list alone, and
+   * fails when the request does.
+   */
+  readAfter(cursor: string, limit: number): Observable<{threads: Thread[]; nextCursor: string | null}> {
+    return this.http.get<ThreadPage>(`${environment.apiUrl}/persistent/threads`, {
+      params: {cursor, limit},
+    }).pipe(map((page) => ({threads: page?.threads ?? [], nextCursor: page?.next_cursor ?? null})));
   }
 
   /**
@@ -89,12 +125,14 @@ export class SessionListService {
     const serial = ++this.refreshSerial;
     this._loading.set(true);
     return firstValueFrom(
-      this.http.get<{threads: Thread[]}>(`${environment.apiUrl}/persistent/threads`),
+      this.http.get<ThreadPage>(`${environment.apiUrl}/persistent/threads`),
     ).then(
       (r) => {
         if (serial !== this.refreshSerial) return;
         this._threads.set(r?.threads ?? []);
+        this._nextCursor.set(r?.next_cursor ?? null);
         this._loading.set(false);
+        this._changes.next({kind: 'refreshed'});
       },
       () => {
         if (serial !== this.refreshSerial) return;

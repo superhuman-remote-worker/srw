@@ -1950,22 +1950,54 @@ func (a *App) cpCommand() *cobra.Command {
 	}
 }
 
+// listSessions reads the sessions a user can see, the one with the newest
+// message first: the first page, or every page. The second result says that
+// there are more than it read. A server older than the paging names no next
+// page, so its one page is the answer.
+func (a *App) listSessions(ctx context.Context, client *api.Client, all bool) ([]row, bool, error) {
+	query := url.Values{}
+	if all {
+		query.Set("limit", "200")
+	}
+	var rows []row
+	for page := 1; ; page++ {
+		var answer struct {
+			Threads    []json.RawMessage `json:"threads"`
+			NextCursor string            `json:"next_cursor"`
+		}
+		request := api.Request{Method: routes.SessionList.Method, Path: routes.SessionList.Path, Query: query, Known: true}
+		if err := client.JSON(ctx, request, &answer); err != nil {
+			return nil, false, err
+		}
+		rows = append(rows, decodeRows(answer.Threads)...)
+		if !all || answer.NextCursor == "" {
+			return rows, answer.NextCursor != "", nil
+		}
+		if page == 250 {
+			return nil, false, exit.New(exit.Failed, "the session list did not end after %d rows", len(rows))
+		}
+		query.Set("cursor", answer.NextCursor)
+	}
+}
+
 // getSessions lists the sessions a user can see. Sessions are read-only
 // here; working in one happens in the Cockpit.
 func (a *App) getSessions(ctx context.Context, client *api.Client, format output.Format, flags getFlags) error {
-	var answer struct {
-		Threads []json.RawMessage `json:"threads"`
-	}
-	request := api.Request{Method: routes.SessionList.Method, Path: routes.SessionList.Path, Known: true}
-	if err := client.JSON(ctx, request, &answer); err != nil {
+	rows, more, err := a.listSessions(ctx, client, flags.jobs.all)
+	if err != nil {
 		return err
 	}
-	rows := decodeRows(answer.Threads)
 	for _, session := range rows {
 		if session.text("title") == "" {
 			session.fields["title"] = session.text("name")
 		}
 	}
 	columns := []column{{"ID", "id"}, {"STATUS", "status"}, {"TITLE", "title"}}
-	return a.printRows(format, "session", rows, columns, "id", false, flags)
+	if err := a.printRows(format, "session", rows, columns, "id", false, flags); err != nil {
+		return err
+	}
+	if more && format == output.Default {
+		fmt.Fprintf(a.Err, "There are more sessions; --all lists them.\n")
+	}
+	return nil
 }

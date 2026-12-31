@@ -168,6 +168,7 @@ from orchestrator.database.repositories.past_sessions import (
     PastSessionsRepository,
 )
 from orchestrator.database.repositories.memory_review import MemoryReviewRepository
+from orchestrator.database.repositories.session_search import SessionSearchRepository
 from orchestrator.database.repositories import legion as legion_store
 from orchestrator.database.repositories import officers as officers_store
 from orchestrator.database.repositories import (
@@ -197,6 +198,7 @@ from shared.job_steering import context_delivery_key, queued_reply_key
 from shared.phase_boundary_approval import PHASE_APPROVAL_KEY, phase_approval_drop_sql
 from shared.pinned_session_identity import PinnedJobRecipient, PinnedSessionBinding
 from shared.pinned_vm_creation_retirement import ONLY_WANTED_VM_SQL
+from shared.search_words import like_literal, search_words
 from shared.pinned_workspace_evidence import (
     canonical_virtual_binding,
     has_pinned_physical_workspace_evidence,
@@ -1083,6 +1085,56 @@ def _error_message_after_cancel_sql() -> str:
     return error_message_without_hold_sql(WHILE_THE_VM_IS_REPLACED)
 
 
+#: The newest thing said in the session ``threads.id``: by the user (role
+#: ``correction`` is what they sent while the agent was working) or by the
+#: agent. Not what a tool answered, what the system noted (``event``), or what
+#: a rewind took back. The walk down the index on ``(thread_id, seq)`` stops at
+#: the first such row, and the CASE makes PostgreSQL look at the role before
+#: the text: on its own it may do that the other way round, and then unpacks
+#: every tool output on the way.
+_LAST_SAID_SQL = """
+    SELECT message.created_at AS last_message_at
+      FROM thread_messages AS message
+     WHERE message.thread_id = threads.id
+       AND message.rewound_at IS NULL
+       AND CASE WHEN message.role IN ('human', 'user', 'ai', 'correction')
+                THEN btrim(message.content) <> '' ELSE false END
+     ORDER BY message.seq DESC
+     LIMIT 1
+"""
+
+
+def _session_list_positions(
+    cursor: str | None, halves: Mapping[str, Any]
+) -> Dict[str, tuple[datetime, UUID] | None]:
+    """Where each half of the session list goes on: after ``(time, id)``, or
+    from its start (None). A half that has ended is left out."""
+
+    names = tuple(halves)
+    try:
+        page = _decode_page_cursor(cursor)
+        if page is None:
+            return dict.fromkeys(names)
+        # An admin's cursor names two halves and a user's one. Turning the
+        # admin view on or off between two pages is a new list.
+        if set(page) != set(names):
+            raise ValueError
+        positions: Dict[str, tuple[datetime, UUID] | None] = {}
+        for name in names:
+            if page[name] is None:
+                continue
+            listed_at, thread_id = page[name]
+            moment = datetime.fromisoformat(listed_at)
+            if moment.tzinfo is None:
+                raise ValueError
+            positions[name] = (moment.astimezone(timezone.utc), UUID(thread_id))
+        if not positions:
+            raise ValueError
+        return positions
+    except (AttributeError, OverflowError, TypeError, ValueError) as exc:
+        raise SessionListCursorError("Invalid pagination cursor") from exc
+
+
 def _session_in_project_sql(thread: str, project: str) -> str:
     """SQL predicate: the session belongs to this project and to no other.
 
@@ -1867,6 +1919,10 @@ def _workspace_runtime_mutation_lock_name(
 
 class DatasourceCatalogCursorError(ValueError):
     """A datasource catalog/linkable-project cursor is malformed."""
+
+
+class SessionListCursorError(ValueError):
+    """A cursor that is not one of this session list's."""
 
 
 class OfficerPostLifecycleConflict(RuntimeError):
@@ -4473,6 +4529,7 @@ class PostgresDB:
         self._personal_memory = PersonalMemoryRepository(lambda: self.acquire())
         self._agent_memories = AgentMemoryRepository(lambda: self.acquire())
         self._past_sessions = PastSessionsRepository(lambda: self.acquire())
+        self._session_search = SessionSearchRepository(lambda: self.acquire())
         self._memory_review = MemoryReviewRepository(lambda: self.acquire())
         self._account_retirement = AccountRetirementRepository(lambda: self.acquire())
         self._queries: Dict[str, str] = {}  # Cache for loaded queries
@@ -5016,10 +5073,11 @@ class PostgresDB:
                 "COALESCE(p.status, 'active') IS DISTINCT FROM 'archived'"
             )
 
-        if search:
-            values.append(f"%{search}%")
+        # Every word must occur, as in the session search (shared.search_words).
+        for word in search_words(search or ""):
+            values.append(f"%{like_literal(word)}%")
             description_param = f"${len(values)}"
-            values.append(f"{search}%")
+            values.append(f"{like_literal(word.lower())}%")
             id_param = f"${len(values)}"
             conditions.append(
                 f"(j.description ILIKE {description_param} "
@@ -43749,8 +43807,22 @@ class PostgresDB:
         *,
         include_other_users: bool = False,
         token_project_id: str | None = None,
-    ) -> List[Dict[str, Any]]:
-        """List SESSION threads with optional filters.
+        limit: int = 50,
+        cursor: str | None = None,
+    ) -> Dict[str, Any]:
+        """One page of SESSION threads: ``{"threads": [...], "next_cursor"}``.
+
+        Newest message first (:data:`_LAST_SAID_SQL`), and by ``created_at``
+        for a session in which nothing was said yet. Not by ``last_activity``:
+        workspace upkeep moves that column, and so does opening a session that
+        waits, by an admin in someone else's too. Each row carries the time as
+        ``last_message_at``, null when nothing was said.
+
+        ``next_cursor`` is None on the last page. A session keeps its place
+        until something is said in it, so while nothing moves every session is
+        on exactly one page. One that gets a message between two pages goes to
+        the front: the later pages no longer have it, page one does. One whose
+        newest message is rewound goes back, and a later page can repeat it.
 
         Always ``kind = 'session'``: a subagent's child row (0206, U3) is a
         thread too — same table, same transcript columns — but it is the
@@ -43760,55 +43832,90 @@ class PostgresDB:
         :meth:`list_subagent_threads` instead.
 
         ``include_other_users`` (an admin's "All data" view) adds every other
-        user's sessions to ``user_id``'s own: the newest 50 of each, newest
-        first overall. Two capped halves rather than one cap over the whole
-        table, so a busy installation never pushes the admin's own sessions
-        (the rail's Recents) out of the answer.
+        user's sessions to ``user_id``'s own: a page has up to ``limit`` of
+        each, newest first overall. Two capped halves rather than one cap over
+        the whole table, so a busy installation never pushes the admin's own
+        sessions (the rail's Recents) out of the answer. The cursor holds a
+        place in each half, and a half that has ended stays ended.
 
         A session without an owner (its user was deleted) is one of the
         others: only an admin may open it (``require_thread_owner``).
 
         ``token_project_id`` is the project the caller's token is restricted
-        to: only sessions the token may open are listed.
+        to: only the sessions of that project and of no other are listed. The
+        token may send them input; reading their messages is refused to it
+        (``require_thread_owner``).
+
+        Raises ``SessionListCursorError`` for a cursor of another list.
         """
-        conditions = ["kind = 'session'"]
-        params = []
-        idx = 1
+        params: List[Any] = []
 
-        own_clause = others_clause = None
+        def bind(value: Any) -> str:
+            params.append(value)
+            return f"${len(params)}"
+
+        halves: Dict[str, str | None] = {"own": None}
         if user_id:
-            own_clause = f"user_id = ${idx}"
-            others_clause = f"user_id IS DISTINCT FROM ${idx}"
-            conditions.append(own_clause)
-            params.append(user_id)
-            idx += 1
+            owner = bind(user_id)
+            halves["own"] = f"user_id = {owner}"
+            if include_other_users:
+                halves["others"] = f"user_id IS DISTINCT FROM {owner}"
+        filters: List[str] = []
         if project_id:
-            conditions.append(f"project_id = ${idx}")
-            params.append(project_id)
-            idx += 1
+            filters.append(f"project_id = {bind(project_id)}")
         if status:
-            conditions.append(f"status = ${idx}")
-            params.append(status)
-            idx += 1
+            filters.append(f"status = {bind(status)}")
         if token_project_id:
-            conditions.append(_session_in_project_sql("threads", f"${idx}::uuid"))
-            params.append(token_project_id)
-            idx += 1
+            token_project = f"{bind(token_project_id)}::uuid"
+            filters.append(_session_in_project_sql("threads", token_project))
 
-        where = f"WHERE {' AND '.join(conditions)}"
-        sql = f"SELECT * FROM threads {where} ORDER BY created_at DESC LIMIT 50"
-        if include_other_users and others_clause is not None:
-            others = [others_clause if c == own_clause else c for c in conditions]
-            sql = (
-                f"({sql}) UNION ALL "
-                f"(SELECT * FROM threads WHERE {' AND '.join(others)} "
-                "ORDER BY created_at DESC LIMIT 50) "
-                "ORDER BY created_at DESC"
+        # Both columns can be null in the schema; such a row sorts last.
+        listed_at = "COALESCE(last_message_at, created_at, to_timestamp(0))"
+        # One more than the page tells whether there is a next one.
+        one_more = bind(limit + 1)
+        selects = []
+        for half, after in _session_list_positions(cursor, halves).items():
+            owned = halves[half]
+            where = ["kind = 'session'", *([owned] if owned else []), *filters]
+            if after is not None:
+                where.append(
+                    f"({listed_at}, id) < "
+                    f"({bind(after[0])}::timestamptz, {bind(after[1])}::uuid)"
+                )
+            selects.append(
+                f"(SELECT threads.*, last_message_at, {listed_at} AS listed_at, "
+                f"'{half}' AS half FROM threads "
+                f"LEFT JOIN LATERAL ({_LAST_SAID_SQL}) AS said ON true "
+                f"WHERE {' AND '.join(where)} "
+                f"ORDER BY listed_at DESC, id DESC LIMIT {one_more})"
             )
+        sql = (
+            f"SELECT * FROM ({' UNION ALL '.join(selects)}) AS page "
+            "ORDER BY listed_at DESC, id DESC"
+        )
 
         async with self.acquire() as conn:
             rows = await conn.fetch(sql, *params)
-        return [dict(row) for row in rows]
+
+        threads: List[Dict[str, Any]] = []
+        taken = dict.fromkeys(halves, 0)
+        last: Dict[str, Any] = {}
+        following: Dict[str, Any] = dict.fromkeys(halves)
+        for row in rows:
+            thread = dict(row)
+            half, at = thread.pop("half"), thread.pop("listed_at")
+            if taken[half] == limit:
+                following[half] = last[half]
+                continue
+            taken[half] += 1
+            last[half] = [at.isoformat(), thread["id"]]
+            threads.append(thread)
+        return {
+            "threads": threads,
+            "next_cursor": (
+                _encode_page_cursor(following) if any(following.values()) else None
+            ),
+        }
 
     # The columns every subagent read returns — the roster endpoint and the
     # replay lookup share one shape so a cockpit row and a re-rendered
@@ -67751,6 +67858,13 @@ class PostgresDB:
         self, scope: PastSessionScope, session_id: str, seqs: list[int]
     ) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
         return await self._past_sessions.past_session_messages(scope, session_id, seqs)
+
+    # -- Session search (features/session_search.md §5.2) --
+
+    async def search_sessions(
+        self, user_id: str, words: Sequence[str], **options: Any
+    ) -> list[dict[str, Any]]:
+        return await self._session_search.search_sessions(user_id, words, **options)
 
     # -- The legion read (features/legion_view_on_the_new_chat_landing.md) --
     # Every get_legion_* read takes the connection legion_snapshot() yields:

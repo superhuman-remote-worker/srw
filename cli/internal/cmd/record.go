@@ -325,19 +325,17 @@ func (a *App) sessionID(ctx context.Context, client *api.Client, typed string) (
 	if len(wanted) < 8 || strings.Trim(wanted, "0123456789abcdef-") != "" {
 		return "", exit.Usagef("%q is not a session id; give the id or at least its first 8 characters", typed)
 	}
-	var answer struct {
-		Threads []struct {
-			ID string `json:"id"`
-		} `json:"threads"`
-	}
-	request := api.Request{Method: routes.SessionList.Method, Path: routes.SessionList.Path, Known: true}
-	if err := client.JSON(ctx, request, &answer); err != nil {
+	// Every page: the session can be an old one, and a second one with the
+	// same start can be on any of them.
+	sessions, _, err := a.listSessions(ctx, client, true)
+	if err != nil {
 		return "", err
 	}
 	var found []string
-	for _, session := range answer.Threads {
-		if strings.HasPrefix(strings.ToLower(session.ID), wanted) && !contains(found, session.ID) {
-			found = append(found, session.ID)
+	for _, session := range sessions {
+		id := session.text("id")
+		if strings.HasPrefix(strings.ToLower(id), wanted) && !contains(found, id) {
+			found = append(found, id)
 		}
 	}
 	switch len(found) {

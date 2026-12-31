@@ -21,6 +21,7 @@ from fastapi.testclient import TestClient
 
 from tests._route_inventory import iter_mounted_route_objects
 
+from orchestrator.database.postgres import SessionListCursorError
 from orchestrator.routers import thread_admission as admission_routes
 from orchestrator.routers import thread_config as config_routes
 from orchestrator.services import thread_admission as ta
@@ -74,7 +75,7 @@ def _admission_deps(**over: Any) -> ta.ThreadAdmissionDependencies:
         register_project_officer_thread=AsyncMock(return_value={}),
         decommission_project_officer=AsyncMock(),
         list_thread_mounts=AsyncMock(return_value=[]),
-        list_threads=AsyncMock(return_value=[]),
+        list_threads=AsyncMock(return_value={"threads": [], "next_cursor": None}),
         container_workspace_creation_views=AsyncMock(return_value={}),
         merge_thread_workspace_context=AsyncMock(),
         bind_thread_managed_repository=AsyncMock(return_value=True),
@@ -684,24 +685,59 @@ class TestInlineExpertWire:
 
 class TestList:
     def test_query_parameters_reach_the_store(self):
-        deps = _admission_deps(
-            store={"list_threads": AsyncMock(return_value=[])},
-        )
+        deps = _admission_deps()
         response = _client(admission=deps).get(
-            "/api/persistent/threads", params={"project_id": "p-1", "status": "ended"}
+            "/api/persistent/threads",
+            params={
+                "project_id": "p-1",
+                "status": "ended",
+                "limit": 200,
+                "cursor": "from-the-page-before",
+            },
         )
         assert response.status_code == 200
-        assert response.json() == {"threads": []}
+        assert response.json() == {"threads": [], "next_cursor": None}
         deps.store.list_threads.assert_awaited_once_with(
             user_id=USER["id"],
             project_id="p-1",
             status="ended",
             include_other_users=False,
             token_project_id=None,
+            limit=200,
+            cursor="from-the-page-before",
         )
         deps.store.container_workspace_creation_views.assert_awaited_once_with(
             "thread", []
         )
+
+    def test_without_parameters_the_page_is_the_first_50(self):
+        deps = _admission_deps()
+        assert _client(admission=deps).get("/api/persistent/threads").is_success
+        call = deps.store.list_threads.await_args
+        assert (call.kwargs["limit"], call.kwargs["cursor"]) == (50, None)
+
+    @pytest.mark.parametrize("limit", ["0", "-1", "201", "many"])
+    def test_a_page_size_out_of_bounds_is_refused(self, limit):
+        deps = _admission_deps()
+        response = _client(admission=deps).get(
+            "/api/persistent/threads", params={"limit": limit}
+        )
+        assert response.status_code == 422
+        deps.store.list_threads.assert_not_awaited()
+
+    def test_a_cursor_of_another_list_is_a_400(self):
+        deps = _admission_deps(
+            store={
+                "list_threads": AsyncMock(
+                    side_effect=SessionListCursorError("Invalid pagination cursor")
+                )
+            },
+        )
+        response = _client(admission=deps).get(
+            "/api/persistent/threads", params={"cursor": "nonsense"}
+        )
+        assert response.status_code == 400
+        assert response.json() == {"detail": "Invalid pagination cursor"}
 
 
 class TestInternalConfigRoutes:

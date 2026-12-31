@@ -557,6 +557,31 @@
     "noKey": "(kein Schlüssel)",
     "modelNotAvailable": "{{model}} — für Sie nicht verfügbar"
   },
+  "search": {
+    "label": "Suchen",
+    "placeholder": "Sitzungen, Aufträge, Projekte",
+    "results": "Ergebnisse",
+    "group": {
+      "recent": "Letzte Sitzungen",
+      "sessions": "Sitzungen",
+      "others": "Sitzungen anderer Personen",
+      "jobs": "Aufträge",
+      "projects": "Projekte"
+    },
+    "more": "Mehr anzeigen",
+    "retry": "Erneut versuchen",
+    "failed": "Die Suche ist fehlgeschlagen.",
+    "tooSlow": "Die Suche hat zu lange gedauert.",
+    "tooMany": "Mehr als {{count}} Sitzungen passen. Fügen Sie ein Wort hinzu.",
+    "nothing": "Nichts gefunden für „{{text}}“",
+    "count": "{{count}} Ergebnisse",
+    "countOne": "1 Ergebnis",
+    "hint": {
+      "select": "Auswählen",
+      "open": "Öffnen",
+      "close": "Schließen"
+    }
+  },
   "externalImage": {
     "title": "Externes Bild blockiert",
     "host": "Ziel: {{host}}",
@@ -578,10 +603,7 @@
     "cockpit": "Cockpit",
     "builder": "Builder",
     "newChat": "Neuer Chat",
-    "searchSessions": "Sitzungen durchsuchen",
-    "clearFilter": "Filter löschen",
     "noSessionsYet": "Noch keine Sitzungen",
-    "noMatches": "Keine Treffer",
     "seeAllSessions": "Alle Sitzungen anzeigen",
     "sessions": "Sitzungen",
     "jobs": "Aufträge",
@@ -864,6 +886,8 @@
     "emptyCta": "Einfach loschatten",
     "emptyFilterActive": "Keine aktiven Sitzungen.",
     "emptyFilterEnded": "Keine beendeten Sitzungen.",
+    "emptyFilterSoFar": "Keine unter den {{count}} bisher angezeigten Sitzungen.",
+    "showMore": "Mehr anzeigen",
     "endedTag": "beendet",
     "vmFilesNotSaved": "Die Dateien in ihrer VM wurden nicht gesichert: Diese Installation hat keinen Snapshot-Speicher.",
     "asleepTag": "ruht",
@@ -3133,6 +3157,8 @@
       "reconnect": "Erneut verbinden"
     },
     "jumpToLatest": "Zum Aktuellen · {{count}} neu",
+    "jumpToLatestPlain": "Zum Aktuellen",
+    "messageGone": "Diese Nachricht ist nicht mehr in der Sitzung",
     "header": {
       "settings": "Einstellungen",
       "settingsTooltip": "Sitzungseinstellungen",
@@ -7087,6 +7113,7 @@
       "deleteRetryable": "Diese Sitzung wird noch heruntergefahren und konnte daher noch nicht gelöscht werden. Nutzen Sie gleich „Löschen erneut versuchen“ auf ihrer Karte.",
       "createFailed": "Sitzung konnte nicht erstellt werden.",
       "renameFailed": "Sitzung konnte nicht umbenannt werden.",
+      "loadMoreFailed": "Weitere Sitzungen konnten nicht geladen werden.",
       "bindingInvalid": "Diese Sitzungsverbindung ist nicht mehr autoritativ. Warten Sie auf die Wiederherstellung der Sitzung oder wenden Sie sich an einen Administrator.",
       "vmFailed": "Die VM dieser Sitzung ist fehlgeschlagen: {{error}}. Um es mit einer neuen VM erneut zu versuchen, beenden Sie die Sitzung und setzen Sie sie fort.",
       "startPaused": "Der Agent konnte mehrmals nicht starten. SRW versucht es in {{minutes}} Minuten erneut. Um es sofort zu versuchen, beenden Sie die Sitzung und setzen Sie sie fort.",

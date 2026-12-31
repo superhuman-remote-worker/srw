@@ -41,6 +41,10 @@ databases, files, and repos — what the agent may touch).
 
 The sidebar:
 
+- **Search** (Ctrl K, ⌘K on a Mac, on every page) — finds sessions by their
+  title and by what you or the agent said in them, and jobs and projects by
+  name. A session opens at the message that was found. Every word must occur;
+  words in quotation marks are one phrase. Tool output is not searched.
 - **Sessions** — your conversations; create and resume them here.
 - **Jobs** — all autonomous work: create, watch, pause, review.
 - **Projects** — project homes: goal, jobs, knowledge, members, and bounded

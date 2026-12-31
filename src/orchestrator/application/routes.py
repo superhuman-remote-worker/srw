@@ -58,6 +58,7 @@ from orchestrator.routers import (
     memory_review as memory_review_routes,
     mail_runtime as mail_runtime_routes,
     session_runtime_knowledge as session_runtime_knowledge_routes,
+    session_search as session_search_routes,
     session_runtime_memory as session_runtime_memory_routes,
     session_runtime_peers as session_runtime_peers_routes,
     config_catalog as config_catalog_routes,
@@ -425,6 +426,12 @@ def bind_router_dependencies(app: FastAPI, resources: ApplicationResources) -> N
             legion=workflows_composition.legion_dependencies(resources),
         )
     )
+    app.state.session_search_dependencies_factory = lambda: (
+        session_search_routes.SessionSearchRouteDependencies(
+            store=resources.postgres_db,
+            search=sessions_composition.session_search_dependencies(resources),
+        )
+    )
     app.state.me_memory_dependencies_factory = lambda: (
         me_memory_routes.MeMemoryDependencies(
             store=resources.postgres_db,
@@ -570,6 +577,7 @@ def include_routers(app: FastAPI) -> None:
     app.include_router(main_cloud_settings_routes.router)
     app.include_router(cloud_user_root_routes.router)
     app.include_router(me_legion_routes.router)
+    app.include_router(session_search_routes.router)
     app.include_router(me_memory_routes.router)
     app.include_router(project_memories_routes.router)
     app.include_router(memory_review_routes.router)

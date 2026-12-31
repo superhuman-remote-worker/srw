@@ -1,0 +1,30 @@
+// The message a search result led to (views/persistent-chat/message-jump.ts).
+//
+// Global for two reasons: `::highlight()` marks text inside rendered Markdown,
+// and the chat component's stylesheet is close to its budget. The classes are
+// stacked to win against the component's encapsulated rules.
+
+.search-target.search-target {
+  border-radius: var(--radius-surface);
+
+  // Only the way out is a transition; the tint is there at once. A fade of a
+  // colour is not motion, and the global reduced-motion rule ends it anyway.
+  transition: background-color 0.4s ease, box-shadow 0.4s ease;
+
+  // It has the focus so that a keyboard or a screen reader goes on from here.
+  // The tint says where that is.
+  &:focus {
+    outline: none;
+  }
+
+  &.search-target--lit {
+    background-color: color-mix(in srgb, var(--accent-color) 18%, transparent);
+    box-shadow: 0 0 0 6px color-mix(in srgb, var(--accent-color) 18%, transparent);
+    transition: none;
+  }
+}
+
+::highlight(search-target) {
+  background-color: color-mix(in srgb, var(--warning) 45%, transparent);
+  color: var(--text-primary);
+}

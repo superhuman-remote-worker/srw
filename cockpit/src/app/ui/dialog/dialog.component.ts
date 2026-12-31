@@ -8,11 +8,13 @@ import {
   input,
   model,
   output,
+  untracked,
   viewChild,
 } from '@angular/core';
 import { CdkTrapFocus } from '@angular/cdk/a11y';
 
 export type DialogSize = 'sm' | 'md' | 'lg' | 'xl';
+export type DialogPlacement = 'center' | 'top';
 export type DialogCloseReason = 'backdrop' | 'escape' | 'close-button' | 'programmatic';
 
 let dialogIdCounter = 0;
@@ -26,6 +28,7 @@ let dialogIdCounter = 0;
     @if (open()) {
       <div
         class="app-dialog__backdrop"
+        [attr.data-placement]="placement()"
         (click)="onBackdropClick()"
       >
         <div
@@ -38,7 +41,7 @@ let dialogIdCounter = 0;
           [attr.data-size]="size()"
           [attr.data-full-height]="fullHeight() ? 'true' : null"
           cdkTrapFocus
-          [cdkTrapFocusAutoCapture]="true"
+          [cdkTrapFocusAutoCapture]="autoFocus()"
           (click)="$event.stopPropagation()"
         >
           @if (title() || closable()) {
@@ -90,6 +93,16 @@ export class AppDialogComponent {
   /** Drop the body's padding and make it a flex column, for projected content
    *  that owns its own chrome (a full-bleed review surface, an editor). */
   flushBody = input<boolean>(false);
+  /** Where the dialog stands. `top` keeps a dialog whose height changes while
+   *  it is open from moving. */
+  placement = input<DialogPlacement>('center');
+  /** Focus the first control when the dialog opens. Off for a caller that
+   *  focuses one itself. */
+  autoFocus = input<boolean>(true);
+  /** Give the focus back to the element that had it when the dialog opened.
+   *  Off when closing leads somewhere else. Needs `autoFocus` off as well,
+   *  because the focus trap otherwise gives it back on its own. */
+  returnFocus = input<boolean>(true);
   /**
    * Accessible name for the close button. An input rather than a translation
    * inside this component: `AppDialogComponent` is used in dozens of places
@@ -125,7 +138,7 @@ export class AppDialogComponent {
         }
         // Restore focus to the trigger when closing.
         const prev = this.previousActiveElement as HTMLElement | null;
-        if (prev && typeof prev.focus === 'function' && document.contains(prev)) {
+        if (prev && untracked(this.returnFocus) && typeof prev.focus === 'function' && document.contains(prev)) {
           prev.focus();
         }
         this.previousActiveElement = null;

@@ -2453,7 +2453,12 @@ export interface Thread {
   project_id?: string | null;
   agent_id?: string | null;
   created_at: string;
+  /** Any write to the session, the system's own too. For when it was last used,
+   *  see `last_message_at` and core/util/session-recency.ts. */
   last_activity: string;
+  /** When the user or the agent last said something; null when nothing was said
+   *  yet. Only the list endpoint has it. */
+  last_message_at?: string | null;
   ended_at?: string | null;
   /** Absent on orchestrators predating the stateless lane. */
   execution_lane?: 'pinned' | 'stateless';

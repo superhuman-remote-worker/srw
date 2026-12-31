@@ -1,4 +1,4 @@
-import {Component, computed, ElementRef, HostListener, inject, signal, ViewChild} from '@angular/core';
+import {Component, computed, ElementRef, inject, signal, ViewChild} from '@angular/core';
 import {Location, NgTemplateOutlet} from '@angular/common';
 import {IsActiveMatchOptions, NavigationEnd, Router, RouterLink, RouterLinkActive} from '@angular/router';
 import {takeUntilDestroyed, toSignal} from '@angular/core/rxjs-interop';
@@ -20,6 +20,9 @@ import {RailAccountMenuComponent} from '../rail-account-menu/rail-account-menu.c
 import {RailSessionMenuComponent} from '../rail-session-menu/rail-session-menu.component';
 import {AppToastService} from '../../ui/toast';
 import {ErrorMessageService} from '../../core/services/error-message.service';
+import {commandKeyLabel} from '../../core/util/platform-keys';
+import {projectOfPage} from '../../core/util/new-work-project';
+import {SearchDialogService} from '../search/search-dialog.service';
 import type {Thread} from '../../core/models/api.model';
 
 /**
@@ -129,6 +132,11 @@ function pathOf(url: string): string {
                 <app-icon size="md">edit_square</app-icon>
                 <span class="rail-nav-label">{{ 'nav.newChat' | transloco }}</span>
               </a>
+              <button type="button" class="rail-nav rail-search" aria-haspopup="dialog" (click)="openSearch()">
+                <app-icon size="md">search</app-icon>
+                <span class="rail-nav-label">{{ 'search.label' | transloco }}</span>
+                <kbd aria-hidden="true">{{ searchKeys }}</kbd>
+              </button>
               <a class="rail-nav" routerLink="/jobs" routerLinkActive="active">
                 <app-icon size="md">work</app-icon>
                 <span class="rail-nav-label">{{ 'nav.jobs' | transloco }}</span>
@@ -151,26 +159,6 @@ function pathOf(url: string): string {
                 <span class="rail-nav-label">{{ 'nav.customize' | transloco }}</span>
               </a>
             </div>
-
-            <label class="rail-search">
-              <app-icon size="md">search</app-icon>
-              <input #filterInput type="search" [value]="filterText()"
-                     (input)="filterText.set($any($event.target).value)"
-                     [placeholder]="'nav.searchSessions' | transloco"
-                     [attr.aria-label]="'nav.searchSessions' | transloco">
-              <!-- The native ::-webkit-search-cancel-button is suppressed
-                   below (it doesn't double up with this), so an empty vs.
-                   filled filter needs its own way to clear — otherwise
-                   clearing means select-all plus backspace. -->
-              @if (filterText()) {
-                <button type="button" class="rail-search-clear" (click)="clearFilter()"
-                        [attr.aria-label]="'nav.clearFilter' | transloco">
-                  <app-icon size="sm">close</app-icon>
-                </button>
-              } @else {
-                <kbd aria-hidden="true">⌘K</kbd>
-              }
-            </label>
 
             @for (group of sessionGroups(); track group.label) {
               <div class="rail-group">{{ ('nav.recency.' + group.label) | transloco }}</div>
@@ -201,11 +189,8 @@ function pathOf(url: string): string {
               }
             }
 
-            <!-- sessionGroups() is [] both when the account has no sessions
-                 and when the filter matched none — tell those apart, or a
-                 forgotten filter reads as "my sessions disappeared". -->
             @if (sessionGroups().length === 0) {
-              <div class="rail-empty">{{ (hasSessions() ? 'nav.noMatches' : 'nav.noSessionsYet') | transloco }}</div>
+              <div class="rail-empty">{{ 'nav.noSessionsYet' | transloco }}</div>
             }
 
             <!-- Rendered whatever the list length: a fresh account with zero
@@ -449,84 +434,36 @@ function pathOf(url: string): string {
         color: var(--text-primary);
       }
 
+      /* Opens the search dialog: a row like the others, but a button. */
       .rail-search {
-        display: flex;
-        align-items: center;
-        gap: 8px;
-        margin: 4px 8px 8px;
-        padding: 7px 10px;
-        border: 1px solid var(--border-color);
-        border-radius: var(--radius-control);
-        color: var(--text-muted);
-        transition: border-color 0.15s ease;
-      }
-
-      .rail-search:focus-within {
-        border-color: var(--accent-color);
-      }
-
-      .rail-search input {
-        flex: 1;
-        min-width: 0;
+        width: calc(100% - 16px);
         border: none;
-        outline: none;
         background: transparent;
-        font: inherit;
-        font-size: 13px;
-        color: var(--text-primary);
-        text-overflow: ellipsis;
-      }
-
-      .rail-search input::placeholder {
-        color: var(--text-muted);
-        text-overflow: ellipsis;
-      }
-
-      /* The custom icon + <kbd> hint own this affordance — suppress the
-         native search-field magnifier/clear-button decorations so they
-         don't double up. */
-      .rail-search input[type='search']::-webkit-search-decoration,
-      .rail-search input[type='search']::-webkit-search-cancel-button,
-      .rail-search input[type='search']::-webkit-search-results-button,
-      .rail-search input[type='search']::-webkit-search-results-decoration {
-        -webkit-appearance: none;
-      }
-
-      .rail-search kbd {
-        flex-shrink: 0;
-        padding: 1px 5px;
-        border: 1px solid var(--border-color);
-        border-radius: var(--radius-tag);
         font-family: inherit;
-        font-size: 10px;
-        line-height: 1.4;
-        color: var(--text-muted);
-      }
-
-      /* Replaces the suppressed native ::-webkit-search-cancel-button —
-         occupies the same slot the <kbd> hint does when there's nothing to
-         clear. */
-      .rail-search-clear {
-        flex-shrink: 0;
-        display: flex;
-        align-items: center;
-        justify-content: center;
-        width: 20px;
-        height: 20px;
-        padding: 0;
-        border: none;
-        border-radius: var(--radius-control);
-        background: transparent;
-        color: var(--text-muted);
+        line-height: inherit;
+        text-align: left;
         cursor: pointer;
-        transition:
-          color 0.15s ease,
-          background 0.15s ease;
       }
 
-      .rail-search-clear:hover {
-        color: var(--text-primary);
-        background: var(--surface-0);
+      /* The keys that open it, for who points at the row or tabs to it. */
+      .rail-search kbd {
+        flex: none;
+        font-family: inherit;
+        font-size: 11px;
+        line-height: 1;
+        color: var(--text-muted);
+        visibility: hidden;
+      }
+
+      .rail-search:hover kbd,
+      .rail-search:focus-visible kbd {
+        visibility: visible;
+      }
+
+      @media (hover: none) {
+        .rail-search kbd {
+          display: none;
+        }
       }
 
       .rail-group {
@@ -693,10 +630,8 @@ function pathOf(url: string): string {
 
         /* Tap-target restoration (Task 8 step 5): every row this template
            renders — the primary rows, the takeover's back button, session
-           and settings rows, the filter (the whole label focuses the input
-           on tap, an implicit label/input association, so sizing the label
-           covers the target) and "See all sessions" — gets the 44px
-           minimum back. The avatar trigger (.rail-account) is owned by its
+           and settings rows and "See all sessions" — gets the 44px minimum
+           back. The avatar trigger (.rail-account) is owned by its
            own component and restores the same rule in its own stylesheet —
            Emulated encapsulation means a rule here can't reach into its
            template. */
@@ -704,7 +639,6 @@ function pathOf(url: string): string {
         .rail-back,
         .rail-item,
         .rail-rename,
-        .rail-search,
         .rail-see-all {
           min-height: 44px;
           padding: 10px 14px;
@@ -761,6 +695,7 @@ export class SidebarComponent {
   private readonly actionCenter = inject(ActionCenterService);
   private readonly toast = inject(AppToastService);
   private readonly errors = inject(ErrorMessageService);
+  private readonly searchDialog = inject(SearchDialogService);
 
   /**
    * The URL as of the last completed navigation. Before the first one ends,
@@ -780,8 +715,8 @@ export class SidebarComponent {
 
   /** The project whose page is open, for New chat; null anywhere else. */
   readonly newChatParams = computed(() => {
-    const project = /^\/projects\/([^/]+)/.exec(this.currentPath())?.[1];
-    return project ? {project: decodeURIComponent(project)} : null;
+    const project = projectOfPage(this.currentPath());
+    return project ? {project} : null;
   });
 
   readonly railView = computed(() => railViewFor(this.currentPath(), this.viewport.isMobile()));
@@ -870,68 +805,23 @@ export class SidebarComponent {
     void this.router.navigateByUrl(this.lastAppUrl());
   }
 
-  readonly filterText = signal('');
+  readonly sessionGroups = this.sessions.grouped;
 
-  readonly sessionGroups = computed(() => {
-    const q = this.filterText().trim().toLowerCase();
-    if (!q) return this.sessions.grouped();
-    return this.sessions.grouped()
-      .map((g) => ({...g, threads: g.threads.filter((t) => t.title.toLowerCase().includes(q))}))
-      .filter((g) => g.threads.length > 0);
-  });
+  /** The shortcut the Search row shows; the search dialog itself listens for it. */
+  readonly searchKeys = commandKeyLabel('k');
 
-  // Reads the UNFILTERED list on purpose (sessions.grouped(), not
-  // sessionGroups()) — this is how the empty state tells "no sessions yet"
-  // (nothing to filter) apart from "no matches" (the filter hid everything)
-  // when sessionGroups() is empty for either reason.
-  readonly hasSessions = computed(() => this.sessions.grouped().length > 0);
-
-  // Not `{static: true}`: the filter only exists in the DOM while the main
-  // rail is showing (Settings and a page's list replace it), so this must be
-  // a dynamic query that re-resolves as railView() changes — a static query
-  // resolves once, before the first change detection, and would stay
-  // undefined forever if the component happened to construct on a takeover
-  // route. A decorator query is still used rather than the signal-based
-  // viewChild() function: this repo's vitest JIT pipeline never resolves
-  // those (see multi-select.component.ts), while decorator queries resolve
-  // under both JIT and AOT — moot for this component's own spec (it never
-  // renders the template at all) but kept for consistency with the rest of
-  // the codebase.
-  @ViewChild('filterInput') private readonly filterInput?: ElementRef<HTMLInputElement>;
-
-  // ⌘K/Ctrl+K focuses the rail filter. Temporary key ownership: the command
-  // palette (knowledge-base/knowledge/features/command_palette.md) will
-  // claim ⌘K app-wide when it lands, and this filter will drop the binding
-  // and the <kbd> hint — the filter itself stays.
-  @HostListener('window:keydown', ['$event'])
-  onKeydown(event: KeyboardEvent): void {
-    if (!(event.metaKey || event.ctrlKey) || event.key.toLowerCase() !== 'k') return;
-    // On a takeover route filterInput is undefined (see the dynamic-query
-    // note above) — leave the browser's own Ctrl+K alone rather than
-    // pre-empting it for a control that isn't on screen to focus.
-    if (!this.filterInput) return;
-    event.preventDefault();
-    // The rail can be collapsed (:host(.collapsed){width:0} + overflow:
-    // hidden) while the filter stays mounted in the DOM — the default state
-    // on mobile after every navigation. Focusing a zero-width, hidden input
-    // would strand focus somewhere invisible after we've already swallowed
-    // the browser's own Ctrl+K/⌘K — expand first so the target is visible.
-    if (this.sidebar.collapsed()) this.sidebar.expand();
-    this.filterInput.nativeElement.focus();
-  }
-
-  /** The filter's clear affordance (replaces the suppressed native
-   *  ::-webkit-search-cancel-button). Returns focus to the input so clearing
-   *  doesn't strand the next keystroke on the button. */
-  clearFilter(): void {
-    this.filterText.set('');
-    this.filterInput?.nativeElement.focus();
+  openSearch(): void {
+    // First the dialog, inside the tap: see SearchDialogService.
+    this.searchDialog.open();
+    if (this.viewport.isMobile()) this.sidebar.collapse();
   }
 
   /** The session whose row is its rename input (the session menu's Rename). */
   readonly renamingId = signal<string | null>(null);
 
-  // Dynamic, like filterInput: the input exists only while a row is renaming.
+  // Not `{static: true}`: the input exists only while a row is renaming. A
+  // decorator query and not viewChild(), which this repo's vitest JIT pipeline
+  // never resolves (see multi-select.component.ts).
   @ViewChild('renameInput') private readonly renameInput?: ElementRef<HTMLInputElement>;
 
   startRename(thread: Thread): void {

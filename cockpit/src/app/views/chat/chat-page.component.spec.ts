@@ -9,6 +9,7 @@ import {BrowserCapability, CanvasState} from '../../core/models/canvas.model';
 import {ErrorMessageService} from '../../core/services/error-message.service';
 import {PersistentChatService} from '../../core/services/persistent-chat.service';
 import type {ConfigDriftItem} from '../../core/services/resume-error';
+import {SearchTargetService} from '../../core/services/search-target.service';
 import {ViewportService} from '../../core/services/viewport.service';
 import {AppToastService} from '../../ui/toast';
 import {ApiService} from '../../core/services/api.service';
@@ -28,6 +29,8 @@ function createFixture(options: {
   threadId?: string;
   /** The URL's `?project=`. */
   project?: string;
+  /** The rest of the URL's query. */
+  query?: Record<string, string>;
   thread?: Record<string, unknown>;
 } = {}): {
   component: ChatPageComponent;
@@ -59,7 +62,10 @@ function createFixture(options: {
   viewport: {isMobile: ReturnType<typeof signal<boolean>>};
   toast: {danger: ReturnType<typeof vi.fn>; info: ReturnType<typeof vi.fn>};
   downloads: {download: ReturnType<typeof vi.fn>};
-  router: {navigate: ReturnType<typeof vi.fn>};
+  router: {
+    navigate: ReturnType<typeof vi.fn>;
+    currentNavigation: ReturnType<typeof signal<unknown>>;
+  };
   api: {
     getPersistentThread: ReturnType<typeof vi.fn>;
     getPersistentThreadHistory: ReturnType<typeof vi.fn>;
@@ -68,7 +74,9 @@ function createFixture(options: {
   const params = new BehaviorSubject(
     convertToParamMap(options.threadId ? {threadId: options.threadId} : {}),
   );
-  const queryParams = new BehaviorSubject(convertToParamMap(options.project ? {project: options.project} : {}));
+  const queryParams = new BehaviorSubject(convertToParamMap(
+    {...(options.project ? {project: options.project} : {}), ...options.query},
+  ));
   const chat = {
     threadId: signal<string | null>(null),
     deletedThreadId: signal<string | null>(null),
@@ -104,7 +112,10 @@ function createFixture(options: {
   const viewport = {isMobile: signal(false)};
   const toast = {danger: vi.fn(), info: vi.fn()};
   const downloads = {download: vi.fn().mockResolvedValue(true)};
-  const router = {navigate: vi.fn().mockResolvedValue(true)};
+  const router = {
+    navigate: vi.fn().mockResolvedValue(true),
+    currentNavigation: signal<unknown>(null),
+  };
   const api = {
     getPersistentThread: vi.fn().mockReturnValue(of(options.thread ?? {
       id: options.threadId ?? 'thread-1',
@@ -125,7 +136,11 @@ function createFixture(options: {
       {
         provide: ActivatedRoute,
         useValue: {
-          snapshot: {data: {draft: options.draft === true}},
+          snapshot: {
+            data: {draft: options.draft === true},
+            get paramMap() { return params.value; },
+            get queryParamMap() { return queryParams.value; },
+          },
           paramMap: params.asObservable(),
           queryParamMap: queryParams.asObservable(),
         },
@@ -726,6 +741,96 @@ describe('ChatPageComponent Canvas route selection', () => {
     expect(component.browserActionTooltipKey()).toBe(
       'canvas.browser.reason.workspace_required',
     );
+  });
+});
+
+describe('ChatPageComponent opened at a message', () => {
+  afterEach(() => TestBed.resetTestingModule());
+  const query = {message: 'm-1', turn: '7'};
+  const cleaned = [[], expect.objectContaining({
+    queryParams: {message: null, turn: null}, queryParamsHandling: 'merge', replaceUrl: true,
+  })];
+
+  it('asks for the message before the session is opened', () => {
+    const {component, chat} = createFixture({threadId: 'thread-1', query});
+    const targets = TestBed.inject(SearchTargetService);
+    let atConnect: unknown;
+    chat.connect.mockImplementation(async () => { atConnect = targets.target(); });
+    component.ngOnInit();
+    expect(atConnect).toEqual({threadId: 'thread-1', messageId: 'm-1', turnNumber: 7, words: []});
+  });
+
+  it('takes the message out of the address when the chat is there, once', () => {
+    const {component, chat, router, queryParams} = createFixture({threadId: 'thread-1', query});
+    const targets = TestBed.inject(SearchTargetService);
+    component.ngOnInit();
+    TestBed.tick();
+    expect(router.navigate, 'not before').not.toHaveBeenCalled();
+
+    // Not into another navigation either: that would cancel it.
+    router.currentNavigation.set({id: 2});
+    targets.finish();
+    TestBed.tick();
+    expect(router.navigate).not.toHaveBeenCalled();
+    router.currentNavigation.set(null);
+    TestBed.tick();
+    expect(router.navigate.mock.calls).toEqual([cleaned]);
+
+    queryParams.next(convertToParamMap({}));
+    TestBed.tick();
+    expect(router.navigate).toHaveBeenCalledOnce();
+    expect(chat.connect, 'the session is not opened again').toHaveBeenCalledOnce();
+  });
+
+  it('asks again for the same message, without opening the session again', () => {
+    const {component, chat, queryParams} = createFixture({threadId: 'thread-1', query});
+    const targets = TestBed.inject(SearchTargetService);
+    component.ngOnInit();
+    const first = targets.target();
+    targets.finish();
+    queryParams.next(convertToParamMap({}));
+    queryParams.next(convertToParamMap(query));
+    expect(targets.target()).toEqual(first);
+    expect(targets.target()).not.toBe(first);
+    expect(chat.connect).toHaveBeenCalledOnce();
+  });
+
+  it('forgets a message when the reader goes elsewhere before the chat got there', () => {
+    const {component, queryParams} = createFixture({threadId: 'thread-1', query});
+    const targets = TestBed.inject(SearchTargetService);
+    component.ngOnInit();
+    queryParams.next(convertToParamMap({}));
+    expect(targets.target()).toBeNull();
+
+    queryParams.next(convertToParamMap(query));
+    expect(targets.target()).not.toBeNull();
+    component.ngOnDestroy();
+    expect(targets.target()).toBeNull();
+  });
+
+  it('brings the chat to the front on a phone, also over the settings', () => {
+    const {component, viewport, queryParams} = createFixture({threadId: 'thread-1'});
+    viewport.isMobile.set(true);
+    component.ngOnInit();
+    component.canvasFocus.set(true);
+    component.settingsFocus.set(true);
+    queryParams.next(convertToParamMap(query));
+    expect(component.canvasFocus()).toBe(false);
+    expect(component.settingsFocus()).toBe(false);
+  });
+
+  it('has no message on a new chat or in a subagent transcript', () => {
+    const draft = createFixture({draft: true, query});
+    draft.component.ngOnInit();
+    TestBed.tick();
+    expect(TestBed.inject(SearchTargetService).target()).toBeNull();
+    expect(draft.router.navigate).not.toHaveBeenCalled();
+    TestBed.resetTestingModule();
+
+    const child = createFixture({threadId: 'child-1', query, thread: childThread() as never});
+    child.component.ngOnInit();
+    TestBed.tick();
+    expect(TestBed.inject(SearchTargetService).target()).toBeNull();
   });
 });
 

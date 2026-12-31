@@ -1016,7 +1016,7 @@ class AsyncCockpitClient:
                 blocked_undelivered
             limit: Maximum number of jobs to return (1-500)
             offset: Jobs to skip
-            search: Text in the title or description, or the start of a job ID
+            search: Words that must all occur in the title or description, or the start of a job ID
             project_id: Project UUID, or ``none`` for jobs without a project
             origin: Where the job came from (user, session, subjob, ...)
 
@@ -3658,17 +3658,25 @@ class AsyncCockpitClient:
         self,
         project_id: str | None = None,
         status: str | None = None,
+        limit: int | None = None,
+        cursor: str | None = None,
     ) -> dict[str, Any]:
-        """List the caller's sessions; an admin's answer has every user's.
+        """One page of the caller's sessions, the one with the newest message
+        first; an admin's page has as many of every other user's.
 
         Returns:
-            Dict with ``threads`` list.
+            Dict with ``threads`` list and ``next_cursor``, which is null on
+            the last page.
         """
         params: dict[str, Any] = {}
         if project_id:
             params["project_id"] = project_id
         if status:
             params["status"] = status
+        if limit is not None:
+            params["limit"] = limit
+        if cursor:
+            params["cursor"] = cursor
         resp = await self._client.get("/api/persistent/threads", params=params)
         resp.raise_for_status()
         return resp.json()

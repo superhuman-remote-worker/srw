@@ -305,6 +305,7 @@ POST   /api/internal/vm/{entity_id}/sudo                                        
 GET    /api/internal/vm/{entity_id}/sudo/{request_id}                                   pat=refused         internal:require_vm_guest
 GET    /api/jobs                                                                        pat=jobs:read       gated:require_approved_user
 POST   /api/jobs                                                                        pat=jobs:write      gated:clean_job_request
+POST   /api/jobs/search                                                                 pat=jobs:read       gated:require_approved_user
 DELETE /api/jobs/{job_id}                                                               pat=jobs:write      gated:require_job_access
 GET    /api/jobs/{job_id}                                                               pat=jobs:read       gated:require_job_access
 PATCH  /api/jobs/{job_id}                                                               pat=jobs:write      gated:require_job_control
@@ -618,6 +619,7 @@ GET    /api/session-runtime/peers                                               
 POST   /api/session-runtime/peers/messages                                              pat=refused         internal:require_internal_service
 GET    /api/session-runtime/personal-memory                                             pat=refused         internal:require_internal_service
 POST   /api/session-runtime/personal-memory/edits                                       pat=refused         internal:require_internal_service
+POST   /api/sessions/search                                                             pat=chat:read       gated:require_approved_user
 GET    /api/sessions/{thread_id}/connection                                             pat=chat:write      gated:require_approved_user
 POST   /api/sessions/{thread_id}/prepare                                                pat=chat:write      gated:require_approved_user
 GET    /api/settings/preferences                                                        pat=jobs:read       gated:require_approved_user

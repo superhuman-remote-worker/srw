@@ -36,6 +36,7 @@ import {WorkspaceFileDownloadService} from '../../core/services/workspace-file-d
 import {PersistentThreadMessage, Thread} from '../../core/models/api.model';
 import {SubagentTranscriptComponent} from './subagent-transcript.component';
 import {ChatPreferencesService} from '../../core/services/chat-preferences.service';
+import {MESSAGE_PARAM, parseTurnParam, SearchTargetService, TURN_PARAM} from '../../core/services/search-target.service';
 
 export interface BrowserReplacementTarget {
     readonly threadId: string;
@@ -285,6 +286,7 @@ export class ChatPageComponent implements OnInit, OnDestroy {
     private readonly canvas = inject(CanvasService);
     private readonly chatPreferences = inject(ChatPreferencesService);
     private readonly downloads = inject(WorkspaceFileDownloadService);
+    private readonly searchTargets = inject(SearchTargetService);
     readonly viewport = inject(ViewportService);
     private readonly destroyRef = inject(DestroyRef);
     private routeGeneration = 0;
@@ -407,6 +409,21 @@ export class ChatPageComponent implements OnInit, OnDestroy {
             if (this.isDraftRoute && id) {
                 void this.router.navigate(['/sessions', id]);
             }
+        });
+
+        // The address names a message only until the chat got there or gave up:
+        // the router ignores a click on the address it is already at, so the
+        // same search result could not be opened a second time. Not while
+        // another navigation runs, because this one would cancel it.
+        effect(() => {
+            if (this.searchTargets.target() || this.router.currentNavigation()) return;
+            if (this.isDraftRoute || !this.route.snapshot.queryParamMap?.has(MESSAGE_PARAM)) return;
+            void this.router.navigate([], {
+                relativeTo: this.route,
+                queryParams: {[MESSAGE_PARAM]: null, [TURN_PARAM]: null},
+                queryParamsHandling: 'merge',
+                replaceUrl: true,
+            });
         });
 
         // New logical sources open automatically. A same-source republish only
@@ -710,6 +727,18 @@ export class ChatPageComponent implements OnInit, OnDestroy {
             return;
         }
 
+        // Before the session itself, so that the chat knows where to go when
+        // its history arrives. The router updates the snapshot first.
+        this.route.queryParamMap.pipe(takeUntilDestroyed(this.destroyRef)).subscribe(query => {
+            const threadId = this.route.snapshot.paramMap?.get('threadId');
+            const messageId = query.get(MESSAGE_PARAM);
+            if (!threadId || !messageId) return this.searchTargets.finish();
+            this.searchTargets.open(threadId, messageId, parseTurnParam(query.get(TURN_PARAM)));
+            // On a phone the canvas or the settings can cover the chat.
+            this.canvasFocus.set(false);
+            this.settingsFocus.set(false);
+        });
+
         // Angular reuses this component for /sessions/:threadId → another
         // /sessions/:threadId navigation. Observe params for the component's
         // whole lifetime so both chat and Canvas switch together.
@@ -771,6 +800,7 @@ export class ChatPageComponent implements OnInit, OnDestroy {
                     // path exactly as before the preflight existed.
                     const thread = row ? (row as unknown as Thread) : null;
                     if (thread?.kind === 'subagent') {
+                        this.searchTargets.finish();
                         this.canvas.selectThread(null);
                         this.subagentThread.set(thread);
                         this.loadSubagentTranscript(thread.id, routeGeneration, {
@@ -919,6 +949,7 @@ export class ChatPageComponent implements OnInit, OnDestroy {
         this.routeGeneration++;
         this.stopSubagentRefresh();
         this.subagentRefreshInFlightGeneration = null;
+        this.searchTargets.finish();
         // Don't disconnect — keep session alive across navigation
     }
 }

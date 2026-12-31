@@ -27,9 +27,13 @@ from .test_stateless_idle_release_projection import (
 THREAD_ID = "11111111-2222-4333-8444-555555555555"
 
 
+def _page(rows: list[dict]) -> dict:
+    return {"threads": rows, "next_cursor": None}
+
+
 def _client(rows: list[dict], monkeypatch) -> TestClient:
     store = SimpleNamespace(
-        list_threads=AsyncMock(return_value=rows),
+        list_threads=AsyncMock(return_value=_page(rows)),
         container_workspace_creation_views=AsyncMock(return_value={}),
     )
     dependencies = SimpleNamespace(
@@ -141,7 +145,7 @@ def test_list_projects_settled_permanent_cleanup_without_failing_other_rows(
         ),
     }
     store = SimpleNamespace(
-        list_threads=AsyncMock(return_value=[owner, malformed]),
+        list_threads=AsyncMock(return_value=_page([owner, malformed])),
         container_workspace_creation_views=AsyncMock(return_value={}),
     )
     dependencies = SimpleNamespace(
@@ -175,6 +179,8 @@ def test_list_projects_settled_permanent_cleanup_without_failing_other_rows(
         status=None,
         include_other_users=False,
         token_project_id=None,
+        limit=50,
+        cursor=None,
     )
 
 
@@ -201,7 +207,7 @@ def test_list_carries_the_container_lifecycle_of_each_session(monkeypatch) -> No
         "metadata": "not json",
     }
     store = SimpleNamespace(
-        list_threads=AsyncMock(return_value=[asleep, unreadable]),
+        list_threads=AsyncMock(return_value=_page([asleep, unreadable])),
         container_workspace_creation_views=AsyncMock(return_value={}),
     )
     dependencies = SimpleNamespace(
@@ -261,11 +267,13 @@ def test_list_answers_when_a_workspace_record_status_is_not_text(monkeypatch) ->
 
     store = SimpleNamespace(
         list_threads=AsyncMock(
-            return_value=[
-                asleep,
-                awake("22222222-3333-4444-8555-666666666666", ["x"]),
-                awake("33333333-4444-4555-8666-777777777777", {"a": 1}),
-            ]
+            return_value=_page(
+                [
+                    asleep,
+                    awake("22222222-3333-4444-8555-666666666666", ["x"]),
+                    awake("33333333-4444-4555-8666-777777777777", {"a": 1}),
+                ]
+            )
         ),
         container_workspace_creation_views=AsyncMock(return_value={}),
     )

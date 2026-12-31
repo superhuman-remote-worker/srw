@@ -610,89 +610,103 @@ class TestGetThread:
 
 
 class TestListThreads:
-    """Tests for list_threads method."""
+    """Tests for list_threads method. The order and the pages are checked by a
+    real server: tests/test_admin_session_list_real_postgres.py."""
+
+    @staticmethod
+    def _row(number: int, half: str = "own") -> dict:
+        return {
+            "id": UUID(int=number),
+            "half": half,
+            "listed_at": datetime(2026, 12, 1, tzinfo=timezone.utc),
+            "last_message_at": None,
+        }
+
+    @staticmethod
+    async def _sql(rows: list | None = None, **kwargs) -> tuple[str, tuple]:
+        conn = _mock_conn()
+        conn.fetch = AsyncMock(return_value=rows or [])
+        await _make_db_with_conn(conn).list_threads(**kwargs)
+        sql, *params = conn.fetch.call_args[0]
+        return " ".join(sql.split()), tuple(params)
 
     @pytest.mark.asyncio
     async def test_no_filters_returns_all(self):
         conn = _mock_conn()
-        conn.fetch = AsyncMock(return_value=[{"id": "t1"}, {"id": "t2"}])
+        conn.fetch = AsyncMock(return_value=[self._row(1), self._row(2)])
         db = _make_db_with_conn(conn)
 
         result = await db.list_threads()
-        assert len(result) == 2
+        # The statement's own columns stay in the database layer.
+        assert result == {
+            "threads": [
+                {"id": UUID(int=1), "last_message_at": None},
+                {"id": UUID(int=2), "last_message_at": None},
+            ],
+            "next_cursor": None,
+        }
         # No caller filter — only the always-on session gate (0206: subagent
         # child rows share the table and must never reach the sessions page).
         sql = " ".join(conn.fetch.call_args[0][0].split())
         assert "WHERE kind = 'session' ORDER BY" in sql
-        assert conn.fetch.call_args[0][1:] == ()
-        assert "ORDER BY created_at DESC" in sql
-        assert "LIMIT 50" in sql
+        assert "last_activity" not in sql
 
     @pytest.mark.asyncio
     async def test_user_id_filter_leaves_ownerless_sessions_out(self):
         """An ownerless session is admin-only to open, so no user's own list
         names it."""
-        conn = _mock_conn()
-        conn.fetch = AsyncMock(return_value=[])
-        db = _make_db_with_conn(conn)
-
-        await db.list_threads(user_id="user-1")
-        sql = " ".join(conn.fetch.call_args[0][0].split())
+        sql, params = await self._sql(user_id="user-1")
         assert "kind = 'session' AND user_id = $1 ORDER BY" in sql
         assert "user_id IS NULL" not in sql
+        assert params == ("user-1", 51)
 
     @pytest.mark.asyncio
     async def test_project_id_filter(self):
-        conn = _mock_conn()
-        conn.fetch = AsyncMock(return_value=[])
-        db = _make_db_with_conn(conn)
-
-        await db.list_threads(project_id="proj-1")
-        sql = " ".join(conn.fetch.call_args[0][0].split())
+        sql, _params = await self._sql(project_id="proj-1")
         assert "project_id = $1" in sql
 
     @pytest.mark.asyncio
     async def test_status_filter(self):
-        conn = _mock_conn()
-        conn.fetch = AsyncMock(return_value=[])
-        db = _make_db_with_conn(conn)
-
-        await db.list_threads(status="ended")
-        sql = " ".join(conn.fetch.call_args[0][0].split())
+        sql, _params = await self._sql(status="ended")
         assert "status = $1" in sql
 
     @pytest.mark.asyncio
     async def test_multiple_filters_combined_with_and(self):
-        conn = _mock_conn()
-        conn.fetch = AsyncMock(return_value=[])
-        db = _make_db_with_conn(conn)
-
-        await db.list_threads(user_id="u1", project_id="p1", status="active")
-        sql = " ".join(conn.fetch.call_args[0][0].split())
-        assert "AND" in sql
+        sql, params = await self._sql(user_id="u1", project_id="p1", status="active")
+        assert "user_id = $1 AND project_id = $2 AND status = $3" in sql
+        assert params == ("u1", "p1", "active", 51)
 
     @pytest.mark.asyncio
-    async def test_capped_at_50(self):
+    async def test_a_page_is_50_and_reads_one_more(self):
+        """The row beyond the page is why there is a next one; it is not
+        answered itself."""
         conn = _mock_conn()
-        conn.fetch = AsyncMock(return_value=[])
+        conn.fetch = AsyncMock(return_value=[self._row(n) for n in range(51)])
         db = _make_db_with_conn(conn)
 
-        await db.list_threads()
+        page = await db.list_threads()
+
         sql = " ".join(conn.fetch.call_args[0][0].split())
-        assert "LIMIT 50" in sql
+        assert "LIMIT $1)" in sql
+        assert conn.fetch.call_args[0][1:] == (51,)
+        assert [thread["id"].int for thread in page["threads"]] == list(range(50))
+        assert page["next_cursor"]
+
+    @pytest.mark.asyncio
+    async def test_a_full_last_page_has_no_next_one(self):
+        conn = _mock_conn()
+        conn.fetch = AsyncMock(return_value=[self._row(n) for n in range(50)])
+        page = await _make_db_with_conn(conn).list_threads()
+        assert len(page["threads"]) == 50
+        assert page["next_cursor"] is None
 
     @pytest.mark.asyncio
     async def test_other_users_are_a_second_capped_half(self):
         """An admin's view: the caller's newest 50 and everyone else's newest
         50, so a busy fleet never pushes the caller's own sessions out."""
-        conn = _mock_conn()
-        conn.fetch = AsyncMock(return_value=[])
-        db = _make_db_with_conn(conn)
-
-        await db.list_threads(
+        sql, params = await self._sql(
             user_id="u1", project_id="p1", status="active", include_other_users=True
         )
-        sql = " ".join(conn.fetch.call_args[0][0].split())
         own, others = sql.split(" UNION ALL ")
         assert "user_id = $1" in own
         assert "user_id IS DISTINCT FROM $1" in others
@@ -700,18 +714,42 @@ class TestListThreads:
             assert "kind = 'session'" in half
             assert "project_id = $2" in half
             assert "status = $3" in half
-            assert "LIMIT 50" in half
-        assert sql.endswith("ORDER BY created_at DESC")
-        assert conn.fetch.call_args[0][1:] == ("u1", "p1", "active")
+            assert "LIMIT $4)" in half
+        assert sql.endswith(") AS page ORDER BY listed_at DESC, id DESC")
+        assert params == ("u1", "p1", "active", 51)
+
+    @pytest.mark.asyncio
+    async def test_a_half_that_has_ended_is_not_read_again(self):
+        conn = _mock_conn()
+        conn.fetch = AsyncMock(
+            return_value=[self._row(1), *(self._row(n, "others") for n in range(2, 5))]
+        )
+        db = _make_db_with_conn(conn)
+        first = await db.list_threads(user_id="u1", include_other_users=True, limit=2)
+        assert [thread["id"].int for thread in first["threads"]] == [1, 2, 3]
+
+        conn.fetch.return_value = [self._row(4, "others")]
+        second = await db.list_threads(
+            user_id="u1",
+            include_other_users=True,
+            limit=2,
+            cursor=first["next_cursor"],
+        )
+
+        sql, *params = conn.fetch.call_args[0]
+        assert "UNION" not in sql
+        assert "user_id IS DISTINCT FROM $1" in sql
+        assert params == [
+            "u1",
+            3,
+            datetime(2026, 12, 1, tzinfo=timezone.utc),
+            UUID(int=3),
+        ]
+        assert second["next_cursor"] is None
 
     @pytest.mark.asyncio
     async def test_other_users_need_a_caller(self):
-        conn = _mock_conn()
-        conn.fetch = AsyncMock(return_value=[])
-        db = _make_db_with_conn(conn)
-
-        await db.list_threads(include_other_users=True)
-        sql = " ".join(conn.fetch.call_args[0][0].split())
+        sql, _params = await self._sql(include_other_users=True)
         assert "UNION" not in sql
 
 

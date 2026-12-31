@@ -10,7 +10,8 @@ from datetime import datetime
 from typing import Annotated, Any, Awaitable, Callable, Literal
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
+from pydantic import BaseModel, ConfigDict, Field
 
 from orchestrator.schemas.job_list import JOB_LIST_RESPONSES
 from orchestrator.security.access import require_job_access, require_project_member
@@ -18,6 +19,7 @@ from orchestrator.security.auth import require_approved_user
 from orchestrator.services import job_queries, job_reads
 from orchestrator.services.gitea import repo_web_url
 from orchestrator.services.vm_idle_public import read_vm_idle_states
+from shared.search_words import MAX_SEARCH_CHARS
 
 router = APIRouter()
 
@@ -76,7 +78,11 @@ async def list_jobs(
     search: str | None = Query(
         default=None,
         max_length=200,
-        description="Match against job description (substring) or id (prefix)",
+        description=(
+            "Words that must all occur in the job's title or description, in any "
+            'order. Text in "quotation marks" is one phrase. A word may also be '
+            "the start of the job's id."
+        ),
     ),
     as_of: datetime | None = Query(
         default=None,
@@ -162,6 +168,52 @@ async def list_jobs(
         # compose it (the chart does not know GITEA_ADMIN_USER).
         job["gitea_url"] = repo_web_url(job.get("repo_name"))
     return result
+
+
+class JobSearchRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    query: str = Field(
+        min_length=1,
+        max_length=MAX_SEARCH_CHARS,
+        description="What to look for, as `search` of `GET /api/jobs`.",
+    )
+    origin: list[str] | None = Field(
+        None, description="Where the job came from, as `origin` of `GET /api/jobs`."
+    )
+    limit: int = Field(10, ge=1, le=100)
+
+
+@router.post("/api/jobs/search", responses=JOB_LIST_RESPONSES)
+async def search_jobs(
+    request: Request,
+    response: Response,
+    body: JobSearchRequest,
+    *,
+    dependencies: JobReadsDependencies = Depends(get_job_reads_dependencies),
+) -> dict[str, Any]:
+    """`GET /api/jobs?search=` with the text in the body.
+
+    The Cockpit's search dialog looks for the same text in sessions, and what
+    somebody looks for there is private: an address may be logged on its way.
+    The answer has no `total`.
+    """
+    response.headers["Cache-Control"] = "private, no-store"
+    return await list_jobs(
+        request,
+        status=None,
+        origin=body.origin,
+        project_id=None,
+        has_project=None,
+        include_archived_projects=False,
+        search=body.query,
+        as_of=None,
+        user_id=None,
+        limit=body.limit,
+        offset=0,
+        include_total=False,
+        dependencies=dependencies,
+    )
 
 
 @router.get("/api/jobs/{job_id}")

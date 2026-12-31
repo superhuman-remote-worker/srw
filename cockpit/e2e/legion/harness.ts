@@ -46,6 +46,24 @@ export interface Scenario {
   projectName?: string;
   /** ISO opening time of the live session's optional third turn. */
   turnStartedAt?: string;
+  /** The live session's stored rows, instead of its two turns. */
+  messages?: Record<string, unknown>[];
+  /** How long the history read of the live session takes. */
+  messagesDelayMs?: number;
+  /** The history read of the live session is a 503. */
+  messagesFail?: boolean;
+  /** The live session is an officer's. */
+  officer?: boolean;
+  /** How long the read of the live session itself takes, and with it what kind of session it is. */
+  threadDelayMs?: number;
+  /** How long a file of the live session takes. */
+  pictureDelayMs?: number;
+}
+
+/** One frame of a session's event journal. */
+export interface Frame {
+  method: string;
+  params: Record<string, unknown>;
 }
 
 export interface FixtureState {
@@ -58,6 +76,11 @@ export interface FixtureState {
 
 export function fixtureState(page: Page): Promise<FixtureState> {
   return page.request.get('/__e2e/state').then((r) => r.json());
+}
+
+/** Send frames down the open event stream of the live session. */
+export async function sendFrames(page: Page, frames: Frame[]): Promise<void> {
+  await page.request.post('/__e2e/frames', {data: frames});
 }
 
 export async function resetFixture(page: Page, scenario: Scenario = {}): Promise<void> {
