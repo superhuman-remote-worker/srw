@@ -62,6 +62,8 @@ async function clickResult(page: Page, {message, turn, words = []}: Target): Pro
   const dialog = page.locator('app-search-dialog');
   await dialog.getByRole('combobox').fill(words.join(' ') || 'anything');
   await dialog.locator('[data-group="own"] a').click();
+  // The word of an earlier result keeps its mark until then, under the dialog.
+  await expect(dialog.getByRole('dialog')).toHaveCount(0);
   await page.locator('.messages').waitFor({state: 'attached'});
 }
 
@@ -89,7 +91,11 @@ interface Spot {
 
 function spot(page: Page): Promise<Spot> {
   return page.evaluate(() => {
-    const scroller = document.querySelector('.messages')!;
+    const scroller = document.querySelector('.messages');
+    // Between two pages there is none.
+    if (!scroller) {
+      return {word: null, message: null, view: {top: 0, bottom: 0, left: 0, right: 0}, scrollTop: 0, fromEnd: 0};
+    }
     const box = scroller.getBoundingClientRect();
     const mark = [...((CSS as any).highlights.get('search-target') ?? [])][0] as Range | undefined;
     const rect = mark?.getClientRects()[0];
@@ -496,6 +502,7 @@ for (const theme of ['travertine', 'senate'] as const) {
     await expectHeld(page, 'zebra', 300);
     await shoot(page, `look-${theme}-answer`);
     await clickResult(page, {message: id(91), turn: 9, words});
+    await expect(page.locator('.search-target')).toContainText('Where is the zebra?');
     await expectHeld(page, 'zebra', 300);
     await shoot(page, `look-${theme}-question`);
     await expect.poll(async () => (await spot(page)).message?.lit).toBe(false);

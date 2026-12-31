@@ -348,6 +348,10 @@ async function answerApi(req, res, method, pathname, query) {
     const rows = search ? [jobRow(search)].filter(Boolean) : [];
     return json(res, 200, {jobs: rows, total: rows.length, counts: {}});
   }
+  // The jobs group of the search dialog. No test of this server looks for a job.
+  if (pathname === '/api/jobs/search' && method === 'POST') {
+    return json(res, 200, {jobs: [], total: null, total_is_capped: false, has_more: false, limit: 5, offset: 0});
+  }
   if (pathname === '/api/stats/jobs' && method === 'GET') {
     return json(res, 200, {
       total_jobs: 1,
