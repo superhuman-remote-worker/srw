@@ -303,6 +303,8 @@ class TestClassifyRoute:
             ("GET", "/api/me/legion", "jobs:read"),
             # The session search reads; its neighbours under the prefix act.
             ("POST", "/api/sessions/search", "chat:read"),
+            ("POST", "/api/jobs/search", "jobs:read"),
+            ("POST", "/api/jobs", "jobs:write"),
             ("POST", "/api/sessions/{thread_id}/prepare", "chat:write"),
             ("GET", "/api/me/legionnaires", UNMAPPED),
             # A page's talk (browser_live_talk.md §4.8): one route, one scope

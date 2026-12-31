@@ -13,15 +13,14 @@ export const MAX_SEARCH_CHARS = 200;
 export class SessionSearchService {
   private readonly http = inject(HttpClient);
 
-  /** The text goes in the body, never in the URL, where proxies log it. */
+  // The text goes in the body, never in the URL, where proxies log it.
+
   sessions(query: string, scope: SessionSearchScope, limit: number): Observable<SessionSearchAnswer> {
     return this.http.post<SessionSearchAnswer>(`${environment.apiUrl}/sessions/search`, {query, scope, limit});
   }
 
   /** Jobs a person or a session started; not the ones the system runs by itself. */
   jobs(query: string, limit: number): Observable<JobListPage> {
-    return this.http.get<JobListPage>(`${environment.apiUrl}/jobs`, {
-      params: {search: query, origin: ['user', 'session'], limit, include_total: false},
-    });
+    return this.http.post<JobListPage>(`${environment.apiUrl}/jobs/search`, {query, origin: ['user', 'session'], limit});
   }
 }

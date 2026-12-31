@@ -35,8 +35,8 @@ async function mockSearch(page: Page, {delay = 0} = {}): Promise<{query: string;
       ];
     await route.fulfill({json: {words: [body.query.toLowerCase()], sessions, has_more: found && body.scope === 'mine'}}).catch(() => undefined);
   });
-  await page.route('**/api/jobs?*search=*', (route) => route.fulfill({json: {
-    jobs: new URL(route.request().url()).searchParams.get('search')?.startsWith('export')
+  await page.route('**/api/jobs/search', (route) => route.fulfill({json: {
+    jobs: (route.request().postDataJSON() as {query: string}).query.startsWith('export')
       ? [{id: 'j1', title: 'Build the tool', description: 'Write the export of all invoices', status: 'completed', user_id: ME, created_at: '2026-12-01T09:00:00Z'}]
       : [],
     total: null, total_is_capped: false, has_more: false, limit: 5, offset: 0,

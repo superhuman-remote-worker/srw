@@ -306,6 +306,7 @@ _RULES: tuple[_Rule, ...] = (
     # Everything else under /api/agents is the agent runtime's.
     _prefix("/api/agents", _REFUSED),
     # -- Jobs ---------------------------------------------------------------
+    _exact("/api/jobs/search", _Family("jobs:read", "jobs:read"), "POST"),
     _prefix("/api/jobs", _JOBS),
     _prefix(f"{_PROJECT}/jobs", _JOBS),
     _prefix(f"{_PROJECT}/job-records", _JOBS),

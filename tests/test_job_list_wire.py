@@ -364,6 +364,40 @@ async def test_accepted_watermark_formats_are_not_newly_normalized(wire, stamp):
 
 
 @pytest.mark.asyncio
+async def test_the_search_with_the_text_in_the_body_is_the_same_list(wire):
+    """POST /api/jobs/search: the Cockpit's dialog, whose text no address may hold."""
+    params = {
+        "search": "secret words",
+        "origin": ["user", "session"],
+        "limit": 5,
+        "include_total": False,
+        "as_of": WATERMARK,
+    }
+    listed = await get(wire, params)
+    wanted = wire.db.query_jobs.call_args.kwargs
+    body = {"query": "secret words", "origin": ["user", "session"], "limit": 5}
+
+    async def search(json, headers={"x-test-user": USER}):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=wire.app), base_url="http://list.test"
+        ) as client:
+            return await client.post("/api/jobs/search", json=json, headers=headers)
+
+    found = await search(body)
+    assert found.status_code == 200, found.text
+    assert found.headers["cache-control"] == "private, no-store"
+    asked = wire.db.query_jobs.call_args.kwargs
+    assert {**asked, "as_of": None} == {**wanted, "as_of": None}
+    assert asked["visible_project_ids"] == [PROJECT, OTHER_PROJECT]
+    assert {**found.json(), "as_of": None} == {**listed.json(), "as_of": None}
+
+    assert (await search(body, {})).status_code == 401
+    for wrong in ({}, {"query": ""}, {"query": "x" * 201}, {**body, "limit": 101}):
+        assert (await search(wrong)).status_code == 422
+    assert (await search({**body, "user_id": USER})).status_code == 422
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("search", [None, "", "literal + & # résumé"])
 async def test_search_omission_and_empty_echo_stay_distinct(wire, search):
     params = {} if search is None else {"search": search}

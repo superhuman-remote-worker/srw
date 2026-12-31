@@ -332,17 +332,21 @@ class Gate:
         self.check('the admin on "Only my data" may not', status == 403, status)
 
         self.pages(u)
-        status, jobs = self.call(
-            self.admin, "GET", "/api/jobs?limit=1&include_total=false&search=%25"
+        listed, jobs = self.call(
+            self.admin, "GET", "/api/jobs?limit=5&include_total=false&search=%25"
+        )
+        status, found = self.call(
+            self.admin, "POST", "/api/jobs/search", {"query": "%", "limit": 5}
         )
         self.check(
-            "the jobs search takes % as a character",
-            status == 200
+            "the jobs search takes % as a character, in the address and in the body",
+            listed == status == 200
+            and [j["id"] for j in found["jobs"]] == [j["id"] for j in jobs["jobs"]]
             and all(
                 "%" in (j["description"] or "") + (j["title"] or "")
-                for j in jobs["jobs"]
+                for j in found["jobs"]
             ),
-            status,
+            (listed, status),
         )
 
     def pages(self, token: str) -> None:
