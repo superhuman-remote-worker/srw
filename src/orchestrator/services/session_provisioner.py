@@ -368,7 +368,18 @@ async def ensure_session_workspace(
             fresh_metadata = _thread_metadata(fresh or {})
             fresh_workspace = fresh_metadata.get("workspace_container") or {}
             runtime_uid = fresh_workspace.get(WORKSPACE_RUNTIME_INCARNATION_KEY)
-            if runtime_uid:
+            # Only a Pod that this call made. One that was there before can have the
+            # only copy of the files: the sleep or End that has begun saves it first,
+            # and after a failed start the recovery decides.
+            if runtime_uid and runtime_uid != workspace_context.get(
+                WORKSPACE_RUNTIME_INCARNATION_KEY
+            ):
+                logger.info(
+                    "Session %s went on while its workspace was made, so the new "
+                    "Pod %s is deleted",
+                    thread_id,
+                    runtime_uid,
+                )
                 await provisioner.delete_workspace(
                     WorkspaceOwner.session(thread_id),
                     expected_runtime_incarnation=str(runtime_uid),

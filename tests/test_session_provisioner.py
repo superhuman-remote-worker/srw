@@ -188,6 +188,36 @@ async def test_pinned_ready_workspace_keeps_phase_only_drift_probe():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("made_here", [True, False], ids=["new_pod", "same_pod"])
+async def test_a_pinned_ensure_that_was_overtaken_deletes_only_its_own_pod(made_here):
+    """A sleep, an End or a failed start came while it worked. The Pod that was
+    there before can have the only copy of the files."""
+    before = _pinned_thread(PINNED_THREAD_ID, workspace_status="ready")
+    before["metadata"]["workspace_container"]["_runtime_incarnation"] = "pod-1"
+    after = _pinned_thread(PINNED_THREAD_ID, workspace_status="ready")
+    after["runtime_retirement_token"] = "44444444-4444-4444-8444-444444444444"
+    pod = "pod-2" if made_here else "pod-1"
+    after["metadata"]["workspace_container"]["_runtime_incarnation"] = pod
+    db, prov = AsyncMock(), AsyncMock()
+    db.get_thread = AsyncMock(side_effect=[before, after])
+    prov.workspace_pod_live = AsyncMock(return_value=not made_here)
+    prov.create_pinned_thread_workspace = AsyncMock(return_value=True)
+
+    assert (
+        await ensure_session_workspace(
+            PINNED_THREAD_ID, db=db, provisioner=prov, suspension=AsyncMock()
+        )
+        is None
+    )
+
+    deleted = [
+        call.kwargs["expected_runtime_incarnation"]
+        for call in prov.delete_workspace.await_args_list
+    ]
+    assert deleted == (["pod-2"] if made_here else [])
+
+
+@pytest.mark.asyncio
 async def test_reconcile_iterates_and_counts():
     db = AsyncMock()
     db.list_threads_needing_workspace = AsyncMock(

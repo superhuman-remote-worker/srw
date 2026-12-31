@@ -2211,6 +2211,73 @@ async def test_a_session_that_slept_works_with_its_files(db, monkeypatch):
         assert session.store.files_in_the_pod() == newest
 
 
+async def while_an_ensure_looks_at_its_pod(session, monkeypatch, meanwhile):
+    """The page asks for the workspace at each open, and the cluster takes its time
+    to answer. What comes meanwhile does not wait for that."""
+    provisioner = session.workspace_provisioner
+    real, asked, go_on = (
+        provisioner.workspace_pod_live,
+        asyncio.Event(),
+        asyncio.Event(),
+    )
+
+    async def workspace_pod_live(owner, **which):
+        asked.set()
+        await go_on.wait()
+        return await real(owner, **which)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(provisioner, "workspace_pod_live", workspace_pod_live)
+        looks = asyncio.create_task(ensure(session))
+        try:
+            await asyncio.wait_for(asked.wait(), 10)
+            answer = await meanwhile()
+        finally:
+            go_on.set()
+            await looks
+    return answer
+
+
+@pytest.mark.asyncio
+async def test_a_sleep_that_begins_while_an_ensure_looks_saves_the_files(
+    db, monkeypatch
+):
+    session = await a_session_at_work(db, monkeypatch)
+    pod = session.store.pod_uid
+    begin = session.db.begin_pinned_thread_retirement
+
+    async def begins(*args, **how):
+        return await while_an_ensure_looks_at_its_pod(
+            session, monkeypatch, lambda: begin(*args, **how)
+        )
+
+    with monkeypatch.context() as patch:
+        patch.setattr(session.db, "begin_pinned_thread_retirement", begins)
+        await it_falls_asleep(session)
+
+    assert [capture["pod"] for capture in session.store.captures] == [pod]
+    await ensure(session)
+    await assert_its_files_are_there(session, pods=2)
+
+
+@pytest.mark.asyncio
+async def test_a_start_that_fails_while_an_ensure_looks_keeps_the_pod(db, monkeypatch):
+    """Its newest files are nowhere else. Who follows on the failed start decides."""
+    session = await a_session_at_work(db, monkeypatch)
+    await it_falls_asleep(session)
+    await ensure(session)
+    await session.an_agent_starts(status="created")
+    pod, newest = session.store.pod_uid, {**FILES, "workspace/in_the_ide.md": "newer"}
+    session.store.files[pod] = newest
+
+    await while_an_ensure_looks_at_its_pod(
+        session, monkeypatch, lambda: session.the_start_fails(deletes.NEVER_BEGUN)
+    )
+
+    assert session.workspaces.objects["pod"].metadata.uid == pod
+    assert session.store.files_in_the_pod() == newest
+
+
 @pytest.mark.asyncio
 @FAILED_STARTS
 async def test_a_session_whose_start_failed_sleeps_and_wakes(db, monkeypatch, failed):
